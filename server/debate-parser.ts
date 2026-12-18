@@ -7,6 +7,7 @@ import {
   type WorkspaceTargetInput,
   type WorkspaceTaskPlan,
 } from "../shared/contracts";
+import { MAX_TASK_PARTS, type TaskPart } from "../shared/forum";
 
 export const MAX_SPEC_MARKDOWN_CHARS = 24_000;
 export const MAX_PROMPT_SPEC_CHARS = 8_000;
@@ -212,6 +213,42 @@ function normalizeTaskAcceptanceCriteria(
   return rawCriteria;
 }
 
+/**
+ * Normalize an optional `parts` array from a proposed task. Returns undefined when
+ * the task has no (valid) parts; at most MAX_TASK_PARTS parts are kept with ids `part-N`.
+ */
+export function normalizeTaskParts(rawParts: unknown): TaskPart[] | undefined {
+  if (!Array.isArray(rawParts)) return undefined;
+  const parts: TaskPart[] = [];
+  for (const entry of rawParts) {
+    if (parts.length >= MAX_TASK_PARTS) break;
+    let title = "";
+    let description = "";
+    if (typeof entry === "string") {
+      title = entry.trim();
+      description = title;
+    } else if (entry && typeof entry === "object") {
+      const obj = entry as Record<string, unknown>;
+      title = typeof obj.title === "string" ? obj.title.trim() : "";
+      description = typeof obj.description === "string" ? obj.description.trim() : "";
+      if (!title) title = description.split("\n")[0]?.slice(0, 80) ?? "";
+      if (!description) description = title;
+    }
+    if (!title) continue;
+    parts.push({ id: `part-${parts.length + 1}`, title, description });
+  }
+  return parts.length > 0 ? parts : undefined;
+}
+
+/** Parts to execute for a task: its declared parts, or a single implicit part covering the whole task. */
+export function resolveTaskParts(task: Pick<WorkspaceTaskPlan, "title" | "description" | "parts">): TaskPart[] {
+  if (task.parts && task.parts.length > 0) return task.parts;
+  return [{ id: "part-1", title: task.title, description: task.description }];
+}
+
+const TASK_PARTS_INSTRUCTION =
+  "Split each non-trivial task into 2–5 ordered, independently verifiable `parts` (`[{ \"title\", \"description\" }]`). Executors post each part to the run forum and a reviewer critiques finished parts while the executor continues with the next one.";
+
 export function normalizeTaskList(
   rawTasks: unknown,
   targets: WorkspaceTargetInput[],
@@ -307,6 +344,7 @@ export function normalizeTaskList(
     const dependsOn = Array.isArray(obj.dependsOn)
       ? obj.dependsOn.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
+    const parts = normalizeTaskParts(obj.parts);
 
     return {
       id,
@@ -318,6 +356,7 @@ export function normalizeTaskList(
       ...(useWorktree ? { branchName: rawBranch } : {}),
       acceptanceCriteria,
       dependsOn,
+      ...(parts ? { parts } : {}),
     };
   });
 }
@@ -445,7 +484,7 @@ export function buildProposerInitialPrompt(input: {
       "## Instructions",
       "1. Ground your plan strictly in the discovered documentation and target workspace paths above.",
       "2. Break the work into clear, concrete, executable workspace tasks. Use exact `targetCwd` values from Target Workspaces.",
-      `3. Worktree isolation preference: ${input.autoCreateWorktree ? "enabled for git repositories" : "disabled"}.`,
+      `3. Worktree isolation preference: ${input.autoCreateWorktree ? "enabled for git repositories" : "disabled"}. ${TASK_PARTS_INSTRUCTION}`,
       "4. At the end of your response, include a valid JSON block inside `<ade_proposal>...</ade_proposal>` with this exact shape:",
       "```json",
       "{",
@@ -459,7 +498,8 @@ export function buildProposerInitialPrompt(input: {
       '      "useWorktree": true,',
       '      "branchName": "ade/short-slug",',
       '      "acceptanceCriteria": ["Criterion 1", "Criterion 2"],',
-      '      "dependsOn": []',
+      '      "dependsOn": [],',
+      '      "parts": [{ "title": "Part 1", "description": "..." }]',
       "    }",
       "  ]",
       "}",
@@ -490,7 +530,7 @@ export function buildProposerInitialPrompt(input: {
     "2. Produce a complete `spec` (`{ title, markdown }`) with explicit sections: **Goal**, **Scope**, **Non-Goals**, **Constraints**, **Architecture Notes**, **Requirement IDs** (e.g. `REQ-1`, `REQ-2`), and **Acceptance Criteria**.",
     "3. Break the work into clear, concrete, executable workspace tasks. Only target `role: full` execution-eligible workspaces (never assign tasks to `docs_only` workspaces).",
     "4. Every task MUST be traceable to spec requirement IDs (reference requirement IDs such as `REQ-1` in `acceptanceCriteria` and optionally `requirementIds`).",
-    `5. Worktree isolation preference: ${input.autoCreateWorktree ? "enabled for git repositories" : "disabled"}.`,
+    `5. Worktree isolation preference: ${input.autoCreateWorktree ? "enabled for git repositories" : "disabled"}. ${TASK_PARTS_INSTRUCTION}`,
     "6. At the end of your response, include a valid JSON block inside `<ade_proposal>...</ade_proposal>` with this exact shape:",
     "```json",
     "{",
@@ -509,7 +549,8 @@ export function buildProposerInitialPrompt(input: {
     '      "branchName": "ade/short-slug",',
     '      "requirementIds": ["REQ-1"],',
     '      "acceptanceCriteria": ["REQ-1: Criterion 1", "Criterion 2"],',
-    '      "dependsOn": []',
+    '      "dependsOn": [],',
+    '      "parts": [{ "title": "Part 1", "description": "..." }]',
     "    }",
     "  ]",
     "}",
@@ -600,6 +641,7 @@ export function buildSynthesizerPrompt(input: {
     isSpecEmbedded
       ? "Output a clear final summary followed by `<ade_plan>...</ade_plan>` JSON with `summary`, `spec` (`{ title, markdown }` covering Goal, Scope, Non-Goals, Constraints, Architecture Notes, Requirement IDs, and Acceptance Criteria), and `tasks` (traceable to spec requirement IDs and targeting only execution-eligible `full` workspaces, same schema as `<ade_proposal>`)."
       : "Output a clear final summary followed by `<ade_plan>...</ade_plan>` JSON with `summary` and `tasks` (same schema as `<ade_proposal>`).",
+    TASK_PARTS_INSTRUCTION,
   ].join("\n");
 }
 
@@ -660,6 +702,72 @@ export function buildReviewerPrompt(input: {
     `## Acceptance Criteria\n${input.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`,
     `## Git Diff Summary\n${input.diffStat || "(No git diff available or non-git directory)"}`,
     `## Executor's Report\n${input.executorOutput}`,
+    "",
+    "End with `<ade_review>...</ade_review>` JSON:",
+    "```json",
+    '{ "verdict": "APPROVED or CHANGES_REQUESTED", "summary": "...", "issues": ["..."] }',
+    "```",
+  ].join("\n");
+}
+
+function formatFeedbackSection(heading: string, items: readonly string[]): string {
+  return items.length > 0 ? `## ${heading}\n${items.map((i) => `- ${i}`).join("\n")}` : "";
+}
+
+/**
+ * Prompt for one part of a multi-part task. The first part carries the full task
+ * context; later parts are follow-ups in the same executor conversation.
+ */
+export function buildPartExecutorPrompt(input: {
+  partIndex: number;
+  partCount: number;
+  part: TaskPart;
+  basePrompt?: string;
+  openIssues: readonly string[];
+  humanReplies: readonly string[];
+}): string {
+  const header = `## Part ${input.partIndex + 1}/${input.partCount}: ${input.part.title}\n${input.part.description}`;
+  const scope =
+    input.partIndex + 1 < input.partCount
+      ? "Implement ONLY this part now, keep the workspace in a consistent state, then report what you changed and how you verified it. A reviewer critiques each finished part on the run forum while you continue with the next part."
+      : "This is the final part: complete it, make sure the whole task and its acceptance criteria are satisfied, run the relevant checks, and report back.";
+  return [
+    input.basePrompt ? `${input.basePrompt}\n\n# Work Plan\nThis task is split into ${input.partCount} parts that you implement one at a time.` : "",
+    header,
+    formatFeedbackSection("Reviewer Feedback To Address First (from earlier parts)", input.openIssues),
+    formatFeedbackSection("Replies From The Human On The Forum", input.humanReplies),
+    scope,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** Prompt for an incremental (per-part) review of a finished part while the executor continues. */
+export function buildPartReviewerPrompt(input: {
+  goal: string;
+  taskTitle: string;
+  taskDescription: string;
+  acceptanceCriteria: string[];
+  partIndex: number;
+  partCount: number;
+  part: TaskPart;
+  executorOutput: string;
+  diffStat: string;
+  spec?: { title?: string; markdown: string } | null;
+  maxSpecChars?: number;
+}): string {
+  const specSection = formatSpecSection(input.spec, input.maxSpecChars ?? MAX_PROMPT_SPEC_CHARS);
+  return [
+    "You are an **ADE Independent Reviewer Agent** performing an incremental review on the run forum.",
+    `Do NOT edit files. Review ONLY part ${input.partIndex + 1}/${input.partCount} of the task. The executor may already be working on the next part, so ignore unrelated in-progress changes and do not flag work that belongs to later parts.`,
+    "",
+    `## Overall Goal\n${input.goal}`,
+    ...(specSection ? [specSection] : []),
+    `## Task: ${input.taskTitle}\n${input.taskDescription}`,
+    `## Task Acceptance Criteria\n${input.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`,
+    `## Part Under Review: ${input.part.title}\n${input.part.description}`,
+    `## Git Diff Summary (at part completion)\n${input.diffStat || "(No git diff available or non-git directory)"}`,
+    `## Executor's Part Report\n${input.executorOutput}`,
     "",
     "End with `<ade_review>...</ade_review>` JSON:",
     "```json",

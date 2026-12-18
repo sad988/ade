@@ -7,6 +7,7 @@ import {
   cleanupWorktreesRpc,
   createRunRpc,
   deleteRunRpc,
+  forumPostRpc,
   getRunRpc,
   listProvidersRpc,
   listRunsRpc,
@@ -122,6 +123,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(cleanupWorktreesRpc, async ({ runId, force }, { paseo }) => {
     await initPromise;
     return ensureEngine(paseo).cleanupWorktrees(runId, force);
+  });
+
+  server.handle(forumPostRpc, async (input, { paseo }) => {
+    await initPromise;
+    const post = ensureEngine(paseo).postHumanReply(input);
+    return { post };
   });
 
   server.handle(adeEventsSub, async (input, { push, signal }) => {

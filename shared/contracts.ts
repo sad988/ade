@@ -1,5 +1,11 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  ForumPostSchema,
+  ForumStateSchema,
+  ScalingModeSchema,
+  TaskPartSchema,
+} from "./forum";
 
 export const DocSourceItemSchema = z.object({
   id: z.string(),
@@ -55,6 +61,7 @@ export const WorkspaceTaskPlanSchema = z.object({
   branchName: z.string().optional(),
   acceptanceCriteria: z.array(z.string()),
   dependsOn: z.array(z.string()),
+  parts: z.array(TaskPartSchema).max(6).optional(),
 });
 
 export type WorkspaceTaskPlan = z.infer<typeof WorkspaceTaskPlanSchema>;
@@ -92,6 +99,10 @@ export const WorkspaceTaskExecutionSchema = z.object({
   lastReviewOutput: z.string().optional(),
   diffStat: z.string().optional(),
   diffFiles: z.array(z.string()).optional(),
+  partsTotal: z.number().int().nonnegative().optional(),
+  partsCompleted: z.number().int().nonnegative().optional(),
+  currentPartId: z.string().optional(),
+  openIssues: z.number().int().nonnegative().optional(),
   error: z.string().optional(),
   updatedAt: z.string(),
 });
@@ -209,6 +220,8 @@ export const RunConfigSchema = z.object({
   docMaxCharsPerFile: z.number().int().min(1000).max(40000).optional(),
   docTotalMaxChars: z.number().int().min(5000).max(150000).optional(),
   maxConcurrentTasks: z.number().int().min(1).max(8).optional(),
+  scalingMode: ScalingModeSchema.optional(),
+  maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
   specMode: SpecModeSchema.optional(),
   agentPermissionMode: AgentPermissionModeSchema.optional(),
   memory: MemoryRunConfigSchema.optional(),
@@ -242,6 +255,7 @@ export const AdeRunSchema = z.object({
   pendingGate: ApprovalGateSchema.nullable(),
   gateHistory: z.array(ApprovalGateSchema),
   logs: z.array(RunLogEntrySchema),
+  forum: ForumStateSchema.default({ threads: [], posts: [] }),
   error: z.string().optional(),
 });
 export type AdeRun = z.infer<typeof AdeRunSchema>;
@@ -426,6 +440,19 @@ export const cleanupWorktreesRpc = defineRpc({
   }),
 });
 
+export const forumPostRpc = defineRpc({
+  name: "ade.forum.post",
+  input: z.object({
+    runId: z.string(),
+    threadId: z.string(),
+    parentId: z.string().optional(),
+    body: z.string().trim().min(1).max(4000),
+  }),
+  output: z.object({
+    post: ForumPostSchema,
+  }),
+});
+
 export const AdeEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("runs_updated"),
@@ -437,6 +464,8 @@ export const AdeEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type AdeEvent = z.infer<typeof AdeEventSchema>;
+
+export * from "./forum";
 
 export const adeEventsSub = defineSubscription({
   name: "ade.events",

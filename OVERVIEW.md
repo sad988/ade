@@ -5,8 +5,18 @@ ADE Autonomous Debate runs a spec-driven, semi-automatic multi-agent debate and 
 1. Documentation scan: reads markdown and config files from each selected workspace (prioritizing the primary workspace and always scanning `AGENTS.md`/`CLAUDE.md` rulebooks), effective central knowledge paths, and optional HTTP/HTTPS reference URLs.
 2. Spec-driven debate loop: launches Proposer and Critic agents (using distinct available providers by default) across configurable rounds (`1–6`) until consensus or Synthesizer consolidation. When `specMode` is `embedded` (default), an optional `specSeed` seeds a draft `SpecDocument`, and consensus/synthesis produces a `ready` specification (`Goal`, `Scope`, `Non-Goals`, `Constraints`, `Architecture Notes`, `Requirement IDs`, `Acceptance Criteria`) capped at `24,000` chars stored (`8,000` chars in prompts). When `specMode` is `off`, legacy plan-only prompts are used and `run.spec` stays `null`.
 3. Semi-auto plan gate: notifies you with the agreed plan and specification summary, pausing for approval, task selection, or revision feedback before any files are modified (or applying configured `approvalTimeoutMinutes` / `onPlanTimeout` policy).
-4. Bounded parallel execution & review: executes approved tasks in a bounded worker pool (`maxConcurrentTasks`, `1–8`), optionally creating a git worktree per task on git repositories. Each Executor and Reviewer receives the specification (when present) and verifies requirement traceability and acceptance criteria across configurable review cycles (`0–4`).
+4. Auto-scaled parallel execution with per-part review: executes approved tasks in a worker pool that either auto-scales to every task that can run in parallel (`scalingMode: auto`, capped by `maxAutoConcurrency`, `1–16`) or stays fixed (`scalingMode: fixed`, `maxConcurrentTasks`, `1–8`), optionally creating a git worktree per task on git repositories. Tasks may be split into ordered `parts` (`1–6`); the Reviewer critiques each finished part on the run forum while the Executor continues with the next one, then a holistic review over the whole task runs for the configured review cycles (`0–4`). Each Executor and Reviewer receives the specification (when present) and verifies requirement traceability and acceptance criteria.
 5. Semi-auto final gate: shows diffs and review results before marking the run complete (or applying `onFinalTimeout` policy). Created ADE worktrees remain intact for inspection and are archived manually via **Archive ADE Worktrees**.
+
+## Forum Mode
+
+Each run is displayed as a forum (**Forum** tab in run details) instead of waiting for whole tasks to finish before anything is discussed:
+
+- **Threads**: `Debate & specification` (Proposer/Critic/Synthesizer turns, critiques reply to the proposal they review), one thread per task (Executor progress posts per part, Reviewer critiques replying to the part they review, fix posts), and `Run coordination` (system posts such as worker-pool scaling).
+- **Live posts**: every agent turn appears as a post while it is running (`đang soạn…`) and is completed with a summary, verdict (`PROPOSAL`, `CONCERNS`, `CONSENSUS`, `PLAN_READY`, `APPROVED`, `CHANGES_REQUESTED`, `ERROR`) and full body.
+- **Pipelined per-part critique**: the review of part *k* runs concurrently with the Executor working on part *k+1*. The Executor is never more than one part ahead of the Reviewer (part *k+2* waits for the review of part *k*). `CHANGES_REQUESTED` issues are injected into the next part's prompt; issues that arrive after the last part started trigger a dedicated fix turn before the holistic review. With `maxReviewCycles = 0` no review (per-part or holistic) runs. Tasks without `parts` behave as a single part (previous behavior).
+- **Human replies (`ade.forum.post`)**: on active runs you can reply in any thread; replies are injected exactly once into the next turn of that thread (next Executor part/fix for task threads, next Proposer turn for the debate thread). Terminal runs reject replies.
+- **Limits**: up to `400` posts per run (oldest non-opening posts are dropped first) and `12,000` characters per post body. Runs created before Forum Mode load with an empty forum; the legacy **Debate**/**Execution** tabs remain available.
 
 ## Workspace Roles & Primary Selection
 
@@ -33,10 +43,10 @@ ADE Autonomous Debate runs a spec-driven, semi-automatic multi-agent debate and 
 
 ## Setup & Complete Settings
 
-Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectable model on the host daemon. Configure defaults under **Settings > Plugins > ADE Autonomous Debate** (`ade-config` schema v3, with automatic migration and full reset including uncontrolled inputs):
+Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectable model on the host daemon. Configure defaults under **Settings > Plugins > ADE Autonomous Debate** (`ade-config` schema v4, with automatic migration and full reset including uncontrolled inputs):
 
 - **Autonomy & Safety Gates**: `requirePlanApproval`, `requireFinalApproval`, `approvalTimeoutMinutes` (`0–120m`), `onPlanTimeout` (`auto_approve` / `cancel`), `onFinalTimeout` (`auto_approve` / `keep_waiting`), `autoCreateWorktree`, `agentPermissionMode` (`autonomous` / `guarded` / `provider_default`), `autoApprovePermissions`, `autoGuardPermissions`.
-- **Debate, Spec & Verification**: `defaultMaxDebateRounds` (`1–6`), `defaultMaxReviewCycles` (`0–4`), `defaultMaxConcurrentTasks` (`1–8`), `specMode` (`embedded` / `off`).
+- **Debate, Spec & Verification**: `defaultMaxDebateRounds` (`1–6`), `defaultMaxReviewCycles` (`0–4`), `defaultMaxConcurrentTasks` (`1–8`), `defaultScalingMode` (`auto` / `fixed`, default `auto`), `defaultMaxAutoConcurrency` (`1–16`, default `6`), `specMode` (`embedded` / `off`). Runs created before scaling existed keep the fixed pool.
 - **Documentation Scan**: `docMaxFiles` (`5–100`), `docMaxCharsPerFile` (`1000–40000`), `docTotalMaxChars` (`5000–150000`).
 - **Default Role Providers**: `proposerProvider`, `criticProvider`, `synthesizerProvider`, `executorProvider`, `reviewerProvider`.
 - **Memory & Knowledge Graph**: `memoryEnabled`, `hindsightEnabled`, `hindsightUrl`, `graphifyEnabled`, `graphifyUrl`, `memoryScope` (`all_roles` / `debate_only` / `execution_only`).

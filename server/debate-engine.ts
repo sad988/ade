@@ -15,10 +15,19 @@ import {
   type WorkspaceTaskExecution,
   type WorkspaceTaskPlan,
 } from "../shared/contracts";
+import {
+  DEBATE_THREAD_ID,
+  forumThreadIdForTask,
+  GENERAL_THREAD_ID,
+  type ForumPost,
+  type ForumVerdict,
+} from "../shared/forum";
 import type { adeSettingsSchema } from "../shared/settings";
 import {
   buildCriticPrompt,
   buildExecutorPrompt,
+  buildPartExecutorPrompt,
+  buildPartReviewerPrompt,
   buildProposerInitialPrompt,
   buildProposerRevisionPrompt,
   buildReviewerPrompt,
@@ -28,6 +37,7 @@ import {
   parseCritiqueOutput,
   parseProposalOutput,
   parseReviewOutput,
+  resolveTaskParts,
   verdictToDebateBadge,
 } from "./debate-parser";
 import { mergeUniqueStrings, scanDocumentation } from "./docs-reader";
@@ -151,6 +161,16 @@ function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>): RunCon
       ? { maxConcurrentTasks: overrides.maxConcurrentTasks }
       : base.maxConcurrentTasks !== undefined
         ? { maxConcurrentTasks: base.maxConcurrentTasks }
+        : {}),
+    ...(overrides.scalingMode !== undefined
+      ? { scalingMode: overrides.scalingMode }
+      : base.scalingMode !== undefined
+        ? { scalingMode: base.scalingMode }
+        : {}),
+    ...(overrides.maxAutoConcurrency !== undefined
+      ? { maxAutoConcurrency: overrides.maxAutoConcurrency }
+      : base.maxAutoConcurrency !== undefined
+        ? { maxAutoConcurrency: base.maxAutoConcurrency }
         : {}),
     ...(overrides.specMode !== undefined
       ? { specMode: overrides.specMode }
@@ -276,6 +296,19 @@ async function runTurnWithPermissionWait(
   return { text, result };
 }
 
+const TERMINAL_STATUSES = new Set<AdeRun["status"]>(["completed", "failed", "canceled"]);
+
+function summarizeForForum(text: string, max = 280): string {
+  const flat = text.replace(/<ade_[a-z_]+>[\s\S]*?<\/ade_[a-z_]+>/gi, "").replace(/\s+/g, " ").trim();
+  if (!flat) return text.slice(0, max).trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function formatHumanReplies(replies: readonly ForumPost[]): string {
+  if (replies.length === 0) return "";
+  return `### Replies From The Human On The Forum\n${replies.map((r) => `- ${r.body}`).join("\n")}`;
+}
+
 export class AdeDebateEngine {
   private readonly paseo: PaseoApi;
   private readonly store: AdeRunStore;
@@ -359,6 +392,8 @@ export class AdeDebateEngine {
       ...(s?.defaultMaxConcurrentTasks !== undefined
         ? { maxConcurrentTasks: s.defaultMaxConcurrentTasks }
         : {}),
+      scalingMode: s?.defaultScalingMode ?? "auto",
+      maxAutoConcurrency: s?.defaultMaxAutoConcurrency ?? 6,
       specMode: s?.specMode ?? "embedded",
       agentPermissionMode: s?.agentPermissionMode ?? "autonomous",
     };
@@ -413,6 +448,7 @@ export class AdeDebateEngine {
       executions: [],
       pendingGate: null,
       gateHistory: [],
+      forum: { threads: [], posts: [] },
       logs: [
         {
           id: makeId("log"),
@@ -539,6 +575,73 @@ export class AdeDebateEngine {
 
     const updated = this.store.get(input.runId);
     return updated ?? run;
+  }
+
+  /** Add a human reply to a forum thread of an active run. Injected into the next agent turn of that thread. */
+  postHumanReply(input: { runId: string; threadId: string; parentId?: string; body: string }): ForumPost {
+    const run = this.store.get(input.runId);
+    if (!run) throw new Error(`Run ${input.runId} not found.`);
+    if (TERMINAL_STATUSES.has(run.status)) {
+      throw new Error(`Run ${input.runId} is ${run.status}; forum replies are only accepted on active runs.`);
+    }
+    if (!run.forum.threads.some((t) => t.id === input.threadId)) {
+      throw new Error(`Forum thread ${input.threadId} does not exist on run ${input.runId}.`);
+    }
+    if (input.parentId && !run.forum.posts.some((p) => p.id === input.parentId && p.threadId === input.threadId)) {
+      throw new Error(`Parent post ${input.parentId} not found in thread ${input.threadId}.`);
+    }
+    const body = input.body.trim();
+    if (!body) throw new Error("Reply body must not be empty.");
+    const post = this.store.addForumPost(input.runId, {
+      threadId: input.threadId,
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      authorRole: "human",
+      agentId: null,
+      kind: "reply",
+      summary: summarizeForForum(body),
+      body,
+    });
+    if (!post) throw new Error(`Failed to store forum reply on run ${input.runId}.`);
+    this.store.appendLog(input.runId, "info", `Human replied on forum thread ${input.threadId}.`);
+    return post;
+  }
+
+  private ensureBaseThreads(runId: string): void {
+    this.store.ensureForumThread(runId, { id: DEBATE_THREAD_ID, kind: "debate", title: "Debate & specification" });
+    this.store.ensureForumThread(runId, { id: GENERAL_THREAD_ID, kind: "general", title: "Run coordination" });
+  }
+
+  /** Run an agent turn mirrored as a forum post (running → completed/failed). */
+  private async forumTurn<T>(
+    runId: string,
+    post: Omit<Parameters<AdeRunStore["addForumPost"]>[1], "status" | "summary" | "body"> & { summary: string },
+    turn: () => Promise<{ text: string; value: T }>,
+    finalize: (value: T, text: string) => { summary: string; verdict?: ForumVerdict; body?: string },
+  ): Promise<T> {
+    const created = this.store.addForumPost(runId, { ...post, status: "running", body: "" });
+    try {
+      const { text, value } = await turn();
+      if (created) {
+        const fin = finalize(value, text);
+        this.store.updateForumPost(runId, created.id, {
+          status: "completed",
+          summary: fin.summary,
+          body: fin.body ?? text,
+          ...(fin.verdict ? { verdict: fin.verdict } : {}),
+        });
+      }
+      return value;
+    } catch (error) {
+      if (created) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.store.updateForumPost(runId, created.id, {
+          status: "failed",
+          verdict: "ERROR",
+          summary: msg.slice(0, 280),
+        });
+      }
+      throw error;
+    }
   }
 
   cancelRun(runId: string): AdeRun | null {
@@ -1095,6 +1198,8 @@ export class AdeDebateEngine {
       r.status = "debating";
       r.consensusReached = false;
     });
+    this.ensureBaseThreads(runId);
+    let lastDebatePostId: string | undefined;
 
     const debateWorkspaceId =
       run.debateWorkspaceId ??
@@ -1156,7 +1261,10 @@ export class AdeDebateEngine {
         r.debateMessages.push(proposerPlaceholder);
       });
 
-      const proposerPrompt =
+      const debateReplies = formatHumanReplies(
+        this.store.takeUnconsumedHumanPosts(runId, DEBATE_THREAD_ID),
+      );
+      const baseProposerPrompt =
         round === 1 && !state.latestProposalText
           ? buildProposerInitialPrompt({
               goal: run.goal,
@@ -1171,21 +1279,48 @@ export class AdeDebateEngine {
               userNote: round === startRound ? humanFeedbackNote : undefined,
               specMode: effectiveSpecMode,
             });
+      const proposerPrompt = debateReplies
+        ? `${baseProposerPrompt}\n\n${debateReplies}`
+        : baseProposerPrompt;
 
-      const { text: proposalText } = await runTurnWithPermissionWait(
-        state.proposerAgent,
-        proposerPrompt,
-        signal,
-        () => this.store.appendLog(runId, "warn", "Proposer paused awaiting permission in Paseo."),
+      const proposerAgent = state.proposerAgent;
+      const proposalPostId = makeId("post");
+      const { text: proposalText, parsed: parsedProposal } = await this.forumTurn(
+        runId,
+        {
+          id: proposalPostId,
+          threadId: DEBATE_THREAD_ID,
+          ...(lastDebatePostId ? { parentId: lastDebatePostId } : {}),
+          authorRole: "proposer",
+          agentId: proposerAgent.id,
+          provider: launches.proposer.providerModel,
+          kind: "proposal",
+          summary: `Round ${round}: drafting proposal…`,
+        },
+        async () => {
+          const { text } = await runTurnWithPermissionWait(
+            proposerAgent,
+            proposerPrompt,
+            signal,
+            () => this.store.appendLog(runId, "warn", "Proposer paused awaiting permission in Paseo."),
+          );
+          const parsed = parseProposalOutput(
+            text,
+            run.targets,
+            run.config.autoCreateWorktree,
+            runSlug,
+            { specMode: effectiveSpecMode },
+          );
+          return { text, value: { text, parsed } };
+        },
+        ({ parsed }) => ({
+          summary: `Round ${round}: ${summarizeForForum(parsed.summary)} (${parsed.tasks.length} task(s))`,
+          verdict: round === 1 ? "PROPOSAL" : "PLAN_READY",
+        }),
       );
+      lastDebatePostId = proposalPostId;
       state.latestProposalText = proposalText;
-      latestProposal = parseProposalOutput(
-        proposalText,
-        run.targets,
-        run.config.autoCreateWorktree,
-        runSlug,
-        { specMode: effectiveSpecMode },
-      );
+      latestProposal = parsedProposal;
 
       this.store.mutate(runId, (r) => {
         const msg = r.debateMessages.find((m) => m.id === proposerMsgId);
@@ -1238,14 +1373,36 @@ export class AdeDebateEngine {
         specMode: effectiveSpecMode,
       });
 
-      const { text: criticText } = await runTurnWithPermissionWait(
-        state.criticAgent,
-        criticPrompt,
-        signal,
-        () => this.store.appendLog(runId, "warn", "Critic paused awaiting permission in Paseo."),
+      const criticAgent = state.criticAgent;
+      const critiquePostId = makeId("post");
+      const { text: criticText, parsed: parsedCritique } = await this.forumTurn(
+        runId,
+        {
+          id: critiquePostId,
+          threadId: DEBATE_THREAD_ID,
+          parentId: proposalPostId,
+          authorRole: "critic",
+          agentId: criticAgent.id,
+          provider: launches.critic.providerModel,
+          kind: "critique",
+          summary: `Round ${round}: reviewing proposal…`,
+        },
+        async () => {
+          const { text } = await runTurnWithPermissionWait(
+            criticAgent,
+            criticPrompt,
+            signal,
+            () => this.store.appendLog(runId, "warn", "Critic paused awaiting permission in Paseo."),
+          );
+          return { text, value: { text, parsed: parseCritiqueOutput(text) } };
+        },
+        ({ parsed }) => ({
+          summary: `Round ${round}: ${summarizeForForum(parsed.summary)}`,
+          verdict: verdictToDebateBadge(parsed.verdict),
+        }),
       );
+      lastDebatePostId = critiquePostId;
       state.latestCriticFeedback = criticText;
-      const parsedCritique = parseCritiqueOutput(criticText);
 
       this.store.mutate(runId, (r) => {
         const msg = r.debateMessages.find((m) => m.id === criticMsgId);
@@ -1312,22 +1469,41 @@ export class AdeDebateEngine {
         });
       });
 
-      const { text: synthText } = await runTurnWithPermissionWait(
-        synthAgent,
-        buildSynthesizerPrompt({
-          goal: run.goal,
-          debateTranscript: transcript,
-          specMode: effectiveSpecMode,
+      const { text: synthText, parsed: parsedPlan } = await this.forumTurn(
+        runId,
+        {
+          threadId: DEBATE_THREAD_ID,
+          ...(lastDebatePostId ? { parentId: lastDebatePostId } : {}),
+          authorRole: "synthesizer",
+          agentId: synthAgent.id,
+          provider: launches.synthesizer.providerModel,
+          kind: "synthesis",
+          summary: "Synthesizing final agreed plan…",
+        },
+        async () => {
+          const { text } = await runTurnWithPermissionWait(
+            synthAgent,
+            buildSynthesizerPrompt({
+              goal: run.goal,
+              debateTranscript: transcript,
+              specMode: effectiveSpecMode,
+            }),
+            signal,
+            () => this.store.appendLog(runId, "warn", "Synthesizer paused awaiting permission."),
+          );
+          const parsed = parseProposalOutput(
+            text,
+            run.targets,
+            run.config.autoCreateWorktree,
+            runSlug,
+            { specMode: effectiveSpecMode },
+          );
+          return { text, value: { text, parsed } };
+        },
+        ({ parsed }) => ({
+          summary: `${summarizeForForum(parsed.summary)} (${parsed.tasks.length} task(s))`,
+          verdict: "PLAN_READY",
         }),
-        signal,
-        () => this.store.appendLog(runId, "warn", "Synthesizer paused awaiting permission."),
-      );
-      const parsedPlan = parseProposalOutput(
-        synthText,
-        run.targets,
-        run.config.autoCreateWorktree,
-        runSlug,
-        { specMode: effectiveSpecMode },
       );
       finalSummary = parsedPlan.summary;
       finalTasks = parsedPlan.tasks;
@@ -1417,8 +1593,17 @@ export class AdeDebateEngine {
 
     const settingsState = await this.settings.read();
     const s = settingsState.status === "ready" ? settingsState.values : null;
-    const rawLimit = run.config.maxConcurrentTasks ?? s?.defaultMaxConcurrentTasks;
+    // Runs created before scaling existed have no scalingMode and keep the fixed pool.
+    const scalingMode = run.config.scalingMode ?? "fixed";
+    const rawLimit =
+      scalingMode === "auto"
+        ? run.config.maxAutoConcurrency ?? s?.defaultMaxAutoConcurrency ?? 6
+        : run.config.maxConcurrentTasks ?? s?.defaultMaxConcurrentTasks;
     const concurrencyLimit = rawLimit && rawLimit > 0 ? rawLimit : Infinity;
+    let lastPoolTarget = -1;
+    if (scalingMode === "auto") {
+      this.ensureBaseThreads(runId);
+    }
 
     const completedOutputs = new Map<string, string>();
     const pendingTaskIds = new Set(tasks.map((t) => t.id));
@@ -1446,6 +1631,24 @@ export class AdeDebateEngine {
         : readyTasks.length;
 
       const toStart = readyTasks.slice(0, availableSlots);
+
+      if (scalingMode === "auto") {
+        // Auto-scale: the pool grows to cover every task that can run in parallel, bounded by the cap.
+        const poolTarget = Math.min(concurrencyLimit, readyTasks.length + inFlightPromises.size);
+        if (poolTarget !== lastPoolTarget && poolTarget > 0) {
+          const message = `Auto-scaled worker pool to ${poolTarget} (ready=${readyTasks.length}, running=${inFlightPromises.size}, cap=${concurrencyLimit}).`;
+          this.store.appendLog(runId, "info", message);
+          this.store.addForumPost(runId, {
+            threadId: GENERAL_THREAD_ID,
+            authorRole: "system",
+            agentId: null,
+            kind: "status",
+            summary: message,
+            body: message,
+          });
+          lastPoolTarget = poolTarget;
+        }
+      }
       for (const task of toStart) {
         pendingTaskIds.delete(task.id);
         const promise = this.executeSingleTask({
@@ -1490,6 +1693,10 @@ export class AdeDebateEngine {
         }
       });
     };
+
+    const threadId = forumThreadIdForTask(task.id);
+    this.store.ensureForumThread(runId, { id: threadId, kind: "task", taskId: task.id, title: task.title });
+    this.store.updateForumThread(runId, threadId, { status: "open" });
 
     try {
       const executionTargets = run.targets.filter(isExecutionTarget);
@@ -1601,7 +1808,7 @@ export class AdeDebateEngine {
           ? { title: run.spec.title, markdown: run.spec.markdown }
           : null;
 
-      const initialExecPrompt = revisionNote
+      const basePrompt = revisionNote
         ? [
             `Human reviewer requested the following revisions:\n\n${revisionNote}`,
             activeSpec
@@ -1622,32 +1829,264 @@ export class AdeDebateEngine {
             spec: activeSpec,
           });
 
-      const { text: execOutput } = await runTurnWithPermissionWait(
-        executorAgent,
-        initialExecPrompt,
-        signal,
-        () =>
-          this.store.appendLog(
-            runId,
-            "warn",
-            `Executor for "${task.title}" paused awaiting permission in Paseo.`,
-          ),
-      );
-
-      let latestExecOutput = execOutput || "Executor finished without text output.";
-      let diff = target.isGit ? await collectGitDiff(executionCwd) : { diffStat: "", diffFiles: [] };
-
-      updateTask((ex) => {
-        ex.lastExecutorOutput = latestExecOutput;
-        ex.diffStat = diff.diffStat;
-        ex.diffFiles = diff.diffFiles;
-      });
-
-      // Execution Verification Loop (Reviewer vs Executor)
+      // Revisions run as a single part; otherwise execute the planned parts in order.
+      const parts = revisionNote
+        ? [{ id: "revision", title: "Revision", description: revisionNote }]
+        : resolveTaskParts(task);
+      const reviewsEnabled = run.config.maxReviewCycles > 0;
+      const openIssues: string[] = [];
+      const partReviews: Promise<void>[] = [];
+      let reviewChain: Promise<void> = Promise.resolve();
       let reviewerAgent: PaseoAgentHandle | undefined = existingExec?.reviewerAgentId
         ? this.paseo.agents.ref(existingExec.reviewerAgentId)
         : undefined;
+      let lastTaskPostId: string | undefined;
 
+      const ensureReviewer = async (): Promise<PaseoAgentHandle> => {
+        if (reviewerAgent) return reviewerAgent;
+        const revExtras = this.memoryAgentExtras(runId, "reviewer", memory, {
+          "ade/task": task.id,
+        });
+        const created = await execWorkspace!.agents.create({
+          config: {
+            provider: launches.reviewer.providerModel,
+            ...(launches.reviewer.modeId ? { modeId: launches.reviewer.modeId } : {}),
+            ...(revExtras.mcpServers ? { mcpServers: revExtras.mcpServers } : {}),
+          },
+          title: `[ADE Review] ${task.title.slice(0, 34)}`,
+          labels: revExtras.labels,
+        });
+        reviewerAgent = created;
+        updateTask((ex) => {
+          ex.reviewerAgentId = created.id;
+          ex.reviewerProvider = launches.reviewer.providerModel;
+        });
+        return created;
+      };
+
+      updateTask((ex) => {
+        ex.partsTotal = parts.length;
+        ex.partsCompleted = 0;
+        ex.openIssues = 0;
+      });
+
+      let latestExecOutput = "";
+      let diff: { diffStat: string; diffFiles: string[] } = { diffStat: "", diffFiles: [] };
+
+      for (let i = 0; i < parts.length; i++) {
+        if (signal.aborted) throw new Error("Run canceled.");
+        // Bounded review lag: part i may only start once the review of part i-2 has finished.
+        const laggingReview = i >= 2 ? (partReviews[i - 2] as Promise<void> | undefined) : undefined;
+        if (laggingReview) {
+          await laggingReview;
+          if (signal.aborted) throw new Error("Run canceled.");
+        }
+        const part = parts[i]!;
+        const issuesForPart = openIssues.splice(0);
+        const humanReplies = this.store.takeUnconsumedHumanPosts(runId, threadId);
+        updateTask((ex) => {
+          ex.status = "executing";
+          ex.currentPartId = part.id;
+          ex.openIssues = openIssues.length;
+        });
+
+        let partPrompt: string;
+        if (parts.length === 1 && issuesForPart.length === 0) {
+          const replies = formatHumanReplies(humanReplies);
+          partPrompt = replies ? `${basePrompt}\n\n${replies}` : basePrompt;
+        } else {
+          partPrompt = buildPartExecutorPrompt({
+            partIndex: i,
+            partCount: parts.length,
+            part,
+            ...(i === 0 ? { basePrompt } : {}),
+            openIssues: issuesForPart,
+            humanReplies: humanReplies.map((r) => r.body),
+          });
+        }
+
+        const partPostId = makeId("post");
+        const partOutput = await this.forumTurn(
+          runId,
+          {
+            id: partPostId,
+            threadId,
+            ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
+            authorRole: "executor",
+            agentId: executorAgent.id,
+            provider: launches.executor.providerModel,
+            kind: issuesForPart.length > 0 ? "fix" : "progress",
+            partId: part.id,
+            summary: `Part ${i + 1}/${parts.length}: ${part.title} — working…`,
+          },
+          async () => {
+            const { text } = await runTurnWithPermissionWait(
+              executorAgent,
+              partPrompt,
+              signal,
+              () =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Executor for "${task.title}" paused awaiting permission in Paseo.`,
+                ),
+            );
+            const output = text || "Executor finished without text output.";
+            diff = target.isGit ? await collectGitDiff(executionCwd) : { diffStat: "", diffFiles: [] };
+            return { text: output, value: output };
+          },
+          (output) => ({
+            summary: `Part ${i + 1}/${parts.length}: ${part.title} — ${summarizeForForum(output, 220)}`,
+            body: diff.diffStat ? `${output}\n\n---\n${diff.diffStat}` : output,
+          }),
+        );
+        lastTaskPostId = partPostId;
+        latestExecOutput = partOutput;
+        updateTask((ex) => {
+          ex.lastExecutorOutput = latestExecOutput;
+          ex.diffStat = diff.diffStat;
+          ex.diffFiles = diff.diffFiles;
+          ex.partsCompleted = i + 1;
+        });
+
+        // Pipelined per-part critique: every part except the last is reviewed while the
+        // executor moves on; the last part is covered by the holistic review below.
+        if (reviewsEnabled && i < parts.length - 1) {
+          const snapshotOutput = partOutput;
+          const snapshotDiff = diff.diffStat;
+          const reviewPromise = reviewChain.then(async () => {
+            if (signal.aborted) return;
+            try {
+              const reviewer = await ensureReviewer();
+              const parsed = await this.forumTurn(
+                runId,
+                {
+                  threadId,
+                  parentId: partPostId,
+                  authorRole: "reviewer",
+                  agentId: reviewer.id,
+                  provider: launches.reviewer.providerModel,
+                  kind: "review",
+                  partId: part.id,
+                  summary: `Reviewing part ${i + 1}/${parts.length}: ${part.title}…`,
+                },
+                async () => {
+                  const { text } = await runTurnWithPermissionWait(
+                    reviewer,
+                    buildPartReviewerPrompt({
+                      goal: run.goal,
+                      taskTitle: task.title,
+                      taskDescription: task.description,
+                      acceptanceCriteria: task.acceptanceCriteria,
+                      partIndex: i,
+                      partCount: parts.length,
+                      part,
+                      executorOutput: snapshotOutput,
+                      diffStat: snapshotDiff,
+                      spec: activeSpec,
+                    }),
+                    signal,
+                    () =>
+                      this.store.appendLog(
+                        runId,
+                        "warn",
+                        `Reviewer for "${task.title}" paused awaiting permission.`,
+                      ),
+                  );
+                  return { text, value: parseReviewOutput(text) };
+                },
+                (review) => ({
+                  summary: `Part ${i + 1}: ${review.verdict} — ${summarizeForForum(review.summary, 220)}`,
+                  verdict: review.verdict,
+                }),
+              );
+              if (parsed.verdict === "CHANGES_REQUESTED") {
+                const issues =
+                  parsed.issues.length > 0 ? parsed.issues : [parsed.summary || "Reviewer requested changes."];
+                openIssues.push(...issues.map((issue) => `[Part ${i + 1}] ${issue}`));
+              }
+              updateTask((ex) => {
+                ex.lastReviewVerdict = parsed.verdict;
+                ex.openIssues = openIssues.length;
+              });
+              this.store.appendLog(
+                runId,
+                "info",
+                `Part review ${i + 1}/${parts.length} for "${task.title}": ${parsed.verdict} — ${parsed.summary}`,
+              );
+            } catch (reviewError) {
+              if (signal.aborted) return;
+              const msg = reviewError instanceof Error ? reviewError.message : String(reviewError);
+              updateTask((ex) => {
+                ex.lastReviewVerdict = "ERROR";
+              });
+              this.store.appendLog(
+                runId,
+                "warn",
+                `Part review ${i + 1} for "${task.title}" failed (${msg}); continuing execution.`,
+              );
+            }
+          });
+          reviewChain = reviewPromise;
+          partReviews[i] = reviewPromise;
+        }
+      }
+
+      await Promise.all(partReviews.filter(Boolean));
+      if (signal.aborted) throw new Error("Run canceled.");
+
+      // Address feedback that arrived after the last part started.
+      if (openIssues.length > 0) {
+        const lateIssues = openIssues.splice(0);
+        const fixPostId = makeId("post");
+        latestExecOutput = await this.forumTurn(
+          runId,
+          {
+            id: fixPostId,
+            threadId,
+            ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
+            authorRole: "executor",
+            agentId: executorAgent.id,
+            provider: launches.executor.providerModel,
+            kind: "fix",
+            summary: `Addressing ${lateIssues.length} outstanding part review issue(s)…`,
+          },
+          async () => {
+            updateTask((ex) => {
+              ex.status = "fixing";
+              ex.openIssues = 0;
+            });
+            const { text } = await runTurnWithPermissionWait(
+              executorAgent,
+              [
+                "## Outstanding Reviewer Feedback From Part Reviews",
+                lateIssues.map((issue) => `- ${issue}`).join("\n"),
+                "",
+                "Please fix these issues, rerun checks, and report the updated result.",
+              ].join("\n"),
+              signal,
+              () =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Executor for "${task.title}" paused awaiting permission during fix.`,
+                ),
+            );
+            const output = text || latestExecOutput;
+            if (target.isGit) diff = await collectGitDiff(executionCwd);
+            return { text: output, value: output };
+          },
+          (output) => ({ summary: summarizeForForum(output, 260) }),
+        );
+        lastTaskPostId = fixPostId;
+        updateTask((ex) => {
+          ex.lastExecutorOutput = latestExecOutput;
+          ex.diffStat = diff.diffStat;
+          ex.diffFiles = diff.diffFiles;
+        });
+      }
+
+      // Holistic verification loop (Reviewer vs Executor) over the whole task.
       for (let cycle = 1; cycle <= run.config.maxReviewCycles; cycle++) {
         if (signal.aborted) throw new Error("Run canceled.");
 
@@ -1657,24 +2096,7 @@ export class AdeDebateEngine {
           ex.reviewerProvider = launches.reviewer.providerModel;
         });
 
-        if (!reviewerAgent) {
-          const revExtras = this.memoryAgentExtras(runId, "reviewer", memory, {
-            "ade/task": task.id,
-          });
-          reviewerAgent = await execWorkspace.agents.create({
-            config: {
-              provider: launches.reviewer.providerModel,
-              ...(launches.reviewer.modeId ? { modeId: launches.reviewer.modeId } : {}),
-              ...(revExtras.mcpServers ? { mcpServers: revExtras.mcpServers } : {}),
-            },
-            title: `[ADE Review] ${task.title.slice(0, 34)}`,
-            labels: revExtras.labels,
-          });
-          updateTask((ex) => {
-            ex.reviewerAgentId = reviewerAgent!.id;
-          });
-        }
-
+        const reviewer = await ensureReviewer();
         const reviewPrompt = buildReviewerPrompt({
           goal: run.goal,
           taskTitle: task.title,
@@ -1685,19 +2107,38 @@ export class AdeDebateEngine {
           spec: activeSpec,
         });
 
-        const { text: reviewText } = await runTurnWithPermissionWait(
-          reviewerAgent,
-          reviewPrompt,
-          signal,
-          () =>
-            this.store.appendLog(
-              runId,
-              "warn",
-              `Reviewer for "${task.title}" paused awaiting permission.`,
-            ),
+        const reviewPostId = makeId("post");
+        const { text: reviewText, parsed: parsedReview } = await this.forumTurn(
+          runId,
+          {
+            id: reviewPostId,
+            threadId,
+            ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
+            authorRole: "reviewer",
+            agentId: reviewer.id,
+            provider: launches.reviewer.providerModel,
+            kind: "review",
+            summary: `Final review cycle ${cycle}…`,
+          },
+          async () => {
+            const { text } = await runTurnWithPermissionWait(
+              reviewer,
+              reviewPrompt,
+              signal,
+              () =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Reviewer for "${task.title}" paused awaiting permission.`,
+                ),
+            );
+            return { text, value: { text, parsed: parseReviewOutput(text) } };
+          },
+          ({ parsed }) => ({
+            summary: `Final review ${cycle}: ${parsed.verdict} — ${summarizeForForum(parsed.summary, 220)}`,
+            verdict: parsed.verdict,
+          }),
         );
-
-        const parsedReview = parseReviewOutput(reviewText);
         updateTask((ex) => {
           ex.lastReviewVerdict = parsedReview.verdict;
           ex.lastReviewOutput = reviewText;
@@ -1717,47 +2158,80 @@ export class AdeDebateEngine {
           updateTask((ex) => {
             ex.status = "fixing";
           });
+          const fixHumanReplies = formatHumanReplies(this.store.takeUnconsumedHumanPosts(runId, threadId));
           const fixPrompt = [
             `## Reviewer Feedback (Cycle ${cycle})`,
             parsedReview.issues.length > 0
               ? parsedReview.issues.map((i) => `- ${i}`).join("\n")
               : reviewText,
+            ...(fixHumanReplies ? [fixHumanReplies] : []),
             "",
             "Please fix the issues identified by the reviewer, rerun checks, and report the updated result.",
           ].join("\n");
 
-          const { text: fixedOutput } = await runTurnWithPermissionWait(
-            executorAgent,
-            fixPrompt,
-            signal,
-            () =>
-              this.store.appendLog(
-                runId,
-                "warn",
-                `Executor for "${task.title}" paused awaiting permission during fix.`,
-              ),
+          const fixPostId = makeId("post");
+          latestExecOutput = await this.forumTurn(
+            runId,
+            {
+              id: fixPostId,
+              threadId,
+              parentId: reviewPostId,
+              authorRole: "executor",
+              agentId: executorAgent.id,
+              provider: launches.executor.providerModel,
+              kind: "fix",
+              summary: `Fixing review cycle ${cycle} feedback…`,
+            },
+            async () => {
+              const { text: fixedOutput } = await runTurnWithPermissionWait(
+                executorAgent,
+                fixPrompt,
+                signal,
+                () =>
+                  this.store.appendLog(
+                    runId,
+                    "warn",
+                    `Executor for "${task.title}" paused awaiting permission during fix.`,
+                  ),
+              );
+              const output = fixedOutput || latestExecOutput;
+              if (target.isGit) diff = await collectGitDiff(executionCwd);
+              return { text: output, value: output };
+            },
+            (output) => ({ summary: summarizeForForum(output, 260) }),
           );
-          latestExecOutput = fixedOutput || latestExecOutput;
-          if (target.isGit) {
-            diff = await collectGitDiff(executionCwd);
-          }
+          lastTaskPostId = fixPostId;
           updateTask((ex) => {
             ex.lastExecutorOutput = latestExecOutput;
             ex.diffStat = diff.diffStat;
             ex.diffFiles = diff.diffFiles;
           });
+        } else {
+          lastTaskPostId = reviewPostId;
         }
       }
 
       completedOutputs.set(task.id, latestExecOutput);
       updateTask((ex) => {
         ex.status = "completed";
+        ex.currentPartId = undefined;
       });
+      this.store.updateForumThread(runId, threadId, { status: "resolved" });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       updateTask((ex) => {
         ex.status = "failed";
         ex.error = msg;
+      });
+      this.store.updateForumThread(runId, threadId, { status: "blocked" });
+      this.store.addForumPost(runId, {
+        threadId,
+        authorRole: "system",
+        agentId: null,
+        kind: "status",
+        verdict: "ERROR",
+        summary: `Task failed: ${msg.slice(0, 240)}`,
+        body: msg,
       });
       this.store.appendLog(runId, "error", `Task "${task.title}" failed: ${msg}`);
     }

@@ -27,6 +27,8 @@ export const adeSettingsSchema = z.object({
   graphifyUrl: z.string().default("http://localhost:8889/sse"),
   memoryScope: z.enum(["all_roles", "debate_only", "execution_only"]).default("all_roles"),
   defaultMaxConcurrentTasks: z.number().int().min(1).max(8).default(3),
+  defaultScalingMode: z.enum(["fixed", "auto"]).default("auto"),
+  defaultMaxAutoConcurrency: z.number().int().min(1).max(16).default(6),
   agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).default("autonomous"),
   autoApprovePermissions: z.boolean().default(true),
   specMode: z.enum(["embedded", "off"]).default("embedded"),
@@ -37,7 +39,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: adeSettingsSchema,
   migrate: (values) => adeSettingsSchema.parse(values ?? {}),
 });

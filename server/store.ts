@@ -8,6 +8,23 @@ import {
   type AdeRunSummary,
   type RunLogEntry,
 } from "../shared/contracts";
+import {
+  capForumBody,
+  trimForumPosts,
+  type ForumPost,
+  type ForumThread,
+} from "../shared/forum";
+
+export type NewForumPost = Omit<ForumPost, "id" | "createdAt" | "status" | "summary" | "body"> & {
+  id?: string;
+  status?: ForumPost["status"];
+  summary?: string;
+  body?: string;
+};
+
+function makeForumId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
 
 const MAX_LOGS_PER_RUN = 150;
 const MAX_STORED_RUNS = 80;
@@ -122,6 +139,7 @@ export class AdeRunStore {
 
   upsert(run: AdeRun): AdeRun {
     const cloned = structuredClone(run);
+    if (!cloned.forum) cloned.forum = { threads: [], posts: [] };
     cloned.updatedAt = new Date().toISOString();
     if (cloned.logs.length > MAX_LOGS_PER_RUN) {
       cloned.logs = cloned.logs.slice(-MAX_LOGS_PER_RUN);
@@ -151,6 +169,93 @@ export class AdeRunStore {
         message,
       });
     });
+  }
+
+  /** Create a forum thread if missing (idempotent by id). */
+  ensureForumThread(
+    runId: string,
+    thread: Pick<ForumThread, "id" | "kind" | "title"> & { taskId?: string },
+  ): void {
+    const existing = this.runs.get(runId);
+    if (!existing || existing.forum.threads.some((t) => t.id === thread.id)) return;
+    this.mutate(runId, (run) => {
+      const now = new Date().toISOString();
+      run.forum.threads.push({
+        id: thread.id,
+        kind: thread.kind,
+        ...(thread.taskId ? { taskId: thread.taskId } : {}),
+        title: thread.title,
+        status: "open",
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+  }
+
+  updateForumThread(runId: string, threadId: string, patch: Partial<Pick<ForumThread, "status" | "title">>): void {
+    this.mutate(runId, (run) => {
+      const thread = run.forum.threads.find((t) => t.id === threadId);
+      if (!thread) return;
+      Object.assign(thread, patch);
+      thread.updatedAt = new Date().toISOString();
+    });
+  }
+
+  /** Append a post (body capped, per-run post cap enforced). Returns the stored post or null. */
+  addForumPost(runId: string, input: NewForumPost): ForumPost | null {
+    let created = null as ForumPost | null;
+    this.mutate(runId, (run) => {
+      const now = new Date().toISOString();
+      const post: ForumPost = {
+        ...input,
+        id: input.id ?? makeForumId("post"),
+        status: input.status ?? "completed",
+        summary: input.summary ?? "",
+        body: capForumBody(input.body ?? ""),
+        createdAt: now,
+        ...(input.status === "running" || input.finishedAt ? {} : { finishedAt: now }),
+      };
+      run.forum.posts.push(post);
+      run.forum.posts = trimForumPosts(run.forum.posts);
+      const thread = run.forum.threads.find((t) => t.id === post.threadId);
+      if (thread) thread.updatedAt = now;
+      created = post;
+    });
+    return created ? structuredClone(created) : null;
+  }
+
+  updateForumPost(
+    runId: string,
+    postId: string,
+    patch: Partial<Omit<ForumPost, "id" | "threadId" | "createdAt">>,
+  ): void {
+    this.mutate(runId, (run) => {
+      const post = run.forum.posts.find((p) => p.id === postId);
+      if (!post) return;
+      Object.assign(post, patch);
+      if (patch.body !== undefined) post.body = capForumBody(patch.body);
+      if ((patch.status === "completed" || patch.status === "failed") && !patch.finishedAt) {
+        post.finishedAt = new Date().toISOString();
+      }
+    });
+  }
+
+  /** Return human posts in a thread that have not yet been injected into an agent turn, marking them consumed. */
+  takeUnconsumedHumanPosts(runId: string, threadId: string): ForumPost[] {
+    const existing = this.runs.get(runId);
+    if (!existing) return [];
+    const pending = existing.forum.posts.filter(
+      (p) => p.threadId === threadId && p.authorRole === "human" && !p.consumedAt,
+    );
+    if (pending.length === 0) return [];
+    const ids = new Set(pending.map((p) => p.id));
+    this.mutate(runId, (run) => {
+      const now = new Date().toISOString();
+      for (const post of run.forum.posts) {
+        if (ids.has(post.id)) post.consumedAt = now;
+      }
+    });
+    return structuredClone(pending);
   }
 
   delete(runId: string): boolean {

@@ -78,6 +78,8 @@ interface InitialFormValues {
   docMaxCharsPerFileText: string;
   docTotalMaxCharsText: string;
   maxConcurrentTasks: number;
+  scalingMode: "fixed" | "auto";
+  maxAutoConcurrency: number;
   specMode: SpecMode;
   agentPermissionMode: AgentPermissionMode;
   memoryOverride: boolean | null;
@@ -114,6 +116,8 @@ function buildInitialFormValues(
       docMaxCharsPerFileText: "12000",
       docTotalMaxCharsText: "60000",
       maxConcurrentTasks: 3,
+      scalingMode: "auto",
+      maxAutoConcurrency: 6,
       specMode: "embedded",
       agentPermissionMode: "autonomous",
       memoryOverride: null,
@@ -151,6 +155,8 @@ function buildInitialFormValues(
     docMaxCharsPerFileText: String(templateRun.config.docMaxCharsPerFile ?? 12000),
     docTotalMaxCharsText: String(templateRun.config.docTotalMaxChars ?? 60000),
     maxConcurrentTasks: templateRun.config.maxConcurrentTasks ?? 3,
+    scalingMode: templateRun.config.scalingMode ?? "fixed",
+    maxAutoConcurrency: templateRun.config.maxAutoConcurrency ?? 6,
     specMode: templateRun.config.specMode ?? "embedded",
     agentPermissionMode: templateRun.config.agentPermissionMode ?? "autonomous",
     memoryOverride: templateRun.config.memory?.enabled ?? null,
@@ -429,6 +435,8 @@ export function NewRunForm({
   const [docTotalMaxCharsText, setDocTotalMaxCharsText] = useState(initial.docTotalMaxCharsText);
   const [docLimitErrors, setDocLimitErrors] = useState<DocLimitErrors>({});
   const [maxConcurrentTasks, setMaxConcurrentTasks] = useState(initial.maxConcurrentTasks);
+  const [scalingMode, setScalingMode] = useState<"fixed" | "auto">(initial.scalingMode);
+  const [maxAutoConcurrency, setMaxAutoConcurrency] = useState(initial.maxAutoConcurrency);
   const [specMode, setSpecMode] = useState<SpecMode>(initial.specMode);
   const [agentPermissionMode, setAgentPermissionMode] = useState<AgentPermissionMode>(
     initial.agentPermissionMode,
@@ -469,6 +477,8 @@ export function NewRunForm({
       setDocMaxCharsPerFileText(String(s.docMaxCharsPerFile));
       setDocTotalMaxCharsText(String(s.docTotalMaxChars));
       setMaxConcurrentTasks(s.defaultMaxConcurrentTasks);
+      setScalingMode(s.defaultScalingMode);
+      setMaxAutoConcurrency(s.defaultMaxAutoConcurrency);
       setSpecMode(s.specMode);
       setAgentPermissionMode(s.agentPermissionMode);
       setMemoryOverride(null);
@@ -564,6 +574,8 @@ export function NewRunForm({
         docMaxCharsPerFile: docValidation.values.docMaxCharsPerFile,
         docTotalMaxChars: docValidation.values.docTotalMaxChars,
         maxConcurrentTasks,
+        scalingMode,
+        maxAutoConcurrency,
         specMode,
         agentPermissionMode,
         ...(memoryConfig !== undefined ? { memory: memoryConfig } : {}),
@@ -962,9 +974,44 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Concurrency: {maxConcurrentTasks}
+              {scalingMode === "auto" ? "Fixed pool (unused): " : "Concurrency: "}
+              {maxConcurrentTasks}
             </Text>
           </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setScalingMode((m) => (m === "auto" ? "fixed" : "auto"))}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
+              Scaling: {scalingMode === "auto" ? "Auto" : "Fixed"}
+            </Text>
+          </Pressable>
+          {scalingMode === "auto" ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setMaxAutoConcurrency((n) => (n >= 16 ? 1 : n + 1))}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
+                Auto cap: {maxAutoConcurrency}
+              </Text>
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             onPress={() => setSpecMode((m) => (m === "embedded" ? "off" : "embedded"))}

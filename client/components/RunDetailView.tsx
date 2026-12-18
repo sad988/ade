@@ -24,13 +24,14 @@ import {
   type WorkspaceTaskExecution,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
+import { ForumView } from "./ForumView";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
 
 function formatTimestamp(iso: string): string {
   return `${iso.replace("T", " ").slice(0, 19)} UTC`;
 }
 
-type DetailTab = "debate" | "execution" | "docs";
+type DetailTab = "forum" | "debate" | "execution" | "docs";
 
 function roleBadgeTone(role: DebateMessage["role"]) {
   if (role === "proposer") return "accent" as const;
@@ -208,7 +209,9 @@ export function RunDetailView({
   onSelectRun?: (runId: string) => void;
 }) {
   const toast = useToast();
-  const [activeTab, setActiveTab] = useState<DetailTab>("debate");
+  const [activeTab, setActiveTab] = useState<DetailTab>(() =>
+    (run.forum?.posts.length ?? 0) > 0 || !isTerminalRunStatus(run.status) ? "forum" : "debate",
+  );
   const [gateNote, setGateNote] = useState("");
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
@@ -246,7 +249,8 @@ export function RunDetailView({
 
   useEffect(() => {
     if (run.status === "executing" || run.status === "awaiting_final_approval") {
-      setActiveTab("execution");
+      // The forum already follows execution live; only jump away from the debate tab.
+      setActiveTab((prev) => (prev === "debate" ? "execution" : prev));
     }
   }, [run.status]);
 
@@ -833,6 +837,7 @@ export function RunDetailView({
       <View style={{ flexDirection: "row", gap: 8 }}>
         {(
           [
+            { id: "forum", label: `Forum (${run.forum?.posts.length ?? 0})` },
             { id: "debate", label: `Debate (${run.debateMessages.length})` },
             { id: "execution", label: `Execution (${run.executions.length || run.tasksPlan.length})` },
             { id: "docs", label: `Docs (${run.docs.length}) & Logs` },
@@ -866,6 +871,17 @@ export function RunDetailView({
           );
         })}
       </View>
+
+      {/* Forum Tab */}
+      {activeTab === "forum" ? (
+        <ForumView
+          run={run}
+          theme={theme}
+          hostId={host.id}
+          compact={Boolean(layout.compact)}
+          navigation={navigation}
+        />
+      ) : null}
 
       {/* Debate Tab */}
       {activeTab === "debate" ? (
@@ -926,6 +942,16 @@ export function RunDetailView({
               >
                 <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                   <StatusBadge label={ex.status} tone={taskTone(ex.status)} theme={theme} />
+                  {ex.partsTotal !== undefined && ex.partsTotal > 1 ? (
+                    <StatusBadge
+                      label={`Part ${ex.partsCompleted ?? 0}/${ex.partsTotal}`}
+                      tone="neutral"
+                      theme={theme}
+                    />
+                  ) : null}
+                  {ex.openIssues ? (
+                    <StatusBadge label={`${ex.openIssues} open issue(s)`} tone="warning" theme={theme} />
+                  ) : null}
                   {ex.lastReviewVerdict ? (
                     <StatusBadge
                       label={`Review: ${ex.lastReviewVerdict}`}

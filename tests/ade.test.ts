@@ -147,6 +147,7 @@ Here is the proposal.
     const storePath = path.join(tmpDir, "ade-runs.json");
 
     const makeRun = (id: string, status: AdeRun["status"]): AdeRun => ({
+      forum: { threads: [], posts: [] },
       id,
       title: `Run ${id}`,
       goal: "Test goal",

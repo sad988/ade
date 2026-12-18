@@ -375,6 +375,34 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
+            label="Default scaling mode"
+            hint="Auto grows the worker pool to every task that can run in parallel (bounded by the auto cap); Fixed uses max concurrent tasks."
+            value={draft.defaultScalingMode}
+            options={[
+              { label: "Auto-scale with parallel work", value: "auto" },
+              { label: "Fixed pool size", value: "fixed" },
+            ]}
+            onValueChange={(val) => {
+              const next = { ...draft, defaultScalingMode: val as AdeSettings["defaultScalingMode"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Auto-scale cap"
+            hint="Upper bound on parallel tasks when scaling mode is Auto (1–16)."
+            value={String(draft.defaultMaxAutoConcurrency)}
+            options={Array.from({ length: 16 }, (_, i) => String(i + 1)).map((n) => ({
+              label: `Up to ${n} task${n === "1" ? "" : "s"}`,
+              value: n,
+            }))}
+            onValueChange={(v) => {
+              const next = { ...draft, defaultMaxAutoConcurrency: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
             label="Spec-driven workflow mode"
             hint="Embedded produces a structured SpecDocument from debate and enforces it across execution and review."
             value={draft.specMode}
