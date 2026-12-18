@@ -1,0 +1,274 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildMergedMemoryConfig,
+  buildSpecSubmission,
+  isTerminalRunStatus,
+  matchesWorkspaceFilter,
+  reconcileTargetsAndPrimary,
+  resolveSourceRunLink,
+  validateAllDocLimits,
+  validateDocLimitField,
+  type WorkspaceCardSnapshot,
+} from "../client/lib/ade-helpers";
+import type { SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
+
+describe("ADE client helpers", () => {
+  it("validates documentation scan limit fields against schema bounds", () => {
+    expect(validateDocLimitField("docMaxFiles", "5")).toEqual({ valid: true, value: 5 });
+    expect(validateDocLimitField("docMaxFiles", "100")).toEqual({ valid: true, value: 100 });
+    expect(validateDocLimitField("docMaxFiles", "4").valid).toBe(false);
+    expect(validateDocLimitField("docMaxFiles", "101").valid).toBe(false);
+    expect(validateDocLimitField("docMaxFiles", "12.5").valid).toBe(false);
+    expect(validateDocLimitField("docMaxFiles", "").valid).toBe(false);
+
+    expect(validateDocLimitField("docMaxCharsPerFile", "1000")).toEqual({
+      valid: true,
+      value: 1000,
+    });
+    expect(validateDocLimitField("docMaxCharsPerFile", "40000")).toEqual({
+      valid: true,
+      value: 40000,
+    });
+    expect(validateDocLimitField("docMaxCharsPerFile", "999").valid).toBe(false);
+
+    expect(validateDocLimitField("docTotalMaxChars", "5000")).toEqual({
+      valid: true,
+      value: 5000,
+    });
+    expect(validateDocLimitField("docTotalMaxChars", "150000")).toEqual({
+      valid: true,
+      value: 150000,
+    });
+    expect(validateDocLimitField("docTotalMaxChars", "150001").valid).toBe(false);
+
+    const allOk = validateAllDocLimits({
+      docMaxFiles: "25",
+      docMaxCharsPerFile: "12000",
+      docTotalMaxChars: "60000",
+    });
+    expect(allOk).toEqual({
+      valid: true,
+      values: { docMaxFiles: 25, docMaxCharsPerFile: 12000, docTotalMaxChars: 60000 },
+      errors: {},
+    });
+
+    const allBad = validateAllDocLimits({
+      docMaxFiles: "abc",
+      docMaxCharsPerFile: "500",
+      docTotalMaxChars: "200000",
+    });
+    expect(allBad.valid).toBe(false);
+    expect(allBad.errors.docMaxFiles).toBeTruthy();
+    expect(allBad.errors.docMaxCharsPerFile).toBeTruthy();
+    expect(allBad.errors.docTotalMaxChars).toBeTruthy();
+  });
+
+  it("auto-reassigns primaryWorkspaceId when primary is deselected or demoted to docs_only", () => {
+    const t1: WorkspaceTargetInput = {
+      workspaceId: "wks_1",
+      cwd: "/tmp/a",
+      name: "a",
+      projectName: "proj",
+      isGit: true,
+      targetRole: "full",
+    };
+    const t2: WorkspaceTargetInput = {
+      workspaceId: "wks_2",
+      cwd: "/tmp/b",
+      name: "b",
+      projectName: "proj",
+      isGit: false,
+      targetRole: "docs_only",
+    };
+    const t3: WorkspaceTargetInput = {
+      workspaceId: "wks_3",
+      cwd: "/tmp/c",
+      name: "c",
+      projectName: "proj",
+      isGit: true,
+      targetRole: "full",
+    };
+
+    // Keeps current full primary
+    expect(reconcileTargetsAndPrimary([t1, t2, t3], "wks_3").primaryWorkspaceId).toBe("wks_3");
+
+    // Demoting wks_1 to docs_only skips docs_only wks_2 and assigns wks_3
+    const demoted = reconcileTargetsAndPrimary(
+      [{ ...t1, targetRole: "docs_only" }, t2, t3],
+      "wks_1",
+    );
+    expect(demoted.primaryWorkspaceId).toBe("wks_3");
+
+    // Deselecting primary wks_1 skips docs_only wks_2 and assigns wks_3
+    const deselected = reconcileTargetsAndPrimary([t2, t3], "wks_1");
+    expect(deselected.primaryWorkspaceId).toBe("wks_3");
+
+    // When only docs_only targets remain, primaryWorkspaceId becomes undefined
+    expect(reconcileTargetsAndPrimary([t2], "wks_2").primaryWorkspaceId).toBeUndefined();
+    expect(reconcileTargetsAndPrimary([], "wks_1").primaryWorkspaceId).toBeUndefined();
+  });
+
+  it("preserves templateRun.config.memory subfields when merging memoryOverride", () => {
+    expect(buildMergedMemoryConfig(undefined, null)).toBeUndefined();
+    expect(buildMergedMemoryConfig(undefined, true)).toEqual({ enabled: true });
+
+    const templateMem = {
+      enabled: true,
+      hindsightEnabled: true,
+      hindsightUrl: "http://custom-hindsight:8888/mcp",
+      graphifyEnabled: false,
+      graphifyUrl: "http://custom-graphify:8889/sse",
+      scope: "debate_only" as const,
+    };
+
+    expect(buildMergedMemoryConfig(templateMem, null)).toEqual(templateMem);
+    expect(buildMergedMemoryConfig(templateMem, false)).toEqual({
+      ...templateMem,
+      enabled: false,
+    });
+  });
+
+  it("treats empty spec markdown as null spec and omitted specSeed", () => {
+    const emptyRes = buildSpecSubmission({
+      runTitle: "My Run",
+      specTitle: "Ignored",
+      specMarkdown: "   \n  ",
+    });
+    expect(emptyRes.specSeed).toBeUndefined();
+    expect(emptyRes.spec).toBeNull();
+
+    const existingSpec: SpecDocument = {
+      id: "spec-1",
+      title: "Initial Spec",
+      markdown: "# Old",
+      status: "ready",
+      version: 2,
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      source: "generated",
+    };
+
+    const updatedRes = buildSpecSubmission({
+      runTitle: "My Run",
+      specTitle: "Updated Spec",
+      specMarkdown: "# Updated",
+      existingSpec,
+      now: "2026-12-18T01:00:00.000Z",
+    });
+    expect(updatedRes.specSeed).toEqual({
+      title: "Updated Spec",
+      markdown: "# Updated",
+    });
+    expect(updatedRes.spec).toEqual({
+      id: "spec-1",
+      title: "Updated Spec",
+      markdown: "# Updated",
+      status: "ready",
+      version: 3,
+      updatedAt: "2026-12-18T01:00:00.000Z",
+      source: "user",
+    });
+  });
+
+  it("filters workspace snapshots by search, repo kind, pinned state, and status", () => {
+    const baseSnap: WorkspaceCardSnapshot = {
+      workspaceId: "wks_wt",
+      cwd: "/tmp/repo-wt",
+      name: "feature-auth",
+      projectName: "backend-api",
+      isGit: true,
+      branch: "feat/oauth",
+      kind: "worktree",
+      projectKind: "git",
+      status: "running",
+      indicator: "running",
+      directory: "/tmp/repo-wt",
+      labels: ["priority", "auth"],
+      pinnedAt: "2026-12-18T00:00:00.000Z",
+    };
+
+    expect(
+      matchesWorkspaceFilter(baseSnap, {
+        search: "oauth",
+        repo: "worktree",
+        pinnedOnly: true,
+        status: "running",
+      }),
+    ).toBe(true);
+
+    expect(
+      matchesWorkspaceFilter(baseSnap, {
+        search: "#auth".slice(1),
+        repo: "git",
+        pinnedOnly: true,
+        status: "all",
+      }),
+    ).toBe(true);
+
+    expect(
+      matchesWorkspaceFilter(baseSnap, {
+        search: "",
+        repo: "non_git",
+        pinnedOnly: false,
+        status: "all",
+      }),
+    ).toBe(false);
+
+    expect(
+      matchesWorkspaceFilter(
+        { ...baseSnap, pinnedAt: null },
+        {
+          search: "",
+          repo: "all",
+          pinnedOnly: true,
+          status: "all",
+        },
+      ),
+    ).toBe(false);
+
+    expect(
+      matchesWorkspaceFilter(baseSnap, {
+        search: "",
+        repo: "all",
+        pinnedOnly: false,
+        status: "failed",
+      }),
+    ).toBe(false);
+  });
+
+  it("identifies terminal run statuses eligible for edit and rerun", () => {
+    expect(isTerminalRunStatus("completed")).toBe(true);
+    expect(isTerminalRunStatus("failed")).toBe(true);
+    expect(isTerminalRunStatus("canceled")).toBe(true);
+    expect(isTerminalRunStatus("queued")).toBe(false);
+    expect(isTerminalRunStatus("reading_docs")).toBe(false);
+    expect(isTerminalRunStatus("debating")).toBe(false);
+    expect(isTerminalRunStatus("awaiting_plan_approval")).toBe(false);
+    expect(isTerminalRunStatus("executing")).toBe(false);
+    expect(isTerminalRunStatus("awaiting_final_approval")).toBe(false);
+  });
+
+  it("resolves sourceRunId lineage and degrades gracefully when source run is missing", () => {
+    expect(resolveSourceRunLink(undefined, [])).toEqual({ kind: "none" });
+    expect(resolveSourceRunLink("  ", [])).toEqual({ kind: "none" });
+    expect(resolveSourceRunLink("ade-1", undefined)).toEqual({
+      kind: "loading",
+      runId: "ade-1",
+    });
+    expect(
+      resolveSourceRunLink("ade-1", [
+        { id: "ade-1", title: "Original Run" },
+        { id: "ade-2", title: "Rerun" },
+      ]),
+    ).toEqual({
+      kind: "available",
+      runId: "ade-1",
+      title: "Original Run",
+    });
+    expect(
+      resolveSourceRunLink("ade-evicted", [{ id: "ade-2", title: "Rerun" }]),
+    ).toEqual({
+      kind: "missing",
+      runId: "ade-evicted",
+    });
+  });
+});

@@ -1,0 +1,165 @@
+import type {
+  PluginClientContext,
+  PluginSidebarItemProps,
+  PluginWorkspaceRowBadgeItemProps,
+} from "@getpaseo/plugin/client";
+import { useRpc, useSubscription, useWorkspace } from "@getpaseo/plugin/client";
+import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Text, View } from "react-native";
+import { AdeScreen } from "./client/AdeScreen";
+import { AdeSettingsScreen } from "./client/AdeSettingsScreen";
+import { AdeWorkspacePanel } from "./client/AdeWorkspacePanel";
+import { adeEventsSub, type AdeRunSummary, listRunsRpc } from "./shared/contracts";
+
+function AdeSidebarItem({ currentScreen, openScreen, host, theme }: PluginSidebarItemProps) {
+  const queryClient = useQueryClient();
+  const listRuns = useRpc(listRunsRpc);
+  const runsQuery = useQuery({
+    queryKey: ["ade", "runs", host.id],
+    queryFn: () => listRuns({}),
+  });
+
+  useSubscription(adeEventsSub, {}, (event) => {
+    if (event.type === "runs_updated") {
+      queryClient.setQueryData<{ runs: AdeRunSummary[] }>(["ade", "runs", host.id], {
+        runs: event.runs,
+      });
+    }
+  });
+
+  const pendingGates = (runsQuery.data?.runs ?? []).filter((r) => r.hasPendingGate).length;
+
+  return (
+    <SidebarRow
+      icon="MessagesSquare"
+      active={currentScreen?.screenId === "ade-main"}
+      onPress={() => openScreen({ screenId: "ade-main" })}
+      trailing={
+        pendingGates > 0 ? (
+          <View
+            style={{
+              minWidth: 18,
+              height: 18,
+              borderRadius: 9,
+              paddingHorizontal: 5,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: theme.colors.statusWarning,
+            }}
+          >
+            <Text
+              style={{
+                color: theme.colors.accentForeground,
+                fontSize: 11,
+                fontWeight: "700",
+              }}
+            >
+              {pendingGates}
+            </Text>
+          </View>
+        ) : undefined
+      }
+    />
+  );
+}
+
+function AdeWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
+  const listRuns = useRpc(listRunsRpc);
+  const wsName = useWorkspace(workspaceId, (w) => `${w.projectDisplayName}/${w.title ?? w.name}`);
+  const runsQuery = useQuery({
+    queryKey: ["ade", "runs", host.id],
+    queryFn: () => listRuns({}),
+  });
+
+  if (!wsName) return null;
+  const active = (runsQuery.data?.runs ?? []).filter(
+    (r) =>
+      r.targetNames.includes(wsName) &&
+      (r.status === "debating" ||
+        r.status === "executing" ||
+        r.status === "reading_docs" ||
+        r.hasPendingGate),
+  );
+  if (active.length === 0) return null;
+
+  const needsApproval = active.some((r) => r.hasPendingGate);
+  return (
+    <WorkspaceRowBadge
+      icon="MessagesSquare"
+      label={needsApproval ? "ADE Approval" : `ADE (${active.length})`}
+      tone={needsApproval ? "warning" : "info"}
+    />
+  );
+}
+
+export default function contribute(client: PluginClientContext) {
+  const stopScreen = client.addScreen({
+    id: "ade-main",
+    title: "ADE Debate",
+    Component: AdeScreen,
+  });
+
+  const stopSidebar = client.addSidebarHeaderItem({
+    id: "ade-nav",
+    title: "ADE Debate",
+    Component: AdeSidebarItem,
+  });
+
+  const stopPanel = client.addWorkspacePanel({
+    id: "ade-workspace",
+    title: "ADE Debate",
+    icon: "MessagesSquare",
+    locations: ["workspace", "explorer"],
+    Component: AdeWorkspacePanel,
+  });
+
+  const stopSettings = client.addSettingsScreen({
+    id: "ade-settings",
+    title: "ADE Config",
+    icon: "SlidersHorizontal",
+    Component: AdeSettingsScreen,
+  });
+
+  const stopBadge = client.addWorkspaceRowBadgeItem({
+    id: "ade-badge",
+    title: "ADE active runs",
+    icon: "MessagesSquare",
+    Component: AdeWorkspaceBadge,
+  });
+
+  const stopGlobalCmd = client.addCommandCenterItem({
+    id: "ade-open-dashboard",
+    title: "Open ADE Autonomous Debate",
+    icon: "MessagesSquare",
+    keywords: ["ade", "debate", "autonomous", "agents", "docs"],
+    context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: "ade-main" });
+    },
+  });
+
+  const stopWsCmd = client.addCommandCenterItem({
+    id: "ade-new-workspace-debate",
+    title: "Start ADE Debate for Workspace",
+    icon: "MessagesSquare",
+    keywords: ["ade", "debate", "workspace"],
+    context: "workspace",
+    onSelect({ workspace, openScreen }) {
+      openScreen({
+        screenId: "ade-main",
+        params: { compose: "1", workspaceId: workspace.id },
+      });
+    },
+  });
+
+  return () => {
+    stopWsCmd();
+    stopGlobalCmd();
+    stopBadge();
+    stopSettings();
+    stopPanel();
+    stopSidebar();
+    stopScreen();
+  };
+}

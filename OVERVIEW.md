@@ -1,0 +1,51 @@
+ADE Autonomous Debate runs a spec-driven, semi-automatic multi-agent debate and execution workflow across Paseo workspaces.
+
+## How it works
+
+1. Documentation scan: reads markdown and config files from each selected workspace (prioritizing the primary workspace and always scanning `AGENTS.md`/`CLAUDE.md` rulebooks), effective central knowledge paths, and optional HTTP/HTTPS reference URLs.
+2. Spec-driven debate loop: launches Proposer and Critic agents (using distinct available providers by default) across configurable rounds (`1–6`) until consensus or Synthesizer consolidation. When `specMode` is `embedded` (default), an optional `specSeed` seeds a draft `SpecDocument`, and consensus/synthesis produces a `ready` specification (`Goal`, `Scope`, `Non-Goals`, `Constraints`, `Architecture Notes`, `Requirement IDs`, `Acceptance Criteria`) capped at `24,000` chars stored (`8,000` chars in prompts). When `specMode` is `off`, legacy plan-only prompts are used and `run.spec` stays `null`.
+3. Semi-auto plan gate: notifies you with the agreed plan and specification summary, pausing for approval, task selection, or revision feedback before any files are modified (or applying configured `approvalTimeoutMinutes` / `onPlanTimeout` policy).
+4. Bounded parallel execution & review: executes approved tasks in a bounded worker pool (`maxConcurrentTasks`, `1–8`), optionally creating a git worktree per task on git repositories. Each Executor and Reviewer receives the specification (when present) and verifies requirement traceability and acceptance criteria across configurable review cycles (`0–4`).
+5. Semi-auto final gate: shows diffs and review results before marking the run complete (or applying `onFinalTimeout` policy). Created ADE worktrees remain intact for inspection and are archived manually via **Archive ADE Worktrees**.
+
+## Workspace Roles & Primary Selection
+
+- **Target roles (`full` vs `docs_only`)**: Each selected workspace can be marked `full` (execution-eligible) or `docs_only` (read-only documentation context). `docs_only` targets are scanned for docs and readable via `ade_read_doc`, but never receive execution tasks (any task referencing a `docs_only` target is reassigned to the first `full` target with a warning) and are excluded from auto-approved mutation roots. At least one `full` target is required.
+- **Primary workspace (`primaryWorkspaceId`)**: One `full` workspace is designated as the primary lead (`debateWorkspaceId`) for the debate loop and documentation priority. Deselecting or demoting the primary workspace automatically reassigns `primaryWorkspaceId` to the first remaining `full` target.
+
+## Scoped Autonomous Permissions
+
+- **Role launch modes (`agentPermissionMode`)**: Unless set to `provider_default`, read-only roles (`proposer`, `critic`, `synthesizer`, `reviewer`) prefer `plan` mode (falling back to an `isUnattended` provider mode), while `executor` prefers an `isUnattended` mode (falling back to edit/auto modes such as `accept-edits`, `auto`, `build`, `auto_edit`, or `smart`).
+- **Permission guard & scoped auto-approval (`agent.permission.before`)**:
+  - When `autoGuardPermissions` is enabled, destructive shell commands (recursive+forced `rm`, `git push --force`/`-f`, `git reset --hard`, `git clean -fd`, `mkfs`, `dd if=`) are always denied and logged.
+  - When `agentPermissionMode` is not `provider_default` and `autoApprovePermissions` is enabled, ADE auto-approves **only** non-destructive `kind === "tool"` requests whose paths (for file-mutating tools) or explicit shell `cwd` stay within the agent `cwd`, `full` target roots, or assigned task `executionCwd`s. Non-tool requests and out-of-scope paths require manual approval.
+
+## Knowledge Paths Semantics
+
+- Global `knowledgePaths` configured in plugin settings and per-run `knowledgePaths` configured on a run are combined as a deduplicated union (`mergeUniqueStrings(settings.knowledgePaths, run.knowledgePaths)`) during doc preview (`ade.docs.scan`), run execution, and `ade_read_doc` root authorization, while each run persists its own `run.knowledgePaths` inputs.
+
+## Edit & Rerun Lineage
+
+- **Terminal-only editing**: Only `completed`, `failed`, or `canceled` runs expose **Edit Run**. Active and gate-waiting runs (`queued`, `reading_docs`, `debating`, `executing`, `awaiting_plan_approval`, `awaiting_final_approval`) cannot be edited.
+- **Save changes (`ade.runs.update`)**: Patches stored title, goal, targets/roles, `primaryWorkspaceId`, `knowledgePaths`, `referenceUrls`, `spec` (empty markdown stays `null`), and run config without starting agents, and stamps `inputsUpdatedAt` (displayed as **Inputs edited after run finished** in run details).
+- **Save & rerun (`ade.runs.create`)**: Leaves the original run and its history unchanged and launches a new linked run with `sourceRunId` and any non-empty `specSeed`.
+- **Lineage navigation**: Run details render `sourceRunId` as a clickable link to the source run and degrade gracefully if the source run was deleted or evicted past the stored history limit (`MAX_STORED_RUNS = 80`).
+
+## Setup & Complete Settings
+
+Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectable model on the host daemon. Configure defaults under **Settings > Plugins > ADE Autonomous Debate** (`ade-config` schema v3, with automatic migration and full reset including uncontrolled inputs):
+
+- **Autonomy & Safety Gates**: `requirePlanApproval`, `requireFinalApproval`, `approvalTimeoutMinutes` (`0–120m`), `onPlanTimeout` (`auto_approve` / `cancel`), `onFinalTimeout` (`auto_approve` / `keep_waiting`), `autoCreateWorktree`, `agentPermissionMode` (`autonomous` / `guarded` / `provider_default`), `autoApprovePermissions`, `autoGuardPermissions`.
+- **Debate, Spec & Verification**: `defaultMaxDebateRounds` (`1–6`), `defaultMaxReviewCycles` (`0–4`), `defaultMaxConcurrentTasks` (`1–8`), `specMode` (`embedded` / `off`).
+- **Documentation Scan**: `docMaxFiles` (`5–100`), `docMaxCharsPerFile` (`1000–40000`), `docTotalMaxChars` (`5000–150000`).
+- **Default Role Providers**: `proposerProvider`, `criticProvider`, `synthesizerProvider`, `executorProvider`, `reviewerProvider`.
+- **Memory & Knowledge Graph**: `memoryEnabled`, `hindsightEnabled`, `hindsightUrl`, `graphifyEnabled`, `graphifyUrl`, `memoryScope` (`all_roles` / `debate_only` / `execution_only`).
+- **Central Knowledge Paths**: `knowledgePaths`.
+
+## Capabilities, data, and limits
+
+- Reads files inside selected target workspaces and configured knowledge paths, and fetches HTTP/HTTPS reference URLs explicitly provided by the user.
+- Sends documentation excerpts and task prompts to the selected AI providers running on the daemon.
+- Persists up to `80` runs (`MAX_STORED_RUNS = 80`) and logs locally under the Paseo daemon home directory in `ade-runs.json`, plus per-workspace profiles.
+- Registers an `agent.open.before` hook for ADE-labeled agents (attaching the `ade_read_doc` tool and role prompt) and an `agent.permission.before` guard/scoped-approver.
+- Optionally integrates `hindsight` long-term memory (recalling into debate context and retaining outcomes on completion) and `graphify` knowledge-graph MCP servers according to `memoryScope` and per-run overrides.

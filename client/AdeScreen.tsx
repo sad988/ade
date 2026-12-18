@@ -1,0 +1,352 @@
+import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  adeEventsSub,
+  type AdeRun,
+  type AdeRunSummary,
+  getRunRpc,
+  listRunsRpc,
+  listWorkspaceProfilesRpc,
+} from "../shared/contracts";
+import { NewRunForm } from "./components/NewRunForm";
+import { RunDetailView } from "./components/RunDetailView";
+import { runStatusMeta, StatusBadge } from "./components/StatusBadge";
+
+export function AdeScreen(props: PluginScreenProps) {
+  const { theme, host, layout, params } = props;
+  const queryClient = useQueryClient();
+  const listRuns = useRpc(listRunsRpc);
+  const getRun = useRpc(getRunRpc);
+  const listProfiles = useRpc(listWorkspaceProfilesRpc);
+
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(params.runId ?? null);
+  const [composing, setComposing] = useState<boolean>(params.compose === "1");
+  const [editingRun, setEditingRun] = useState<AdeRun | null>(null);
+  const isFormActive = composing || editingRun !== null;
+
+  useEffect(() => {
+    if (params.runId) {
+      setSelectedRunId(params.runId);
+      setComposing(false);
+      setEditingRun(null);
+    } else if (params.compose === "1") {
+      setComposing(true);
+      setEditingRun(null);
+    }
+  }, [params.runId, params.compose]);
+
+  const runsQuery = useQuery({
+    queryKey: ["ade", "runs", host.id],
+    queryFn: () => listRuns({}),
+  });
+
+  const detailQuery = useQuery({
+    queryKey: ["ade", "run", host.id, selectedRunId],
+    queryFn: () => getRun({ runId: selectedRunId! }),
+    enabled: Boolean(selectedRunId) && !isFormActive,
+  });
+
+  const profilesQuery = useQuery({
+    queryKey: ["ade", "workspace-profiles", host.id],
+    queryFn: () => listProfiles({}),
+  });
+
+  useSubscription(adeEventsSub, {}, (event) => {
+    if (event.type === "runs_updated") {
+      queryClient.setQueryData<{ runs: AdeRunSummary[] }>(["ade", "runs", host.id], {
+        runs: event.runs,
+      });
+    } else if (event.type === "run_updated") {
+      queryClient.setQueryData<{ run: AdeRun | null }>(["ade", "run", host.id, event.run.id], {
+        run: event.run,
+      });
+    }
+  });
+
+  const runs = runsQuery.data?.runs ?? [];
+  const activeRun = detailQuery.data?.run ?? null;
+  const smSize = theme.fontSize?.sm ?? 12;
+  const baseSize = theme.fontSize?.base ?? 14;
+
+  useEffect(() => {
+    if (!isFormActive && !selectedRunId && runs.length > 0 && !layout.compact) {
+      setSelectedRunId(runs[0]!.id);
+    }
+  }, [isFormActive, selectedRunId, runs, layout.compact]);
+
+  const renderSidebar = () => (
+    <View
+      style={{
+        width: layout.compact ? undefined : 300,
+        flex: layout.compact ? 1 : undefined,
+        borderRightWidth: layout.compact ? 0 : 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+      }}
+    >
+      <View
+        style={{
+          padding: 12,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
+          Debate Runs ({runs.length})
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            setEditingRun(null);
+            setComposing(true);
+            setSelectedRunId(null);
+          }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderRadius: 8,
+            backgroundColor: theme.colors.accent,
+          }}
+        >
+          <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
+          <Text
+            style={{
+              color: theme.colors.accentForeground,
+              fontSize: smSize,
+              fontWeight: "700",
+            }}
+          >
+            New Run
+          </Text>
+        </Pressable>
+      </View>
+
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 8 }}>
+        {runsQuery.isLoading ? <Loading /> : null}
+        {!runsQuery.isLoading && runs.length === 0 ? (
+          <View style={{ padding: 16, gap: 8 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+              No autonomous debate runs yet. Create one to let agents read your docs, debate an
+              execution plan, and work across workspaces.
+            </Text>
+          </View>
+        ) : null}
+
+        {runs.map((item) => {
+          const isSelected = !isFormActive && selectedRunId === item.id;
+          const meta = runStatusMeta(item.status);
+          return (
+            <Pressable
+              key={item.id}
+              accessibilityRole="button"
+              onPress={() => {
+                setEditingRun(null);
+                setComposing(false);
+                setSelectedRunId(item.id);
+              }}
+              style={{
+                padding: 10,
+                borderRadius: 8,
+                backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: isSelected ? theme.colors.accent : theme.colors.border,
+                gap: 5,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                  R{item.currentRound}/{item.maxRounds}
+                </Text>
+              </View>
+              <Text
+                numberOfLines={2}
+                style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "600" }}
+              >
+                {item.title}
+              </Text>
+              <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} tasks
+              </Text>
+            </Pressable>
+          );
+        })}
+
+        {(profilesQuery.data?.profiles.length ?? 0) > 0 ? (
+          <View style={{ marginTop: 8, gap: 6 }}>
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: smSize,
+                fontWeight: "700",
+                textTransform: "uppercase",
+              }}
+            >
+              Workspace Profiles
+            </Text>
+            {profilesQuery.data!.profiles.slice(0, 8).map((p) => (
+              <View
+                key={p.workspaceId}
+                style={{
+                  padding: 8,
+                  borderRadius: 8,
+                  backgroundColor: theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  gap: 3,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}
+                >
+                  {p.projectName}
+                  {p.name ? ` / ${p.name}` : ""}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}
+                >
+                  {p.instructionFiles.length > 0
+                    ? `Rules: ${p.instructionFiles.slice(0, 2).join(", ")}${p.instructionFiles.length > 2 ? "…" : ""}`
+                    : "No agent instruction files"}
+                  {p.hasGraphifyGraph ? " · graphify ✓" : ""}
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                  memory: hindsight {p.memoryEndpoints.hindsight ? "✓" : "✗"} · graphify{" "}
+                  {p.memoryEndpoints.graphify ? "✓" : "✗"} · runs {p.runCount}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </ScrollView>
+    </View>
+  );
+
+  const renderDetail = () => {
+    if (isFormActive || (runs.length === 0 && !selectedRunId)) {
+      return (
+        <NewRunForm
+          key={editingRun?.id ?? "new"}
+          theme={theme}
+          host={host}
+          layout={layout}
+          templateRun={editingRun}
+          defaultWorkspaceId={editingRun ? undefined : params.workspaceId}
+          onCreated={(run) => {
+            setEditingRun(null);
+            setComposing(false);
+            setSelectedRunId(run.id);
+            queryClient.setQueryData<{ run: AdeRun | null }>(["ade", "run", host.id, run.id], {
+              run,
+            });
+            void queryClient.invalidateQueries({ queryKey: ["ade", "runs", host.id] });
+          }}
+          onUpdated={(run) => {
+            setEditingRun(null);
+            setComposing(false);
+            setSelectedRunId(run.id);
+            queryClient.setQueryData<{ run: AdeRun | null }>(["ade", "run", host.id, run.id], {
+              run,
+            });
+            void queryClient.invalidateQueries({ queryKey: ["ade", "runs", host.id] });
+          }}
+          onCancel={
+            editingRun || runs.length > 0
+              ? () => {
+                  const returnId = editingRun?.id ?? selectedRunId;
+                  setEditingRun(null);
+                  setComposing(false);
+                  if (returnId) {
+                    setSelectedRunId(returnId);
+                  }
+                }
+              : undefined
+          }
+        />
+      );
+    }
+
+    if (detailQuery.isLoading && !activeRun) {
+      return <Loading />;
+    }
+
+    if (!activeRun) {
+      return (
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>
+            {selectedRunId
+              ? `Run "${selectedRunId}" is no longer available (it may have been deleted or evicted from history).`
+              : "Select a run or start a new Autonomous Debate Run."}
+          </Text>
+        </View>
+      );
+    }
+
+    return (
+      <RunDetailView
+        {...props}
+        run={activeRun}
+        onBack={
+          layout.compact
+            ? () => {
+                setSelectedRunId(null);
+                setComposing(false);
+                setEditingRun(null);
+              }
+            : undefined
+        }
+        onEditRun={(run) => {
+          setSelectedRunId(run.id);
+          setEditingRun(run);
+          setComposing(true);
+        }}
+        onSelectRun={(runId) => {
+          setEditingRun(null);
+          setComposing(false);
+          setSelectedRunId(runId);
+        }}
+        onDeleted={() => {
+          setEditingRun(null);
+          setComposing(false);
+          setSelectedRunId(null);
+          void queryClient.invalidateQueries({ queryKey: ["ade", "runs", host.id] });
+        }}
+      />
+    );
+  };
+
+  if (layout.compact) {
+    if (isFormActive || selectedRunId) {
+      return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>{renderDetail()}</View>;
+    }
+    return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>{renderSidebar()}</View>;
+  }
+
+  return (
+    <View style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }}>
+      {renderSidebar()}
+      <View style={{ flex: 1 }}>{renderDetail()}</View>
+    </View>
+  );
+}

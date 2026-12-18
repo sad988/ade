@@ -1,0 +1,9 @@
+{
+  "id": "ade",
+  "name": "ADE Autonomous Debate",
+  "description": "Autonomous multi-agent debate loop that reads documentation, plans across workspaces, executes in isolated git worktrees, and pauses at semi-auto approval gates.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.5"
+  }
+}
