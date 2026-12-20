@@ -136,7 +136,7 @@ export function FormalHeaderBadges({ formal, theme }: { formal: FormalState; the
   );
 }
 
-export function FormalPanel({ formal, theme }: { formal: FormalState; theme: Theme }) {
+export function FormalPanel({ formal, theme, compact = false }: { formal: FormalState; theme: Theme; compact?: boolean }) {
   const smSize = theme.fontSize?.sm ?? 12;
   const recent = formal.checks.slice(-6).reverse();
   return (
@@ -147,7 +147,8 @@ export function FormalPanel({ formal, theme }: { formal: FormalState; theme: The
         {formal.allowedAxioms.join(", ") || "none"} · native extensions: {formal.nativeExtensions.join(", ") || "none"}
         {formal.approvedAt ? ` · statements locked ${formal.approvedAt.replace("T", " ").slice(0, 16)}` : " · not yet approved"}.
       </Text>
-      {formal.properties.length > 0 ? <Markdown>{formatTraceabilityTable(formal)}</Markdown> : null}
+      {/* The six-column table does not fit a phone; the rows below carry the same facts per property. */}
+      {formal.properties.length > 0 && !compact ? <Markdown>{formatTraceabilityTable(formal)}</Markdown> : null}
       {formal.properties.map((p) => (
         <PropertyRow key={p.id} prop={p} formal={formal} theme={theme} />
       ))}

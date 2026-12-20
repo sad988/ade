@@ -165,7 +165,17 @@ export function AdeScreen(props: PluginScreenProps) {
               }}
             >
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                  <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
+                  {/* On the status row so the narrow list column never truncates it. */}
+                  {item.formalTotal ? (
+                    <StatusBadge
+                      label={`∀ ${item.formalProved ?? 0}/${item.formalTotal} proved`}
+                      tone={(item.formalProved ?? 0) === item.formalTotal ? "success" : "warning"}
+                      theme={theme}
+                    />
+                  ) : null}
+                </View>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
                   R{item.currentRound}/{item.maxRounds}
                 </Text>
@@ -178,7 +188,6 @@ export function AdeScreen(props: PluginScreenProps) {
               </Text>
               <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
                 {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} tasks
-                {item.formalTotal ? ` · ∀ ${item.formalProved ?? 0}/${item.formalTotal} proved` : ""}
               </Text>
             </Pressable>
           );

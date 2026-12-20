@@ -784,7 +784,7 @@ export function RunDetailView({
           defaultExpanded={run.pendingGate !== null}
           theme={theme}
         >
-          <FormalPanel formal={run.formal} theme={theme} />
+          <FormalPanel formal={run.formal} theme={theme} compact={Boolean(layout.compact)} />
         </CollapsibleCard>
       ) : null}
 

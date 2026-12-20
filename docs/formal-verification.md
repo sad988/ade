@@ -116,4 +116,4 @@ The second line runs the whole lifecycle and the proof gate against the real `an
 
 ## Live-app verification
 
-The manual checklist for a real Paseo app and a real LLM provider is in `docs/formal-verification-live-checklist.md`. Live runs with real Claude agents (2026-12-20) passed every item except the visual UI check (item 11), which needs a person. They found and fixed three problems: tool output hidden from the prover, the final-gate table markdown, and definition changes after the proof that statement hashes cannot see (now caught by the model source lock).
+The manual checklist for a real Paseo app and a real LLM provider is in `docs/formal-verification-live-checklist.md`. Live runs with real Claude agents (2026-12-20) passed every item, including the UI check by screenshot. They found and fixed five problems: tool output hidden from the prover, the final-gate table markdown, definition changes after the proof (now caught by the model source lock), the run-list badge being cut off, and the table overflowing on compact screens.
