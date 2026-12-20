@@ -9,7 +9,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AdeRun,
@@ -53,6 +53,98 @@ function taskTone(status: WorkspaceTaskExecution["status"]) {
     return "accent" as const;
   }
   return "neutral" as const;
+}
+
+function CollapsibleCard({
+  title,
+  icon,
+  headerRight,
+  preview,
+  defaultExpanded = false,
+  theme,
+  children,
+}: {
+  title: string;
+  icon?: string;
+  headerRight?: ReactNode;
+  preview?: string;
+  defaultExpanded?: boolean;
+  theme: PluginSurfaceProps["theme"];
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const smSize = theme.fontSize?.sm ?? 12;
+  const baseSize = theme.fontSize?.base ?? 14;
+
+  return (
+    <View
+      style={{
+        borderRadius: 10,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        overflow: "hidden",
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((v) => !v)}
+        style={{
+          padding: 12,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+          <Icon
+            name={expanded ? "ChevronDown" : "ChevronRight"}
+            size={15}
+            color={theme.colors.foregroundMuted}
+          />
+          {icon ? <Icon name={icon} size={15} color={theme.colors.foreground} /> : null}
+          <Text
+            numberOfLines={expanded ? undefined : 1}
+            style={{
+              color: theme.colors.foreground,
+              fontSize: baseSize,
+              fontWeight: "700",
+              flexShrink: 1,
+            }}
+          >
+            {title}
+          </Text>
+        </View>
+        {headerRight ? (
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            {headerRight}
+          </View>
+        ) : null}
+      </Pressable>
+
+      {!expanded && preview ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setExpanded(true)}
+          style={{ paddingHorizontal: 12, paddingBottom: 10, marginTop: -4 }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}
+          >
+            {preview}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {expanded ? (
+        <View style={{ paddingHorizontal: 12, paddingBottom: 12, gap: 8 }}>{children}</View>
+      ) : null}
+    </View>
+  );
 }
 
 function DebateMessageCard({
@@ -426,7 +518,28 @@ export function RunDetailView({
         <Text style={{ color: theme.colors.foreground, fontSize: lgSize, fontWeight: "700" }}>
           {run.title}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>{run.goal}</Text>
+        <CollapsibleCard
+          key={`input-${run.id}`}
+          title="Input (Goal)"
+          icon="AlignLeft"
+          preview={run.goal.replace(/\s+/g, " ").trim()}
+          headerRight={
+            <StatusBadge label={`${run.goal.length} chars`} tone="neutral" theme={theme} />
+          }
+          theme={theme}
+        >
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: baseSize }}>{run.goal}</Text>
+          </View>
+        </CollapsibleCard>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {isTerminal && onEditRun ? (
@@ -539,19 +652,12 @@ export function RunDetailView({
       ) : null}
 
       {/* Target Workspaces & Roles */}
-      <View
-        style={{
-          padding: 12,
-          borderRadius: 10,
-          backgroundColor: theme.colors.surface1,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          gap: 8,
-        }}
+      <CollapsibleCard
+        key={`targets-${run.id}`}
+        title={`Target Workspaces (${run.targets.length})`}
+        icon="Folder"
+        theme={theme}
       >
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-          Target Workspaces ({run.targets.length})
-        </Text>
         <View style={{ gap: 6 }}>
           {run.targets.map((target) => {
             const isFull = isExecutionTarget(target);
@@ -623,36 +729,16 @@ export function RunDetailView({
             );
           })}
         </View>
-      </View>
+      </CollapsibleCard>
 
       {/* Specification */}
-      <View
-        style={{
-          padding: 12,
-          borderRadius: 10,
-          backgroundColor: theme.colors.surface1,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          gap: 8,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 8,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="FileText" size={15} color={theme.colors.foreground} />
-            <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-              Specification{run.spec ? `: ${run.spec.title}` : ""}
-            </Text>
-          </View>
-          {run.spec ? (
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+      <CollapsibleCard
+        key={`spec-${run.id}`}
+        title={`Specification${run.spec ? `: ${run.spec.title}` : ""}`}
+        icon="FileText"
+        headerRight={
+          run.spec ? (
+            <>
               <StatusBadge
                 label={run.spec.status.toUpperCase()}
                 tone={run.spec.status === "ready" ? "success" : "warning"}
@@ -662,10 +748,11 @@ export function RunDetailView({
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
                 Updated {formatTimestamp(run.spec.updatedAt)} · {run.spec.source}
               </Text>
-            </View>
-          ) : null}
-        </View>
-
+            </>
+          ) : undefined
+        }
+        theme={theme}
+      >
         {run.spec ? (
           <View
             style={{
@@ -683,7 +770,7 @@ export function RunDetailView({
             No specification attached to this run (spec mode off or empty).
           </Text>
         )}
-      </View>
+      </CollapsibleCard>
 
       {/* Semi-auto Approval Gate */}
       {run.pendingGate ? (

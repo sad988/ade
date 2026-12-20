@@ -8,6 +8,7 @@ import {
   type DebateMessage,
   firstExecutionTarget,
   isExecutionTarget,
+  type ProjectTargetInput,
   type RunConfig,
   type SpecDocument,
   type SpecSeed,
@@ -51,11 +52,14 @@ import {
   type ResolvedMemoryConfig,
 } from "./memory";
 import { resolveRoleLaunches, type ResolvedRoleLaunch } from "./provider-selector";
+import type { ProjectPrefsStore } from "./project-prefs";
 import type { AdeRunStore } from "./store";
 import type { WorkspaceProfileStore } from "./workspace-profiles";
 
 const execFileAsync = promisify(execFile);
 const AGENT_TURN_TIMEOUT_MS = 10 * 60_000;
+const MAX_TURN_ATTEMPTS = 3;
+const TURN_RETRY_DELAY_MS = 2_000;
 
 interface PendingApproval {
   resolve: (input: {
@@ -234,66 +238,96 @@ async function extractAssistantText(
   }
 }
 
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function runTurnWithPermissionWait(
   agent: PaseoAgentHandle,
   prompt: string,
   signal: AbortSignal,
   onPermissionPause: () => void,
+  onRetry?: (attempt: number, maxAttempts: number, error: string) => void,
 ): Promise<{ text: string; result: PaseoAgentRunResult }> {
-  if (signal.aborted) {
-    throw new Error("Run canceled.");
-  }
-
-  let result = await agent.run(prompt, { timeoutMs: AGENT_TURN_TIMEOUT_MS });
-  while (result.status === "permission" && !signal.aborted) {
-    onPermissionPause();
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        unsub();
-        signal.removeEventListener("abort", done);
-        resolve();
-      };
-      const unsub = agent.subscribe((update) => {
-        if (update.kind === "remove") {
-          done();
-          return;
-        }
-        if (
-          update.agent.pendingPermissions.length === 0 &&
-          update.agent.status !== "running"
-        ) {
-          done();
-        }
-      });
-      const timer = setTimeout(done, 5000);
-      signal.addEventListener("abort", done, { once: true });
-    });
-
-    if (signal.aborted) break;
-    const refreshed = await agent.refresh().catch(() => null);
-    if (refreshed && refreshed.agent.status === "idle" && refreshed.agent.pendingPermissions.length === 0) {
-      const text = await extractAssistantText(agent, result);
-      return { text, result: { ...result, status: "idle" } };
+  for (let attempt = 1; attempt <= MAX_TURN_ATTEMPTS; attempt += 1) {
+    if (signal.aborted) {
+      throw new Error("Run canceled.");
     }
-    result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
-  }
+    try {
+      let result = await agent.run(prompt, { timeoutMs: AGENT_TURN_TIMEOUT_MS });
+      while (result.status === "permission" && !signal.aborted) {
+        onPermissionPause();
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            unsub();
+            signal.removeEventListener("abort", done);
+            resolve();
+          };
+          const unsub = agent.subscribe((update) => {
+            if (update.kind === "remove") {
+              done();
+              return;
+            }
+            if (
+              update.agent.pendingPermissions.length === 0 &&
+              update.agent.status !== "running"
+            ) {
+              done();
+            }
+          });
+          const timer = setTimeout(done, 5000);
+          signal.addEventListener("abort", done, { once: true });
+        });
 
-  if (signal.aborted) {
-    throw new Error("Run canceled.");
-  }
-  if (result.status === "error") {
-    throw new Error(result.error ?? "Agent turn failed.");
-  }
-  if (result.status === "timeout") {
-    throw new Error("Agent turn timed out.");
-  }
+        if (signal.aborted) break;
+        const refreshed = await agent.refresh().catch(() => null);
+        if (refreshed && refreshed.agent.status === "idle" && refreshed.agent.pendingPermissions.length === 0) {
+          const text = await extractAssistantText(agent, result);
+          return { text, result: { ...result, status: "idle" } };
+        }
+        result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
+      }
 
-  const text = await extractAssistantText(agent, result);
-  return { text, result };
+      if (signal.aborted) {
+        throw new Error("Run canceled.");
+      }
+      if (result.status === "error") {
+        throw new Error(result.error ?? "Agent turn failed.");
+      }
+      if (result.status === "timeout") {
+        throw new Error("Agent turn timed out.");
+      }
+
+      const text = await extractAssistantText(agent, result);
+      return { text, result };
+    } catch (error) {
+      if (signal.aborted || attempt >= MAX_TURN_ATTEMPTS) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      onRetry?.(attempt, MAX_TURN_ATTEMPTS, message);
+      await sleepWithAbort(TURN_RETRY_DELAY_MS * attempt, signal);
+    }
+  }
+  throw new Error("Agent turn failed.");
 }
 
 const TERMINAL_STATUSES = new Set<AdeRun["status"]>(["completed", "failed", "canceled"]);
@@ -309,12 +343,23 @@ function formatHumanReplies(replies: readonly ForumPost[]): string {
   return `### Replies From The Human On The Forum\n${replies.map((r) => `- ${r.body}`).join("\n")}`;
 }
 
+function sanitizeBranchSlug(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "run"
+  );
+}
+
 export class AdeDebateEngine {
   private readonly paseo: PaseoApi;
   private readonly store: AdeRunStore;
   private readonly settings: PluginSettings<typeof adeSettingsSchema>;
   private readonly notifications: PluginNotifications;
   private readonly workspaceProfiles: WorkspaceProfileStore | null;
+  private readonly projectPrefs: ProjectPrefsStore | null;
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly resolveTimeoutMs: (minutes: number) => number;
@@ -325,6 +370,7 @@ export class AdeDebateEngine {
     settings: PluginSettings<typeof adeSettingsSchema>;
     notifications: PluginNotifications;
     workspaceProfiles?: WorkspaceProfileStore | null;
+    projectPrefs?: ProjectPrefsStore | null;
     resolveTimeoutMs?: (minutes: number) => number;
   }) {
     this.paseo = deps.paseo;
@@ -332,6 +378,7 @@ export class AdeDebateEngine {
     this.settings = deps.settings;
     this.notifications = deps.notifications;
     this.workspaceProfiles = deps.workspaceProfiles ?? null;
+    this.projectPrefs = deps.projectPrefs ?? null;
     this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
   }
 
@@ -351,23 +398,150 @@ export class AdeDebateEngine {
     title?: string;
     goal: string;
     targets: WorkspaceTargetInput[];
+    projectTargets?: ProjectTargetInput[];
     knowledgePaths: string[];
     referenceUrls: string[];
     primaryWorkspaceId?: string;
+    primaryProjectId?: string;
     sourceRunId?: string;
     specSeed?: SpecSeed;
     configOverrides?: Partial<RunConfig>;
   }): Promise<AdeRun> {
+    const now = new Date().toISOString();
+    const runId = makeId("ade");
+    const trimmedGoal = input.goal.trim();
+    if (!trimmedGoal) {
+      throw new Error("Run goal must not be empty.");
+    }
+    const derivedTitle =
+      input.title?.trim() ||
+      trimmedGoal.split("\n")[0]?.slice(0, 64) ||
+      "Autonomous Debate Run";
+
+    const perRunKnowledge = mergeUniqueStrings(input.knowledgePaths);
+    const perRunUrls = mergeUniqueStrings(input.referenceUrls);
+    const bootstrapLogs: AdeRun["logs"] = [];
+
+    let resolvedTargets: WorkspaceTargetInput[] = input.targets;
+    let resolvedPrimaryWorkspaceId = input.primaryWorkspaceId;
+
+    if (input.targets.length === 0 && input.projectTargets && input.projectTargets.length > 0) {
+      const firstFullProject = firstExecutionTarget(input.projectTargets);
+      if (!firstFullProject) {
+        throw new Error(
+          "At least one selected project must be marked 'full' (not 'docs_only') to run debate and execution.",
+        );
+      }
+
+      const candidatePrimaryProjectId = input.primaryProjectId?.trim();
+      const primaryProject =
+        (candidatePrimaryProjectId
+          ? input.projectTargets.find(
+              (pt) => pt.projectId === candidatePrimaryProjectId && isExecutionTarget(pt),
+            )
+          : undefined) ?? firstFullProject;
+
+      // Persist document paths/URLs per primary project for future runs
+      if (this.projectPrefs) {
+        this.projectPrefs.save({
+          projectId: primaryProject.projectId,
+          projectName: primaryProject.projectName,
+          rootPath: primaryProject.rootPath,
+          knowledgePaths: perRunKnowledge,
+          referenceUrls: perRunUrls,
+        });
+      }
+
+      const createdTargets: WorkspaceTargetInput[] = [];
+      let mappedPrimaryWsId: string | undefined;
+
+      for (const pt of input.projectTargets) {
+        if (!isExecutionTarget(pt)) {
+          createdTargets.push({
+            workspaceId: `proj:${pt.projectId}`,
+            cwd: pt.rootPath,
+            name: pt.projectName,
+            projectName: pt.projectName,
+            isGit: pt.isGit,
+            targetRole: "docs_only",
+          });
+          continue;
+        }
+
+        const wsTitle = `[ADE] ${derivedTitle.slice(0, 42)}`;
+        const branchName = `ade/${runId.slice(-6)}-${sanitizeBranchSlug(pt.projectName)}`;
+        let ws: PaseoWorkspaceHandle | null = null;
+        if (pt.isGit) {
+          try {
+            ws = await this.paseo.workspaces.create({
+              title: wsTitle,
+              source: {
+                kind: "worktree",
+                projectId: pt.projectId,
+                cwd: pt.rootPath,
+                action: "branch-off",
+                branchName,
+              },
+            });
+            bootstrapLogs.push({
+              id: makeId("log"),
+              timestamp: new Date().toISOString(),
+              level: "info",
+              message: `Created new worktree workspace "${ws.name ?? ws.id}" (branch: ${branchName}) for project "${pt.projectName}".`,
+            });
+          } catch (err) {
+            bootstrapLogs.push({
+              id: makeId("log"),
+              timestamp: new Date().toISOString(),
+              level: "warn",
+              message: `Worktree workspace creation failed for "${pt.projectName}" (${err instanceof Error ? err.message : String(err)}); falling back to directory workspace.`,
+            });
+          }
+        }
+        if (!ws) {
+          ws = await this.paseo.workspaces.create({
+            title: wsTitle,
+            source: {
+              kind: "directory",
+              path: pt.rootPath,
+              projectId: pt.projectId,
+            },
+          });
+          bootstrapLogs.push({
+            id: makeId("log"),
+            timestamp: new Date().toISOString(),
+            level: "info",
+            message: `Created new workspace "${ws.name ?? ws.id}" for project "${pt.projectName}".`,
+          });
+        }
+
+        const target: WorkspaceTargetInput = {
+          workspaceId: ws.id,
+          cwd: ws.directory ?? pt.rootPath,
+          name: ws.name ?? `${pt.projectName} (${runId.slice(-6)})`,
+          projectName: pt.projectName,
+          isGit: pt.isGit,
+          targetRole: "full",
+        };
+        createdTargets.push(target);
+        if (pt.projectId === primaryProject.projectId) {
+          mappedPrimaryWsId = ws.id;
+        }
+      }
+
+      resolvedTargets = createdTargets;
+      resolvedPrimaryWorkspaceId = mappedPrimaryWsId;
+    }
+
     const validated = validateRunInputs({
-      goal: input.goal,
-      targets: input.targets,
-      primaryWorkspaceId: input.primaryWorkspaceId,
+      goal: trimmedGoal,
+      targets: resolvedTargets,
+      primaryWorkspaceId: resolvedPrimaryWorkspaceId,
     });
 
     const settingsState = await this.settings.read();
     const s = settingsState.status === "ready" ? settingsState.values : null;
 
-    const perRunKnowledge = mergeUniqueStrings(input.knowledgePaths);
     // Compute effective knowledge (global settings union per-run) consistently at startRun/scan/updateRun
     const _effectiveKnowledge = mergeUniqueStrings(s?.knowledgePaths ?? [], perRunKnowledge);
     void _effectiveKnowledge;
@@ -399,13 +573,6 @@ export class AdeDebateEngine {
     };
     const config = mergeRunConfig(baseConfig, input.configOverrides);
 
-    const now = new Date().toISOString();
-    const runId = makeId("ade");
-    const derivedTitle =
-      input.title?.trim() ||
-      validated.goal.split("\n")[0]?.slice(0, 64) ||
-      "Autonomous Debate Run";
-
     const effectiveSpecMode = config.specMode ?? "embedded";
     const trimmedSeedMarkdown = input.specSeed?.markdown.trim();
     const initialSpec: SpecDocument | null =
@@ -430,11 +597,11 @@ export class AdeDebateEngine {
       status: "queued",
       createdAt: now,
       updatedAt: now,
-      targets: input.targets,
+      targets: resolvedTargets,
       ...(validated.primaryWorkspaceId ? { primaryWorkspaceId: validated.primaryWorkspaceId } : {}),
       ...(sourceRunId ? { sourceRunId } : {}),
       knowledgePaths: perRunKnowledge,
-      referenceUrls: mergeUniqueStrings(input.referenceUrls),
+      referenceUrls: perRunUrls,
       config,
       debateWorkspaceId: validated.debateWorkspaceId,
       spec: initialSpec,
@@ -450,11 +617,12 @@ export class AdeDebateEngine {
       gateHistory: [],
       forum: { threads: [], posts: [] },
       logs: [
+        ...bootstrapLogs,
         {
           id: makeId("log"),
           timestamp: now,
           level: "info",
-          message: `Created run "${derivedTitle}" targeting ${input.targets.length} workspace(s).`,
+          message: `Created run "${derivedTitle}" targeting ${resolvedTargets.length} workspace(s).`,
         },
       ],
     };
@@ -1303,6 +1471,12 @@ export class AdeDebateEngine {
             proposerPrompt,
             signal,
             () => this.store.appendLog(runId, "warn", "Proposer paused awaiting permission in Paseo."),
+            (attempt, maxAttempts, err) =>
+              this.store.appendLog(
+                runId,
+                "warn",
+                `Proposer turn failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
+              ),
           );
           const parsed = parseProposalOutput(
             text,
@@ -1393,6 +1567,12 @@ export class AdeDebateEngine {
             criticPrompt,
             signal,
             () => this.store.appendLog(runId, "warn", "Critic paused awaiting permission in Paseo."),
+            (attempt, maxAttempts, err) =>
+              this.store.appendLog(
+                runId,
+                "warn",
+                `Critic turn failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
+              ),
           );
           return { text, value: { text, parsed: parseCritiqueOutput(text) } };
         },
@@ -1490,6 +1670,12 @@ export class AdeDebateEngine {
             }),
             signal,
             () => this.store.appendLog(runId, "warn", "Synthesizer paused awaiting permission."),
+            (attempt, maxAttempts, err) =>
+              this.store.appendLog(
+                runId,
+                "warn",
+                `Synthesizer turn failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
+              ),
           );
           const parsed = parseProposalOutput(
             text,
@@ -1930,6 +2116,12 @@ export class AdeDebateEngine {
                   "warn",
                   `Executor for "${task.title}" paused awaiting permission in Paseo.`,
                 ),
+              (attempt, maxAttempts, err) =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Executor turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
+                ),
             );
             const output = text || "Executor finished without text output.";
             diff = target.isGit ? await collectGitDiff(executionCwd) : { diffStat: "", diffFiles: [] };
@@ -1991,6 +2183,12 @@ export class AdeDebateEngine {
                         runId,
                         "warn",
                         `Reviewer for "${task.title}" paused awaiting permission.`,
+                      ),
+                    (attempt, maxAttempts, err) =>
+                      this.store.appendLog(
+                        runId,
+                        "warn",
+                        `Part reviewer turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                       ),
                   );
                   return { text, value: parseReviewOutput(text) };
@@ -2071,6 +2269,12 @@ export class AdeDebateEngine {
                   "warn",
                   `Executor for "${task.title}" paused awaiting permission during fix.`,
                 ),
+              (attempt, maxAttempts, err) =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Executor fix turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
+                ),
             );
             const output = text || latestExecOutput;
             if (target.isGit) diff = await collectGitDiff(executionCwd);
@@ -2130,6 +2334,12 @@ export class AdeDebateEngine {
                   runId,
                   "warn",
                   `Reviewer for "${task.title}" paused awaiting permission.`,
+                ),
+              (attempt, maxAttempts, err) =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Reviewer turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                 ),
             );
             return { text, value: { text, parsed: parseReviewOutput(text) } };
@@ -2192,6 +2402,12 @@ export class AdeDebateEngine {
                     runId,
                     "warn",
                     `Executor for "${task.title}" paused awaiting permission during fix.`,
+                  ),
+                (attempt, maxAttempts, err) =>
+                  this.store.appendLog(
+                    runId,
+                    "warn",
+                    `Executor fix turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                   ),
               );
               const output = fixedOutput || latestExecOutput;

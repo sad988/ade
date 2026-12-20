@@ -20,7 +20,7 @@ export const adeSettingsSchema = z.object({
   docMaxFiles: z.number().int().min(5).max(100).default(25),
   docMaxCharsPerFile: z.number().int().min(1000).max(40000).default(12000),
   docTotalMaxChars: z.number().int().min(5000).max(150000).default(60000),
-  memoryEnabled: z.boolean().default(false),
+  memoryEnabled: z.boolean().default(true),
   hindsightEnabled: z.boolean().default(true),
   hindsightUrl: z.string().default("http://localhost:8888/mcp/memory/"),
   graphifyEnabled: z.boolean().default(true),

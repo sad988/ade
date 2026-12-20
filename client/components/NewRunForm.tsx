@@ -7,8 +7,8 @@ import {
   useWorkspace,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AdeRun,
@@ -16,8 +16,12 @@ import {
   createRunRpc,
   type DocSourceItem,
   firstExecutionTarget,
+  listProjectPrefsRpc,
   listProvidersRpc,
+  type ProjectTargetInput,
+  type RoleSuggestion,
   type RunConfig,
+  saveProjectPrefsRpc,
   scanDocsRpc,
   type SpecMode,
   type SpecSeed,
@@ -30,14 +34,16 @@ import {
   buildSpecSubmission,
   type DocLimitErrors,
   isTerminalRunStatus,
+  reconcileProjectTargetsAndPrimary,
   reconcileTargetsAndPrimary,
   validateAllDocLimits,
   validateDocLimitField,
 } from "../lib/ade-helpers";
-import { WorkspacePicker } from "./WorkspacePicker";
+import { ProjectPicker } from "./ProjectPicker";
 
 export interface NewRunFormProps extends PluginHostProps {
   defaultWorkspaceId?: string;
+  defaultProjectId?: string;
   templateRun?: AdeRun | null;
   specSeed?: SpecSeed | null;
   onCreated: (run: AdeRun) => void;
@@ -365,6 +371,7 @@ export function NewRunForm({
   host,
   layout,
   defaultWorkspaceId,
+  defaultProjectId,
   templateRun,
   specSeed,
   onCreated,
@@ -372,17 +379,14 @@ export function NewRunForm({
   onCancel,
 }: NewRunFormProps) {
   const toast = useToast();
+  const queryClient = useQueryClient();
   const settingsState = useSettings(adeSettings);
   const projectRefs = useProjects({ hosts: [host.id] });
-  const defaultWorkspaceSnap = useWorkspace(defaultWorkspaceId ?? "", (w) => ({
-    workspaceId: w.id,
-    cwd: w.directory,
-    name: w.title ?? w.name,
-    projectName: w.projectDisplayName,
-    isGit: w.projectKind === "git",
-  }));
+  const defaultWorkspaceProjectId = useWorkspace(defaultWorkspaceId ?? "", (w) => w.projectId);
 
   const fetchProviders = useRpc(listProvidersRpc);
+  const fetchProjectPrefs = useRpc(listProjectPrefsRpc);
+  const saveProjectPrefs = useRpc(saveProjectPrefsRpc);
   const scanDocs = useRpc(scanDocsRpc);
   const createRun = useRpc(createRunRpc);
   const updateRun = useRpc(updateRunRpc);
@@ -392,6 +396,11 @@ export function NewRunForm({
     queryFn: () => fetchProviders({}),
   });
 
+  const projectPrefsQuery = useQuery({
+    queryKey: ["ade", "project-prefs", host.id],
+    queryFn: () => fetchProjectPrefs({}),
+  });
+
   const isTemplateMode = Boolean(templateRun);
   const isTemplateEditable = Boolean(templateRun && isTerminalRunStatus(templateRun.status));
 
@@ -399,12 +408,12 @@ export function NewRunForm({
 
   const [title, setTitle] = useState(initial.title);
   const [goal, setGoal] = useState(initial.goal);
-  const [selectedTargets, setSelectedTargets] = useState<WorkspaceTargetInput[]>(
-    initial.selectedTargets,
-  );
-  const [primaryWorkspaceId, setPrimaryWorkspaceId] = useState<string | undefined>(
-    initial.primaryWorkspaceId,
-  );
+  const [selectedTargets] = useState<WorkspaceTargetInput[]>(initial.selectedTargets);
+  const [primaryWorkspaceId] = useState<string | undefined>(initial.primaryWorkspaceId);
+  const [selectedProjects, setSelectedProjects] = useState<ProjectTargetInput[]>([]);
+  const [primaryProjectId, setPrimaryProjectId] = useState<string | undefined>(undefined);
+  const [resolvedProjects, setResolvedProjects] = useState<Record<string, ProjectTargetInput>>({});
+  const [loadedPrefsProjectId, setLoadedPrefsProjectId] = useState<string | null>(null);
   const [knowledgeText, setKnowledgeText] = useState(initial.knowledgeText);
   const [urlsText, setUrlsText] = useState(initial.urlsText);
   const [specTitle, setSpecTitle] = useState(initial.specTitle);
@@ -448,13 +457,107 @@ export function NewRunForm({
   const [initializedFromSettings, setInitializedFromSettings] = useState(Boolean(templateRun));
   const [pendingAction, setPendingAction] = useState<"save" | "rerun" | "create" | null>(null);
 
+  const handleProjectResolved = useCallback((project: ProjectTargetInput) => {
+    setResolvedProjects((prev) => {
+      const existing = prev[project.projectId];
+      if (
+        existing &&
+        existing.projectName === project.projectName &&
+        existing.rootPath === project.rootPath &&
+        existing.isGit === project.isGit
+      ) {
+        return prev;
+      }
+      return { ...prev, [project.projectId]: project };
+    });
+  }, []);
+
+  const savedPrefsByProjectId = useMemo(() => {
+    const map = new Map<
+      string,
+      { knowledgePaths: string[]; referenceUrls: string[]; projectName: string; rootPath: string }
+    >();
+    for (const pref of projectPrefsQuery.data?.prefs ?? []) {
+      map.set(pref.projectId, pref);
+    }
+    return map;
+  }, [projectPrefsQuery.data?.prefs]);
+
+  const savedDocsProjectIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const pref of projectPrefsQuery.data?.prefs ?? []) {
+      if (pref.knowledgePaths.length > 0 || pref.referenceUrls.length > 0) {
+        ids.add(pref.projectId);
+      }
+    }
+    return ids;
+  }, [projectPrefsQuery.data?.prefs]);
+
+  const effectiveDefaultProjectId = defaultProjectId ?? defaultWorkspaceProjectId ?? undefined;
+
+  // Auto-select default project (for new runs) or match templateRun projects (for reruns)
+  useEffect(() => {
+    if (selectedProjects.length > 0) return;
+    if (templateRun) {
+      const allResolved = Object.values(resolvedProjects);
+      if (allResolved.length === 0) return;
+      const matched: ProjectTargetInput[] = [];
+      const seen = new Set<string>();
+      for (const t of templateRun.targets) {
+        const match = allResolved.find(
+          (p) => p.projectName === t.projectName || t.cwd.startsWith(p.rootPath),
+        );
+        if (match && !seen.has(match.projectId)) {
+          seen.add(match.projectId);
+          matched.push({ ...match, targetRole: t.targetRole ?? "full" });
+        }
+      }
+      if (matched.length > 0) {
+        const reconciled = reconcileProjectTargetsAndPrimary(matched, matched[0]?.projectId);
+        setSelectedProjects(reconciled.projects);
+        setPrimaryProjectId(reconciled.primaryProjectId);
+      }
+      return;
+    }
+
+    if (effectiveDefaultProjectId && resolvedProjects[effectiveDefaultProjectId]) {
+      const proj = resolvedProjects[effectiveDefaultProjectId]!;
+      setSelectedProjects([{ ...proj, targetRole: "full" }]);
+      setPrimaryProjectId(proj.projectId);
+    }
+  }, [templateRun, effectiveDefaultProjectId, resolvedProjects, selectedProjects.length]);
+
+  const activePrimaryProject = useMemo(() => {
+    if (primaryProjectId) {
+      return selectedProjects.find((p) => p.projectId === primaryProjectId) ?? null;
+    }
+    return firstExecutionTarget(selectedProjects) ?? selectedProjects[0] ?? null;
+  }, [primaryProjectId, selectedProjects]);
+
+  // Auto-load saved document paths & URLs when selecting/switching primary project (create mode)
   useEffect(() => {
     if (templateRun) return;
-    if (defaultWorkspaceSnap && selectedTargets.length === 0) {
-      setSelectedTargets([{ ...defaultWorkspaceSnap, targetRole: "full" }]);
-      setPrimaryWorkspaceId(defaultWorkspaceSnap.workspaceId);
+    if (!activePrimaryProject) return;
+    if (projectPrefsQuery.isLoading) return;
+    if (loadedPrefsProjectId === activePrimaryProject.projectId) return;
+
+    const saved = savedPrefsByProjectId.get(activePrimaryProject.projectId);
+    if (saved) {
+      setKnowledgeText(saved.knowledgePaths.join("\n"));
+      setUrlsText(saved.referenceUrls.join("\n"));
+    } else if (settingsState.status === "ready") {
+      setKnowledgeText(settingsState.values.knowledgePaths.join("\n"));
+      setUrlsText("");
     }
-  }, [templateRun, defaultWorkspaceSnap, selectedTargets.length]);
+    setLoadedPrefsProjectId(activePrimaryProject.projectId);
+  }, [
+    templateRun,
+    activePrimaryProject,
+    projectPrefsQuery.isLoading,
+    savedPrefsByProjectId,
+    loadedPrefsProjectId,
+    settingsState,
+  ]);
 
   useEffect(() => {
     if (templateRun) return;
@@ -482,12 +585,12 @@ export function NewRunForm({
       setSpecMode(s.specMode);
       setAgentPermissionMode(s.agentPermissionMode);
       setMemoryOverride(null);
-      if (s.knowledgePaths.length > 0) {
+      if (!loadedPrefsProjectId && s.knowledgePaths.length > 0) {
         setKnowledgeText(s.knowledgePaths.join("\n"));
       }
       setInitializedFromSettings(true);
     }
-  }, [templateRun, settingsState, initializedFromSettings]);
+  }, [templateRun, settingsState, initializedFromSettings, loadedPrefsProjectId]);
 
   const knowledgeList = knowledgeText
     .split(/[\n,]/)
@@ -516,7 +619,44 @@ export function NewRunForm({
     docTotalMaxChars: docTotalMaxCharsText,
   });
 
-  const hasFullTarget = Boolean(firstExecutionTarget(selectedTargets));
+  const hasFullProject = Boolean(firstExecutionTarget(selectedProjects));
+  const hasFullTarget = isTemplateMode
+    ? hasFullProject || Boolean(firstExecutionTarget(selectedTargets))
+    : hasFullProject;
+
+  const scanTargets: WorkspaceTargetInput[] =
+    selectedProjects.length > 0
+      ? selectedProjects.map((p) => ({
+          workspaceId: `proj:${p.projectId}`,
+          cwd: p.rootPath,
+          name: p.projectName,
+          projectName: p.projectName,
+          isGit: p.isGit,
+          targetRole: p.targetRole ?? "full",
+        }))
+      : selectedTargets;
+
+  const savePrefsMutation = useMutation({
+    mutationFn: () => {
+      if (!activePrimaryProject) {
+        throw new Error("Select a project first to save document paths.");
+      }
+      return saveProjectPrefs({
+        projectId: activePrimaryProject.projectId,
+        projectName: activePrimaryProject.projectName,
+        rootPath: activePrimaryProject.rootPath,
+        knowledgePaths: knowledgeList,
+        referenceUrls: urlList,
+      });
+    },
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["ade", "project-prefs", host.id] });
+      toast.show(`Saved document paths for "${res.pref.projectName}"`, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
 
   const scanMutation = useMutation({
     mutationFn: () => {
@@ -525,7 +665,7 @@ export function NewRunForm({
         throw new Error("Fix invalid documentation scan limits before scanning.");
       }
       return scanDocs({
-        targets: selectedTargets,
+        targets: scanTargets,
         knowledgePaths: knowledgeList,
         referenceUrls: urlList,
         docMaxFiles: docValidation.values.docMaxFiles,
@@ -555,6 +695,10 @@ export function NewRunForm({
 
       setPendingAction(action);
       const reconciled = reconcileTargetsAndPrimary(selectedTargets, primaryWorkspaceId);
+      const reconciledProjects = reconcileProjectTargetsAndPrimary(
+        selectedProjects,
+        primaryProjectId,
+      );
       const memoryConfig = buildMergedMemoryConfig(templateRun?.config.memory, memoryOverride);
       const configOverrides: Partial<RunConfig> = {
         maxDebateRounds: maxRounds,
@@ -603,13 +747,19 @@ export function NewRunForm({
         return { action, run: res.run };
       }
 
+      const useProjectTargets = reconciledProjects.projects.length > 0;
       const res = await createRun({
         title: title.trim() || undefined,
         goal: goal.trim(),
-        targets: reconciled.targets,
+        targets: useProjectTargets ? [] : reconciled.targets,
+        ...(useProjectTargets
+          ? {
+              projectTargets: reconciledProjects.projects,
+              primaryProjectId: reconciledProjects.primaryProjectId,
+            }
+          : { primaryWorkspaceId: reconciled.primaryWorkspaceId }),
         knowledgePaths: knowledgeList,
         referenceUrls: urlList,
-        primaryWorkspaceId: reconciled.primaryWorkspaceId,
         ...(action === "rerun" && templateRun ? { sourceRunId: templateRun.id } : {}),
         ...(specSubmission.specSeed ? { specSeed: specSubmission.specSeed } : {}),
         configOverrides,
@@ -618,6 +768,7 @@ export function NewRunForm({
     },
     onSuccess: ({ action, run }) => {
       setPendingAction(null);
+      void queryClient.invalidateQueries({ queryKey: ["ade", "project-prefs", host.id] });
       if (action === "save") {
         toast.show(`Updated ADE run: ${run.title}`, { variant: "success" });
         (onUpdated ?? onCreated)(run);
@@ -632,6 +783,26 @@ export function NewRunForm({
     },
   });
 
+  const roleSuggestions: RoleSuggestion[] = providersQuery.data?.suggestions ?? [];
+  const applySuggestion = (s: RoleSuggestion) => {
+    if (s.role === "proposer") setProposerProvider(s.providerId);
+    else if (s.role === "critic") setCriticProvider(s.providerId);
+    else if (s.role === "synthesizer") setSynthesizerProvider(s.providerId);
+    else if (s.role === "executor") setExecutorProvider(s.providerId);
+    else if (s.role === "reviewer") setReviewerProvider(s.providerId);
+  };
+  const applyAllSuggestions = () => {
+    for (const s of roleSuggestions) applySuggestion(s);
+    toast.show("Applied suggested models for all roles", { variant: "success" });
+  };
+  const currentValueForRole = (role: RoleSuggestion["role"]) => {
+    if (role === "proposer") return proposerProvider;
+    if (role === "critic") return criticProvider;
+    if (role === "synthesizer") return synthesizerProvider;
+    if (role === "executor") return executorProvider;
+    return reviewerProvider;
+  };
+
   const providerPickerOptions = [
     { id: "auto", label: "Auto (Diverse Providers)" },
     ...(providersQuery.data?.providers.map((p) => ({ id: p.id, label: p.label })) ?? []),
@@ -639,16 +810,19 @@ export function NewRunForm({
 
   const memoryEnabledEffective =
     memoryOverride ??
-    (settingsState.status === "ready" ? settingsState.values.memoryEnabled : false);
+    (settingsState.status === "ready" ? settingsState.values.memoryEnabled : true);
 
   const baseSize = theme.fontSize?.base ?? 14;
   const smSize = theme.fontSize?.sm ?? 12;
   const lgSize = theme.fontSize?.lg ?? 16;
 
   const heading = isTemplateMode ? "Edit / Rerun Debate Run" : "New Autonomous Debate Run";
+  const hasTargetsSelected = isTemplateMode
+    ? selectedProjects.length > 0 || selectedTargets.length > 0
+    : selectedProjects.length > 0;
   const canSubmit =
     Boolean(goal.trim()) &&
-    selectedTargets.length > 0 &&
+    hasTargetsSelected &&
     hasFullTarget &&
     docValidation.valid &&
     !submitMutation.isPending &&
@@ -763,14 +937,16 @@ export function NewRunForm({
         />
       </View>
 
-      <WorkspacePicker
+      <ProjectPicker
         host={host}
         theme={theme}
-        selectedTargets={selectedTargets}
-        primaryWorkspaceId={primaryWorkspaceId}
-        onChange={({ targets, primaryWorkspaceId: nextPrimary }) => {
-          setSelectedTargets(targets);
-          setPrimaryWorkspaceId(nextPrimary);
+        selectedProjects={selectedProjects}
+        primaryProjectId={primaryProjectId}
+        savedDocsProjectIds={savedDocsProjectIds}
+        onProjectsResolved={handleProjectResolved}
+        onChange={({ projects, primaryProjectId: nextPrimary }) => {
+          setSelectedProjects(projects);
+          setPrimaryProjectId(nextPrimary);
         }}
       />
 
@@ -832,9 +1008,52 @@ export function NewRunForm({
       </View>
 
       <View style={{ gap: 8 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-          Knowledge Base / Central Docs Paths
-        </Text>
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ gap: 2 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
+              Knowledge Base / Central Docs Paths
+            </Text>
+            {activePrimaryProject ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {savedDocsProjectIds.has(activePrimaryProject.projectId)
+                  ? `Auto-saved for project "${activePrimaryProject.projectName}"`
+                  : `Will be saved for project "${activePrimaryProject.projectName}" when you start or save`}
+              </Text>
+            ) : null}
+          </View>
+          {activePrimaryProject ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={savePrefsMutation.isPending}
+              onPress={() => savePrefsMutation.mutate()}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                opacity: savePrefsMutation.isPending ? 0.6 : 1,
+              }}
+            >
+              <Icon name="Save" size={12} color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                {savePrefsMutation.isPending ? "Saving..." : "Save Docs for Project"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
         {projectRefs.length > 0 ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {projectRefs.map((ref) => (
@@ -1111,6 +1330,101 @@ export function NewRunForm({
           ) : null}
         </View>
 
+        {roleSuggestions.length > 0 ? (
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              gap: 8,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
+                  Recommended Models (from local CLIs)
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                onPress={applyAllSuggestions}
+                style={{
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.accent,
+                }}
+              >
+                <Text
+                  style={{
+                    color: theme.colors.accentForeground,
+                    fontSize: 11,
+                    fontWeight: "700",
+                  }}
+                >
+                  Apply All Suggested
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={{ gap: 4 }}>
+              {roleSuggestions.map((s) => {
+                const applied = currentValueForRole(s.role) === s.providerId;
+                const roleLabel = s.role.charAt(0).toUpperCase() + s.role.slice(1);
+                return (
+                  <Pressable
+                    key={s.role}
+                    accessibilityRole="button"
+                    onPress={() => applySuggestion(s)}
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      paddingHorizontal: 8,
+                      paddingVertical: 5,
+                      borderRadius: 6,
+                      backgroundColor: applied ? theme.colors.surface2 : theme.colors.surface1,
+                      borderWidth: 1,
+                      borderColor: applied ? theme.colors.accent : theme.colors.border,
+                    }}
+                  >
+                    <View style={{ flexShrink: 1, gap: 1 }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                        <Text style={{ fontWeight: "700" }}>{roleLabel}:</Text> {s.label}
+                      </Text>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        {s.reason}
+                      </Text>
+                    </View>
+                    <Text
+                      style={{
+                        color: applied ? theme.colors.accent : theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {applied ? "Applied" : "Use"}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <ProviderPicker
             label="Proposer"
@@ -1314,7 +1628,7 @@ export function NewRunForm({
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, paddingBottom: 12 }}>
         <Pressable
           accessibilityRole="button"
-          disabled={selectedTargets.length === 0 || !docValidation.valid || scanMutation.isPending}
+          disabled={scanTargets.length === 0 || !docValidation.valid || scanMutation.isPending}
           onPress={() => scanMutation.mutate()}
           style={{
             flexDirection: "row",
@@ -1327,7 +1641,7 @@ export function NewRunForm({
             borderWidth: 1,
             borderColor: theme.colors.border,
             opacity:
-              selectedTargets.length === 0 || !docValidation.valid || scanMutation.isPending
+              scanTargets.length === 0 || !docValidation.valid || scanMutation.isPending
                 ? 0.5
                 : 1,
           }}

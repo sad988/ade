@@ -157,6 +157,44 @@ export const WorkspaceTargetInputSchema = z.object({
 });
 export type WorkspaceTargetInput = z.infer<typeof WorkspaceTargetInputSchema>;
 
+export const ProjectTargetInputSchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  rootPath: z.string(),
+  isGit: z.boolean(),
+  targetRole: WorkspaceTargetRoleSchema.optional(),
+});
+export type ProjectTargetInput = z.infer<typeof ProjectTargetInputSchema>;
+
+export const ProjectPrefsSchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  rootPath: z.string(),
+  knowledgePaths: z.array(z.string()).default([]),
+  referenceUrls: z.array(z.string()).default([]),
+  updatedAt: z.string(),
+});
+export type ProjectPrefs = z.infer<typeof ProjectPrefsSchema>;
+
+export const RoleSuggestionRoleSchema = z.enum([
+  "proposer",
+  "critic",
+  "synthesizer",
+  "executor",
+  "reviewer",
+]);
+export type RoleSuggestionRole = z.infer<typeof RoleSuggestionRoleSchema>;
+
+export const RoleSuggestionSchema = z.object({
+  role: RoleSuggestionRoleSchema,
+  providerId: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  label: z.string(),
+  reason: z.string(),
+});
+export type RoleSuggestion = z.infer<typeof RoleSuggestionSchema>;
+
 /** Returns true when a workspace target is eligible for debate execution and code writes. */
 export function isExecutionTarget(target: Pick<WorkspaceTargetInput, "targetRole">): boolean {
   return target.targetRole !== "docs_only";
@@ -322,6 +360,29 @@ export const listProvidersRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     providers: z.array(ProviderOptionSchema),
+    suggestions: z.array(RoleSuggestionSchema).default([]),
+  }),
+});
+
+export const listProjectPrefsRpc = defineRpc({
+  name: "ade.projects.prefs.list",
+  input: z.object({}),
+  output: z.object({
+    prefs: z.array(ProjectPrefsSchema),
+  }),
+});
+
+export const saveProjectPrefsRpc = defineRpc({
+  name: "ade.projects.prefs.save",
+  input: z.object({
+    projectId: z.string().min(1),
+    projectName: z.string().min(1),
+    rootPath: z.string().min(1),
+    knowledgePaths: z.array(z.string()).default([]),
+    referenceUrls: z.array(z.string()).default([]),
+  }),
+  output: z.object({
+    pref: ProjectPrefsSchema,
   }),
 });
 
@@ -364,10 +425,12 @@ export const createRunRpc = defineRpc({
   input: z.object({
     title: z.string().optional(),
     goal: z.string().min(1),
-    targets: z.array(WorkspaceTargetInputSchema).min(1),
+    targets: z.array(WorkspaceTargetInputSchema).default([]),
+    projectTargets: z.array(ProjectTargetInputSchema).optional(),
     knowledgePaths: z.array(z.string()).default([]),
     referenceUrls: z.array(z.string()).default([]),
     primaryWorkspaceId: z.string().optional(),
+    primaryProjectId: z.string().optional(),
     sourceRunId: z.string().optional(),
     specSeed: SpecSeedSchema.optional(),
     configOverrides: RunConfigSchema.partial().optional(),

@@ -9,9 +9,11 @@ import {
   deleteRunRpc,
   forumPostRpc,
   getRunRpc,
+  listProjectPrefsRpc,
   listProvidersRpc,
   listRunsRpc,
   listWorkspaceProfilesRpc,
+  saveProjectPrefsRpc,
   scanDocsRpc,
   updateRunRpc,
 } from "./shared/contracts";
@@ -19,7 +21,8 @@ import { adeSettings } from "./shared/settings";
 import { AdeDebateEngine } from "./server/debate-engine";
 import { mergeUniqueStrings, scanDocumentation } from "./server/docs-reader";
 import { registerAdeHooks } from "./server/hooks";
-import { discoverAvailableProviders } from "./server/provider-selector";
+import { ProjectPrefsStore } from "./server/project-prefs";
+import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
 import { AdeRunStore } from "./server/store";
 import { WorkspaceProfileStore } from "./server/workspace-profiles";
 
@@ -27,9 +30,14 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(adeSettings);
   const store = new AdeRunStore();
   const workspaceProfiles = new WorkspaceProfileStore();
+  const projectPrefs = new ProjectPrefsStore();
   let engine: AdeDebateEngine | null = null;
 
-  const initPromise = Promise.all([store.init(), workspaceProfiles.init()]).catch((err) => {
+  const initPromise = Promise.all([
+    store.init(),
+    workspaceProfiles.init(),
+    projectPrefs.init(),
+  ]).catch((err) => {
     console.error("[ADE] Store init error:", err);
   });
 
@@ -41,6 +49,7 @@ export default function contribute(server: PluginServerContext) {
         settings,
         notifications: server.notifications,
         workspaceProfiles,
+        projectPrefs,
       });
     }
     return engine;
@@ -50,7 +59,19 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listProvidersRpc, async (_input, { paseo }) => {
     const providers = await discoverAvailableProviders(paseo);
-    return { providers };
+    const suggestions = suggestRoleModels(providers);
+    return { providers, suggestions };
+  });
+
+  server.handle(listProjectPrefsRpc, async () => {
+    await initPromise;
+    return { prefs: projectPrefs.list() };
+  });
+
+  server.handle(saveProjectPrefsRpc, async (input) => {
+    await initPromise;
+    const pref = projectPrefs.save(input);
+    return { pref };
   });
 
   server.handle(scanDocsRpc, async (input) => {
@@ -163,5 +184,6 @@ export default function contribute(server: PluginServerContext) {
     engine = null;
     await store.flush();
     await workspaceProfiles.flush();
+    await projectPrefs.flush();
   };
 }

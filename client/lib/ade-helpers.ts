@@ -3,6 +3,7 @@ import {
   firstExecutionTarget,
   isExecutionTarget,
   type MemoryRunConfig,
+  type ProjectTargetInput,
   type RunStatus,
   type SpecDocument,
   type SpecSeed,
@@ -141,6 +142,37 @@ export function reconcileTargetsAndPrimary(
   return {
     targets: normalizedTargets,
     primaryWorkspaceId: firstFull?.workspaceId,
+  };
+}
+
+/**
+ * Ensures primaryProjectId always points to an execution-eligible ("full") project target,
+ * auto-reassigning to the first remaining full project when missing or demoted.
+ */
+export function reconcileProjectTargetsAndPrimary(
+  projects: readonly ProjectTargetInput[],
+  candidatePrimaryId?: string | null,
+): {
+  projects: ProjectTargetInput[];
+  primaryProjectId: string | undefined;
+} {
+  const normalized = projects.map((p) => ({ ...p }));
+  const candidate = candidatePrimaryId?.trim();
+  const currentPrimary = candidate
+    ? normalized.find((p) => p.projectId === candidate && isExecutionTarget(p))
+    : undefined;
+
+  if (currentPrimary) {
+    return {
+      projects: normalized,
+      primaryProjectId: currentPrimary.projectId,
+    };
+  }
+
+  const firstFull = firstExecutionTarget(normalized);
+  return {
+    projects: normalized,
+    primaryProjectId: firstFull?.projectId,
   };
 }
 

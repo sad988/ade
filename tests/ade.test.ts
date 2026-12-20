@@ -314,7 +314,7 @@ Here is the proposal.
         return {
           status: "ready" as const,
           revision: "1",
-          values: adeSettingsSchema.parse({}),
+          values: adeSettingsSchema.parse({ memoryEnabled: false }),
         };
       },
       subscribe() {

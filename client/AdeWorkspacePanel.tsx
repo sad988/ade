@@ -20,6 +20,7 @@ export function AdeWorkspacePanel({
   const [showCreate, setShowCreate] = useState(false);
 
   const wsName = useWorkspace(workspaceId, (w) => `${w.projectDisplayName}/${w.title ?? w.name}`);
+  const wsProjectId = useWorkspace(workspaceId, (w) => w.projectId);
 
   const runsQuery = useQuery({
     queryKey: ["ade", "runs", host.id],
@@ -73,6 +74,7 @@ export function AdeWorkspacePanel({
           host={host}
           layout={layout}
           defaultWorkspaceId={workspaceId}
+          defaultProjectId={wsProjectId ?? undefined}
           onCancel={() => setShowCreate(false)}
           onCreated={(run) => {
             setShowCreate(false);

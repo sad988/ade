@@ -34,7 +34,7 @@ afterEach(async () => {
 });
 
 function makeSettingsPlugin(overrides: Partial<AdeSettings> = {}) {
-  const values = adeSettingsSchema.parse(overrides);
+  const values = adeSettingsSchema.parse({ memoryEnabled: false, ...overrides });
   return {
     async read() {
       return {

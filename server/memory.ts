@@ -193,7 +193,7 @@ export function resolveMemoryConfig(
   } | null,
 ): ResolvedMemoryConfig {
   const base: ResolvedMemoryConfig = {
-    enabled: settings?.memoryEnabled ?? false,
+    enabled: settings?.memoryEnabled ?? true,
     hindsightEnabled: settings?.hindsightEnabled ?? true,
     hindsightUrl: settings?.hindsightUrl ?? "http://localhost:8888/mcp/memory/",
     graphifyEnabled: settings?.graphifyEnabled ?? true,
