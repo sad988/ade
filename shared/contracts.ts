@@ -6,6 +6,11 @@ import {
   ScalingModeSchema,
   TaskPartSchema,
 } from "./forum";
+import {
+  ConformanceModeSchema,
+  FormalStateSchema,
+  VerificationModeSchema,
+} from "./formal";
 
 export const DocSourceItemSchema = z.object({
   id: z.string(),
@@ -62,6 +67,10 @@ export const WorkspaceTaskPlanSchema = z.object({
   acceptanceCriteria: z.array(z.string()),
   dependsOn: z.array(z.string()),
   parts: z.array(TaskPartSchema).max(6).optional(),
+  /** "formal": AnTT model + proofs task (prover); default "code". */
+  kind: z.enum(["code", "formal"]).optional(),
+  /** Spec requirement ids this task implements (used to link formal properties). */
+  requirementIds: z.array(z.string()).optional(),
 });
 
 export type WorkspaceTaskPlan = z.infer<typeof WorkspaceTaskPlanSchema>;
@@ -263,6 +272,13 @@ export const RunConfigSchema = z.object({
   specMode: SpecModeSchema.optional(),
   agentPermissionMode: AgentPermissionModeSchema.optional(),
   memory: MemoryRunConfigSchema.optional(),
+  verification: z
+    .object({
+      mode: VerificationModeSchema,
+      maxProofAttempts: z.number().int().min(1).max(6).optional(),
+      conformanceMode: ConformanceModeSchema.optional(),
+    })
+    .optional(),
 });
 export type RunConfig = z.infer<typeof RunConfigSchema>;
 
@@ -294,6 +310,8 @@ export const AdeRunSchema = z.object({
   gateHistory: z.array(ApprovalGateSchema),
   logs: z.array(RunLogEntrySchema),
   forum: ForumStateSchema.default({ threads: [], posts: [] }),
+  /** Formal verification state (AnTT model proofs); null when verification is off. */
+  formal: FormalStateSchema.nullable().optional(),
   error: z.string().optional(),
 });
 export type AdeRun = z.infer<typeof AdeRunSchema>;
@@ -316,6 +334,8 @@ export const AdeRunSummarySchema = z.object({
   sourceRunId: z.string().optional(),
   spec: SpecDocumentSchema.nullable().optional(),
   inputsUpdatedAt: z.string().optional(),
+  formalProved: z.number().int().nonnegative().optional(),
+  formalTotal: z.number().int().nonnegative().optional(),
   error: z.string().optional(),
 });
 export type AdeRunSummary = z.infer<typeof AdeRunSummarySchema>;
@@ -529,6 +549,7 @@ export const AdeEventSchema = z.discriminatedUnion("type", [
 export type AdeEvent = z.infer<typeof AdeEventSchema>;
 
 export * from "./forum";
+export * from "./formal";
 
 export const adeEventsSub = defineSubscription({
   name: "ade.events",

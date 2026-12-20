@@ -24,6 +24,7 @@ import {
   type WorkspaceTaskExecution,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
+import { FormalHeaderBadges, FormalPanel } from "./FormalPanel";
 import { ForumView } from "./ForumView";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
 
@@ -771,6 +772,21 @@ export function RunDetailView({
           </Text>
         )}
       </CollapsibleCard>
+
+      {/* Formal verification (AnTT model proofs) */}
+      {run.formal ? (
+        <CollapsibleCard
+          key={`formal-${run.id}`}
+          title="Formal verification (AnTT)"
+          icon="ShieldCheck"
+          headerRight={<FormalHeaderBadges formal={run.formal} theme={theme} />}
+          preview={`${run.formal.properties.length} propert${run.formal.properties.length === 1 ? "y" : "ies"} about the model · conformance target ${run.formal.conformanceMode}`}
+          defaultExpanded={run.pendingGate !== null}
+          theme={theme}
+        >
+          <FormalPanel formal={run.formal} theme={theme} />
+        </CollapsibleCard>
+      ) : null}
 
       {/* Semi-auto Approval Gate */}
       {run.pendingGate ? (

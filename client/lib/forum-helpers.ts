@@ -21,7 +21,7 @@ export interface LaidOutPost {
   parent?: ForumPost;
 }
 
-const KIND_ORDER: Record<ForumThread["kind"], number> = { debate: 0, task: 1, general: 2 };
+const KIND_ORDER: Record<ForumThread["kind"], number> = { debate: 0, formal: 1, task: 2, general: 3 };
 
 /** Debate first, then task threads in plan order, then the coordination thread. */
 export function sortThreads(threads: readonly ForumThread[], taskOrder: readonly string[]): ForumThread[] {
@@ -97,6 +97,10 @@ export function forumRoleTone(role: ForumAuthorRole): ForumTone {
     case "critic":
     case "reviewer":
       return "warning";
+    case "prover":
+      return "accent";
+    case "verifier":
+      return "success";
     case "synthesizer":
       return "success";
     default:
@@ -105,9 +109,9 @@ export function forumRoleTone(role: ForumAuthorRole): ForumTone {
 }
 
 export function forumVerdictTone(verdict: ForumVerdict | undefined): ForumTone {
-  if (verdict === "CONSENSUS" || verdict === "PLAN_READY" || verdict === "APPROVED") return "success";
+  if (verdict === "CONSENSUS" || verdict === "PLAN_READY" || verdict === "APPROVED" || verdict === "PROVED") return "success";
   if (verdict === "CONCERNS" || verdict === "CHANGES_REQUESTED") return "warning";
-  if (verdict === "ERROR") return "danger";
+  if (verdict === "ERROR" || verdict === "PROOF_FAILED") return "danger";
   return "neutral";
 }
 

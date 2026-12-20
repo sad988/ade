@@ -251,7 +251,7 @@ function makeBaseRun(overrides: Partial<AdeRun> = {}): AdeRun {
 
 describe("settings v4 & contracts foundation", () => {
   it("bumps adeSettings to version 4 and migrates v2 values without invalidation", () => {
-    expect(adeSettings.version).toBe(4);
+    expect(adeSettings.version).toBeGreaterThanOrEqual(4);
     expect(adeSettings.migrate).toBeTypeOf("function");
 
     const v2Stored = {

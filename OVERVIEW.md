@@ -8,6 +8,16 @@ ADE Autonomous Debate runs a spec-driven, semi-automatic multi-agent debate and 
 4. Auto-scaled parallel execution with per-part review: executes approved tasks in a worker pool that either auto-scales to every task that can run in parallel (`scalingMode: auto`, capped by `maxAutoConcurrency`, `1–16`) or stays fixed (`scalingMode: fixed`, `maxConcurrentTasks`, `1–8`), optionally creating a git worktree per task on git repositories. Tasks may be split into ordered `parts` (`1–6`); the Reviewer critiques each finished part on the run forum while the Executor continues with the next one, then a holistic review over the whole task runs for the configured review cycles (`0–4`). Each Executor and Reviewer receives the specification (when present) and verifies requirement traceability and acceptance criteria.
 5. Semi-auto final gate: shows diffs and review results before marking the run complete (or applying `onFinalTimeout` policy). Created ADE worktrees remain intact for inspection and are archived manually via **Archive ADE Worktrees**.
 
+## Formal Verification (AnTT model proofs)
+
+Optional (`verificationMode: antt`, off by default; per run via the **Formal Proofs** chip). Proofs are about a small model of the design written in [AnTT](https://github.com/anthropics/rattle/tree/main/antt), not about the code; the code is tied to the model by review and tests. Setup and details: `docs/formal-verification.md`.
+
+- **Debate & plan gate**: Proposer/Critic agree on `formalProperties` (`FP-*`: statement, theorem name, optional signature, requirement ids, code refs). The plan gate lists them; approving locks them (hash). ADE inserts a `formal-model` task that code tasks sharing requirement ids depend on.
+- **Prover ⇄ proof gate**: a prover agent writes the model in `<primary>/<formalDir>` using the `ade_antt_check` tool. After every turn the ADE server runs `antt report src --declared` (no holes) with a per-run cache, restores `antt-project.json`, refuses unapproved axioms, checks every approved theorem exists with its approved signature, and locks each proved statement (`antt type`, sha256). Refusals become fix turns (`maxProofAttempts`, `1–6`). Posts appear in the **Formal model & proofs** forum thread (`PROVED` / `PROOF_FAILED`).
+- **Conformance**: code tasks get the locked statements and write `<cwd>/<formalDir>/conformance/<taskId>.json`. After reviewer approval ADE raises each property to `reviewed`, `property_tested` (runs `testCommand`) or `differential_tested` (compares implementation output with `antt nf` of the prover's cases) per `conformanceMode`; shortfalls become fix turns.
+- **Final gate**: recheck into an empty cache, `antt-core --show` (proved kernel) per theorem, `antt print --standalone`, and a traceability table Requirement → Property → Theorem → Proof → Kernel → Conformance in the gate summary and the run's **Formal verification** card.
+- **Guards**: only the prover edits the model folder; nobody edits `antt-project.json`; per-run AnTT caches are never shared and are deleted with the run.
+
 ## Forum Mode
 
 Each run is displayed as a forum (**Forum** tab in run details) instead of waiting for whole tasks to finish before anything is discussed:
@@ -43,7 +53,7 @@ Each run is displayed as a forum (**Forum** tab in run details) instead of waiti
 
 ## Setup & Complete Settings
 
-Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectable model on the host daemon. Configure defaults under **Settings > Plugins > ADE Autonomous Debate** (`ade-config` schema v4, with automatic migration and full reset including uncontrolled inputs):
+Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectable model on the host daemon. Configure defaults under **Settings > Plugins > ADE Autonomous Debate** (`ade-config` schema v5, with automatic migration and full reset including uncontrolled inputs):
 
 - **Autonomy & Safety Gates**: `requirePlanApproval`, `requireFinalApproval`, `approvalTimeoutMinutes` (`0–120m`), `onPlanTimeout` (`auto_approve` / `cancel`), `onFinalTimeout` (`auto_approve` / `keep_waiting`), `autoCreateWorktree`, `agentPermissionMode` (`autonomous` / `guarded` / `provider_default`), `autoApprovePermissions`, `autoGuardPermissions`.
 - **Debate, Spec & Verification**: `defaultMaxDebateRounds` (`1–6`), `defaultMaxReviewCycles` (`0–4`), `defaultMaxConcurrentTasks` (`1–8`), `defaultScalingMode` (`auto` / `fixed`, default `auto`), `defaultMaxAutoConcurrency` (`1–16`, default `6`), `specMode` (`embedded` / `off`). Runs created before scaling existed keep the fixed pool.
@@ -51,6 +61,7 @@ Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectab
 - **Default Role Providers**: `proposerProvider`, `criticProvider`, `synthesizerProvider`, `executorProvider`, `reviewerProvider`.
 - **Memory & Knowledge Graph**: `memoryEnabled`, `hindsightEnabled`, `hindsightUrl`, `graphifyEnabled`, `graphifyUrl`, `memoryScope` (`all_roles` / `debate_only` / `execution_only`).
 - **Central Knowledge Paths**: `knowledgePaths`.
+- **Formal Verification (AnTT)** (`ade-config` v5): `verificationMode` (`off` / `antt`), `conformanceMode` (`review` / `property_tests` / `differential`), `maxProofAttempts` (`1–6`), `anttCheckTimeoutSeconds` (`30–3600`), `conformanceTimeoutSeconds` (`10–1800`), `finalKernelRecheck`, `anttBinaryPath`, `anttCoreBinaryPath`, `anttLibPath`, `anttSkillPath`, `formalDir`, `allowedAxioms`, `allowedNativeExtensions`.
 
 ## Capabilities, data, and limits
 
@@ -58,4 +69,5 @@ Requires Paseo 0.21.5 or newer and at least one enabled provider with a selectab
 - Sends documentation excerpts and task prompts to the selected AI providers running on the daemon.
 - Persists up to `80` runs (`MAX_STORED_RUNS = 80`) and logs locally under the Paseo daemon home directory in `ade-runs.json`, plus per-workspace profiles.
 - Registers an `agent.open.before` hook for ADE-labeled agents (attaching the `ade_read_doc` tool and role prompt) and an `agent.permission.before` guard/scoped-approver.
+- With formal verification on: runs the configured `antt`/`antt-core` binaries on the model folder (per-run cache under the Paseo home in `ade-antt-cache/`), and runs agent-written conformance commands (argv, no shell, task workspace, timeout, a denylist of dangerous programs) on the server — outside Paseo permission prompts; use `conformanceMode: review` where that is not acceptable. Registers the `ade_antt_check` agent tool and blocks edits to the locked model by non-prover agents.
 - Optionally integrates `hindsight` long-term memory (recalling into debate context and retaining outcomes on completion) and `graphify` knowledge-graph MCP servers according to `memoryScope` and per-run overrides.

@@ -49,6 +49,12 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
     sourceRunId: run.sourceRunId,
     spec: run.spec ?? null,
     inputsUpdatedAt: run.inputsUpdatedAt,
+    ...(run.formal && run.formal.properties.length > 0
+      ? {
+          formalProved: run.formal.properties.filter((p) => p.status === "proved").length,
+          formalTotal: run.formal.properties.length,
+        }
+      : {}),
     error: run.error,
   };
 }

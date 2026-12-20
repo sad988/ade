@@ -15,7 +15,7 @@ export function forumThreadIdForTask(taskId: string): string {
   return `thread-task-${taskId}`;
 }
 
-export const ForumThreadKindSchema = z.enum(["debate", "task", "general"]);
+export const ForumThreadKindSchema = z.enum(["debate", "task", "formal", "general"]);
 export type ForumThreadKind = z.infer<typeof ForumThreadKindSchema>;
 
 export const ForumThreadSchema = z.object({
@@ -35,6 +35,8 @@ export const ForumAuthorRoleSchema = z.enum([
   "synthesizer",
   "executor",
   "reviewer",
+  "prover",
+  "verifier",
   "human",
   "system",
 ]);
@@ -49,6 +51,8 @@ export const ForumPostKindSchema = z.enum([
   "fix",
   "reply",
   "status",
+  "proof",
+  "verification",
 ]);
 export type ForumPostKind = z.infer<typeof ForumPostKindSchema>;
 
@@ -59,6 +63,8 @@ export const ForumVerdictSchema = z.enum([
   "PLAN_READY",
   "APPROVED",
   "CHANGES_REQUESTED",
+  "PROVED",
+  "PROOF_FAILED",
   "ERROR",
 ]);
 export type ForumVerdict = z.infer<typeof ForumVerdictSchema>;

@@ -33,6 +33,8 @@ const KIND_LABEL: Record<ForumPost["kind"], string> = {
   fix: "Fix",
   reply: "Reply",
   status: "Status",
+  proof: "Proof",
+  verification: "Proof gate",
 };
 
 function ThreadListItem({
@@ -62,7 +64,7 @@ function ThreadListItem({
       }}
     >
       <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-        {thread.kind === "debate" ? "💬 " : thread.kind === "general" ? "📣 " : "🛠 "}
+        {thread.kind === "debate" ? "💬 " : thread.kind === "general" ? "📣 " : thread.kind === "formal" ? "∀ " : "🛠 "}
         {thread.title}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>

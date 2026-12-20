@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   defineAgentTool,
@@ -6,9 +7,10 @@ import {
   type PluginSettings,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isExecutionTarget } from "../shared/contracts";
+import { type AdeRun, FORMAL_TASK_ID, isExecutionTarget } from "../shared/contracts";
 import type { adeSettingsSchema } from "../shared/settings";
 import { isWithinRoot, readDocSafe, resolveUserPath } from "./docs-reader";
+import { anttConfigFromSettings, runAnttForAgent } from "./formal";
 import type { AdeRunStore } from "./store";
 
 type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
@@ -235,6 +237,40 @@ function arePathsWithinRoots(candidates: string[], allowedRoots: string[], baseC
   });
 }
 
+const MAX_SKILL_PROMPT_CHARS = 30_000;
+
+/** The agent writing the run's formal model (owner of the formal-model task), if any. */
+export function formalProverAgentId(run: Pick<AdeRun, "executions">): string | undefined {
+  return run.executions.find((e) => e.taskId === FORMAL_TASK_ID)?.executorAgentId;
+}
+
+/**
+ * Decide whether a file-mutating request touches the run's locked formal model.
+ * - Nobody edits `antt-project.json` (ADE owns it: axioms, extensions, mounts).
+ * - Only the prover edits files inside the formal folder.
+ */
+export function formalWriteViolation(
+  run: Pick<AdeRun, "formal" | "executions">,
+  agentId: string,
+  candidates: readonly string[],
+  baseCwd: string,
+): string | null {
+  const root = run.formal?.root;
+  if (!root) return null;
+  const projectFile = path.join(root, "antt-project.json");
+  const isProver = formalProverAgentId(run) === agentId;
+  for (const candidate of candidates) {
+    const resolved = resolveCandidateAgainstBase(candidate, baseCwd);
+    if (resolved === projectFile) {
+      return "antt-project.json is managed by ADE (approved axioms and extensions); edits are blocked.";
+    }
+    if (!isProver && isWithinRoot(resolved, root) && !isWithinRoot(resolved, path.join(root, "conformance"))) {
+      return `The formal model in ${root} is proved and locked; only the ADE prover may change it.`;
+    }
+  }
+  return null;
+}
+
 export function registerAdeHooks(
   server: PluginServerContext,
   deps: {
@@ -281,6 +317,56 @@ export function registerAdeHooks(
     },
   });
 
+  const adeAnttCheckTool = defineAgentTool({
+    name: "ade_antt_check",
+    title: "AnTT Model Check",
+    description:
+      "Run the AnTT proof checker on this run's formal model folder. Commands: check (with holes allowed: goals and errors), info (FILE:LINE:COL: goal of a hole or type of a name), type / nf / print (of a NAME in FILE), fmt (prover only).",
+    input: z.object({
+      command: z.enum(["check", "info", "type", "nf", "print", "fmt"]),
+      file: z
+        .string()
+        .optional()
+        .describe("Path inside the formal folder (relative or absolute); default `src`. For info: FILE:LINE:COL."),
+      target: z.string().optional().describe("Fully qualified name for type/nf/print, e.g. model.Pipeline.lag-bound."),
+    }),
+    async execute({ command, file, target }, { agent, signal }) {
+      const run = store.findRunByAgentId(agent.id);
+      if (!run?.formal) {
+        return { text: "This ADE run has no formal model (formal verification is off)." };
+      }
+      if (command === "fmt" && formalProverAgentId(run) !== agent.id) {
+        return { text: "Refused: only the ADE prover may format (modify) the locked model." };
+      }
+      const settingsState = await settings.read();
+      const values = settingsState.status === "ready" ? settingsState.values : null;
+      const cfg = anttConfigFromSettings(values, run.id, run.formal);
+      const res = await runAnttForAgent({
+        cfg,
+        root: run.formal.root,
+        command,
+        ...(file ? { file } : {}),
+        ...(target ? { target } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      // Text only: some providers (Claude Code) show the model structuredContent in place of
+      // text when both are present, which hid the checker's goals and errors from the prover.
+      return { text: res.text };
+    },
+  });
+
+  const readSkill = async (): Promise<string> => {
+    const state = await settings.read();
+    const skillPath = state.status === "ready" ? state.values.anttSkillPath.trim() : "";
+    if (!skillPath) return "";
+    try {
+      const text = await readFile(resolveUserPath(skillPath), "utf8");
+      return text.length > MAX_SKILL_PROMPT_CHARS ? `${text.slice(0, MAX_SKILL_PROMPT_CHARS)}\n…[truncated]` : text;
+    } catch {
+      return "";
+    }
+  };
+
   const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose === "history") return;
     if (request.labels["ade/tools"] !== "true") return;
@@ -288,6 +374,8 @@ export function registerAdeHooks(
     const role = request.labels["ade/role"] ?? "worker";
     const runId = request.labels["ade/run"] ?? "unknown";
     const hasMemory = request.labels["ade/memory"] === "true";
+    const runForAgent = runId !== "unknown" ? store.get(runId) : null;
+    const formalRoot = runForAgent?.formal?.root;
 
     const memoryHint = hasMemory
       ? " Memory tools are attached: call hindsight recall before starting if prior context would help, prefer graphify query/path/explain tools for code-structure questions when a graphify-out graph exists, and retain key outcomes/decisions to hindsight when you finish."
@@ -296,22 +384,32 @@ export function registerAdeHooks(
     const roleHint =
       role === "proposer" || role === "critic" || role === "synthesizer"
         ? `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Do not edit files during the debate phase; ground all reasoning in documentation.${memoryHint}`
-        : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${memoryHint}`;
+        : role === "prover"
+          ? `You are acting as ADE PROVER for run ${runId}. Work only inside the formal model folder${formalRoot ? ` ${formalRoot}` : ""}; never edit antt-project.json; use the ade_antt_check tool to check your work.${memoryHint}`
+          : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${formalRoot ? ` The proved formal model in ${formalRoot} is read-only for you.` : ""}${memoryHint}`;
+    const skill = role === "prover" ? await readSkill() : "";
+    const promptAdditions = [roleHint, ...(skill ? [`# AnTT skill reference\n\n${skill}`] : [])];
 
     const canAppendPrompt = request.capabilities.appendSystemPrompt;
-    const canAttachTool =
+    const canAttach = (name: string) =>
       request.capabilities.tools &&
-      !request.capabilities.disabledTools.includes(adeReadDocTool.name) &&
-      !request.tools.some((t) => t.name === adeReadDocTool.name);
+      !request.capabilities.disabledTools.includes(name) &&
+      !request.tools.some((t) => t.name === name);
+    const extraTools = [
+      ...(canAttach(adeReadDocTool.name) ? [adeReadDocTool] : []),
+      ...(formalRoot && canAttach(adeAnttCheckTool.name) && role !== "proposer" && role !== "critic" && role !== "synthesizer"
+        ? [adeAnttCheckTool]
+        : []),
+    ];
 
     return {
       ...request,
       ...(canAppendPrompt
         ? {
-            appendSystemPrompt: [...(request.appendSystemPrompt ?? []), roleHint],
+            appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...promptAdditions],
           }
         : {}),
-      ...(canAttachTool ? { tools: [...request.tools, adeReadDocTool] } : {}),
+      ...(extraTools.length > 0 ? { tools: [...request.tools, ...extraTools] } : {}),
     };
   });
 
@@ -346,7 +444,27 @@ export function registerAdeHooks(
         return;
       }
 
-      // 2. Scoped auto-approval only applies to kind === "tool"
+      // 2. Locked formal model: block edits by anyone but the prover, and to the project file.
+      if (run.formal && isFileMutatingTool(event.request)) {
+        const violation = formalWriteViolation(
+          run,
+          event.agent.id,
+          extractPathCandidates(event.request),
+          event.agent.cwd,
+        );
+        if (violation) {
+          if (guardEnabled) {
+            await context.paseo.agents.ref(event.agent.id).respondToPermission({
+              requestId: event.request.id,
+              response: { behavior: "deny", message: `Blocked by ADE formal guard: ${violation}` },
+            });
+            store.appendLog(run.id, "warn", `Blocked formal-model edit by ${event.agent.title ?? event.agent.id}: ${violation}`);
+          }
+          return;
+        }
+      }
+
+      // 3. Scoped auto-approval only applies to kind === "tool"
       if (event.request.kind !== "tool") return;
 
       const permissionMode =
@@ -368,6 +486,7 @@ export function registerAdeHooks(
           event.agent.cwd,
           ...run.targets.filter(isExecutionTarget).map((t) => t.cwd),
           ...taskExecutionCwds,
+          ...(run.formal && formalProverAgentId(run) === event.agent.id ? [run.formal.root] : []),
         ]),
       );
       const baseCwd = taskExecutionCwds[0] ?? event.agent.cwd;

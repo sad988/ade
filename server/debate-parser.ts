@@ -8,6 +8,12 @@ import {
   type WorkspaceTaskPlan,
 } from "../shared/contracts";
 import { MAX_TASK_PARTS, type TaskPart } from "../shared/forum";
+import {
+  type ConformanceMode,
+  type FormalProperty,
+  type FormalPropertyState,
+} from "../shared/formal";
+import { normalizeFormalProperties } from "./formal";
 
 export const MAX_SPEC_MARKDOWN_CHARS = 24_000;
 export const MAX_PROMPT_SPEC_CHARS = 8_000;
@@ -21,6 +27,8 @@ export interface ParsedProposal {
   summary: string;
   spec: ParsedSpec | null;
   tasks: WorkspaceTaskPlan[];
+  /** Properties to prove about the model (only when formal verification is on). */
+  formalProperties: FormalProperty[];
   warnings: string[];
 }
 
@@ -35,6 +43,8 @@ export interface ParsedReview {
   verdict: "APPROVED" | "CHANGES_REQUESTED";
   summary: string;
   issues: string[];
+  /** Reviewer's model↔code verdict per formal property id ("ok" | "mismatch"). */
+  conformance?: Record<string, "ok" | "mismatch">;
 }
 
 function extractTaggedOrJson(raw: string, tagName: string): unknown | null {
@@ -144,6 +154,8 @@ export interface NormalizeTaskOptions {
 export interface ParseProposalOptions {
   specMode?: SpecMode;
   maxSpecChars?: number;
+  /** Parse `formalProperties` (formal verification on). */
+  formal?: boolean;
   onWarning?: (message: string) => void;
 }
 
@@ -345,6 +357,17 @@ export function normalizeTaskList(
       ? obj.dependsOn.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
     const parts = normalizeTaskParts(obj.parts);
+    const linkedRequirementIds = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(obj.requirementIds) ? obj.requirementIds : []),
+          `${title}\n${description}\n${acceptanceCriteria.join("\n")}`,
+        ]
+          .filter((x): x is string => typeof x === "string")
+          .flatMap((x) => extractSpecRequirementIds(x)),
+      ),
+    );
+    const kind = obj.kind === "formal" ? ("formal" as const) : undefined;
 
     return {
       id,
@@ -357,6 +380,8 @@ export function normalizeTaskList(
       acceptanceCriteria,
       dependsOn,
       ...(parts ? { parts } : {}),
+      ...(kind ? { kind } : {}),
+      ...(linkedRequirementIds.length > 0 ? { requirementIds: linkedRequirementIds } : {}),
     };
   });
 }
@@ -391,8 +416,12 @@ export function parseProposalOutput(
     const tasks = normalizeTaskList(obj.tasks, targets, autoCreateWorktree, runSlug, {
       specMarkdown: spec?.markdown,
       onWarning: collectWarning,
-    });
-    return { summary, spec, tasks, warnings };
+    }).filter((t) => t.kind !== "formal"); // ADE inserts the formal task itself
+    const formalProperties = options?.formal ? normalizeFormalProperties(obj.formalProperties) : [];
+    if (options?.formal && formalProperties.length === 0) {
+      collectWarning("Formal verification is on but the plan lists no `formalProperties`; no proofs will run.");
+    }
+    return { summary, spec, tasks, formalProperties, warnings };
   }
 
   return {
@@ -401,6 +430,7 @@ export function parseProposalOutput(
     tasks: normalizeTaskList([], targets, autoCreateWorktree, runSlug, {
       onWarning: collectWarning,
     }),
+    formalProperties: [],
     warnings,
   };
 }
@@ -448,7 +478,20 @@ export function parseReviewOutput(rawText: string): ParsedReview {
     const issues = Array.isArray(obj.issues)
       ? obj.issues.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
-    return { verdict, summary, issues };
+    const conformance: Record<string, "ok" | "mismatch"> = {};
+    if (obj.conformance && typeof obj.conformance === "object" && !Array.isArray(obj.conformance)) {
+      for (const [id, value] of Object.entries(obj.conformance as Record<string, unknown>)) {
+        if (typeof value !== "string") continue;
+        const v = value.trim().toLowerCase();
+        conformance[id.toUpperCase()] = v === "ok" || v === "match" || v === "matches" ? "ok" : "mismatch";
+      }
+    }
+    return {
+      verdict,
+      summary,
+      issues,
+      ...(Object.keys(conformance).length > 0 ? { conformance } : {}),
+    };
   }
 
   const approved = /\bAPPROVED\b/i.test(rawText) && !/\bCHANGES_REQUESTED\b/i.test(rawText);
@@ -464,6 +507,17 @@ export function verdictToDebateBadge(verdict: "CONSENSUS" | "CONCERNS"): DebateV
 }
 
 export function buildProposerInitialPrompt(input: {
+  goal: string;
+  contextBrief: string;
+  autoCreateWorktree: boolean;
+  specMode?: SpecMode;
+  specSeed?: SpecSeed | { title?: string; markdown: string } | null;
+  formal?: boolean;
+}): string {
+  return withFormalProposal(buildProposerInitialPromptBase(input), input.formal);
+}
+
+function buildProposerInitialPromptBase(input: {
   goal: string;
   contextBrief: string;
   autoCreateWorktree: boolean;
@@ -563,9 +617,10 @@ export function buildProposerRevisionPrompt(input: {
   criticFeedback: string;
   userNote?: string;
   specMode?: SpecMode;
+  formal?: boolean;
 }): string {
   const isSpecEmbedded = input.specMode !== "off";
-  return [
+  const base = [
     `## Debate Round ${input.round} — Address Critique & Revise Proposal`,
     input.userNote ? `### Human Guidance\n${input.userNote}\n` : "",
     "### Critic Feedback",
@@ -577,6 +632,9 @@ export function buildProposerRevisionPrompt(input: {
   ]
     .filter(Boolean)
     .join("\n");
+  return input.formal
+    ? `${base}\nKeep \`formalProperties\` in the JSON (revise them as the critique requires).`
+    : base;
 }
 
 export function buildCriticPrompt(input: {
@@ -586,6 +644,7 @@ export function buildCriticPrompt(input: {
   contextBrief?: string;
   proposalText: string;
   specMode?: SpecMode;
+  formal?: boolean;
 }): string {
   const isSpecEmbedded = input.specMode !== "off";
   const parts = [
@@ -602,6 +661,10 @@ export function buildCriticPrompt(input: {
       "- Evaluate **spec completeness and ambiguity**: verify `spec` defines clear Goal, Scope, Non-Goals, Constraints, Architecture Notes, Requirement IDs (`REQ-*`), and Acceptance Criteria without unresolved ambiguities.",
       "- Verify **task-to-spec traceability**: check that every task and its `acceptanceCriteria` trace to spec requirement IDs, and no task targets a `docs_only` workspace.",
     );
+  }
+
+  if (input.formal) {
+    parts.push(FORMAL_CRITIC_INSTRUCTION);
   }
 
   parts.push(
@@ -626,9 +689,10 @@ export function buildSynthesizerPrompt(input: {
   goal: string;
   debateTranscript: string;
   specMode?: SpecMode;
+  formal?: boolean;
 }): string {
   const isSpecEmbedded = input.specMode !== "off";
-  return [
+  const base = [
     "You are the **Moderator / Synthesizer** finalizing an Autonomous Debate Loop.",
     "Review the User Goal and the full Debate Transcript below. Reconcile remaining disagreements and produce the definitive executable plan.",
     "",
@@ -643,6 +707,9 @@ export function buildSynthesizerPrompt(input: {
       : "Output a clear final summary followed by `<ade_plan>...</ade_plan>` JSON with `summary` and `tasks` (same schema as `<ade_proposal>`).",
     TASK_PARTS_INSTRUCTION,
   ].join("\n");
+  return input.formal
+    ? `${base}\n${FORMAL_PROPOSAL_INSTRUCTION}\nInclude the final \`formalProperties\` array in the \`<ade_plan>\` JSON.`
+    : base;
 }
 
 export function buildExecutorPrompt(input: {
@@ -773,5 +840,174 @@ export function buildPartReviewerPrompt(input: {
     "```json",
     '{ "verdict": "APPROVED or CHANGES_REQUESTED", "summary": "...", "issues": ["..."] }',
     "```",
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Formal verification (AnTT model proofs, direction B)
+// ---------------------------------------------------------------------------
+
+const FORMAL_PROPOSAL_INSTRUCTION = [
+  "## Formal Verification (AnTT) Is ON",
+  "Besides the tasks, list 1–6 `formalProperties`: the critical invariants or safety properties of the algorithm / state machine in this plan. They are proved about a small mathematical MODEL written in AnTT (a proof assistant), NOT about the real code; the code is later tied to the model by review and tests.",
+  "Each property: `{ \"id\": \"FP-1\", \"statement\": \"precise natural-language property\", \"theorem\": \"kebab-case-name\", \"signature\": \"optional draft AnTT type, used verbatim once approved\", \"requirementIds\": [\"REQ-1\"], \"codeRefs\": [\"path/to/file.ts#function\"] }`.",
+  "Prefer properties that a small model over ℕ, booleans and lists can state and that induction plus linear arithmetic can prove. Avoid vacuous statements. Leave `signature` out unless you are sure of AnTT syntax. ADE adds the formal-model task itself; do not add one.",
+].join("\n");
+
+const FORMAL_CRITIC_INSTRUCTION = [
+  "- Evaluate the **formalProperties**: every critical invariant of the plan is covered, each statement is precise and not vacuous (it must not follow merely from how a model could be chosen), each traces to requirement IDs and names the code it describes (`codeRefs`), and each is realistically provable in a small AnTT model.",
+].join("\n");
+
+function withFormalProposal(prompt: string, formal?: boolean): string {
+  if (!formal) return prompt;
+  return `${prompt}\n\n${FORMAL_PROPOSAL_INSTRUCTION}\nAdd the array as \`formalProperties\` at the top level of the \`<ade_proposal>\` JSON.`;
+}
+
+function formatPropertyList(properties: readonly FormalPropertyState[], withLocked: boolean): string {
+  return properties
+    .map((p) => {
+      const lines = [
+        `- **${p.id}** → theorem \`${p.theorem}\` (qualified \`${p.qualifiedName}\`)${p.requirementIds.length > 0 ? ` · traces ${p.requirementIds.join(", ")}` : ""}`,
+        `  Statement: ${p.statement}`,
+      ];
+      if (p.signature) lines.push(`  Approved signature (use verbatim): \`${p.theorem} : ${p.signature}\``);
+      if (withLocked && p.lockedType) lines.push(`  Proved statement (as AnTT prints it): \`${p.lockedType.replace(/\s+/g, " ").slice(0, 600)}\``);
+      if (p.codeRefs.length > 0) lines.push(`  Code it models: ${p.codeRefs.join(", ")}`);
+      return lines.join("\n");
+    })
+    .join("\n");
+}
+
+export function buildProverPrompt(input: {
+  goal: string;
+  agreedPlanSummary: string;
+  spec?: { title?: string; markdown: string } | null;
+  properties: readonly FormalPropertyState[];
+  formalRoot: string;
+  libraryName: string;
+  allowedAxioms: readonly string[];
+  nativeExtensions: readonly string[];
+  conformanceMode: ConformanceMode;
+  maxAttempts: number;
+  contextBrief?: string;
+}): string {
+  const specSection = formatSpecSection(input.spec, MAX_PROMPT_SPEC_CHARS);
+  return [
+    "You are the **ADE Prover**. You write a small formal MODEL of the agreed design in AnTT and prove the approved properties about it.",
+    "The model is a mathematical abstraction of the algorithm/state machine, not a translation of the code. Keep it as small as the properties allow.",
+    "",
+    `## Overall Goal\n${input.goal}`,
+    `## Agreed Plan Summary\n${input.agreedPlanSummary}`,
+    specSection,
+    "## Properties To Prove (approved by the human)",
+    formatPropertyList(input.properties, false),
+    "",
+    "## Where And How",
+    `- The AnTT project is at \`${input.formalRoot}\` (library \`${input.libraryName}\`). Write modules under \`${input.formalRoot}/src/\`; the root module is \`src/Lib.antt\`. A file is a module only if its parent names it (\`pub mod Pipeline\` in Lib.antt makes \`src/Pipeline.antt\` the module \`${input.libraryName}.Pipeline\`).`,
+    "- Declare every theorem with EXACTLY the approved name, in any module of the library. Mark theorems and the definitions they mention `pub`.",
+    "- Do NOT edit `antt-project.json` (ADE owns it and restores it). Do NOT declare `axiom`s" +
+      (input.allowedAxioms.length > 0 ? ` other than: ${input.allowedAxioms.join(", ")}` : "") +
+      ". No holes may remain.",
+    `- Native extensions enabled: ${input.nativeExtensions.join(", ") || "(none)"} (\`omega\` and \`grind\` need \`nat\`).`,
+    "- Iterate with the `ade_antt_check` tool (or `antt check --allow-holes src/<File>.antt` in that folder): write signatures with `?` holes first, read the goals, fill from the outside in.",
+    `- When you finish, ADE itself runs \`antt report src\` with no holes allowed, checks axioms and that each approved theorem exists with the approved statement. You get up to ${input.maxAttempts} attempt(s) to fix what it reports.`,
+    input.conformanceMode === "differential"
+      ? `- Also write \`${input.formalRoot}/conformance-cases.json\`: \`{ "cases": [{ "id": "c1", "propertyId": "FP-1", "modelDef": "${input.libraryName}.Conformance.c1", "input": "the input in words/JSON" }] }\` — each \`modelDef\` is a closed \`pub\` definition (a concrete run of the model on a concrete input) whose normal form (\`antt nf\`) the implementation must reproduce. Give 2–4 cases per property.`
+      : "",
+    "",
+    "## Report",
+    "End with `<ade_formal>{\"summary\": \"...\", \"modules\": [\"model.X\"], \"theorems\": {\"FP-1\": \"model.X.name\"}, \"notes\": [\"modeling choices and simplifications the human should know\"]}</ade_formal>`.",
+    input.contextBrief ? `\n${input.contextBrief}` : "",
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+}
+
+export function buildProverFixPrompt(input: {
+  attempt: number;
+  maxAttempts: number;
+  issues: readonly string[];
+  humanReplies?: readonly string[];
+}): string {
+  return [
+    `## ADE Proof Gate Refused The Model (attempt ${input.attempt}/${input.maxAttempts})`,
+    input.issues.map((i) => `- ${i}`).join("\n"),
+    formatFeedbackSection("Replies From The Human On The Forum", input.humanReplies ?? []),
+    "Fix the model and proofs (do not weaken approved statements, do not add axioms), re-check with `ade_antt_check`, and report again with `<ade_formal>{...}</ade_formal>`.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** Section appended to an executor's prompt for a code task linked to formal properties. */
+export function buildFormalExecutorSection(input: {
+  formalRoot: string;
+  properties: readonly FormalPropertyState[];
+  conformanceMode: ConformanceMode;
+  manifestPath: string;
+  cases: readonly { id: string; propertyId: string; modelDef: string; input: string }[];
+}): string {
+  const ids = input.properties.map((p) => p.id);
+  const lines = [
+    "## Formal Model This Task Must Conform To",
+    `A proved AnTT model of the design lives at \`${input.formalRoot}\` (read it; do NOT edit it — it is locked). Your code must behave like the model for these properties:`,
+    formatPropertyList(input.properties, true),
+  ];
+  if (input.conformanceMode === "review") {
+    lines.push("Conformance is checked by the reviewer: keep the code structure close to the model and say in your report which code implements which model definition.");
+    return lines.join("\n");
+  }
+  lines.push(
+    "",
+    "### Conformance evidence ADE will check (server-side, deterministic)",
+    `1. Write property-based tests that state each property above against the REAL code (e.g. fast-check/hypothesis/quickcheck), one or more tests per property id, named with the id (e.g. \"${ids[0] ?? "FP-1"} …\").`,
+    `2. Write the manifest \`${input.manifestPath}\`:`,
+    "```json",
+    JSON.stringify(
+      {
+        testCommand: ["npx", "vitest", "run", "tests/formal"],
+        properties: Object.fromEntries(
+          ids.map((id) => [
+            id,
+            {
+              codeRefs: ["src/file.ts#function"],
+              propertyTests: [`tests/formal/x.test.ts > ${id} …`],
+              ...(input.conformanceMode === "differential" ? { differential: { c1: ["node", "scripts/conformance.mjs", "c1"] } } : {}),
+            },
+          ]),
+        ),
+      },
+      null,
+      2,
+    ),
+    "```",
+    "`testCommand` is an argv run without a shell in the task workspace; exit 0 means the property tests pass.",
+  );
+  if (input.conformanceMode === "differential") {
+    const cases = input.cases.filter((c) => ids.includes(c.propertyId));
+    lines.push(
+      "3. Differential cases: for each case below, `differential[caseId]` is an argv that runs the REAL code on that input and prints the result in exactly the textual form `antt nf` prints for the model definition (ADE compares them, whitespace-insensitive). Run `ade_antt_check` with command `nf` to see the model's output.",
+      cases.length > 0
+        ? cases.map((c) => `   - \`${c.id}\` (${c.propertyId}): model \`${c.modelDef}\`; input: ${c.input || "(see the model definition)"}`).join("\n")
+        : "   - (the prover declared no cases)",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Section appended to reviewer prompts for code tasks linked to formal properties. */
+export function buildFormalReviewerSection(input: {
+  formalRoot: string;
+  properties: readonly FormalPropertyState[];
+  conformanceMode: ConformanceMode;
+}): string {
+  return [
+    "## Model ↔ Code Conformance",
+    `A proved AnTT model is at \`${input.formalRoot}\`. Read the model definitions these properties are about and compare them with the code:`,
+    formatPropertyList(input.properties, true),
+    input.conformanceMode === "review"
+      ? "Judge whether the code implements the model's behavior for each property."
+      : "Also check that the property tests listed in the conformance manifest really state each property (not a weaker one) and exercise the real code.",
+    'Add to your `<ade_review>` JSON a `"conformance"` object: `{ "FP-1": "ok" | "mismatch" }` for every property id above, and list each mismatch in `issues`.',
   ].join("\n");
 }

@@ -172,6 +172,7 @@ export function AdeWorkspacePanel({
                 <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
                   R{run.currentRound}/{run.maxRounds} · {run.completedTaskCount}/{run.taskCount} tasks
+                  {run.formalTotal ? ` · ∀ ${run.formalProved ?? 0}/${run.formalTotal}` : ""}
                 </Text>
               </View>
               <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>

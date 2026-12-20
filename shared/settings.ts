@@ -32,6 +32,20 @@ export const adeSettingsSchema = z.object({
   agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).default("autonomous"),
   autoApprovePermissions: z.boolean().default(true),
   specMode: z.enum(["embedded", "off"]).default("embedded"),
+  // Formal verification (AnTT, model-level proofs). Off by default.
+  verificationMode: z.enum(["off", "antt"]).default("off"),
+  anttBinaryPath: z.string().default("antt"),
+  anttCoreBinaryPath: z.string().default("antt-core"),
+  anttLibPath: z.string().default(""),
+  anttSkillPath: z.string().default(""),
+  formalDir: z.string().default("formal"),
+  anttCheckTimeoutSeconds: z.number().int().min(30).max(3600).default(600),
+  maxProofAttempts: z.number().int().min(1).max(6).default(3),
+  allowedAxioms: z.array(z.string()).default([]),
+  allowedNativeExtensions: z.array(z.string()).default(["nat"]),
+  conformanceMode: z.enum(["review", "property_tests", "differential"]).default("property_tests"),
+  conformanceTimeoutSeconds: z.number().int().min(10).max(1800).default(300),
+  finalKernelRecheck: z.boolean().default(true),
 });
 
 export type AdeSettings = z.infer<typeof adeSettingsSchema>;
@@ -39,7 +53,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 4,
+  version: 5,
   schema: adeSettingsSchema,
   migrate: (values) => adeSettingsSchema.parse(values ?? {}),
 });

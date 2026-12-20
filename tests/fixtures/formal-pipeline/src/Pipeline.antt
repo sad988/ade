@@ -1,0 +1,55 @@
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
+from native.Bool use leb, ltb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- ADE Forum Mode pipeline: the executor starts parts, the reviewer finishes
+-- per-part reviews in order. started = parts started, reviewed = reviews done.
+pub record State : Type 0 where
+  started : ℕ
+  reviewed : ℕ
+
+pub data Act : Type 0 where
+  start : Act
+  review : Act
+
+-- A step that is not allowed leaves the state unchanged (the scheduler waits).
+-- Part k+2 may start only once the review of part k is done.
+pub step : State → Act → State
+step s start = cond (leb s.started (suc s.reviewed)) (record { started = suc s.started; reviewed = s.reviewed }) s
+step s review = cond (ltb s.reviewed s.started) (record { started = s.started; reviewed = suc s.reviewed }) s
+
+pub run : State → List Act → State
+run s [] = s
+run s (a ∷ rest) = run (step s a) rest
+
+pub init : State
+init = record { started = 0; reviewed = 0 }
+
+abbrev pub Inv : State → Type 0
+Inv s = (s.reviewed ≤ s.started) × (s.started ≤ s.reviewed + 2)
+
+pub step-inv : (s : State) (a : Act) → Inv s → Inv (step s a)
+unfolding step
+step-inv s start h = grind
+step-inv s review h = grind
+
+pub run-inv : (s : State) (acts : List Act) → Inv s → Inv (run s acts)
+unfolding run
+run-inv s [] h = h
+run-inv s (a ∷ rest) h = run-inv (step s a) rest (step-inv s a h)
+
+-- FP-1: whatever the interleaving, the executor is never more than one part
+-- ahead of the reviewer: parts started ≤ reviews finished + 2.
+pub lag-bound : (acts : List Act) → (run init acts).started ≤ (run init acts).reviewed + 2
+unfolding init
+lag-bound acts = (run-inv init acts (omega, omega)).1
+
+-- FP-2: a review never runs ahead of the work it reviews.
+pub review-after-work : (acts : List Act) → (run init acts).reviewed ≤ (run init acts).started
+unfolding init
+review-after-work acts = (run-inv init acts (omega, omega)).0
+
+-- A concrete run for differential testing: start, start, start (blocked), review, start.
+pub case-1 : State
+case-1 = run init (start ∷ start ∷ start ∷ review ∷ start ∷ [])

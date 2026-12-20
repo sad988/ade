@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -20,6 +21,7 @@ import {
 import { adeSettings } from "./shared/settings";
 import { AdeDebateEngine } from "./server/debate-engine";
 import { mergeUniqueStrings, scanDocumentation } from "./server/docs-reader";
+import { anttCacheDirForRun } from "./server/formal";
 import { registerAdeHooks } from "./server/hooks";
 import { ProjectPrefsStore } from "./server/project-prefs";
 import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
@@ -138,6 +140,10 @@ export default function contribute(server: PluginServerContext) {
     await initPromise;
     engine?.cancelRun(runId);
     const deleted = store.delete(runId);
+    if (deleted) {
+      // The run's private AnTT cache is useless (and must not be reused) once the run is gone.
+      await rm(anttCacheDirForRun(runId), { recursive: true, force: true }).catch(() => {});
+    }
     return { deleted };
   });
 

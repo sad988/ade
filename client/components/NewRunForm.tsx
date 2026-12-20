@@ -89,7 +89,15 @@ interface InitialFormValues {
   specMode: SpecMode;
   agentPermissionMode: AgentPermissionMode;
   memoryOverride: boolean | null;
+  verificationMode: "off" | "antt";
+  conformanceMode: "review" | "property_tests" | "differential";
 }
+
+const CONFORMANCE_MODES = [
+  { value: "review", label: "Review" },
+  { value: "property_tests", label: "Property tests" },
+  { value: "differential", label: "Differential" },
+] as const;
 
 function buildInitialFormValues(
   templateRun?: AdeRun | null,
@@ -127,6 +135,8 @@ function buildInitialFormValues(
       specMode: "embedded",
       agentPermissionMode: "autonomous",
       memoryOverride: null,
+      verificationMode: "off",
+      conformanceMode: "property_tests",
     };
   }
 
@@ -166,6 +176,8 @@ function buildInitialFormValues(
     specMode: templateRun.config.specMode ?? "embedded",
     agentPermissionMode: templateRun.config.agentPermissionMode ?? "autonomous",
     memoryOverride: templateRun.config.memory?.enabled ?? null,
+    verificationMode: templateRun.config.verification?.mode ?? "off",
+    conformanceMode: templateRun.config.verification?.conformanceMode ?? "property_tests",
   };
 }
 
@@ -451,6 +463,10 @@ export function NewRunForm({
     initial.agentPermissionMode,
   );
   const [memoryOverride, setMemoryOverride] = useState<boolean | null>(initial.memoryOverride);
+  const [verificationMode, setVerificationMode] = useState<"off" | "antt">(initial.verificationMode);
+  const [conformanceMode, setConformanceMode] = useState<InitialFormValues["conformanceMode"]>(
+    initial.conformanceMode,
+  );
   const [previewDocs, setPreviewDocs] = useState<{ docs: DocSourceItem[]; totalChars: number } | null>(
     null,
   );
@@ -585,6 +601,8 @@ export function NewRunForm({
       setSpecMode(s.specMode);
       setAgentPermissionMode(s.agentPermissionMode);
       setMemoryOverride(null);
+      setVerificationMode(s.verificationMode);
+      setConformanceMode(s.conformanceMode);
       if (!loadedPrefsProjectId && s.knowledgePaths.length > 0) {
         setKnowledgeText(s.knowledgePaths.join("\n"));
       }
@@ -723,6 +741,7 @@ export function NewRunForm({
         specMode,
         agentPermissionMode,
         ...(memoryConfig !== undefined ? { memory: memoryConfig } : {}),
+        verification: { mode: verificationMode, conformanceMode },
       };
 
       const specSubmission = buildSpecSubmission({
@@ -1247,6 +1266,50 @@ export function NewRunForm({
               Spec Mode: {specMode === "embedded" ? "Embedded" : "Off"}
             </Text>
           </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityHint="Prove agreed properties about a model of the design with AnTT"
+            onPress={() => setVerificationMode((m) => (m === "antt" ? "off" : "antt"))}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: verificationMode === "antt" ? theme.colors.accent : theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text
+              style={{
+                color: verificationMode === "antt" ? theme.colors.accentForeground : theme.colors.foreground,
+                fontSize: smSize,
+              }}
+            >
+              Formal Proofs: {verificationMode === "antt" ? "AnTT model" : "Off"}
+            </Text>
+          </Pressable>
+          {verificationMode === "antt" ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                const idx = CONFORMANCE_MODES.findIndex((m) => m.value === conformanceMode);
+                const next = CONFORMANCE_MODES[(idx + 1) % CONFORMANCE_MODES.length];
+                if (next) setConformanceMode(next.value);
+              }}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
+                Code Conformance: {CONFORMANCE_MODES.find((m) => m.value === conformanceMode)?.label}
+              </Text>
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             onPress={() => {

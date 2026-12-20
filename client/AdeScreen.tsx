@@ -178,6 +178,7 @@ export function AdeScreen(props: PluginScreenProps) {
               </Text>
               <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
                 {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} tasks
+                {item.formalTotal ? ` · ∀ ${item.formalProved ?? 0}/${item.formalTotal} proved` : ""}
               </Text>
             </Pressable>
           );

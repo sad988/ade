@@ -22,6 +22,43 @@ import {
   validateDocLimitField,
 } from "./lib/ade-helpers";
 
+type FormalTextKey =
+  | "anttBinaryPath"
+  | "anttCoreBinaryPath"
+  | "anttLibPath"
+  | "anttSkillPath"
+  | "formalDir"
+  | "allowedAxioms"
+  | "allowedNativeExtensions";
+
+const FORMAL_TEXT_KEYS: FormalTextKey[] = [
+  "anttBinaryPath",
+  "anttCoreBinaryPath",
+  "anttLibPath",
+  "anttSkillPath",
+  "formalDir",
+  "allowedAxioms",
+  "allowedNativeExtensions",
+];
+
+function formalTextFrom(values: AdeSettings): Record<FormalTextKey, string> {
+  return {
+    anttBinaryPath: values.anttBinaryPath,
+    anttCoreBinaryPath: values.anttCoreBinaryPath,
+    anttLibPath: values.anttLibPath,
+    anttSkillPath: values.anttSkillPath,
+    formalDir: values.formalDir,
+    allowedAxioms: values.allowedAxioms.join(", "),
+    allowedNativeExtensions: values.allowedNativeExtensions.join(", "),
+  };
+}
+
+const splitList = (text: string) =>
+  text
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+
 const APPROVAL_TIMEOUT_OPTIONS = [
   { label: "Off (wait indefinitely)", value: "0" },
   { label: "1 minute", value: "1" },
@@ -52,6 +89,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const [docTotalMaxCharsDraft, setDocTotalMaxCharsDraft] = useState("60000");
   const [docErrors, setDocErrors] = useState<DocLimitErrors>({});
   const [resetCounter, setResetCounter] = useState(0);
+  const [formalText, setFormalText] = useState<Record<FormalTextKey, string> | null>(null);
+  const formalInputRefs = useRef<Partial<Record<FormalTextKey, SettingsInputHandle | null>>>({});
 
   const knowledgeInputRef = useRef<SettingsInputHandle>(null);
   const hindsightUrlInputRef = useRef<SettingsInputHandle>(null);
@@ -90,6 +129,19 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       setGraphifyUrlDraft(readyValues.graphifyUrl);
       graphifyUrlInputRef.current?.replaceText(readyValues.graphifyUrl);
     }
+
+    const nextFormal = formalTextFrom(readyValues);
+    const prevFormal = prev ? formalTextFrom(prev) : null;
+    setFormalText((cur) => {
+      const merged = { ...(cur ?? nextFormal) };
+      for (const key of FORMAL_TEXT_KEYS) {
+        if (!prevFormal || prevFormal[key] !== nextFormal[key]) {
+          merged[key] = nextFormal[key];
+          formalInputRefs.current[key]?.replaceText(nextFormal[key]);
+        }
+      }
+      return merged;
+    });
 
     if (!prev || prev.docMaxFiles !== readyValues.docMaxFiles) {
       const next = String(readyValues.docMaxFiles);
@@ -197,6 +249,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       setDocMaxCharsPerFileDraft(String(defaults.docMaxCharsPerFile));
       setDocTotalMaxCharsDraft(String(defaults.docTotalMaxChars));
       setDocErrors({});
+      setFormalText(formalTextFrom(defaults));
       setResetCounter((c) => c + 1);
 
       knowledgeInputRef.current?.replaceText(nextKnowledge);
@@ -414,6 +467,130 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               const next = { ...draft, specMode: val as AdeSettings["specMode"] };
               setDraft(next);
               void saveAll(next);
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Formal Verification (AnTT)">
+        <SettingsCard>
+          <SettingsSelect
+            label="Formal verification"
+            hint="AnTT proves the agreed properties about a small model of the design (not the code itself); code is tied to the model by review and tests. Needs the antt and antt-core binaries."
+            value={draft.verificationMode}
+            options={[
+              { label: "Off", value: "off" },
+              { label: "AnTT model proofs", value: "antt" },
+            ]}
+            onValueChange={(val) => {
+              const next = { ...draft, verificationMode: val as AdeSettings["verificationMode"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Code conformance target"
+            hint="Review: LLM reviewer compares code with the model. Property tests: ADE runs the task's property tests. Differential: also compares code output with the model's normal forms (antt nf)."
+            value={draft.conformanceMode}
+            options={[
+              { label: "Review only", value: "review" },
+              { label: "Property tests (default)", value: "property_tests" },
+              { label: "Differential tests", value: "differential" },
+            ]}
+            onValueChange={(val) => {
+              const next = { ...draft, conformanceMode: val as AdeSettings["conformanceMode"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Max proof attempts"
+            hint="Prover turns before the formal task fails (each attempt is checked by ADE's proof gate)."
+            value={String(draft.maxProofAttempts)}
+            options={["1", "2", "3", "4", "5", "6"].map((n) => ({ label: `${n} attempt${n === "1" ? "" : "s"}`, value: n }))}
+            onValueChange={(v) => {
+              const next = { ...draft, maxProofAttempts: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="AnTT check timeout"
+            value={String(draft.anttCheckTimeoutSeconds)}
+            options={Array.from(new Set(["60", "300", "600", "1200", "3600", String(draft.anttCheckTimeoutSeconds)])).map((n) => ({
+              label: `${Math.round(Number(n) / 60) || 1} min`,
+              value: n,
+            }))}
+            onValueChange={(v) => {
+              const next = { ...draft, anttCheckTimeoutSeconds: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Conformance command timeout"
+            value={String(draft.conformanceTimeoutSeconds)}
+            options={Array.from(new Set(["60", "300", "600", "1800", String(draft.conformanceTimeoutSeconds)])).map((n) => ({
+              label: `${Math.round(Number(n) / 60) || 1} min`,
+              value: n,
+            }))}
+            onValueChange={(v) => {
+              const next = { ...draft, conformanceTimeoutSeconds: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSwitch
+            label="Recheck with the proved kernel at the final gate"
+            hint="Re-run the whole check into an empty cache and have antt-core (the proved kernel) recheck every theorem."
+            value={draft.finalKernelRecheck}
+            onValueChange={(finalKernelRecheck) => {
+              const next = { ...draft, finalKernelRecheck };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          {(
+            [
+              ["anttBinaryPath", "antt binary", "Path to the antt executable (or a name on PATH).", "antt"],
+              ["anttCoreBinaryPath", "antt-core binary", "Path to antt-core (the proved-kernel rechecker).", "antt-core"],
+              ["anttLibPath", "AnTT standard library", "Folder ANTT/lib (copied with cp -rL); mounted as std and native.", "/path/to/antt/lib"],
+              ["anttSkillPath", "AnTT skill file", "Optional SKILL.md given to the prover as a reference (rattle/skills/antt/SKILL.md).", "/path/to/skills/antt/SKILL.md"],
+              ["formalDir", "Formal model folder", "Relative to the primary workspace (or absolute).", "formal"],
+              ["allowedAxioms", "Allowed axioms", "Comma-separated whole names, e.g. Prim.Axiom.lem. Empty = none.", ""],
+              ["allowedNativeExtensions", "Native extensions", "Comma-separated; omega and grind need nat.", "nat"],
+            ] as const
+          ).map(([key, label, hint, placeholder]) => (
+            <SettingsInput
+              key={`${key}-${inputScopeKey}`}
+              ref={(handle) => {
+                formalInputRefs.current[key] = handle;
+              }}
+              label={label}
+              hint={hint}
+              initialValue={formalText?.[key] ?? ""}
+              onChangeText={(text) => setFormalText((cur) => ({ ...(cur ?? formalTextFrom(draft)), [key]: text }))}
+              placeholder={placeholder}
+            />
+          ))}
+          <SettingsAction
+            label="Save AnTT paths & lists"
+            actionLabel={settingsState.saving ? "Saving..." : "Save"}
+            disabled={settingsState.saving || !formalText}
+            onPress={() => {
+              if (!formalText) return;
+              const next: AdeSettings = {
+                ...draft,
+                anttBinaryPath: formalText.anttBinaryPath.trim() || "antt",
+                anttCoreBinaryPath: formalText.anttCoreBinaryPath.trim() || "antt-core",
+                anttLibPath: formalText.anttLibPath.trim(),
+                anttSkillPath: formalText.anttSkillPath.trim(),
+                formalDir: formalText.formalDir.trim() || "formal",
+                allowedAxioms: splitList(formalText.allowedAxioms),
+                allowedNativeExtensions: splitList(formalText.allowedNativeExtensions),
+              };
+              setDraft(next);
+              void saveAll(next, "AnTT settings saved");
             }}
           />
         </SettingsCard>

@@ -231,7 +231,7 @@ describe("forum data model (REQ-1)", () => {
   });
 
   it("migrates settings v3 to v4 with scaling defaults", () => {
-    expect(adeSettings.version).toBe(4);
+    expect(adeSettings.version).toBeGreaterThanOrEqual(4);
     const migrated = adeSettingsSchema.parse(adeSettings.migrate!({ defaultMaxConcurrentTasks: 2 }, 3));
     expect(migrated.defaultMaxConcurrentTasks).toBe(2);
     expect(migrated.defaultScalingMode).toBe("auto");

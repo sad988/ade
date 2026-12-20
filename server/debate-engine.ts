@@ -23,10 +23,23 @@ import {
   type ForumPost,
   type ForumVerdict,
 } from "../shared/forum";
+import {
+  type ConformanceMode,
+  FORMAL_TASK_ID,
+  FORMAL_THREAD_ID,
+  type FormalProperty,
+  type FormalPropertyState,
+  type FormalState,
+  formatTraceabilityTable,
+} from "../shared/formal";
 import type { adeSettingsSchema } from "../shared/settings";
 import {
   buildCriticPrompt,
   buildExecutorPrompt,
+  buildFormalExecutorSection,
+  buildFormalReviewerSection,
+  buildProverFixPrompt,
+  buildProverPrompt,
   buildPartExecutorPrompt,
   buildPartReviewerPrompt,
   buildProposerInitialPrompt,
@@ -41,7 +54,26 @@ import {
   resolveTaskParts,
   verdictToDebateBadge,
 } from "./debate-parser";
-import { mergeUniqueStrings, scanDocumentation } from "./docs-reader";
+import { mergeUniqueStrings, resolveUserPath, scanDocumentation } from "./docs-reader";
+import {
+  type AnttConfig,
+  anttConfigFromSettings,
+  applyConformance,
+  applyVerification,
+  approvedPropertiesHash,
+  conformanceManifestPath,
+  ensureFormalProject,
+  FORMAL_LIBRARY_NAME,
+  type FormalVerification,
+  finalKernelRecheck,
+  initialPropertyStates,
+  linkPropertiesToTask,
+  readConformanceCases,
+  resolveFormalRoot,
+  runConformance,
+  runProcess,
+  verifyFormalProject,
+} from "./formal";
 import {
   buildAgentMcpServers,
   recallMemory,
@@ -187,6 +219,11 @@ function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>): RunCon
         ? { agentPermissionMode: base.agentPermissionMode }
         : {}),
     ...(mergedMemory !== undefined ? { memory: mergedMemory } : {}),
+    ...(overrides.verification !== undefined
+      ? { verification: { ...(base.verification ?? {}), ...overrides.verification } }
+      : base.verification !== undefined
+        ? { verification: { ...base.verification } }
+        : {}),
   };
 }
 
@@ -570,6 +607,11 @@ export class AdeDebateEngine {
       maxAutoConcurrency: s?.defaultMaxAutoConcurrency ?? 6,
       specMode: s?.specMode ?? "embedded",
       agentPermissionMode: s?.agentPermissionMode ?? "autonomous",
+      verification: {
+        mode: s?.verificationMode ?? "off",
+        maxProofAttempts: s?.maxProofAttempts ?? 3,
+        conformanceMode: s?.conformanceMode ?? "property_tests",
+      },
     };
     const config = mergeRunConfig(baseConfig, input.configOverrides);
 
@@ -616,6 +658,7 @@ export class AdeDebateEngine {
       pendingGate: null,
       gateHistory: [],
       forum: { threads: [], posts: [] },
+      formal: null,
       logs: [
         ...bootstrapLogs,
         {
@@ -1156,16 +1199,19 @@ export class AdeDebateEngine {
         if (!currentRun) return;
 
         if (!currentRun.config.requirePlanApproval) {
+          this.recordFormalApproval(runId, "no plan gate configured — locked automatically");
           debateLoopActive = false;
           break;
         }
 
         const planBaseSummary =
           currentRun.agreedPlanSummary || `Plan with ${currentRun.tasksPlan.length} task(s) ready.`;
-        const planGateSummary =
+        const planWithSpec =
           effectiveSpecMode !== "off" && currentRun.spec?.markdown.trim()
             ? `${planBaseSummary}\n\n## Specification: ${currentRun.spec.title}\n${capSpecMarkdown(currentRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
             : planBaseSummary;
+        const formalGateSection = this.formalPlanGateSection(currentRun);
+        const planGateSummary = formalGateSection ? `${planWithSpec}\n\n${formalGateSection}` : planWithSpec;
 
         const gateDecision = await this.waitForGate(
           runId,
@@ -1194,6 +1240,10 @@ export class AdeDebateEngine {
             r.tasksPlan = r.tasksPlan.filter((t) => selected.has(t.id));
           });
         }
+        this.recordFormalApproval(
+          runId,
+          gateDecision.note?.startsWith("Auto-approved") ? "auto-approved at plan gate timeout" : "approved at plan gate",
+        );
         debateLoopActive = false;
       }
 
@@ -1210,6 +1260,8 @@ export class AdeDebateEngine {
 
         const failedCount = postExecRun.executions.filter((e) => e.status === "failed").length;
         const completedCount = postExecRun.executions.filter((e) => e.status === "completed").length;
+        const formalSummary = await this.runFinalFormalCheck(runId, signal);
+        if (signal.aborted) throw new Error("Run canceled.");
 
         if (!postExecRun.config.requireFinalApproval) {
           this.store.mutate(runId, (r) => {
@@ -1225,7 +1277,7 @@ export class AdeDebateEngine {
         const finalGate = await this.waitForGate(
           runId,
           "final",
-          `${completedCount}/${postExecRun.executions.length} task(s) completed${failedCount > 0 ? `, ${failedCount} failed` : ""}. Review diffs before finalizing.`,
+          `${completedCount}/${postExecRun.executions.length} task(s) completed${failedCount > 0 ? `, ${failedCount} failed` : ""}. Review diffs before finalizing.${formalSummary ? `\n\n${formalSummary}` : ""}`,
           signal,
         );
 
@@ -1339,6 +1391,577 @@ export class AdeDebateEngine {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Formal verification (AnTT model proofs)
+  // -------------------------------------------------------------------------
+
+  /** Host-level AnTT settings resolved for one run (binaries, cache, allowed axioms). */
+  private async anttConfigFor(runId: string, formal?: Pick<FormalState, "allowedAxioms" | "nativeExtensions"> | null): Promise<{
+    cfg: AnttConfig;
+    formalDir: string;
+    finalKernelRecheck: boolean;
+    conformanceTimeoutMs: number;
+    skillPath: string;
+  }> {
+    const state = await this.settings.read();
+    const s = state.status === "ready" ? state.values : null;
+    return {
+      cfg: anttConfigFromSettings(s, runId, formal),
+      formalDir: s?.formalDir ?? "formal",
+      finalKernelRecheck: s?.finalKernelRecheck ?? true,
+      conformanceTimeoutMs: (s?.conformanceTimeoutSeconds ?? 300) * 1000,
+      skillPath: s?.anttSkillPath ?? "",
+    };
+  }
+
+  /**
+   * Turn the debated `formalProperties` into run state: a formal state rooted in the primary
+   * workspace, an ADE-owned `formal-model` task, and dependencies from linked code tasks.
+   */
+  private async planFormal(
+    runId: string,
+    tasks: WorkspaceTaskPlan[],
+    properties: FormalProperty[],
+  ): Promise<{ tasks: WorkspaceTaskPlan[]; state: FormalState } | null> {
+    const run = this.store.get(runId);
+    if (!run) return null;
+    if (properties.length === 0) {
+      this.store.appendLog(runId, "warn", "Formal verification is on but the agreed plan has no formal properties; skipping proofs.");
+      return null;
+    }
+    const primary =
+      run.targets.find((t) => t.workspaceId === run.primaryWorkspaceId && isExecutionTarget(t)) ??
+      firstExecutionTarget(run.targets);
+    if (!primary) return null;
+    const { cfg, formalDir } = await this.anttConfigFor(runId);
+    const root = resolveFormalRoot(primary.cwd, formalDir);
+    const conformanceMode: ConformanceMode = run.config.verification?.conformanceMode ?? "property_tests";
+    const state: FormalState = {
+      root,
+      libraryName: FORMAL_LIBRARY_NAME,
+      conformanceMode,
+      allowedAxioms: cfg.allowedAxioms,
+      nativeExtensions: cfg.nativeExtensions,
+      properties: initialPropertyStates(properties, FORMAL_LIBRARY_NAME),
+      proofAttempts: 0,
+      checks: [],
+    };
+    const formalTask: WorkspaceTaskPlan = {
+      id: FORMAL_TASK_ID,
+      title: "Formal model & proofs (AnTT)",
+      description: [
+        `Write a small AnTT model of the design in ${root} and prove the approved properties:`,
+        ...properties.map((p) => `- ${p.id} \`${p.theorem}\`: ${p.statement}`),
+      ].join("\n"),
+      targetCwd: primary.cwd,
+      targetWorkspaceId: primary.workspaceId,
+      useWorktree: false,
+      acceptanceCriteria: properties.map((p) => `${p.id}: \`${p.theorem}\` accepted by ADE's proof gate (no holes, no unapproved axioms).`),
+      dependsOn: [],
+      kind: "formal",
+      requirementIds: Array.from(new Set(properties.flatMap((p) => p.requirementIds))),
+    };
+    const codeTasks = tasks
+      .filter((t) => t.id !== FORMAL_TASK_ID)
+      .map((t) =>
+        linkPropertiesToTask(t, properties).length > 0 && !t.dependsOn.includes(FORMAL_TASK_ID)
+          ? { ...t, dependsOn: [...t.dependsOn, FORMAL_TASK_ID] }
+          : t,
+      );
+    this.store.appendLog(
+      runId,
+      "info",
+      `Formal verification planned: ${properties.length} propert${properties.length === 1 ? "y" : "ies"} in ${root}.`,
+    );
+    return { tasks: [formalTask, ...codeTasks], state };
+  }
+
+  /** Markdown for the plan gate: what will be proved, about what, and what it will NOT say. */
+  private formalPlanGateSection(run: AdeRun): string {
+    if (!run.formal || run.formal.properties.length === 0) return "";
+    return [
+      "## Formal Properties To Prove (AnTT model)",
+      "Approving locks these statements. Proofs are about a model of the design, not the code itself.",
+      ...run.formal.properties.map(
+        (p) =>
+          `- **${p.id}** \`${p.qualifiedName}\`${p.requirementIds.length > 0 ? ` (${p.requirementIds.join(", ")})` : ""}: ${p.statement}${p.signature ? `\n  Signature: \`${p.signature}\`` : ""}`,
+      ),
+      `Conformance target: ${run.formal.conformanceMode}.`,
+    ].join("\n");
+  }
+
+  /** Lock the approved property list (or drop formal verification if its task was deselected). */
+  private recordFormalApproval(runId: string, note: string): void {
+    this.store.mutate(runId, (r) => {
+      if (!r.formal) return;
+      if (!r.tasksPlan.some((t) => t.id === FORMAL_TASK_ID)) {
+        r.formal = null;
+        r.tasksPlan = r.tasksPlan.map((t) => ({ ...t, dependsOn: t.dependsOn.filter((d) => d !== FORMAL_TASK_ID) }));
+        r.logs.push({
+          id: makeId("log"),
+          timestamp: new Date().toISOString(),
+          level: "warn",
+          message: "Formal model task was not selected; formal verification is off for this run.",
+        });
+        return;
+      }
+      r.formal.approvedHash = approvedPropertiesHash(r.formal.properties);
+      r.formal.approvedAt = new Date().toISOString();
+      r.logs.push({
+        id: makeId("log"),
+        timestamp: r.formal.approvedAt,
+        level: "info",
+        message: `Locked ${r.formal.properties.length} formal propert${r.formal.properties.length === 1 ? "y" : "ies"} (${note}).`,
+      });
+    });
+  }
+
+  private ensureFormalThread(runId: string): void {
+    this.store.ensureForumThread(runId, {
+      id: FORMAL_THREAD_ID,
+      kind: "formal",
+      taskId: FORMAL_TASK_ID,
+      title: "Formal model & proofs",
+    });
+  }
+
+  private postVerification(
+    runId: string,
+    input: { parentId?: string; verdict: ForumVerdict; summary: string; body: string; threadId?: string },
+  ): string | undefined {
+    const post = this.store.addForumPost(runId, {
+      threadId: input.threadId ?? FORMAL_THREAD_ID,
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      authorRole: "verifier",
+      agentId: null,
+      kind: "verification",
+      verdict: input.verdict,
+      summary: input.summary,
+      body: input.body,
+    });
+    return post?.id;
+  }
+
+  private recordFormalCheck(
+    runId: string,
+    kind: "proof" | "recheck" | "final",
+    result: FormalVerification,
+    freshCache = false,
+  ): void {
+    this.store.mutate(runId, (r) => {
+      if (!r.formal) return;
+      r.formal = applyVerification(r.formal, result);
+      r.formal.checks.push({
+        at: new Date().toISOString(),
+        kind,
+        ok: result.ok,
+        outcome: result.outcome,
+        ...(result.verdict ? { verdict: result.verdict } : {}),
+        durationMs: result.durationMs,
+        holes: result.holes,
+        axioms: result.axioms,
+        issues: result.issues.map((i) => i.slice(0, 2000)).slice(0, 20),
+        freshCache,
+      });
+      if (r.formal.checks.length > 30) r.formal.checks = r.formal.checks.slice(-30);
+    });
+  }
+
+  private formatVerificationBody(result: FormalVerification): string {
+    const rows = result.properties.map((p) => `- ${p.propertyId} \`${p.qualifiedName}\`: **${p.status}**${p.error ? ` — ${p.error}` : ""}`);
+    return [
+      `Verdict: ${result.verdict ?? result.outcome} · ${Math.round(result.durationMs / 100) / 10}s · holes: ${result.holes} · axioms: ${result.axioms.join(", ") || "none"}`,
+      ...rows,
+      ...(result.issues.length > 0 ? ["", "Issues:", ...result.issues.map((i) => `- ${i}`)] : []),
+    ].join("\n");
+  }
+
+  /** The formal task: prover agent ⇄ server proof gate, up to maxProofAttempts. */
+  private async executeFormalTask(input: {
+    runId: string;
+    task: WorkspaceTaskPlan;
+    launches: Record<"proposer" | "critic" | "synthesizer" | "executor" | "reviewer", ResolvedRoleLaunch>;
+    memory: ResolvedMemoryConfig;
+    completedOutputs: Map<string, string>;
+    revisionNote?: string;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { runId, task, launches, memory, completedOutputs, revisionNote, signal } = input;
+    const run = this.store.get(runId);
+    if (!run) return;
+    const updateTask = (updater: (ex: WorkspaceTaskExecution) => void) => {
+      this.store.mutate(runId, (r) => {
+        const ex = r.executions.find((e) => e.taskId === task.id);
+        if (ex) {
+          updater(ex);
+          ex.updatedAt = new Date().toISOString();
+        }
+      });
+    };
+    this.ensureFormalThread(runId);
+    this.store.updateForumThread(runId, FORMAL_THREAD_ID, { status: "open" });
+
+    try {
+      const formal = run.formal;
+      if (!formal) throw new Error("Formal verification state is missing for this run.");
+      const { cfg } = await this.anttConfigFor(runId, formal);
+      const maxAttempts = run.config.verification?.maxProofAttempts ?? 3;
+
+      const probe = await runProcess(cfg.binary, ["--version"], { cwd: resolveUserPath(task.targetCwd), timeoutMs: 30_000, signal });
+      if (probe.outcome === "unavailable") {
+        throw new Error(`AnTT checker not available (${probe.stderr.trim()}). Set "AnTT binary path" in ADE settings.`);
+      }
+      const scaffold = await ensureFormalProject(formal.root, formal.libraryName, cfg);
+      if (scaffold.created) this.store.appendLog(runId, "info", `Created AnTT project at ${formal.root}.`);
+
+      updateTask((ex) => {
+        ex.targetCwd = task.targetCwd;
+        ex.executionCwd = formal.root;
+        ex.sourceWorkspaceId = task.targetWorkspaceId;
+        ex.executionWorkspaceId = task.targetWorkspaceId;
+        ex.isWorktree = false;
+        ex.status = "executing";
+        ex.executorProvider = launches.executor.providerModel;
+        ex.partsTotal = maxAttempts;
+        ex.partsCompleted = 0;
+      });
+
+      // On a revision whose model already passed, only re-verify (tamper check).
+      if (revisionNote && formal.properties.every((p) => p.status === "proved")) {
+        const recheck = await verifyFormalProject({ cfg, root: formal.root, libraryName: formal.libraryName, properties: formal.properties, signal });
+        this.recordFormalCheck(runId, "recheck", recheck);
+        this.postVerification(runId, {
+          verdict: recheck.ok ? "PROVED" : "PROOF_FAILED",
+          summary: recheck.ok ? "Revision: model re-verified unchanged." : `Revision: model re-check failed (${recheck.issues.length} issue(s)).`,
+          body: this.formatVerificationBody(recheck),
+        });
+        if (recheck.ok) {
+          completedOutputs.set(task.id, this.formalDependencyOutput(runId));
+          updateTask((ex) => {
+            ex.status = "completed";
+            ex.lastReviewVerdict = "APPROVED";
+          });
+          this.store.updateForumThread(runId, FORMAL_THREAD_ID, { status: "resolved" });
+          return;
+        }
+      }
+
+      const workspace = task.targetWorkspaceId
+        ? this.paseo.workspaces.ref(task.targetWorkspaceId)
+        : await this.paseo.workspaces.open(task.targetCwd);
+      const existing = run.executions.find((e) => e.taskId === task.id);
+      let prover: PaseoAgentHandle;
+      if (existing?.executorAgentId) {
+        prover = this.paseo.agents.ref(existing.executorAgentId);
+      } else {
+        const extras = this.memoryAgentExtras(runId, "executor", memory, {
+          "ade/role": "prover",
+          "ade/task": task.id,
+          "ade/formal": "true",
+        });
+        prover = await workspace.agents.create({
+          config: {
+            provider: launches.executor.providerModel,
+            ...(launches.executor.modeId ? { modeId: launches.executor.modeId } : {}),
+            ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+          },
+          title: `[ADE Prover] ${run.title.slice(0, 34)}`,
+          labels: extras.labels,
+        });
+      }
+      updateTask((ex) => {
+        ex.executorAgentId = prover.id;
+      });
+
+      const activeSpec =
+        (run.config.specMode ?? "embedded") !== "off" && run.spec?.markdown.trim()
+          ? { title: run.spec.title, markdown: run.spec.markdown }
+          : null;
+
+      let issues: string[] = revisionNote ? [`Human reviewer requested: ${revisionNote}`] : [];
+      let lastPostId: string | undefined;
+      let proved = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (signal.aborted) throw new Error("Run canceled.");
+        const current = this.store.get(runId)?.formal ?? formal;
+        const humanReplies = this.store.takeUnconsumedHumanPosts(runId, FORMAL_THREAD_ID).map((p) => p.body);
+        const prompt =
+          attempt === 1 && !existing?.executorAgentId
+            ? [
+                buildProverPrompt({
+                  goal: run.goal,
+                  agreedPlanSummary: run.agreedPlanSummary,
+                  spec: activeSpec,
+                  properties: current.properties,
+                  formalRoot: current.root,
+                  libraryName: current.libraryName,
+                  allowedAxioms: current.allowedAxioms,
+                  nativeExtensions: current.nativeExtensions,
+                  conformanceMode: current.conformanceMode,
+                  maxAttempts,
+                }),
+                ...(issues.length > 0 ? [`## Also Address\n${issues.map((i) => `- ${i}`).join("\n")}`] : []),
+                ...(humanReplies.length > 0 ? [formatHumanReplies(humanReplies.map((body) => ({ body }) as ForumPost))] : []),
+              ].join("\n\n")
+            : buildProverFixPrompt({ attempt, maxAttempts, issues, humanReplies });
+
+        updateTask((ex) => {
+          ex.status = attempt === 1 ? "executing" : "fixing";
+          ex.currentPartId = `attempt-${attempt}`;
+        });
+        const proofPostId = makeId("post");
+        const output = await this.forumTurn(
+          runId,
+          {
+            id: proofPostId,
+            threadId: FORMAL_THREAD_ID,
+            ...(lastPostId ? { parentId: lastPostId } : {}),
+            authorRole: "prover",
+            agentId: prover.id,
+            provider: launches.executor.providerModel,
+            kind: "proof",
+            partId: `attempt-${attempt}`,
+            summary: `Attempt ${attempt}/${maxAttempts}: writing model & proofs…`,
+          },
+          async () => {
+            const { text } = await runTurnWithPermissionWait(
+              prover,
+              prompt,
+              signal,
+              () => this.store.appendLog(runId, "warn", "Prover paused awaiting permission in Paseo."),
+              (a, max, err) => this.store.appendLog(runId, "warn", `Prover turn failed (attempt ${a}/${max}): ${err}. Retrying...`),
+            );
+            const out = text || "Prover finished without text output.";
+            return { text: out, value: out };
+          },
+          (out) => ({ summary: `Attempt ${attempt}/${maxAttempts}: ${summarizeForForum(out, 220)}` }),
+        );
+        updateTask((ex) => {
+          ex.lastExecutorOutput = output;
+          ex.partsCompleted = attempt;
+          ex.status = "reviewing";
+        });
+
+        const stateNow = this.store.get(runId)?.formal ?? current;
+        this.store.mutate(runId, (r) => {
+          if (r.formal) r.formal.proofAttempts += 1;
+        });
+        const result = await verifyFormalProject({
+          cfg,
+          root: stateNow.root,
+          libraryName: stateNow.libraryName,
+          properties: stateNow.properties,
+          signal,
+        });
+        this.recordFormalCheck(runId, "proof", result);
+        lastPostId = this.postVerification(runId, {
+          parentId: proofPostId,
+          verdict: result.ok ? "PROVED" : "PROOF_FAILED",
+          summary: result.ok
+            ? `Proof gate: all ${result.properties.length} theorem(s) accepted (${result.verdict ?? "accepted"}).`
+            : `Proof gate refused attempt ${attempt}: ${result.issues.length} issue(s).`,
+          body: this.formatVerificationBody(result),
+        });
+        this.store.appendLog(
+          runId,
+          result.ok ? "info" : "warn",
+          `Proof gate attempt ${attempt}/${maxAttempts}: ${result.ok ? "accepted" : `refused (${result.outcome})`}.`,
+        );
+        if (result.outcome === "unavailable") {
+          throw new Error(result.issues.join(" ") || "AnTT checker unavailable.");
+        }
+        if (result.ok) {
+          proved = true;
+          break;
+        }
+        issues = result.issues;
+        updateTask((ex) => {
+          ex.lastReviewVerdict = "CHANGES_REQUESTED";
+          ex.openIssues = issues.length;
+        });
+      }
+
+      if (!proved) {
+        throw new Error(`Proof gate still refused the model after ${maxAttempts} attempt(s).`);
+      }
+      completedOutputs.set(task.id, this.formalDependencyOutput(runId));
+      updateTask((ex) => {
+        ex.status = "completed";
+        ex.lastReviewVerdict = "APPROVED";
+        ex.openIssues = 0;
+        ex.currentPartId = undefined;
+      });
+      this.store.updateForumThread(runId, FORMAL_THREAD_ID, { status: "resolved" });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      updateTask((ex) => {
+        ex.status = "failed";
+        ex.error = msg;
+      });
+      this.store.mutate(runId, (r) => {
+        if (!r.formal) return;
+        for (const p of r.formal.properties) {
+          if (p.status === "pending") p.status = "failed";
+          if (!p.lastError) p.lastError = msg.slice(0, 500);
+        }
+      });
+      this.store.updateForumThread(runId, FORMAL_THREAD_ID, { status: "blocked" });
+      this.store.addForumPost(runId, {
+        threadId: FORMAL_THREAD_ID,
+        authorRole: "system",
+        agentId: null,
+        kind: "status",
+        verdict: "ERROR",
+        summary: `Formal task failed: ${msg.slice(0, 240)}`,
+        body: msg,
+      });
+      this.store.appendLog(runId, "error", `Formal task failed: ${msg}`);
+    }
+  }
+
+  /** What dependents see of the formal task: the proved theorems and their locked statements. */
+  private formalDependencyOutput(runId: string): string {
+    const formal = this.store.get(runId)?.formal;
+    if (!formal) return "";
+    return [
+      `Formal model proved at ${formal.root} (library ${formal.libraryName}).`,
+      ...formal.properties.map(
+        (p) => `- ${p.id} \`${p.qualifiedName}\` [${p.status}]${p.lockedType ? `: ${p.lockedType.replace(/\s+/g, " ").slice(0, 300)}` : ""}`,
+      ),
+    ].join("\n");
+  }
+
+  /** Proved properties a code task must conform to (empty when formal verification is off/failed). */
+  private linkedProvedProperties(runId: string, task: WorkspaceTaskPlan): FormalPropertyState[] {
+    const formal = this.store.get(runId)?.formal;
+    if (!formal) return [];
+    return linkPropertiesToTask(task, formal.properties).filter((p) => p.status === "proved");
+  }
+
+  /** Server-side conformance for one code task; records levels and returns issues. */
+  private async checkTaskConformance(input: {
+    runId: string;
+    task: WorkspaceTaskPlan;
+    executionCwd: string;
+    properties: readonly FormalPropertyState[];
+    reviewerConformance?: Record<string, "ok" | "mismatch">;
+    reviewerApproved: boolean;
+    threadId: string;
+    parentId?: string;
+    signal: AbortSignal;
+  }): Promise<string[]> {
+    const formal = this.store.get(input.runId)?.formal;
+    if (!formal || input.properties.length === 0) return [];
+    const ids = input.properties.map((p) => p.id);
+    const reviewed: Record<string, { level: "reviewed" | "none"; evidence: string[] }> = {};
+    const issues: string[] = [];
+    for (const id of ids) {
+      const v = input.reviewerConformance?.[id];
+      if (input.reviewerApproved && v === "ok") {
+        reviewed[id] = { level: "reviewed", evidence: [`reviewer: ${input.task.id} conforms`] };
+      } else {
+        reviewed[id] = { level: "none", evidence: [] };
+        if (v === "mismatch") issues.push(`${id}: reviewer found the code does not match the model.`);
+        else if (input.reviewerApproved) issues.push(`${id}: reviewer gave no conformance verdict.`);
+      }
+    }
+    this.store.mutate(input.runId, (r) => {
+      if (r.formal) r.formal = applyConformance(r.formal, reviewed);
+    });
+
+    const { cfg, formalDir, conformanceTimeoutMs } = await this.anttConfigFor(input.runId, formal);
+    const manifestFile = conformanceManifestPath(input.executionCwd, formalDir, input.task.id);
+    const result = await runConformance({
+      mode: formal.conformanceMode,
+      manifestFile,
+      cwd: input.executionCwd,
+      formalRoot: formal.root,
+      cfg,
+      propertyIds: ids,
+      timeoutMs: conformanceTimeoutMs,
+      signal: input.signal,
+    });
+    this.store.mutate(input.runId, (r) => {
+      if (r.formal) r.formal = applyConformance(r.formal, result.perProperty);
+    });
+    issues.push(...result.issues);
+    const levels = (this.store.get(input.runId)?.formal?.properties ?? [])
+      .filter((p) => ids.includes(p.id))
+      .map((p) => `${p.id}: ${p.conformance}`);
+    const target = formal.conformanceMode === "review" ? "reviewed" : formal.conformanceMode === "property_tests" ? "property_tested" : "differential_tested";
+    const reached = (this.store.get(input.runId)?.formal?.properties ?? [])
+      .filter((p) => ids.includes(p.id))
+      .every((p) => p.conformance === target || (target === "property_tested" && p.conformance === "differential_tested"));
+    this.postVerification(input.runId, {
+      threadId: input.threadId,
+      ...(input.parentId ? { parentId: input.parentId } : {}),
+      verdict: reached && issues.length === 0 ? "APPROVED" : "CHANGES_REQUESTED",
+      summary: `Conformance (${formal.conformanceMode}): ${levels.join(", ")}`,
+      body: [`Target: ${target}`, ...levels.map((l) => `- ${l}`), ...(issues.length > 0 ? ["", "Issues:", ...issues.map((i) => `- ${i}`)] : [])].join("\n"),
+    });
+    return reached ? issues.filter((i) => !/reviewer gave no conformance verdict/.test(i)) : issues;
+  }
+
+  /** Final-gate formal check: fresh cache, proved-kernel recheck, standalone prints, tamper check. */
+  private async runFinalFormalCheck(runId: string, signal: AbortSignal): Promise<string> {
+    const run = this.store.get(runId);
+    const formal = run?.formal;
+    if (!run || !formal || formal.properties.length === 0) return "";
+    this.ensureFormalThread(runId);
+    const { cfg, finalKernelRecheck: useCore } = await this.anttConfigFor(runId, formal);
+    const approvedNow = approvedPropertiesHash(formal.properties);
+    const approvalIssue =
+      formal.approvedHash && approvedNow !== formal.approvedHash
+        ? "The formal property list differs from what was approved at the plan gate."
+        : "";
+    let summary: string;
+    try {
+      const result = await finalKernelRecheck({
+        cfg,
+        root: formal.root,
+        libraryName: formal.libraryName,
+        properties: formal.properties,
+        useCoreKernel: useCore,
+        signal,
+      });
+      this.recordFormalCheck(runId, "final", result.verification, true);
+      this.store.mutate(runId, (r) => {
+        if (!r.formal) return;
+        for (const p of r.formal.properties) {
+          const k = result.perProperty[p.id];
+          if (!k) continue;
+          p.kernelRecheck = k.kernel;
+          if (k.standalonePrint) p.standalonePrint = k.standalonePrint;
+          if (k.kernelOutput) p.kernelOutput = k.kernelOutput;
+          if (k.error && k.kernel === "failed") p.lastError = k.error.slice(0, 1000);
+        }
+      });
+      const after = this.store.get(runId)?.formal;
+      const table = after ? formatTraceabilityTable(after) : "";
+      const ok = result.ok && !approvalIssue;
+      this.postVerification(runId, {
+        verdict: ok ? "PROVED" : "PROOF_FAILED",
+        summary: ok
+          ? `Final check: proofs re-verified from an empty cache${useCore ? " and by the proved kernel (antt-core)" : ""}.`
+          : "Final check found problems with the formal proofs.",
+        body: [table, "", this.formatVerificationBody(result.verification), approvalIssue].filter(Boolean).join("\n"),
+      });
+      summary = [
+        "## Formal Verification",
+        ok
+          ? "Proofs re-checked from an empty cache" + (useCore ? " and by the proved kernel." : ".")
+          : `⚠ Final formal check failed${approvalIssue ? `: ${approvalIssue}` : ""}.`,
+        table,
+        "Proofs are about the model. Code conformance shows how strongly the code is tied to it; read each theorem's printed statement in the run details before approving.",
+      ].join("\n\n"); // blank lines: a markdown table must not touch the paragraphs around it
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.store.appendLog(runId, "error", `Final formal check failed: ${msg}`);
+      summary = `## Formal Verification\n\n⚠ Final formal check could not run: ${msg}`;
+    }
+    return summary;
+  }
+
   private async runDebateLoop(
     runId: string,
     launches: Record<"proposer" | "critic" | "synthesizer" | "executor" | "reviewer", ResolvedRoleLaunch>,
@@ -1357,6 +1980,7 @@ export class AdeDebateEngine {
     if (!run) return;
 
     const effectiveSpecMode = specModeOverride ?? run.config.specMode ?? "embedded";
+    const formalOn = run.config.verification?.mode === "antt";
     const initialSpecSeed =
       effectiveSpecMode !== "off" && run.spec?.markdown.trim()
         ? { title: run.spec.title, markdown: run.spec.markdown }
@@ -1388,7 +2012,7 @@ export class AdeDebateEngine {
       run.targets,
       run.config.autoCreateWorktree,
       runSlug,
-      { specMode: effectiveSpecMode },
+      { specMode: effectiveSpecMode, formal: formalOn },
     );
 
     for (let round = startRound; round <= targetEndRound; round++) {
@@ -1440,12 +2064,14 @@ export class AdeDebateEngine {
               autoCreateWorktree: run.config.autoCreateWorktree,
               specMode: effectiveSpecMode,
               specSeed: initialSpecSeed,
+              formal: formalOn,
             })
           : buildProposerRevisionPrompt({
               round,
               criticFeedback: state.latestCriticFeedback || "Refine the plan.",
               userNote: round === startRound ? humanFeedbackNote : undefined,
               specMode: effectiveSpecMode,
+              formal: formalOn,
             });
       const proposerPrompt = debateReplies
         ? `${baseProposerPrompt}\n\n${debateReplies}`
@@ -1483,7 +2109,7 @@ export class AdeDebateEngine {
             run.targets,
             run.config.autoCreateWorktree,
             runSlug,
-            { specMode: effectiveSpecMode },
+            { specMode: effectiveSpecMode, formal: formalOn },
           );
           return { text, value: { text, parsed } };
         },
@@ -1545,6 +2171,7 @@ export class AdeDebateEngine {
         contextBrief: isFirstCriticTurn ? run.docsContextSummary : undefined,
         proposalText,
         specMode: effectiveSpecMode,
+        formal: formalOn,
       });
 
       const criticAgent = state.criticAgent;
@@ -1611,6 +2238,7 @@ export class AdeDebateEngine {
     let finalSummary = latestProposal.summary;
     let finalTasks: WorkspaceTaskPlan[] = latestProposal.tasks;
     let finalParsedSpec = latestProposal.spec;
+    let finalFormalProperties = latestProposal.formalProperties;
     let finalWarnings = latestProposal.warnings;
 
     if (!consensus) {
@@ -1667,6 +2295,7 @@ export class AdeDebateEngine {
               goal: run.goal,
               debateTranscript: transcript,
               specMode: effectiveSpecMode,
+              formal: formalOn,
             }),
             signal,
             () => this.store.appendLog(runId, "warn", "Synthesizer paused awaiting permission."),
@@ -1682,7 +2311,7 @@ export class AdeDebateEngine {
             run.targets,
             run.config.autoCreateWorktree,
             runSlug,
-            { specMode: effectiveSpecMode },
+            { specMode: effectiveSpecMode, formal: formalOn },
           );
           return { text, value: { text, parsed } };
         },
@@ -1694,6 +2323,7 @@ export class AdeDebateEngine {
       finalSummary = parsedPlan.summary;
       finalTasks = parsedPlan.tasks;
       finalParsedSpec = parsedPlan.spec;
+      finalFormalProperties = parsedPlan.formalProperties;
       finalWarnings = parsedPlan.warnings;
 
       this.store.mutate(runId, (r) => {
@@ -1712,11 +2342,14 @@ export class AdeDebateEngine {
       this.store.appendLog(runId, "warn", warning);
     }
 
+    const formalPlan = formalOn ? await this.planFormal(runId, finalTasks, finalFormalProperties) : null;
+
     let persistedSpecInfo: { title: string; version: number; length: number } | null = null;
     this.store.mutate(runId, (r) => {
       r.consensusReached = consensus;
       r.agreedPlanSummary = finalSummary;
-      r.tasksPlan = finalTasks;
+      r.tasksPlan = formalPlan ? formalPlan.tasks : finalTasks;
+      r.formal = formalPlan ? formalPlan.state : null;
       if (effectiveSpecMode !== "off" && finalParsedSpec) {
         const now = new Date().toISOString();
         const hadExistingSpec = Boolean(r.spec);
@@ -1837,7 +2470,7 @@ export class AdeDebateEngine {
       }
       for (const task of toStart) {
         pendingTaskIds.delete(task.id);
-        const promise = this.executeSingleTask({
+        const promise = (task.kind === "formal" ? this.executeFormalTask.bind(this) : this.executeSingleTask.bind(this))({
           runId,
           task,
           launches,
@@ -1994,7 +2627,36 @@ export class AdeDebateEngine {
           ? { title: run.spec.title, markdown: run.spec.markdown }
           : null;
 
-      const basePrompt = revisionNote
+      const formalProps = this.linkedProvedProperties(runId, task);
+      const formalState = formalProps.length > 0 ? this.store.get(runId)?.formal ?? null : null;
+      const formalNow = this.store.get(runId)?.formal;
+      if (formalNow && formalProps.length === 0 && linkPropertiesToTask(task, formalNow.properties).length > 0) {
+        this.store.appendLog(
+          runId,
+          "warn",
+          `Task "${task.title}" runs without a proved model: its formal properties were not proved, so no conformance is checked.`,
+        );
+      }
+      let formalExecSection = "";
+      if (formalState) {
+        const { formalDir } = await this.anttConfigFor(runId, formalState);
+        formalExecSection = buildFormalExecutorSection({
+          formalRoot: formalState.root,
+          properties: formalProps,
+          conformanceMode: formalState.conformanceMode,
+          manifestPath: conformanceManifestPath(executionCwd, formalDir, task.id),
+          cases: formalState.conformanceMode === "differential" ? await readConformanceCases(formalState.root) : [],
+        });
+      }
+      const formalReviewSection = formalState
+        ? buildFormalReviewerSection({
+            formalRoot: formalState.root,
+            properties: formalProps,
+            conformanceMode: formalState.conformanceMode,
+          })
+        : "";
+
+      const corePrompt = revisionNote
         ? [
             `Human reviewer requested the following revisions:\n\n${revisionNote}`,
             activeSpec
@@ -2014,6 +2676,7 @@ export class AdeDebateEngine {
             dependencyOutputs,
             spec: activeSpec,
           });
+      const basePrompt = formalExecSection ? `${corePrompt}\n\n${formalExecSection}` : corePrompt;
 
       // Revisions run as a single part; otherwise execute the planned parts in order.
       const parts = revisionNote
@@ -2290,6 +2953,19 @@ export class AdeDebateEngine {
         });
       }
 
+      if (formalProps.length > 0 && run.config.maxReviewCycles === 0) {
+        await this.checkTaskConformance({
+          runId,
+          task,
+          executionCwd,
+          properties: formalProps,
+          reviewerApproved: false,
+          threadId,
+          ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
+          signal,
+        });
+      }
+
       // Holistic verification loop (Reviewer vs Executor) over the whole task.
       for (let cycle = 1; cycle <= run.config.maxReviewCycles; cycle++) {
         if (signal.aborted) throw new Error("Run canceled.");
@@ -2301,7 +2977,7 @@ export class AdeDebateEngine {
         });
 
         const reviewer = await ensureReviewer();
-        const reviewPrompt = buildReviewerPrompt({
+        const baseReviewPrompt = buildReviewerPrompt({
           goal: run.goal,
           taskTitle: task.title,
           taskDescription: task.description,
@@ -2310,9 +2986,10 @@ export class AdeDebateEngine {
           diffStat: diff.diffStat,
           spec: activeSpec,
         });
+        const reviewPrompt = formalReviewSection ? `${baseReviewPrompt}\n\n${formalReviewSection}` : baseReviewPrompt;
 
         const reviewPostId = makeId("post");
-        const { text: reviewText, parsed: parsedReview } = await this.forumTurn(
+        const { text: reviewText, parsed: reviewerVerdict } = await this.forumTurn(
           runId,
           {
             id: reviewPostId,
@@ -2349,6 +3026,27 @@ export class AdeDebateEngine {
             verdict: parsed.verdict,
           }),
         );
+        let parsedReview = reviewerVerdict;
+        if (formalProps.length > 0 && reviewerVerdict.verdict === "APPROVED") {
+          const conformanceIssues = await this.checkTaskConformance({
+            runId,
+            task,
+            executionCwd,
+            properties: formalProps,
+            ...(reviewerVerdict.conformance ? { reviewerConformance: reviewerVerdict.conformance } : {}),
+            reviewerApproved: true,
+            threadId,
+            parentId: reviewPostId,
+            signal,
+          });
+          if (conformanceIssues.length > 0) {
+            parsedReview = {
+              verdict: "CHANGES_REQUESTED",
+              summary: `Model conformance not reached: ${conformanceIssues.length} issue(s).`,
+              issues: conformanceIssues,
+            };
+          }
+        }
         updateTask((ex) => {
           ex.lastReviewVerdict = parsedReview.verdict;
           ex.lastReviewOutput = reviewText;
