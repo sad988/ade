@@ -569,6 +569,8 @@ function expectLifecycle(finished: AdeRun, gated: AdeRun, turns: Turn[], formalR
   const formal = finished.formal!;
   expect(formal.root).toBe(formalRoot);
   expect(formal.approvedHash).toMatch(/^[0-9a-f]{64}$/);
+  expect(formal.modelHash).toMatch(/^[0-9a-f]{64}$/);
+  expect(formal.modelLockedAt).toBeTruthy();
   expect(formal.proofAttempts).toBe(2);
   expect(formal.checks.filter((c) => c.kind === "proof").map((c) => c.ok)).toEqual([false, true]);
   expect(formal.checks.at(-1)).toMatchObject({ kind: "final", ok: true, freshCache: true });

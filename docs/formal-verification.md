@@ -40,7 +40,11 @@ code conformance target, and whether to recheck with the proved kernel at the fi
    - refuses axioms outside the approved list;
    - checks that every approved theorem exists, with the approved signature when one was given;
    - locks each statement (`antt type` output, sha256) the first time it is proved, and
-     reports any later change as `tampered`.
+     reports any later change as `tampered`;
+   - when the model is accepted, locks the whole model too: sha256 of every file under
+     `formal/src` (`modelHash`). The revision recheck and the final recheck compare against it.
+     A statement prints the same after a definition it mentions changes (`MAX = 3` → `5`), so
+     the statement hash alone would not catch that.
    Refusals go back to the prover as a fix turn, up to *max proof attempts*.
 4. **Code tasks.** Executors get the locked statements and must write evidence:
    `<workspace>/formal/conformance/<taskId>.json`:
@@ -77,13 +81,13 @@ code conformance target, and whether to recheck with the proved kernel at the fi
 
 - Only the prover may edit the model; the permission hook denies other ADE agents' file
   edits under the model folder (except `formal/conformance/`), and everyone's edits to
-  `antt-project.json`. Shell edits are not parsed, but the statement hashes catch them.
+  `antt-project.json`. Shell edits are not parsed, but the statement and model hashes catch them.
   The hook only sees requests that the provider asks permission for. With
   `agentPermissionMode: autonomous` (the default), agents run in their bypass mode and ask
   nothing, so the hook never fires. Only with `provider_default` do agents ask, so only then does the guard deny writes as they happen (`guarded` picks the same unattended mode as `autonomous` in `pickModeForRole`).
-  In both modes the proof gate and the final recheck still catch tampering: the statement hash
-  locked at approval, the approved signature, the restored `antt-project.json`, and the axiom
-  and hole checks.
+  In both modes the proof gate and the final recheck still catch tampering: the statement
+  hashes and the model hash locked at the proof gate, the approved signature, the restored
+  `antt-project.json`, and the axiom and hole checks.
 - Each run has its own AnTT cache (`$PASEO_HOME/ade-antt-cache/<runId>`), deleted with the run;
   AnTT trusts its cache, so it is never shared.
 - `testCommand` and differential commands are argv (no shell), run in the task workspace with
@@ -112,4 +116,4 @@ The second line runs the whole lifecycle and the proof gate against the real `an
 
 ## Live-app verification
 
-The manual checklist for a real Paseo app and a real LLM provider is in `docs/formal-verification-live-checklist.md`. A live run with real Claude agents (2026-12-20) passed items 1–4 and 7–10 and the cache cleanup check. It found and fixed two bugs: tool output hidden from the prover, and the final-gate table markdown. The hook-level guard under `provider_default`, live tamper and missing-AnTT runs, and the visual UI check are still PENDING.
+The manual checklist for a real Paseo app and a real LLM provider is in `docs/formal-verification-live-checklist.md`. Live runs with real Claude agents (2026-12-20) passed every item except the visual UI check (item 11), which needs a person. They found and fixed three problems: tool output hidden from the prover, the final-gate table markdown, and definition changes after the proof that statement hashes cannot see (now caught by the model source lock).

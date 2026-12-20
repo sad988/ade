@@ -123,6 +123,13 @@ export const FormalStateSchema = z.object({
   approvedHash: z.string().optional(),
   approvedAt: z.string().optional(),
   proofAttempts: z.number().int().nonnegative().default(0),
+  /**
+   * sha256 of every file under `<root>/src` when the proof gate last accepted the model. Later
+   * checks compare against it, so a change to any definition a statement mentions (not only to
+   * the statement text) is caught.
+   */
+  modelHash: z.string().optional(),
+  modelLockedAt: z.string().optional(),
   checks: z.array(FormalCheckRecordSchema).default([]),
 });
 export type FormalState = z.infer<typeof FormalStateSchema>;

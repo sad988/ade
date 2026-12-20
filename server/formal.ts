@@ -383,8 +383,34 @@ export interface PropertyCheck {
   error?: string;
 }
 
+/** sha256 over the relative path and content of every file under `<root>/src`, in sorted order. */
+export async function modelSourceHash(root: string): Promise<string> {
+  const srcDir = path.join(root, "src");
+  const files: string[] = [];
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) files.push(full);
+    }
+  };
+  await walk(srcDir);
+  files.sort();
+  const hash = createHash("sha256");
+  for (const file of files) {
+    hash.update(path.relative(srcDir, file).split(path.sep).join("/"));
+    hash.update("\0");
+    hash.update(await readFile(file));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
 export interface FormalVerification {
   ok: boolean;
+  /** Hash of the model sources this check saw (see `modelSourceHash`). */
+  modelHash?: string;
   outcome: AnttOutcome;
   verdict?: string;
   durationMs: number;
@@ -431,6 +457,8 @@ export async function verifyFormalProject(input: {
   root: string;
   libraryName: string;
   properties: readonly FormalPropertyState[];
+  /** When set, any change to the model sources since this hash was taken marks the proofs tampered. */
+  lockedModelHash?: string | undefined;
   signal?: AbortSignal;
 }): Promise<FormalVerification> {
   const { cfg, root, libraryName, properties, signal } = input;
@@ -438,6 +466,13 @@ export async function verifyFormalProject(input: {
   const issues: string[] = [];
   const integrity = await ensureFormalProject(root, libraryName, cfg);
   issues.push(...integrity.issues);
+  const modelHash = await modelSourceHash(root);
+  const modelChanged = Boolean(input.lockedModelHash && input.lockedModelHash !== modelHash);
+  if (modelChanged) {
+    issues.push(
+      "The model sources changed after the proofs were accepted (a definition, proof or statement under src/ was edited). Only the prover may change the model, and only through a new proof attempt.",
+    );
+  }
   await mkdir(cfg.cacheDir, { recursive: true });
   const env = anttEnv(cfg.cacheDir);
   const srcDir = path.join(root, "src");
@@ -453,6 +488,7 @@ export async function verifyFormalProject(input: {
     return {
       ok: false,
       outcome: report.outcome,
+      modelHash,
       durationMs: Date.now() - started,
       holes: 0,
       axioms: [],
@@ -554,15 +590,17 @@ export async function verifyFormalProject(input: {
       issues.push(`${prop.id}: the statement of \`${located.qualifiedName}\` changed after it was proved and locked. Restore it.`);
       continue;
     }
-    const proved = globalOk;
+    const proved = globalOk && !modelChanged;
     results.push({
       propertyId: prop.id,
       qualifiedName: located.qualifiedName,
-      status: proved ? "proved" : "failed",
+      status: modelChanged ? "tampered" : proved ? "proved" : "failed",
       file,
       ...(typeText ? { typeText } : {}),
       ...(hash ? { hash } : {}),
-      ...(proved ? {} : { error: "The model does not check yet." }),
+      ...(proved
+        ? {}
+        : { error: modelChanged ? "Model sources changed after the proof was accepted." : "The model does not check yet." }),
     });
   }
 
@@ -570,6 +608,7 @@ export async function verifyFormalProject(input: {
   const ok = report.outcome === "accepted" && issues.length === 0 && (properties.length === 0 || allProved);
   return {
     ok,
+    modelHash,
     outcome: ok ? "accepted" : outcome === "accepted" ? "refused" : outcome,
     ...(parsed?.verdict ? { verdict: parsed.verdict } : {}),
     durationMs: Date.now() - started,
@@ -599,6 +638,7 @@ export async function finalKernelRecheck(input: {
   libraryName: string;
   properties: readonly FormalPropertyState[];
   useCoreKernel: boolean;
+  lockedModelHash?: string | undefined;
   signal?: AbortSignal;
 }): Promise<KernelRecheckResult> {
   const freshCache = await mkdtemp(path.join(os.tmpdir(), "ade-antt-final-"));
@@ -609,6 +649,7 @@ export async function finalKernelRecheck(input: {
       root: input.root,
       libraryName: input.libraryName,
       properties: input.properties,
+      lockedModelHash: input.lockedModelHash,
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const perProperty: KernelRecheckResult["perProperty"] = {};

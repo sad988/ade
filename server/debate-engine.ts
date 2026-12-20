@@ -1551,6 +1551,11 @@ export class AdeDebateEngine {
     this.store.mutate(runId, (r) => {
       if (!r.formal) return;
       r.formal = applyVerification(r.formal, result);
+      // Lock the whole model when the proof gate accepts it; later checks compare against it.
+      if (kind === "proof" && result.ok && result.modelHash) {
+        r.formal.modelHash = result.modelHash;
+        r.formal.modelLockedAt = new Date().toISOString();
+      }
       r.formal.checks.push({
         at: new Date().toISOString(),
         kind,
@@ -1628,7 +1633,14 @@ export class AdeDebateEngine {
 
       // On a revision whose model already passed, only re-verify (tamper check).
       if (revisionNote && formal.properties.every((p) => p.status === "proved")) {
-        const recheck = await verifyFormalProject({ cfg, root: formal.root, libraryName: formal.libraryName, properties: formal.properties, signal });
+        const recheck = await verifyFormalProject({
+          cfg,
+          root: formal.root,
+          libraryName: formal.libraryName,
+          properties: formal.properties,
+          lockedModelHash: formal.modelHash,
+          signal,
+        });
         this.recordFormalCheck(runId, "recheck", recheck);
         this.postVerification(runId, {
           verdict: recheck.ok ? "PROVED" : "PROOF_FAILED",
@@ -1922,6 +1934,7 @@ export class AdeDebateEngine {
         libraryName: formal.libraryName,
         properties: formal.properties,
         useCoreKernel: useCore,
+        lockedModelHash: formal.modelHash,
         signal,
       });
       this.recordFormalCheck(runId, "final", result.verification, true);

@@ -31,6 +31,7 @@ describe.skipIf(!enabled)("formal verification against the real antt", () => {
   let root: string;
   let cfg: AnttConfig;
   let props: FormalPropertyState[];
+  let lockedModelHash = "";
 
   beforeAll(async () => {
     dir = await mkdtemp(path.join(os.tmpdir(), "ade-antt-it-"));
@@ -82,6 +83,8 @@ describe.skipIf(!enabled)("formal verification against the real antt", () => {
     expect(fp1.qualifiedName).toBe("model.Pipeline.lag-bound");
     expect(fp1.typeText).toBe("(acts : List Act) → (run init acts).started ≤ (run init acts).reviewed + 2");
     expect(fp1.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.modelHash).toMatch(/^[0-9a-f]{64}$/);
+    lockedModelHash = res.modelHash!;
     props = props.map((p) => {
       const r = res.properties.find((x) => x.propertyId === p.id)!;
       return { ...p, qualifiedName: r.qualifiedName, status: r.status, lockedHash: r.hash!, lockedType: r.typeText! };
@@ -133,6 +136,40 @@ describe.skipIf(!enabled)("formal verification against the real antt", () => {
     } finally {
       await writeFile(file, original, "utf8");
     }
+  }, 600_000);
+
+  // Found in a live run: statements mention definitions (`init` here), so changing a definition
+  // after the proof changes what a theorem means while its printed statement stays the same.
+  it("detects a changed definition after the proof through the model source lock", async () => {
+    const file = path.join(root, "src", "Pipeline.antt");
+    const original = await readFile(file, "utf8");
+    try {
+      const changed = original.replace(
+        "init = record { started = 0; reviewed = 0 }",
+        "init = record { started = 1; reviewed = 1 }",
+      );
+      expect(changed).not.toBe(original);
+      await writeFile(file, changed, "utf8");
+      // Statement hashes alone do not see it: the model still checks and every statement prints the same.
+      const unlocked = await verifyFormalProject({ cfg, root, libraryName: FORMAL_LIBRARY_NAME, properties: props });
+      expect(unlocked.ok).toBe(true);
+      expect(unlocked.modelHash).not.toBe(lockedModelHash);
+      // The model source lock does.
+      const locked = await verifyFormalProject({
+        cfg,
+        root,
+        libraryName: FORMAL_LIBRARY_NAME,
+        properties: props,
+        lockedModelHash,
+      });
+      expect(locked.ok).toBe(false);
+      expect(locked.properties.map((p) => p.status)).toEqual(["tampered", "tampered"]);
+      expect(locked.issues.join("\n")).toMatch(/model sources changed/);
+    } finally {
+      await writeFile(file, original, "utf8");
+    }
+    const restored = await verifyFormalProject({ cfg, root, libraryName: FORMAL_LIBRARY_NAME, properties: props, lockedModelHash });
+    expect(restored.ok).toBe(true);
   }, 600_000);
 
   it("refuses holes and unapproved axioms, and restores a tampered project file", async () => {
