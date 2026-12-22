@@ -1,14 +1,24 @@
 /**
- * Run scheduler for Continuous Mode.
+ * Run scheduler for Continuous Mode (formally checked in AnTT: slot bound, order, idempotent
+ * acquire, and a wait bound of 2·(20 − base score) + queue length starts; see docs/continuous-mode.md).
  *
  * Every run's lifecycle asks for a slot before it does work (docs, debate, execution) and gives
  * the slot back while it waits at an approval gate or when it ends. At most `limit` runs hold a
- * slot at once; the rest wait in order:
- *   1. "resume" waiters (runs already started: returning from a gate, or resumed after a restart),
- *   2. then higher priority,
- *   3. then earlier queue time.
+ * slot at once; the rest wait in order of a score, highest first:
+ *   score = priority + RESUME_BOOST for "resume" waiters (runs already started: returning from a
+ *           gate, or resumed after a restart) + 1 for every AGING_PASSES times the waiter was
+ *           passed over (another run started while it could have started);
+ * then earlier queue time, then arrival order. RESUME_BOOST is larger than the priority range, so
+ * resumed runs go first and priority decides among equals, until ageing lifts a long-waiting run:
+ * no stream of resumed or higher-priority runs keeps a job waiting forever while slots free.
  * While the queue is paused, fresh runs do not start; runs that already started keep going.
+ * Lowering the limit evicts nobody: active runs drain and no run starts until active < limit.
  */
+
+/** A waiter gains one score point each time it is passed over this many times. */
+export const AGING_PASSES = 2;
+/** Score bonus of "resume" waiters; larger than the whole priority range (0–9). */
+export const RESUME_BOOST = 10;
 
 export type SlotKind = "fresh" | "resume";
 
@@ -23,6 +33,9 @@ export interface SlotRequest {
 interface Waiter extends SlotRequest {
   runId: string;
   seq: number;
+  /** Times another run started while this one could have started. */
+  passed: number;
+  promise: Promise<void>;
   resolve: () => void;
   reject: (error: Error) => void;
   cleanup: () => void;
@@ -85,32 +98,43 @@ export class RunScheduler {
   }
 
   /**
-   * Resolve once the run holds a slot. Idempotent: a run that already holds one resolves at once.
+   * Resolve once the run holds a slot. Idempotent: a run that already holds one resolves at once,
+   * and a run that is already waiting gets its pending promise back (one waiter per run; the first
+   * call's request and signal stay in force).
    * Rejects with "Run canceled." when the signal aborts while waiting.
    */
   acquire(runId: string, request: SlotRequest, signal?: AbortSignal): Promise<void> {
     if (this.active.has(runId)) return Promise.resolve();
+    const pending = this.waiters.find((w) => w.runId === runId);
+    if (pending) return pending.promise;
     if (signal?.aborted) return Promise.reject(new Error("Run canceled."));
-    return new Promise<void>((resolve, reject) => {
-      const onAbort = () => {
-        this.waiters = this.waiters.filter((w) => w !== waiter);
-        waiter.cleanup();
-        this.onChange();
-        reject(new Error("Run canceled."));
-      };
-      const waiter: Waiter = {
-        ...request,
-        runId,
-        seq: this.seq++,
-        resolve,
-        reject,
-        cleanup: () => signal?.removeEventListener("abort", onAbort),
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.waiters.push(waiter);
-      this.pump();
-      this.onChange();
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
     });
+    const onAbort = () => {
+      this.waiters = this.waiters.filter((w) => w !== waiter);
+      waiter.cleanup();
+      this.onChange();
+      reject(new Error("Run canceled."));
+    };
+    const waiter: Waiter = {
+      ...request,
+      runId,
+      seq: this.seq++,
+      passed: 0,
+      promise,
+      resolve,
+      reject,
+      cleanup: () => signal?.removeEventListener("abort", onAbort),
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.waiters.push(waiter);
+    this.pump();
+    this.onChange();
+    return promise;
   }
 
   /** Give the run's slot back (no-op when it holds none). */
@@ -147,18 +171,27 @@ export class RunScheduler {
 
   private ordered(): Waiter[] {
     return [...this.waiters].sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === "resume" ? -1 : 1;
-      if (a.priority !== b.priority) return b.priority - a.priority;
-      if (a.queuedAt !== b.queuedAt) return a.queuedAt.localeCompare(b.queuedAt);
+      const sa = waiterScore(a);
+      const sb = waiterScore(b);
+      if (sa !== sb) return sb - sa;
+      // ISO timestamps of one format sort by time as plain strings (no locale rules).
+      if (a.queuedAt !== b.queuedAt) return a.queuedAt < b.queuedAt ? -1 : 1;
       return a.seq - b.seq;
     });
   }
 
+  private canStart(w: Waiter): boolean {
+    return w.kind === "resume" || w.bypassPause === true || !this.paused;
+  }
+
   private pump(): void {
     while (this.active.size < this.limit) {
-      const next = this.ordered().find((w) => w.kind === "resume" || w.bypassPause === true || !this.paused);
+      const next = this.ordered().find((w) => this.canStart(w));
       if (!next) return;
       this.waiters = this.waiters.filter((w) => w !== next);
+      for (const w of this.waiters) {
+        if (this.canStart(w)) w.passed++;
+      }
       next.cleanup();
       this.active.add(next.runId);
       next.resolve();
@@ -166,8 +199,12 @@ export class RunScheduler {
   }
 }
 
+function waiterScore(w: Waiter): number {
+  return w.priority + (w.kind === "resume" ? RESUME_BOOST : 0) + Math.floor(w.passed / AGING_PASSES);
+}
+
 /** Gate policy → run config fields. */
-export function gatePolicyConfig(policy: "manual" | "review_plan" | "auto_if_green" | "full_auto"): {
+export function gatePolicyConfig(policy: GatePolicyName): {
   requirePlanApproval: boolean;
   requireFinalApproval: boolean;
   approvalTimeoutMinutes: number;
@@ -183,4 +220,33 @@ export function gatePolicyConfig(policy: "manual" | "review_plan" | "auto_if_gre
     case "full_auto":
       return { requirePlanApproval: false, requireFinalApproval: false, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: false };
   }
+}
+
+export type GatePolicyName = "manual" | "review_plan" | "auto_if_green" | "full_auto";
+
+/** Gate policies from least to most automatic. */
+export const GATE_POLICY_AUTOMATION: readonly GatePolicyName[] = ["manual", "review_plan", "auto_if_green", "full_auto"];
+
+/** The requested policy, lowered to `cap` when it is more automatic than the cap allows. */
+export function capGatePolicy(policy: GatePolicyName, cap: GatePolicyName): GatePolicyName {
+  const rank = GATE_POLICY_AUTOMATION.indexOf(policy);
+  // An unknown policy is never trusted to be within the cap.
+  return rank < 0 || rank > GATE_POLICY_AUTOMATION.indexOf(cap) ? cap : policy;
+}
+
+/** Run config fields that belong to the gate policy (approvals, timeouts, auto-approve). */
+export const GATE_CONFIG_FIELDS = [
+  "requirePlanApproval",
+  "requireFinalApproval",
+  "approvalTimeoutMinutes",
+  "onPlanTimeout",
+  "onFinalTimeout",
+  "finalAutoApproveIfGreen",
+] as const;
+
+/** Config overrides without the gate fields (the gate policy sets those). */
+export function withoutGateFields<T extends object>(config: T): Omit<T, (typeof GATE_CONFIG_FIELDS)[number]> {
+  const copy = { ...config } as Record<string, unknown>;
+  for (const key of GATE_CONFIG_FIELDS) delete copy[key];
+  return copy as Omit<T, (typeof GATE_CONFIG_FIELDS)[number]>;
 }

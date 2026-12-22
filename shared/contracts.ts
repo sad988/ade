@@ -278,6 +278,10 @@ const COMMIT_TYPE_ALIASES: Record<string, CommitType> = {
   doc: "docs",
   tests: "test",
 };
+/** Every word that names a commit type (types and aliases), longest first so regex alternation never stops at a prefix. */
+export const COMMIT_TYPE_WORDS: readonly string[] = [...COMMIT_TYPES, ...Object.keys(COMMIT_TYPE_ALIASES)].sort(
+  (a, b) => b.length - a.length || a.localeCompare(b),
+);
 /** Normalize a user-given commit type (case, aliases); null when it is not a known type. */
 export function normalizeCommitType(value: unknown): CommitType | null {
   if (typeof value !== "string") return null;
@@ -423,6 +427,8 @@ export const AdeRunSchema = z.object({
         message: z.string().optional(),
         skipped: z.string().optional(),
         error: z.string().optional(),
+        /** Changed files left out of the commit (secrets such as `.env` or keys, or too large). */
+        excluded: z.array(z.string()).optional(),
       }),
     )
     .optional(),
@@ -757,7 +763,9 @@ export type SubmitJobInput = z.infer<typeof SubmitJobInputSchema>;
 
 export const submitJobRpc = defineRpc({
   name: "ade.jobs.submit",
-  input: SubmitJobInputSchema.extend({ source: IntakeSourceSchema.default("ui") }),
+  // Callers that do not say where a job comes from are treated as "rpc" (capped by
+  // intakeMaxGatePolicy); the Queue view sends "ui" explicitly.
+  input: SubmitJobInputSchema.extend({ source: IntakeSourceSchema.default("rpc") }),
   output: z.object({
     run: AdeRunSchema,
     /** True when an active run with the same dedupeKey already existed and was returned instead. */

@@ -55,6 +55,8 @@ export const adeSettingsSchema = z.object({
   maxResumeAttempts: z.number().int().min(0).max(10).default(3),
   /** Gate policy for jobs submitted through the queue (agent tool, inbox folder, quick add). */
   intakeDefaultGatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).default("review_plan"),
+  /** Most automatic gate policy a job from an agent, a job file or the inbox may get (higher requests are lowered). */
+  intakeMaxGatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).default("review_plan"),
   /** Attach the ade_submit_job tool: to every interactive agent, only to ADE agents, or nowhere. */
   submitToolScope: z.enum(["all_agents", "off"]).default("all_agents"),
   /** Watch <project>/.ade/inbox/*.md for jobs. */

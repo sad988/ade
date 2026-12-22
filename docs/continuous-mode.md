@@ -27,7 +27,8 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
                                                                         release slot, record outcome
 ```
 
-- **Scheduler** (`server/scheduler.ts`): at most `maxActiveRuns` runs hold a slot. Order: runs that already started (returning from a gate or resumed after a restart), then priority (0–9, higher first), then queue time. A paused queue starts no fresh run; started runs keep going. A run waiting at a gate holds no slot.
+- **Scheduler** (`server/scheduler.ts`): at most `maxActiveRuns` runs hold a slot. Waiters are ordered by a score, highest first: priority (0–9), plus 10 for runs that already started (returning from a gate or resumed after a restart), plus 1 for every 2 times the waiter was passed over; then queue time. So started runs go first and priority decides among equals, but ageing bounds every wait: runs cycling through gates or a stream of higher-priority jobs cannot keep a job waiting forever. A paused queue starts no fresh run; started runs keep going. A run waiting at a gate holds no slot. `acquire` is idempotent (one waiter per run). Lowering `maxActiveRuns` evicts nobody: active runs drain first.
+  - Formally checked in AnTT (model and differential test against `RunScheduler`, 12,000 random steps): no step starts a run past the limit; the started waiter has the highest score among those allowed to start; a run at a gate holds no slot; no slot stays free while an eligible run waits; and a waiting run with base score *b* (priority + 10 if resumed) starts within 2·(20 − *b*) + (queue length after that phase) starts. The bound counts starts, not time, and is not first-come-first-served: a higher-scoring run that arrives before a waiter has aged still goes ahead of it.
 - **Resumable lifecycle** (`executeRunLifecycle(runId, signal, resumeFrom)`): phases `start | plan_gate | execute | final_gate`, derived from persisted state by `resumePointFor`.
   - `start`: the plan phase is restarted cleanly. Debate turns are cheap; running posts are marked failed.
   - `plan_gate` / `final_gate`: the persisted gate is re-opened with its original deadline. A deadline that passed while ADE was down fires after 1 s. A decision sent before the gate is back is kept (`earlyDecisions`) and applied when it re-opens. Revising a resumed plan gives the new proposer its previous proposal.
@@ -105,7 +106,7 @@ Every row is validated first (fields, project, template). If any row is invalid,
 
 ## Job templates
 
-Templates are presets for a job: gate policy, priority, debate/review depth (`configOverrides`), standing instructions appended to the goal, and extra docs/URLs. Every intake channel accepts one: `template` in the agent tool, `template:` in inbox frontmatter, the chip row in Quick add, and `template` in the RPC. Explicit job settings override the template's.
+Templates are presets for a job: gate policy, priority, debate/review depth (`configOverrides`), standing instructions appended to the goal, and extra docs/URLs. Every intake channel accepts one: `template` in the agent tool, `template:` in inbox frontmatter, the chip row in Quick add, and `template` in the RPC. Explicit job settings override the template's, except the gate fields (approvals, timeouts, auto-approve): those always come from the job's gate policy, so a template cannot turn a `manual` job into one without gates.
 
 Four templates are built in:
 
@@ -124,7 +125,7 @@ User templates live in `~/.paseo/ade-job-templates.json`, either global or limit
   - `commit` (default): when a run completes, ADE commits its changes **locally** on the ADE branch with a Conventional Commits message: `fix: Login crash` + the goal, the tasks, `ADE run: <id>` and `Refs: <id>` for imported rows.
   - `branch`: changes stay uncommitted on the ADE branch.
 
-  **ADE never pushes** and never merges: pushing is your decision. Executor agents are told not to commit or push themselves. The commit type comes from the job (`type` / Quick add / `commitType`), else from its template (Quick fix → `fix`, Feature → `feat`, Chore → `chore`), else from a `type:` prefix in the title, else it is guessed from the title and goal (bug/fix/lỗi/sửa → `fix`, docs/readme → `docs`, refactor, test, perf, ci, cleanup/deps/config → `chore`, otherwise `feat`). Commits run only in ADE-created worktrees whose branch starts with `ade/`, never in your own checkout. Results are kept in `run.delivery` (branch, commit, subject) and shown in run details, the inbox `result.json`, and a notification.
+  **ADE never pushes** and never merges: pushing is your decision. Executor agents are told not to commit or push themselves. The commit type comes from the job (`type` / Quick add / `commitType`), else from its template (Quick fix → `fix`, Feature → `feat`, Chore → `chore`), else from a `type:` prefix in the title, else it is guessed from the title and goal (bug/fix/lỗi/sửa → `fix`, docs/readme → `docs`, refactor, test, perf, ci, cleanup/deps/config → `chore`, otherwise `feat`). Commits run only in ADE-created worktrees whose branch starts with `ade/`, never in your own checkout, and only in worktrees of tasks that completed. ADE stages the changed files one by one (never `git add -A` of everything) and leaves out secrets (`.env`, `.env.*` except `.env.example`/`.sample`/`.template`, `id_rsa`/`id_ed25519`…, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.tfstate`, `.npmrc`, `.netrc`, `credentials.json`) and files over 5 MB; they are listed under `excluded` in `run.delivery`, in the log and in run details. Results are kept in `run.delivery` (branch, commit, subject) and shown in run details, the inbox `result.json`, and a notification.
 - **File conflicts**: at the final gate ADE compares the run's changed files with other ADE runs on the same project. Compared runs are unfinished, or completed within 7 days, and not failed or canceled. Overlaps are listed in the gate summary and in a `Run coordination` forum post. With `blockAutoApproveOnConflicts` (on), a green run still waits for you.
 - **Daily digest** (`dailyDigestHour`, default 18, `-1` = off): one notification per local day covering the last 24 h: completed, failed, working, queued, and waiting for you.
 
@@ -141,13 +142,19 @@ Queued jobs get their worktree workspace only when they get a slot. The branch t
 | `auto_if_green` | none | auto-approved when green, otherwise waits |
 | `full_auto` | none | none |
 
-"Green" (`isRunGreen`): every task completed, every code task's last review `APPROVED` (when reviews are on), and every formal property proved. Runs created from the New Run form keep the existing timeout behaviour.
+"Green" (`isRunGreen`): every task completed, every code task's last review `APPROVED`, and every formal property proved. With reviews off (`maxReviewCycles` 0) a code task is never green, so the final gate waits for you.
+
+Without a final gate (`full_auto`), a run counts as completed only when every task completed. A partial result (a task failed, or no task ran) ends `failed`: it counts for the circuit breaker, is not committed, and its finished tasks stay in their worktrees for you to inspect.
+
+**Limit for jobs from agents and files** (`intakeMaxGatePolicy`, default `review_plan`): jobs from `ade_submit_job`, `ade_import_jobs`, job files and the inbox may not ask for more automation than this. A `full_auto` or `auto_if_green` request (also through a template such as Quick fix or Chore) is lowered to the cap and the run log says so. Quick add in the Queue view (it sends `source: "ui"`) is not limited; `ade.jobs.submit` calls without a `source` count as `rpc` and are capped. RPC clients run on this machine and are trusted (they can also call `ade.runs.create`); the cap protects against agents and job files. This keeps an agent steered by text it read from queuing work that skips human approval.
+
+Runs created from the New Run form keep the existing timeout behaviour.
 
 ## Settings (`ade-config` v7)
 
 - **v6:** `maxActiveRuns` (1–8, 2), `pauseQueueAfterFailures` (0–20, 3), `maxResumeAttempts` (0–10, 3), `intakeDefaultGatePolicy` (`review_plan`), `submitToolScope` (`all_agents` / `off`), `inboxFolderEnabled` (on), `inboxProjectRoots`, `inboxPollSeconds` (10–3600, 30), `autoArchiveWorktreesDays` (0–365, 0 = off).
 - **v7:** `deliveryMode`, `blockAutoApproveOnConflicts` (on), `dailyDigestHour` (-1–23, 18).
-- **v8:** `deliveryMode` is `commit` (default) or `branch`; `pull_request` and the GitHub/Linear intake settings are removed. Migrating from v7 turns `branch` (the old default) and `pull_request` into `commit`.
+- **v8:** `deliveryMode` is `commit` (default) or `branch`; `pull_request` and the GitHub/Linear intake settings are removed. Migrating from v7 turns `branch` (the old default) and `pull_request` into `commit`. `intakeMaxGatePolicy` (`review_plan`) caps the gate policy of jobs from agents, files and the inbox.
 
 **Product defaults (confirmed by the owner, 2026-12-22):** 2 runs working at once; queued jobs use `review_plan`; results are committed locally on the ADE branch with Conventional Commits names and never pushed (pushing is the user's decision); only local users of this machine submit jobs, issues come in as JSON / CSV / Markdown files (no GitHub, no Linear).
 

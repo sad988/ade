@@ -5,8 +5,10 @@
  * - the daily queue digest.
  */
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
-import { type AdeRun, COMMIT_TYPES, type CommitType, normalizeCommitType } from "../shared/contracts";
+import { type AdeRun, COMMIT_TYPE_WORDS, type CommitType, normalizeCommitType } from "../shared/contracts";
 
 const execFileAsync = promisify(execFile);
 
@@ -93,20 +95,86 @@ export function formatConflicts(conflicts: readonly FileConflict[]): string {
 export type DeliveryMode = "branch" | "commit";
 export type DeliveryEntry = NonNullable<AdeRun["delivery"]>[number];
 
-/** ADE-created worktrees of a run (never the user's own checkout). */
+/**
+ * ADE-created worktrees of a run (never the user's own checkout) that hold a completed task's
+ * work. Worktrees of failed or skipped tasks are not committed.
+ */
 export function deliveryCwds(run: AdeRun): string[] {
   const cwds = new Set<string>();
+  const done = run.executions.filter((ex) => ex.status === "completed");
   const created = new Set(run.createdWorkspaceIds ?? []);
   for (const t of run.targets) {
-    if (created.has(t.workspaceId) && t.isGit) cwds.add(t.cwd);
+    if (!created.has(t.workspaceId) || !t.isGit) continue;
+    if (done.some((ex) => ex.executionCwd === t.cwd || (!ex.isWorktree && ex.targetCwd === t.cwd))) cwds.add(t.cwd);
   }
-  for (const ex of run.executions) {
+  for (const ex of done) {
     if (ex.isWorktree && ex.executionCwd) cwds.add(ex.executionCwd);
   }
   return Array.from(cwds);
 }
 
-const CONVENTIONAL_PREFIX = new RegExp(`^(${COMMIT_TYPES.join("|")}|bugs?|bugfix|hotfix|feature)(\\([^)]*\\))?!?:\\s*`, "i");
+/** Files bigger than this are never committed by ADE. */
+export const MAX_COMMIT_FILE_BYTES = 5 * 1024 * 1024;
+
+const SECRET_FILE_NAMES = new Set([
+  ".env",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
+  ".git-credentials",
+  "credentials.json",
+  "id_rsa",
+  "id_dsa",
+  "id_ecdsa",
+  "id_ed25519",
+]);
+const SECRET_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".tfstate"];
+const ENV_TEMPLATE = /^\.env\.(example|sample|template|dist|defaults)$/i;
+
+/** Whether a changed file looks like a secret ADE must not commit (`.env`, `.env.local`, keys, …). */
+export function isSecretPath(file: string): boolean {
+  const base = file.split("/").pop()!.toLowerCase();
+  if (SECRET_FILE_NAMES.has(base)) return true;
+  if (base.startsWith(".env.") && !ENV_TEMPLATE.test(base)) return true;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)(_[\w-]+)?$/.test(base)) return true;
+  return SECRET_EXTENSIONS.some((ext) => base.endsWith(ext));
+}
+
+/** Paths of `git status --porcelain -z --untracked-files=all` (a rename lists the new and the old path). */
+export function changedPathsFromStatusZ(out: string): string[] {
+  const fields = out.split("\0");
+  const paths: string[] = [];
+  for (let i = 0; i < fields.length; i++) {
+    const rec = fields[i]!;
+    if (rec.length < 4) continue;
+    paths.push(rec.slice(3));
+    if (rec[0] === "R" || rec[0] === "C") {
+      const from = fields[i + 1];
+      if (from) paths.push(from);
+      i++;
+    }
+  }
+  return paths;
+}
+
+/** Split changed files into those ADE commits and those it leaves out (secrets, too large). */
+async function selectCommitPaths(cwd: string, files: string[]): Promise<{ include: string[]; excluded: string[] }> {
+  const include: string[] = [];
+  const excluded: string[] = [];
+  for (const file of files) {
+    if (isSecretPath(file)) {
+      excluded.push(file);
+      continue;
+    }
+    const st = await stat(path.join(cwd, file)).catch(() => null);
+    if (st?.isFile() && st.size > MAX_COMMIT_FILE_BYTES) excluded.push(file);
+    else include.push(file);
+  }
+  return { include, excluded };
+}
+
+/** "type:" / "type(scope)!:" prefix, built from the same list `normalizeCommitType` accepts. */
+const CONVENTIONAL_PREFIX = new RegExp(`^(${COMMIT_TYPE_WORDS.join("|")})(\\([^)]*\\))?!?:\\s*`, "i");
 
 /** Split a leading Conventional Commits prefix off a title ("fix: Login crash" → fix, "Login crash"). */
 export function splitCommitPrefix(title: string): { type: CommitType | null; rest: string } {
@@ -172,10 +240,15 @@ export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn =
         entries.push(entry);
         continue;
       }
-      const status = (await exec("git", ["status", "--porcelain"], { cwd, timeoutMs: 15_000 })).stdout.trim();
-      if (status) {
+      const status = (await exec("git", ["status", "--porcelain", "-z", "--untracked-files=all"], { cwd, timeoutMs: 15_000 })).stdout;
+      const { include, excluded } = await selectCommitPaths(cwd, changedPathsFromStatusZ(status));
+      if (excluded.length > 0) entry.excluded = excluded;
+      if (include.length > 0) {
         const message = commitMessage(run);
-        await exec("git", ["add", "-A"], { cwd, timeoutMs: 60_000 });
+        // Stage only the chosen paths (never `git add -A` of everything): secrets stay out.
+        for (let i = 0; i < include.length; i += 100) {
+          await exec("git", ["add", "-A", "--", ...include.slice(i, i + 100)], { cwd, timeoutMs: 60_000 });
+        }
         await exec("git", ["commit", "-m", message], { cwd, timeoutMs: 60_000 });
         entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
         entry.message = message.split("\n")[0]!;
@@ -190,7 +263,7 @@ export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn =
         if (own) {
           entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
         } else {
-          entry.skipped = "nothing to commit";
+          entry.skipped = excluded.length > 0 ? "only excluded files changed" : "nothing to commit";
         }
       }
     } catch (error) {

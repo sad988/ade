@@ -581,6 +581,9 @@ export function RunDetailView({
                 run.intake?.templateName || run.intake?.templateId ? `mẫu ${run.intake.templateName ?? run.intake.templateId}` : null,
                 run.intake?.commitType ? `loại commit ${run.intake.commitType}` : null,
                 ...(run.delivery ?? []).map((d) =>
+                  d.excluded?.length ? `không commit ${d.excluded.length} file nhạy cảm/quá lớn: ${d.excluded.slice(0, 5).join(", ")}` : null,
+                ),
+                ...(run.delivery ?? []).map((d) =>
                   d.error
                     ? `lỗi commit (${d.branch ?? d.cwd}): ${d.error}`
                     : d.commit

@@ -423,6 +423,22 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
+            label="Chế độ duyệt tự động nhất cho việc từ agent, file và inbox"
+            hint="Công việc do agent gửi (ade_submit_job, ade_import_jobs), nhập từ file hay thả vào inbox không được tự động hơn mức này; yêu cầu cao hơn bị hạ xuống và ghi vào nhật ký. Thêm nhanh trong giao diện không bị giới hạn."
+            value={draft.intakeMaxGatePolicy}
+            options={[
+              { label: "Thủ công", value: "manual" },
+              { label: "Duyệt kế hoạch (khuyên dùng)", value: "review_plan" },
+              { label: "Tự động nếu đạt", value: "auto_if_green" },
+              { label: "Tự động hoàn toàn (không giới hạn)", value: "full_auto" },
+            ]}
+            onValueChange={(v) => {
+              const next = { ...draft, intakeMaxGatePolicy: v as AdeSettings["intakeMaxGatePolicy"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
             label="Tạm dừng hàng đợi sau nhiều lần thất bại liên tiếp"
             hint="Ngắt mạch: ngừng khởi chạy công việc mới khi có chừng này lượt chạy thất bại liên tiếp (nhà cung cấp gặp sự cố, cấu hình sai)."
             value={String(draft.pauseQueueAfterFailures)}

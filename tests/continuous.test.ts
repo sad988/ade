@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AdeDebateEngine, isRunGreen, resumePointFor } from "../server/debate-engine";
 import { registerAdeHooks, unattendedPermissionReply } from "../server/hooks";
 import { inboxJobFromText, parseInboxMarkdown } from "../server/inbox";
-import { gatePolicyConfig, RunScheduler } from "../server/scheduler";
+import { AGING_PASSES, gatePolicyConfig, RunScheduler } from "../server/scheduler";
 import { AdeRunStore } from "../server/store";
 import { type AdeRun, type WorkspaceTargetInput } from "../shared/contracts";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
@@ -236,6 +236,56 @@ describe("RunScheduler", () => {
     s.release("c");
     await pB;
     expect(order).toEqual(["d", "c", "b"]);
+  });
+
+  const at = (n: number) => new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString();
+
+  it("is idempotent for a waiting run: one waiter, the same promise, no slot after a gate release", async () => {
+    const s = new RunScheduler({ limit: 1 });
+    await s.acquire("a", { kind: "fresh", priority: 5, queuedAt: at(0) });
+    const p1 = s.acquire("b", { kind: "fresh", priority: 5, queuedAt: at(1) });
+    const p2 = s.acquire("b", { kind: "resume", priority: 9, queuedAt: at(1) });
+    expect(p2).toBe(p1);
+    expect(s.snapshot().waitingRunIds).toEqual(["b"]);
+    s.release("a");
+    await p1;
+    s.release("b"); // b waits at a gate: a stale second waiter must not hand it the slot again
+    expect(s.isActive("b")).toBe(false);
+    expect(s.snapshot().waitingRunIds).toEqual([]);
+  });
+
+  it("ages waiters: resumed runs cycling through gates cannot starve a fresh job (AnTT S6)", () => {
+    const s = new RunScheduler({ limit: 1 });
+    void s.acquire("r1", { kind: "resume", priority: 0, queuedAt: at(0) });
+    void s.acquire("fresh", { kind: "fresh", priority: 9, queuedAt: at(5) }).catch(() => {});
+    void s.acquire("r2", { kind: "resume", priority: 0, queuedAt: at(1) }).catch(() => {});
+    let rounds = 0;
+    while (!s.isActive("fresh") && rounds < 100) {
+      const holder = s.isActive("r1") ? "r1" : "r2";
+      s.release(holder); // reaches a gate, the user asks for a revision: it queues again as resume
+      void s.acquire(holder, { kind: "resume", priority: 0, queuedAt: at(holder === "r1" ? 0 : 1) }).catch(() => {});
+      rounds++;
+    }
+    expect(s.isActive("fresh")).toBe(true);
+    expect(rounds).toBeLessThanOrEqual(2 * AGING_PASSES + 2);
+  });
+
+  it("ages waiters: a stream of higher-priority jobs delays a low-priority job only a bounded time", () => {
+    const s = new RunScheduler({ limit: 1 });
+    void s.acquire("job0", { kind: "fresh", priority: 9, queuedAt: at(0) });
+    void s.acquire("low", { kind: "fresh", priority: 0, queuedAt: at(1) }).catch(() => {});
+    let current = "job0";
+    let rounds = 0;
+    while (!s.isActive("low") && rounds < 200) {
+      rounds++;
+      void s.acquire(`job${rounds}`, { kind: "fresh", priority: 9, queuedAt: at(1 + rounds) }).catch(() => {});
+      s.release(current);
+      current = s.snapshot().activeRunIds[0]!;
+    }
+    expect(s.isActive("low")).toBe(true);
+    // Score 0 + passes/AGING_PASSES must pass 9: about 2 × 10 passes, not unbounded.
+    expect(rounds).toBeLessThanOrEqual(AGING_PASSES * 10 + 1);
+    expect(rounds).toBeGreaterThan(5); // priority still matters for a while
   });
 
   it("removes a waiter when its signal aborts, re-prioritizes waiters, and grows with setLimit", async () => {

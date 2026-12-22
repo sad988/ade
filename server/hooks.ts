@@ -367,7 +367,7 @@ export function registerAdeHooks(
         .optional()
         .describe("0–9, higher starts sooner. Default 5."),
       gatePolicy: GatePolicySchema.optional().describe(
-        "manual (human approves plan and result), review_plan (human approves plan; result auto-approved when all reviews pass), auto_if_green (no plan approval; result auto-approved when green), full_auto (no gates). Default: ADE setting.",
+        "manual (human approves plan and result), review_plan (human approves plan; result auto-approved when all reviews pass), auto_if_green (no plan approval; result auto-approved when green), full_auto (no gates). Default: ADE setting. Jobs from agents are capped by the ADE setting intakeMaxGatePolicy (default review_plan); a higher request is lowered.",
       ),
       referenceUrls: z.array(z.string().url()).max(10).optional().describe("HTTP(S) references ADE should read."),
       template: z

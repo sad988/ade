@@ -106,7 +106,7 @@ import {
 } from "./continuous-extras";
 import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./job-import";
 import { type JobTemplateStore, mergeTemplateConfig } from "./job-templates";
-import { gatePolicyConfig, RunScheduler } from "./scheduler";
+import { capGatePolicy, gatePolicyConfig, RunScheduler, withoutGateFields } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import type { WorkspaceProfileStore } from "./workspace-profiles";
 
@@ -177,12 +177,14 @@ export function runShortId(runId: string): string {
 
 export function isRunGreen(run: AdeRun): boolean {
   if (run.executions.length === 0) return false;
-  const reviewsOn = run.config.maxReviewCycles > 0;
   for (const ex of run.executions) {
     if (ex.status !== "completed") return false;
     const planned = run.tasksPlan.find((t) => t.id === ex.taskId);
     const isFormal = planned?.kind === "formal" || ex.taskId === FORMAL_TASK_ID;
-    if (reviewsOn && !isFormal && ex.lastReviewVerdict !== "APPROVED") return false;
+    // A code task is green only with an approved review: with reviews off (maxReviewCycles 0)
+    // nothing checked the work, so the final gate waits for a person. Formal tasks are checked
+    // by their proofs instead.
+    if (!isFormal && ex.lastReviewVerdict !== "APPROVED") return false;
   }
   if (run.formal && run.formal.properties.some((p) => p.status !== "proved")) return false;
   return true;
@@ -886,7 +888,12 @@ export class AdeDebateEngine {
       entries.length === 0
         ? "Local commit: no ADE worktree to commit."
         : `Local commit${commits[0]?.message ? ` "${commits[0].message}"` : ""}: ${entries
-            .map((e) => `${e.branch ?? e.cwd}: ${e.error ? `error — ${e.error}` : e.skipped ? e.skipped : (e.commit ?? "")}`)
+            .map(
+              (e) =>
+                `${e.branch ?? e.cwd}: ${e.error ? `error — ${e.error}` : e.skipped ? e.skipped : (e.commit ?? "")}${
+                  e.excluded?.length ? ` (left out: ${e.excluded.slice(0, 10).join(", ")}${e.excluded.length > 10 ? ", …" : ""})` : ""
+                }`,
+            )
             .join("; ")}. Not pushed.`,
     );
     if (errors.length > 0 || commits.length > 0) {
@@ -1179,8 +1186,12 @@ export class AdeDebateEngine {
     if (input.template && !template) {
       throw new Error(`Job template "${input.template}" not found for project ${project.projectName}.`);
     }
-    const gatePolicy: GatePolicy =
+    const requestedPolicy: GatePolicy =
       input.gatePolicy ?? template?.gatePolicy ?? s?.intakeDefaultGatePolicy ?? "review_plan";
+    // Jobs from agents, files and the inbox may not ask for more automation than the setting
+    // allows: an agent steered by text it read must not queue work that skips human approval.
+    const gatePolicy: GatePolicy =
+      input.source === "ui" ? requestedPolicy : capGatePolicy(requestedPolicy, s?.intakeMaxGatePolicy ?? "review_plan");
     const saved = this.projectPrefs?.get(project.projectId) ?? null;
     const commitType = input.commitType ?? template?.commitType;
 
@@ -1201,7 +1212,7 @@ export class AdeDebateEngine {
         const fullGoal = template?.instructions.trim()
           ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
           : goal;
-        return this.startRun({
+        const run = await this.startRun({
           ...(input.title ? { title: input.title } : {}),
           goal: fullGoal,
           targets: [],
@@ -1210,13 +1221,23 @@ export class AdeDebateEngine {
           knowledgePaths: mergeUniqueStrings(saved?.knowledgePaths ?? [], template?.knowledgePaths ?? [], input.knowledgePaths),
           referenceUrls: mergeUniqueStrings(saved?.referenceUrls ?? [], template?.referenceUrls ?? [], input.referenceUrls),
           ...(input.specSeed ? { specSeed: input.specSeed } : {}),
+          // The gate policy owns the gate fields: template or job overrides cannot turn a
+          // "manual" job into one without gates (or add timeouts that auto-approve).
           configOverrides: {
+            ...withoutGateFields(mergeTemplateConfig(template?.configOverrides ?? {}, input.configOverrides)),
             ...gatePolicyConfig(gatePolicy),
-            ...mergeTemplateConfig(template?.configOverrides ?? {}, input.configOverrides),
           },
           intake,
           deferWorkspaces: true,
         });
+        if (gatePolicy !== requestedPolicy) {
+          this.store.appendLog(
+            run.id,
+            "warn",
+            `Gate policy lowered from ${requestedPolicy} to ${gatePolicy}: jobs from ${input.source.replace(/_/g, " ")} are limited by the "most automatic gate policy for agent/file jobs" setting.`,
+          );
+        }
+        return run;
       },
     };
   }
@@ -2276,8 +2297,19 @@ export class AdeDebateEngine {
         const completedCount = postExecRun.executions.filter((e) => e.status === "completed").length;
 
         if (!postExecRun.config.requireFinalApproval) {
+          // Nobody approves the result, so only a run whose every task completed counts as
+          // completed (and gets committed). A partial result is a failure: it counts for the
+          // circuit breaker and its finished tasks stay in their worktrees for the user to inspect.
+          const total = postExecRun.executions.length;
+          const allDone = total > 0 && completedCount === total;
           this.store.mutate(runId, (r) => {
-            r.status = failedCount > 0 && completedCount === 0 ? "failed" : "completed";
+            r.status = allDone ? "completed" : "failed";
+            if (!allDone) {
+              r.error =
+                total === 0
+                  ? "No task was executed."
+                  : `${total - completedCount} of ${total} task(s) did not complete (${failedCount} failed); without a final approval gate a partial result is not accepted or committed.`;
+            }
           });
           if (postExecRun.executions.some((e) => e.status === "completed")) {
             await this.maybeRetainMemory(runId, memoryCfg);

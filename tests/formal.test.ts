@@ -639,7 +639,9 @@ describe("formal: failure paths and client helpers", () => {
         configOverrides: { maxDebateRounds: 1, maxReviewCycles: 1, requirePlanApproval: false, requireFinalApproval: false },
       });
       const finished = await waitForTerminal(store, started.id);
-      expect(finished.status).toBe("completed");
+      // No final gate: a run with a failed task is not accepted as completed.
+      expect(finished.status).toBe("failed");
+      expect(finished.error).toMatch(/1 of 2 task\(s\) did not complete/);
       const formalExec = finished.executions.find((e) => e.taskId === FORMAL_TASK_ID)!;
       expect(formalExec.status).toBe("failed");
       expect(formalExec.error).toMatch(/AnTT checker not available/);
