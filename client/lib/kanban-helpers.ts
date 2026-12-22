@@ -282,6 +282,78 @@ export function canEditTodoRun(
 }
 
 // ---------------------------------------------------------------------------
+// Drag-and-drop reorder (TODO column only)
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a TODO card may be dropped. Only intra-TODO reordering is supported:
+ * a queued ticket can move before/after another fresh queued ticket, which the
+ * server maps to `ade.queue.reorder` (priority aligns to the target tier).
+ * Every other column pairing is rejected — runs change columns by executing,
+ * not by dragging.
+ */
+export type KanbanDropPlan =
+  | { kind: "reorder"; targetRunId: string; position: "before" | "after" }
+  | { kind: "reject"; reason: string };
+
+/**
+ * Resolve a drop of `dragRunId` onto the TODO column at `hoverRunId`/`hoverPosition`.
+ * `orderedTodoIds` is the TODO column's current visual order (waiting order first).
+ * Returns null when the drop is a no-op (same slot) so the caller can skip the RPC.
+ */
+export function todoDropPlan(
+  orderedTodoIds: readonly string[],
+  dragRunId: string,
+  hoverRunId: string | null,
+  position: "before" | "after" | null,
+): KanbanDropPlan | null {
+  const ids = orderedTodoIds.filter((id) => id !== dragRunId);
+  if (!hoverRunId || !position) {
+    // Dropped on the column body (not a card): append at the end — only meaningful
+    // with 2+ tickets; with a single other ticket it is still a valid reorder.
+    if (ids.length === 0) return null;
+    const last = ids[ids.length - 1]!;
+    return { kind: "reorder", targetRunId: last, position: "after" };
+  }
+  if (hoverRunId === dragRunId) return null;
+  if (!ids.includes(hoverRunId)) {
+    return { kind: "reject", reason: "Thẻ đích không còn trong cột TODO" };
+  }
+  // Dropping exactly where it already sits is a no-op: before the next card or
+  // after the previous card yields the same order.
+  const dragIdx = orderedTodoIds.indexOf(dragRunId);
+  const hoverIdx = orderedTodoIds.indexOf(hoverRunId);
+  if (position === "before" && hoverIdx === dragIdx + 1) return null;
+  if (position === "after" && hoverIdx === dragIdx - 1) return null;
+  return { kind: "reorder", targetRunId: hoverRunId, position };
+}
+
+/**
+ * Decide what a drag released over `columnId` should do. Cards are only draggable
+ * from TODO; releasing anywhere else is rejected with a human-readable reason.
+ */
+export function kanbanDropAction(input: {
+  dragRunId: string;
+  fromColumn: KanbanColumn;
+  toColumn: KanbanColumn;
+  orderedTodoIds: readonly string[];
+  hoverRunId?: string | null;
+  position?: "before" | "after" | null;
+}): KanbanDropPlan | null {
+  const { dragRunId, fromColumn, toColumn, orderedTodoIds, hoverRunId, position } = input;
+  if (fromColumn !== "todo") {
+    return { kind: "reject", reason: "Chỉ ticket trong cột TODO mới kéo thả được" };
+  }
+  if (toColumn !== "todo") {
+    return {
+      kind: "reject",
+      reason: "Ticket chỉ đổi cột khi chạy — trong TODO bạn có thể sắp xếp lại thứ tự",
+    };
+  }
+  return todoDropPlan(orderedTodoIds, dragRunId, hoverRunId ?? null, position ?? null);
+}
+
+// ---------------------------------------------------------------------------
 // Project config summaries (Create Ticket modal + config panel)
 // ---------------------------------------------------------------------------
 

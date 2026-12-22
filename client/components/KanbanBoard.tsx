@@ -2,8 +2,8 @@ import type { PluginHostProps, ProjectRef } from "@getpaseo/plugin/client";
 import { useProject, useProjects, useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import { PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import {
   type AdeRun,
   type AdeRunSummary,
@@ -13,6 +13,7 @@ import {
   getRunRpc,
   listRunsRpc,
   loopPingRpc,
+  reorderQueueRpc,
   RUN_PRIORITY_DEFAULT,
   setQueuePausedRpc,
   setRunPriorityRpc,
@@ -20,13 +21,16 @@ import {
 import {
   canEditTodoRun,
   kanbanBoardColumns,
+  kanbanDropAction,
   KANBAN_LOOP_STATE_META,
   loopState,
   PRIORITY_OPTIONS,
   priorityBadgeLabel,
   priorityBadgeTone,
   runProjectLabel,
+  todoDropPlan,
   todoQueueBadges,
+  type KanbanDropPlan,
 } from "../lib/kanban-helpers";
 import { relativeTime } from "../lib/queue-helpers";
 import { CreateTicketModal } from "./CreateTicketModal";
@@ -159,6 +163,7 @@ function TodoCardActions({
   queueReady,
   theme,
   onEdit,
+  onMove,
 }: {
   run: AdeRunSummary;
   detail: AdeRun | null | undefined;
@@ -167,6 +172,8 @@ function TodoCardActions({
   queueReady: boolean;
   theme: Theme;
   onEdit: (runId: string) => void;
+  /** Keyboard-free reorder fallback: move one slot up (-1) or down (+1). */
+  onMove?: (dir: -1 | 1) => void;
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -225,6 +232,26 @@ function TodoCardActions({
           >
             <Text style={actionText}>Sửa</Text>
           </Pressable>
+        ) : null}
+        {onMove ? (
+          <>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Đưa "${run.title}" lên trước`}
+              onPress={() => onMove(-1)}
+              style={actionStyle}
+            >
+              <Text style={actionText}>↑</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Đưa "${run.title}" xuống sau`}
+              onPress={() => onMove(1)}
+              style={actionStyle}
+            >
+              <Text style={actionText}>↓</Text>
+            </Pressable>
+          </>
         ) : null}
         <Pressable
           accessibilityRole="button"
@@ -289,6 +316,168 @@ function TodoCardActions({
           })}
         </View>
       ) : null}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// TODO drag handle (PanResponder) — sibling of the card Pressable, never nested
+// ---------------------------------------------------------------------------
+
+interface DragFrame {
+  y: number;
+  h: number;
+}
+/** Stable ref shape (avoids importing React types). */
+export interface RefBox<T> {
+  current: T;
+}
+export type TodoFramesRef = RefBox<Map<string, DragFrame>>;
+
+export interface TodoDragState {
+  runId: string;
+  dy: number;
+  /** Insertion slot among the *other* TODO cards (0..others.length). */
+  insertIndex: number;
+}
+
+/**
+ * A TODO card with a drag grip. The grip is a plain View (PanResponder target),
+ * a sibling of the card-body Pressable — RN forbids nested Pressables.
+ * `todoOrderRef`/`onDropRef` always hold the latest values so the stable
+ * PanResponder never sees stale closures mid-gesture.
+ */
+function TodoDragCard({
+  run,
+  theme,
+  waitingPosition,
+  queueBadges,
+  detail,
+  queue,
+  queueReady,
+  editable,
+  todoOrder,
+  framesRef,
+  todoOrderRef,
+  onDropRef,
+  onDragState,
+  onEdit,
+  onOpenRun,
+  onMove,
+}: {
+  run: AdeRunSummary;
+  theme: Theme;
+  waitingPosition?: number;
+  queueBadges?: { label: string; tone: BadgeTone }[];
+  detail: AdeRun | null | undefined;
+  queue: QueueState | null;
+  queueReady: boolean;
+  editable: boolean;
+  todoOrder: string[];
+  framesRef: TodoFramesRef;
+  todoOrderRef: RefBox<string[]>;
+  onDropRef: RefBox<(runId: string, insertIndex: number) => void>;
+  onDragState: (s: TodoDragState | null) => void;
+  onEdit: (runId: string) => void;
+  onOpenRun: (runId: string) => void;
+  onMove?: (dir: -1 | 1) => void;
+}) {
+  const [dragging, setDragging] = useState(false);
+  todoOrderRef.current = todoOrder;
+
+  const computeInsert = (dy: number): number => {
+    const frames = framesRef.current;
+    const f = frames.get(run.id);
+    if (!f) return 0;
+    const others = todoOrderRef.current.filter((id) => id !== run.id);
+    const center = f.y + dy + f.h / 2;
+    for (let i = 0; i < others.length; i++) {
+      const of = frames.get(others[i]!);
+      if (of && center < of.y + of.h / 2) return i;
+    }
+    return others.length;
+  };
+
+  const panRef = useRef<ReturnType<typeof PanResponder.create> | null>(null);
+  if (!panRef.current) {
+    panRef.current = PanResponder.create({
+      onMoveShouldSetPanResponder: (_e, g) =>
+        Math.abs(g.dy) > 6 && Math.abs(g.dy) > Math.abs(g.dx),
+      onPanResponderGrant: () => {
+        setDragging(true);
+        onDragState({ runId: run.id, dy: 0, insertIndex: computeInsert(0) });
+      },
+      onPanResponderMove: (_e, g) => {
+        onDragState({ runId: run.id, dy: g.dy, insertIndex: computeInsert(g.dy) });
+      },
+      onPanResponderRelease: (_e, g) => {
+        setDragging(false);
+        onDragState(null);
+        onDropRef.current(run.id, computeInsert(g.dy));
+      },
+      onPanResponderTerminate: () => {
+        setDragging(false);
+        onDragState(null);
+      },
+    });
+  }
+  const pan = panRef.current;
+
+  const gripStyle = {
+    width: 22,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    paddingVertical: 8,
+  };
+
+  return (
+    <View
+      onLayout={(e) =>
+        framesRef.current.set(run.id, {
+          y: e.nativeEvent.layout.y,
+          h: e.nativeEvent.layout.height,
+        })
+      }
+      style={{
+        ...cardShell(theme),
+        opacity: dragging ? 0.45 : 1,
+        flexDirection: "row",
+        alignItems: "stretch",
+      }}
+    >
+      {editable ? (
+        <View
+          {...pan.panHandlers}
+          accessibilityRole="adjustable"
+          accessibilityLabel={`Kéo để sắp xếp "${run.title}"`}
+          style={{ ...gripStyle, opacity: dragging ? 1 : 0.55 }}
+        >
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>⠿</Text>
+        </View>
+      ) : null}
+      <View style={{ flex: 1, gap: 6 }}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => onOpenRun(run.id)}
+          style={{ gap: 6 }}
+        >
+          <RunCardBody
+            run={run}
+            theme={theme}
+            waitingPosition={waitingPosition}
+            queueBadges={queueBadges}
+          />
+        </Pressable>
+        <TodoCardActions
+          run={run}
+          detail={detail}
+          queue={queue}
+          queueReady={queueReady}
+          theme={theme}
+          onEdit={onEdit}
+          onMove={onMove}
+        />
+      </View>
     </View>
   );
 }
@@ -386,6 +575,78 @@ export function KanbanBoard({
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
 
+  // ------------------------------------------------------------------
+  // Drag-and-drop reorder (TODO column)
+  // ------------------------------------------------------------------
+  const reorderQueue = useRpc(reorderQueueRpc);
+  const [drag, setDrag] = useState<TodoDragState | null>(null);
+  const todoFramesRef = useRef(new Map<string, DragFrame>());
+  const todoOrderRef = useRef<string[]>([]);
+  const dropRef = useRef<(runId: string, insertIndex: number) => void>(() => {});
+
+  const todoColumn = columns.find((c) => c.id === "todo");
+  const todoOrder = useMemo(
+    () => (todoColumn?.runs ?? []).map((r) => r.id),
+    [todoColumn],
+  );
+  todoOrderRef.current = todoOrder;
+
+  const invalidateRuns = () => {
+    void queryClient.invalidateQueries({ queryKey: ["ade", "runs"] });
+    void queryClient.invalidateQueries({ queryKey: ["ade", "queue"] });
+    void queryClient.invalidateQueries({ queryKey: ["ade", "run"] });
+  };
+
+  const reorderMutation = useMutation({
+    mutationFn: (v: { runId: string; targetRunId: string; position: "before" | "after" }) =>
+      reorderQueue(v),
+    onSuccess: () => {
+      toast.show("Đã sắp xếp lại hàng đợi", { variant: "success" });
+      invalidateRuns();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  });
+
+  const applyDrop = (runId: string, insertIndex: number) => {
+    const others = todoOrder.filter((id) => id !== runId);
+    let hoverRunId: string | null = null;
+    let position: "before" | "after" | null = null;
+    if (insertIndex < others.length) {
+      hoverRunId = others[insertIndex]!;
+      position = "before";
+    } else if (others.length > 0) {
+      hoverRunId = others[others.length - 1]!;
+      position = "after";
+    }
+    const plan: KanbanDropPlan | null = kanbanDropAction({
+      dragRunId: runId,
+      fromColumn: "todo",
+      toColumn: "todo",
+      orderedTodoIds: todoOrder,
+      hoverRunId,
+      position,
+    });
+    if (!plan) return; // dropped back in its own slot
+    if (plan.kind === "reject") {
+      toast.show(plan.reason);
+      return;
+    }
+    reorderMutation.mutate({ runId, targetRunId: plan.targetRunId, position: plan.position });
+  };
+  dropRef.current = applyDrop;
+
+  /** ↑/↓ fallback: swap the ticket one slot up or down the TODO order. */
+  const moveTodo = (runId: string, dir: -1 | 1) => {
+    const idx = todoOrder.indexOf(runId);
+    const nidx = idx + dir;
+    if (idx < 0 || nidx < 0 || nidx >= todoOrder.length) return;
+    const neighbor = todoOrder[nidx]!;
+    const plan = todoDropPlan(todoOrder, runId, neighbor, dir < 0 ? "before" : "after");
+    if (plan?.kind === "reorder") {
+      reorderMutation.mutate({ runId, targetRunId: plan.targetRunId, position: plan.position });
+    }
+  };
+
   const state = loopState(queue, ping);
   const stateMeta = KANBAN_LOOP_STATE_META[state];
   const todoBadges = todoQueueBadges(queue, ping);
@@ -404,31 +665,53 @@ export function KanbanBoard({
         </Pressable>
       );
     }
-    // Card body and action buttons are siblings — never nested Pressables.
+    // TODO ticket: draggable card — grip handle is a sibling of the body
+    // Pressable (never nested), with ↑/↓ buttons as the no-drag fallback.
+    const editable = queue !== null && canEditTodoRun(todoDetailById.get(run.id) ?? null, queue);
     return (
-      <View key={run.id} style={cardShell(theme)}>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => onOpenRun(run.id)}
-          style={{ gap: 6 }}
-        >
-          <RunCardBody
-            run={run}
-            theme={theme}
-            waitingPosition={waitingPosition.get(run.id)}
-            queueBadges={todoBadges}
-          />
-        </Pressable>
-        <TodoCardActions
-          run={run}
-          detail={todoDetailById.get(run.id)}
-          queue={queue}
-          queueReady={queue !== null}
-          theme={theme}
-          onEdit={(runId) => setModal({ mode: "edit", runId })}
-        />
-      </View>
+      <TodoDragCard
+        key={run.id}
+        run={run}
+        theme={theme}
+        waitingPosition={waitingPosition.get(run.id)}
+        queueBadges={todoBadges}
+        detail={todoDetailById.get(run.id)}
+        queue={queue}
+        queueReady={queue !== null}
+        editable={editable}
+        todoOrder={todoOrder}
+        framesRef={todoFramesRef}
+        todoOrderRef={todoOrderRef}
+        onDropRef={dropRef}
+        onDragState={setDrag}
+        onEdit={(runId) => setModal({ mode: "edit", runId })}
+        onOpenRun={onOpenRun}
+        onMove={editable ? (dir) => moveTodo(run.id, dir) : undefined}
+      />
     );
+  };
+
+  /** TODO column with a 2 px insertion bar at the live drag slot. */
+  const renderTodoCards = (col: (typeof columns)[number]) => {
+    const bar = (
+      <View
+        key="__insert-bar"
+        style={{
+          height: 2,
+          borderRadius: 1,
+          backgroundColor: theme.colors.accent,
+        }}
+      />
+    );
+    if (!drag) return col.runs.map(renderCard);
+    const others = col.runs.map((r) => r.id).filter((id) => id !== drag.runId);
+    const items: ReactNode[] = [];
+    col.runs.forEach((run) => {
+      if (others.indexOf(run.id) === drag.insertIndex) items.push(bar);
+      items.push(renderCard(run));
+    });
+    if (drag.insertIndex >= others.length) items.push(bar);
+    return items;
   };
 
   const renderColumn = (col: (typeof columns)[number]) => {
@@ -467,7 +750,9 @@ export function KanbanBoard({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Trống</Text>
           </View>
         ) : (
-          <View style={{ gap: 8 }}>{col.runs.map(renderCard)}</View>
+          <View style={{ gap: 8 }}>
+            {isTodo ? renderTodoCards(col) : col.runs.map(renderCard)}
+          </View>
         )}
       </View>
     );

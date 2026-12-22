@@ -80,6 +80,7 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
           intakeSource: run.intake.source,
           ...(run.intake.gatePolicy ? { gatePolicy: run.intake.gatePolicy } : {}),
           queuedAt: run.intake.queuedAt,
+          ...(run.intake.queueOrder ? { queueOrder: run.intake.queueOrder } : {}),
         }
       : {}),
     ...(run.startedAt ? { startedAt: run.startedAt } : {}),
@@ -306,6 +307,20 @@ export class AdeRunStore {
     const draft = structuredClone(existing);
     updater(draft);
     return this.upsert(draft);
+  }
+
+  /** Atomic batch mutation across multiple runs. */
+  mutateMany(runIds: string[], updater: (run: AdeRun) => void): AdeRun[] {
+    const updated: AdeRun[] = [];
+    for (const runId of runIds) {
+      const existing = this.runs.get(runId);
+      if (!existing) continue;
+      const draft = structuredClone(existing);
+      updater(draft);
+      this.upsert(draft);
+      updated.push(draft);
+    }
+    return updated;
   }
 
   appendLog(runId: string, level: RunLogEntry["level"], message: string): AdeRun | null {

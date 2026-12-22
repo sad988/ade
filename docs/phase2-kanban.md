@@ -34,7 +34,8 @@ The main ADE screen has four views: **Kanban** (default), **Lượt chạy**, **
   `ade.jobs.submit` with `source: "ui"`, `goal` = the requirement, `projectId`/`projectPath`
   = the chosen project, and optional per-ticket overrides; the modal previews the project's
   saved config summary (`summarizeProjectPrefs`) so the user sees what the ticket inherits.
-- TODO cards expose **Sửa** (edit), priority change, and **Hủy** (cancel → `ade.runs.cancel`).
+- TODO cards expose **Sửa** (edit), priority change, **Hủy** (cancel → `ade.runs.cancel`),
+  and drag-and-drop reordering (see below).
 
 ### Safe TODO editing
 
@@ -49,6 +50,47 @@ while queued. A `queued` run that already started once and was re-queued by a re
 the queue-state query is still loading the UI treats the ticket as not editable rather than
 risking a false pass. Priority changes go through `scheduler.reprioritize` after the store
 write succeeds.
+
+### Drag-and-drop reorder (`ade.queue.reorder`)
+
+Fresh TODO tickets can be reordered by dragging the **⠿** grip on the card (a sibling of the
+card body — never a nested pressable) onto another TODO card; a 2 px accent insertion bar
+shows the live drop slot. The same reorder is available without dragging via the **↑/↓**
+buttons on editable cards. Drops are resolved by `todoDropPlan`/`kanbanDropAction`
+(`client/lib/kanban-helpers.ts`): only intra-TODO moves are allowed — a drop onto any other
+column is rejected with an explanation (tickets change columns by executing, not by
+dragging), and dropping back into the same slot is a no-op.
+
+`ade.queue.reorder { runId, targetRunId, position: "before" | "after" }` returns
+`{ run, queue, waitingRunIds }`. The engine (`reorderQueue`) requires **both** runs to be
+unstarted queued tickets (`isUnstartedQueuedRun`, same guard as editing — active, resumed,
+gated, or terminal runs are rejected, as is `runId === targetRunId`). It then:
+
+1. Aligns the dragged run's priority to the target's tier (`applyRunPriority`, clamped
+   `0–9`) **without** clearing its manual order — unlike `setRunPriority`, which resets
+   `queueOrder` and calls `scheduler.reprioritize`.
+2. Calls `scheduler.repositionWaiter`, which moves only the dragged waiter inside the
+   scheduler's waiter array (relative order of all other waiters preserved) and assigns
+   compact `manualOrder = 1..k` across fresh waiters. The comparator is
+   score desc → has-manual → `manualOrder` asc → `queuedAt` → `seq`.
+3. Persists a compact `queueOrder = 1..k` on **every** fresh queued run in a single
+   `store.mutateMany` batch, ranked by the scheduler's post-reorder fresh-waiter order
+   (fresh queued runs that have not acquired a waiter yet keep store order at the tail) —
+   so a daemon restart reproduces exactly what the user saw.
+
+`queueOrder` is cleared when the run starts, is canceled, or its priority is changed
+explicitly (`setRunPriority`, `updateRun` priority, `reorderQueue` itself re-sets it).
+`recoverUnfinishedRuns` resumes in (started, priority, has-`queueOrder`, `queueOrder`,
+`queuedAt`) order and passes `manualOrder` into `scheduler.acquire`, so the dragged order
+survives restarts. Stale-card guards accompany the flow: `ade.runs.cancel` accepts an
+optional `expectedStatus` and `ade.runs.approve` an optional `expectedGateKind`
+(`"plan" | "final"`) so decisions made from an out-of-date card are rejected instead of
+silently applied.
+
+**Formal model note:** `proofs/src/Scheduler.antt` does not yet model `manualOrder`,
+`repositionWaiter`, or `opReorder` — the AnTT extension (waiter `manual` field, reorder
+operation, `reorder-preserves-other-order` lemma) is deferred work; the differential test
+only generates pre-reorder op traces, so the checked fragment remains valid for those ops.
 
 ## Per-project configuration
 

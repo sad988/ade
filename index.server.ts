@@ -24,6 +24,7 @@ import {
   projectMemoryEnsureRpc,
   projectMemoryStatusRpc,
   saveProjectPrefsRpc,
+  reorderQueueRpc,
   scanDocsRpc,
   setQueuePausedRpc,
   setRunPriorityRpc,
@@ -231,6 +232,11 @@ export default function contribute(server: PluginServerContext) {
     return { run: ensureEngine(paseo).setRunPriority(runId, priority) };
   });
 
+  server.handle(reorderQueueRpc, async ({ runId, targetRunId, position }, { paseo }) => {
+    await initPromise;
+    return ensureEngine(paseo).reorderQueue(runId, targetRunId, position);
+  });
+
   server.handle(listJobTemplatesRpc, async ({ projectId }) => {
     await initPromise;
     return { templates: jobTemplates.list(projectId) };
@@ -274,9 +280,9 @@ export default function contribute(server: PluginServerContext) {
     return { run };
   });
 
-  server.handle(cancelRunRpc, async ({ runId }, { paseo }) => {
+  server.handle(cancelRunRpc, async ({ runId, expectedStatus }, { paseo }) => {
     await initPromise;
-    const run = ensureEngine(paseo).cancelRun(runId);
+    const run = ensureEngine(paseo).cancelRun(runId, expectedStatus);
     return { run };
   });
 

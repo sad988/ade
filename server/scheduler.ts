@@ -28,6 +28,8 @@ export interface SlotRequest {
   queuedAt: string;
   /** Start even while the queue is paused (runs the user started directly). */
   bypassPause?: boolean;
+  /** Manual drag-and-drop ordering among equal-score waiters (0 = unset, 1..k = compact rank). */
+  manualOrder?: number;
 }
 
 interface Waiter extends SlotRequest {
@@ -35,6 +37,8 @@ interface Waiter extends SlotRequest {
   seq: number;
   /** Times another run started while this one could have started. */
   passed: number;
+  /** Manual drag-and-drop ordering among equal-score waiters (0 = unset, 1..k = compact rank). */
+  manualOrder: number;
   promise: Promise<void>;
   resolve: () => void;
   reject: (error: Error) => void;
@@ -91,10 +95,70 @@ export class RunScheduler {
     for (const w of this.waiters) {
       if (w.runId === runId && w.priority !== priority) {
         w.priority = priority;
+        w.manualOrder = 0; // Clear manual order when priority changes explicitly
         changed = true;
       }
     }
     if (changed) this.onChange();
+  }
+
+  /**
+   * Reposition a fresh waiter relative to another fresh waiter.
+   * Moves only the dragged run x; preserves relative order of all non-x waiters.
+   * Aligns priority to target tier when crossing tiers (clamped 0..9).
+   * Assigns compact manualOrder = 1..k across all current fresh waiters in the resulting order.
+   * Returns the actual waitingRunIds (may differ from request due to aging).
+   */
+  repositionWaiter(
+    runId: string,
+    targetRunId: string,
+    position: "before" | "after",
+    nextPriority: number,
+  ): { waitingRunIds: string[]; freshOrder: string[] } {
+    const unchanged = () => ({
+      waitingRunIds: this.ordered().map((w) => w.runId),
+      freshOrder: this.waiters.filter((w) => w.kind === "fresh").map((w) => w.runId),
+    });
+    const xIndex = this.waiters.findIndex((w) => w.runId === runId);
+    const tIndex = this.waiters.findIndex((w) => w.runId === targetRunId);
+    if (xIndex === -1 || tIndex === -1) return unchanged();
+
+    const x = this.waiters[xIndex];
+    const t = this.waiters[tIndex];
+
+    // Only fresh waiters can be reordered
+    if (x.kind !== "fresh" || t.kind !== "fresh") return unchanged();
+
+    // Update priority (clamped to 0..9)
+    const clampedPriority = Math.max(0, Math.min(9, nextPriority));
+    x.priority = clampedPriority;
+
+    // Build new order: remove x, then insert before/after t
+    const withoutX = this.waiters.filter((w) => w.runId !== runId);
+    const newTIndex = withoutX.findIndex((w) => w.runId === targetRunId);
+    if (newTIndex === -1) return unchanged();
+
+    const insertIndex = position === "before" ? newTIndex : newTIndex + 1;
+    const reordered = [
+      ...withoutX.slice(0, insertIndex),
+      x,
+      ...withoutX.slice(insertIndex),
+    ];
+
+    // Assign compact manualOrder = 1..k to all fresh waiters in the resulting order
+    let manualIdx = 1;
+    for (const w of reordered) {
+      if (w.kind === "fresh") {
+        w.manualOrder = manualIdx++;
+      }
+    }
+
+    this.waiters = reordered;
+    this.onChange();
+    return {
+      waitingRunIds: this.ordered().map((w) => w.runId),
+      freshOrder: reordered.filter((w) => w.kind === "fresh").map((w) => w.runId),
+    };
   }
 
   /**
@@ -125,6 +189,7 @@ export class RunScheduler {
       runId,
       seq: this.seq++,
       passed: 0,
+      manualOrder: request.manualOrder && request.manualOrder > 0 ? request.manualOrder : 0,
       promise,
       resolve,
       reject,
@@ -174,6 +239,11 @@ export class RunScheduler {
       const sa = waiterScore(a);
       const sb = waiterScore(b);
       if (sa !== sb) return sb - sa;
+      // manualOrder: waiters with manual order (1..k) sort before unset (0) at equal score
+      const aHasManual = a.manualOrder > 0 ? 1 : 0;
+      const bHasManual = b.manualOrder > 0 ? 1 : 0;
+      if (aHasManual !== bHasManual) return bHasManual - aHasManual;
+      if (a.manualOrder !== b.manualOrder) return a.manualOrder - b.manualOrder;
       // ISO timestamps of one format sort by time as plain strings (no locale rules).
       if (a.queuedAt !== b.queuedAt) return a.queuedAt < b.queuedAt ? -1 : 1;
       return a.seq - b.seq;
