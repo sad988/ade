@@ -266,6 +266,12 @@ export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn =
           entry.skipped = excluded.length > 0 ? "only excluded files changed" : "nothing to commit";
         }
       }
+      // Full sha of the delivered HEAD (the ADE commit or the agent's own), for audits and dependents.
+      if (entry.commit) {
+        entry.commitSha = await exec("git", ["rev-parse", "HEAD"], { cwd, timeoutMs: 15_000 })
+          .then((r) => r.stdout.trim() || undefined)
+          .catch(() => undefined);
+      }
     } catch (error) {
       entry.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);
     }

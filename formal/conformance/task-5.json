@@ -1,0 +1,29 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/provider-fallback.test.ts",
+    "tests/provider-fallback-engine.test.ts",
+    "-t",
+    "FP-"
+  ],
+  "properties": {
+    "FP-4": {
+      "codeRefs": [
+        "server/provider-fallback.ts#pickFallbackModel"
+      ],
+      "propertyTests": [
+        "tests/provider-fallback.test.ts > FP-4 fallback-never-exhausted > FP-4: returned model is a non-exhausted non-current candidate; none means all skipped"
+      ]
+    },
+    "FP-5": {
+      "codeRefs": [
+        "server/debate-engine.ts#runRoleTurnWithFallback"
+      ],
+      "propertyTests": [
+        "tests/provider-fallback-engine.test.ts > FP-5 fallback-swaps-bounded > FP-5: swaps never exceed maxModelFallbacks and a failed turn swaps no more"
+      ]
+    }
+  }
+}

@@ -1,0 +1,45 @@
+from Prim.Native.Nat use zero, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, false, true, false≢true, true≢false, and-false, ◌&&◌, ◌||◌
+from std.List use List
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from model.ListN use allB, allB-at, allB-of-at, nthOr
+
+pub record Dep : Type 0 where
+  status : ℕ
+  formal : Bool
+
+pub depInit : Dep
+depInit = record { status = zero; formal = false }
+
+abbrev pub okDep : Dep → Bool
+okDep d = (eqb d.status 2) || ((eqb d.status 3) && d.formal)
+
+abbrev pub mayStart : List Dep → Bool
+mayStart deps = allB okDep deps
+
+pub bool-true-of-not-false : (b : Bool) → (b ≡ false → ⊥) → b ≡ true
+bool-true-of-not-false true h = refl
+bool-true-of-not-false false h = absurd (h refl)
+
+pub or-eq-false-split : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or-eq-false-split true b h = absurd (true≢false h)
+or-eq-false-split false b h = (refl, h)
+
+pub okDep-false : (d : Dep) → d.formal ≡ false → eqb d.status 2 ≡ false → okDep d ≡ false
+okDep-false d hf h2 = rw (h2, hf, and-false (eqb d.status 3)) refl
+
+pub okDep-imp : (d : Dep) → okDep d ≡ true → (d.formal || eqb d.status 2) ≡ true
+okDep-imp d h =
+  bool-true-of-not-false (d.formal || eqb d.status 2) (λ hc.
+    let p = or-eq-false-split d.formal (eqb d.status 2) hc in
+    let hokf = okDep-false d p.0 p.1 in
+    absurd (false≢true (sym hokf ∙ h)))
+
+pub in-run-start-rule : (deps : List Dep) →
+  (mayStart deps ≡ true → allB (λ d. d.formal || eqb d.status 2) deps ≡ true) ×
+  (allB okDep deps ≡ true → mayStart deps ≡ true)
+in-run-start-rule deps =
+  ( λ h. allB-of-at (λ d. d.formal || eqb d.status 2) depInit deps
+      (λ i hi. okDep-imp (nthOr deps i depInit) (allB-at okDep depInit deps i hi h)),
+    λ h. h )

@@ -1,0 +1,25 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub migrate : ℕ → ℕ
+migrate v = cond (eqb v 2) 6 v
+
+pub migrate-bound-go : (v : ℕ) → (f : Bool) → eqb v 2 ≡ f → 1 ≤ v → v ≤ 8 →
+  (1 ≤ migrate v) × (migrate v ≤ 8)
+migrate-bound-go v true e h1 h2 = rw e (omega, omega)
+migrate-bound-go v false e h1 h2 = rw e (h1, h2)
+
+pub migrate-in-range : (v : ℕ) → 1 ≤ v → v ≤ 8 → (1 ≤ migrate v) × (migrate v ≤ 8)
+migrate-in-range v h1 h2 = migrate-bound-go v (eqb v 2) refl h1 h2
+
+pub migrate-eq-of-neq : (v : ℕ) → v ≢ 2 → migrate v ≡ v
+migrate-eq-of-neq v hn =
+  let e : eqb v 2 ≡ false = (eqb-eq-false_iff v 2).1 hn in
+  rw e refl
+
+pub migrate-slots-in-range : (v : ℕ) → 1 ≤ v → v ≤ 8 →
+  ((1 ≤ migrate v) × (migrate v ≤ 8)) × (v ≢ 2 → migrate v ≡ v)
+migrate-slots-in-range v h1 h2 = (migrate-in-range v h1 h2, λ hn. migrate-eq-of-neq v hn)

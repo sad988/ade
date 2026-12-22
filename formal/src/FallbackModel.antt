@@ -1,0 +1,80 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true, true≢false, or-true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+from model.ListN use allB
+
+pub member : ℕ → List ℕ → Bool
+member r [] = false
+member r (x ∷ xs) = eqb x r || member r xs
+
+pub sameModel : ℕ → Option ℕ → Bool
+sameModel m none = false
+sameModel m (some n) = eqb m n
+
+pub skip : ℕ → List ℕ → Option ℕ → Bool
+skip c ex cur = member c ex || sameModel c cur
+
+pub pickFallback : List ℕ → List ℕ → Option ℕ → Option ℕ
+pickFallback [] ex cur = none
+pickFallback (c ∷ cs) ex cur = cond (skip c ex cur) (pickFallback cs ex cur) (some c)
+
+pub eqb-refl : (n : ℕ) → eqb n n ≡ true
+eqb-refl n = (eqb-eq-true_iff n n).1 refl
+
+pub member-cons-self : (c : ℕ) → (cs : List ℕ) → member c (c ∷ cs) ≡ true
+unfolding member
+member-cons-self c cs = rw (eqb-refl c) refl
+
+pub member-tail-cons : (c m : ℕ) → (cs : List ℕ) → member m cs ≡ true → member m (c ∷ cs) ≡ true
+unfolding member
+member-tail-cons c m cs h = rw h (or-true (eqb c m))
+
+pub or-false : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or-false true b h = absurd (true≢false h)
+or-false false b h = (refl, h)
+
+abbrev pub PickSpec : List ℕ → List ℕ → Option ℕ → Option ℕ → Type 0
+PickSpec cs ex cur none = allB (λ c. skip c ex cur) cs ≡ true
+PickSpec cs ex cur (some m) =
+  (member m cs ≡ true) × (member m ex ≡ false) × (sameModel m cur ≡ false)
+
+pub pickSpec-cons-head : (c : ℕ) → (cs : List ℕ) → (ex : List ℕ) → (cur : Option ℕ) → (r : Option ℕ) →
+  skip c ex cur ≡ true → PickSpec cs ex cur r → PickSpec (c ∷ cs) ex cur r
+pickSpec-cons-head c cs ex cur none e h = rw (e, h) refl
+pickSpec-cons-head c cs ex cur (some m) e h =
+  (member-tail-cons c m cs h.0, h.1, h.2)
+
+pub pickConsSpec : (c : ℕ) → (cs : List ℕ) → (ex : List ℕ) → (cur : Option ℕ) → (r : Option ℕ) → (b : Bool) →
+  skip c ex cur ≡ b → PickSpec cs ex cur r → PickSpec (c ∷ cs) ex cur (cond b r (some c))
+unfolding skip
+pickConsSpec c cs ex cur r true e h = pickSpec-cons-head c cs ex cur r e h
+pickConsSpec c cs ex cur r false e h =
+  let p = or-false (member c ex) (sameModel c cur) e in
+  (member-cons-self c cs, p.0, p.1)
+
+pub pick-spec : (cs : List ℕ) → (ex : List ℕ) → (cur : Option ℕ) →
+  PickSpec cs ex cur (pickFallback cs ex cur)
+unfolding pickFallback
+pick-spec [] ex cur = refl
+pick-spec (c ∷ cs) ex cur =
+  pickConsSpec c cs ex cur (pickFallback cs ex cur) (skip c ex cur) refl (pick-spec cs ex cur)
+
+pub fallback-never-exhausted-aux : (cs ex : List ℕ) → (cur : Option ℕ) → (m : ℕ) →
+  pickFallback cs ex cur ≡ some m →
+  (member m cs ≡ true) × (member m ex ≡ false) × (sameModel m cur ≡ false)
+fallback-never-exhausted-aux cs ex cur m h =
+  subst (PickSpec cs ex cur) h (pick-spec cs ex cur)
+
+pub fallback-none-aux : (cs ex : List ℕ) → (cur : Option ℕ) →
+  pickFallback cs ex cur ≡ none → allB (λ c. skip c ex cur) cs ≡ true
+fallback-none-aux cs ex cur h =
+  subst (PickSpec cs ex cur) h (pick-spec cs ex cur)
+
+pub fallback-never-exhausted : (cs ex : List ℕ) → (cur : Option ℕ) →
+  ((m : ℕ) → pickFallback cs ex cur ≡ some m →
+     (member m cs ≡ true) × (member m ex ≡ false) × (sameModel m cur ≡ false)) ×
+  (pickFallback cs ex cur ≡ none → allB (λ c. skip c ex cur) cs ≡ true)
+fallback-never-exhausted cs ex cur = (fallback-never-exhausted-aux cs ex cur, fallback-none-aux cs ex cur)

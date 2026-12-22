@@ -397,7 +397,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSelect
             label="Số lượt chạy đồng thời"
-            hint="Các lượt chạy khác chờ trong hàng đợi. Lượt chạy đang dừng ở cổng duyệt không chiếm chỗ."
+            hint="Số lượt chạy ADE được chạy đồng thời (mặc định 6, tối đa 8) — đây là 'hàng chạy' của hàng đợi, không phải số tác vụ bên trong một lượt chạy; số tác vụ song song trong một lượt chạy do 'Mức trần tự động mở rộng' giới hạn. Các lượt chạy khác chờ trong hàng đợi; lượt chạy đang dừng ở cổng duyệt không chiếm chỗ."
             value={String(draft.maxActiveRuns)}
             options={["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => ({ label: n, value: n }))}
             onValueChange={(v) => {
@@ -902,6 +902,49 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             actionLabel={providersQuery.isFetching ? "Đang làm mới…" : "Làm mới nhà cung cấp"}
             disabled={providersQuery.isFetching}
             onPress={() => void providersQuery.refetch()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Dự phòng khi hết hạn mức (quota)">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Tự động chuyển sang model khác khi hết hạn mức"
+            hint="Khi nhà cung cấp báo hết quota/rate limit, ADE thử lại lượt đó của agent trên model phù hợp khác cho cùng vai trò (ưu tiên nhà cung cấp khác), kèm ghi chú bàn giao cho agent mới. Lỗi tràn context (context length) không được coi là hết hạn mức."
+            value={draft.quotaFallbackEnabled}
+            onValueChange={(quotaFallbackEnabled) => {
+              const next = { ...draft, quotaFallbackEnabled };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Số lần đổi model tối đa mỗi lượt của agent"
+            hint="Giới hạn số lần đổi model cho một lượt của agent (0–5, mặc định 3). Hết ngân sách đổi thì ADE chờ thời gian reset (tối đa 10 phút) hoặc báo lỗi rõ ràng nếu không còn model nào khả dụng."
+            value={String(draft.maxModelFallbacks)}
+            options={["0", "1", "2", "3", "4", "5"].map((n) => ({
+              label: `${n} lần`,
+              value: n,
+            }))}
+            onValueChange={(v) => {
+              const next = { ...draft, maxModelFallbacks: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Thời gian chờ model sau khi hết hạn mức"
+            hint="Số phút một model bị coi là hết hạn mức khi nhà cung cấp không nêu giờ reset (1–240, mặc định 30). Danh sách model hết hạn mức chỉ giữ trong bộ nhớ và mất khi daemon khởi động lại."
+            value={String(draft.quotaCooldownMinutes)}
+            options={Array.from(new Set(["1", "5", "15", "30", "60", "120", "240", String(draft.quotaCooldownMinutes)])).map((n) => ({
+              label: `${n} phút`,
+              value: n,
+            }))}
+            onValueChange={(v) => {
+              const next = { ...draft, quotaCooldownMinutes: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
           />
         </SettingsCard>
       </SettingsSection>

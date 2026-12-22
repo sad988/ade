@@ -1,0 +1,74 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from std.Bool use Bool, false, true, false≢true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌≢◌
+
+abbrev pub len {ℓ} : {A : Type ℓ} → List A → ℕ
+len [] = zero
+len (x ∷ xs) = suc (len xs)
+
+abbrev pub nthOr {ℓ} : {A : Type ℓ} → List A → ℕ → A → A
+nthOr [] i d = d
+nthOr (x ∷ xs) zero d = x
+nthOr (x ∷ xs) (suc n) d = nthOr xs n d
+
+abbrev pub setN {ℓ} : {A : Type ℓ} → List A → ℕ → A → List A
+setN [] i a = []
+setN (x ∷ xs) zero a = a ∷ xs
+setN (x ∷ xs) (suc n) a = x ∷ setN xs n a
+
+abbrev pub valid {ℓ} : {A : Type ℓ} → ℕ → List A → Bool
+valid i xs = ltb i (len xs)
+
+abbrev pub allB {ℓ} : {A : Type ℓ} → (A → Bool) → List A → Bool
+allB f [] = true
+allB f (x ∷ xs) = f x && allB f xs
+
+pub and-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true true b h = (refl, h)
+and-true false b h = absurd (false≢true h)
+
+pub allB-at {ℓ} : {A : Type ℓ} → (f : A → Bool) → (d : A) → (xs : List A) → (i : ℕ) →
+  i < len xs → allB f xs ≡ true → f (nthOr xs i d) ≡ true
+allB-at f d [] i hlen h = absurd omega
+allB-at f d (x ∷ xs) zero hlen h = (and-true (f x) (allB f xs) h).0
+allB-at f d (x ∷ xs) (suc n) hlen h =
+  allB-at f d xs n omega (and-true (f x) (allB f xs) h).1
+
+pub allB-of-at {ℓ} : {A : Type ℓ} → (f : A → Bool) → (d : A) → (xs : List A) →
+  ((i : ℕ) → i < len xs → f (nthOr xs i d) ≡ true) → allB f xs ≡ true
+allB-of-at f d [] h = refl
+allB-of-at f d (x ∷ xs) h =
+  let hx : f x ≡ true = h zero omega in
+  let hs : allB f xs ≡ true = allB-of-at f d xs (λ n hn. h (suc n) omega) in
+  rw (hx, hs) refl
+
+pub len-setN {ℓ} : {A : Type ℓ} → (xs : List A) → (i : ℕ) → (a : A) →
+  len (setN xs i a) ≡ len xs
+len-setN [] i a = refl
+len-setN (x ∷ xs) zero a = refl
+len-setN (x ∷ xs) (suc n) a = ap suc (len-setN xs n a)
+
+pub nthOr-setN-same {ℓ} : {A : Type ℓ} → (xs : List A) → (i : ℕ) → (a d : A) →
+  i < len xs → nthOr (setN xs i a) i d ≡ a
+nthOr-setN-same [] i a d h = absurd omega
+nthOr-setN-same (x ∷ xs) zero a d h = refl
+nthOr-setN-same (x ∷ xs) (suc n) a d h =
+  nthOr-setN-same xs n a d omega
+
+pub nthOr-setN-ne {ℓ} : {A : Type ℓ} → (xs : List A) → (i j : ℕ) → (a d : A) →
+  i ≢ j → nthOr (setN xs i a) j d ≡ nthOr xs j d
+nthOr-setN-ne [] i j a d h = refl
+nthOr-setN-ne (x ∷ xs) zero zero a d h = absurd (h refl)
+nthOr-setN-ne (x ∷ xs) zero (suc n) a d h = refl
+nthOr-setN-ne (x ∷ xs) (suc n) zero a d h = refl
+nthOr-setN-ne (x ∷ xs) (suc n) (suc m) a d h =
+  nthOr-setN-ne xs n m a d (λ e. h (ap suc e))
+
+pub setN-out {ℓ} : {A : Type ℓ} → (xs : List A) → (i : ℕ) → (a : A) →
+  len xs ≤ i → setN xs i a ≡ xs
+setN-out [] i a h = refl
+setN-out (x ∷ xs) zero a h = absurd omega
+setN-out (x ∷ xs) (suc n) a h = ap (λ t. x ∷ t) (setN-out xs n a omega)

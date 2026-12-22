@@ -77,7 +77,7 @@ export function pickModeForRole(
   return undefined;
 }
 
-function scoreModelForRole(opt: ProviderOption, role: AgentRoleKind): number {
+export function scoreModelForRole(opt: ProviderOption, role: AgentRoleKind): number {
   const hay = `${opt.provider} ${opt.model} ${opt.label}`.toLowerCase();
   let score = opt.isDefault ? 4 : 0;
 
@@ -230,14 +230,22 @@ export function suggestRoleModels(availableOptions: readonly ProviderOption[]): 
 export async function resolveRoleLaunches(
   paseo: PaseoApi,
   requested: Record<AgentRoleKind, string>,
-  options?: { permissionMode?: AgentPermissionMode },
+  options?: {
+    permissionMode?: AgentPermissionMode;
+    /** Models currently on quota cooldown; skipped during resolution. */
+    isExhausted?: (providerModel: string) => boolean;
+  },
 ): Promise<Record<AgentRoleKind, ResolvedRoleLaunch>> {
   const permissionMode = options?.permissionMode ?? "autonomous";
   const snapshot = await paseo.providers.waitForReady({ timeoutMs: 8000 }).catch(() => paseo.providers.snapshot());
-  const availableOptions = await discoverAvailableProviders(paseo);
-  if (availableOptions.length === 0) {
+  const allOptions = await discoverAvailableProviders(paseo);
+  if (allOptions.length === 0) {
     throw new Error("No enabled, ready AI providers with selectable models were found on this Paseo daemon.");
   }
+  // Skip quota-exhausted models; if every model is cooling down, resolve anyway —
+  // the turn wrapper waits for the reset or fails clearly.
+  const filtered = options?.isExhausted ? allOptions.filter((o) => !options.isExhausted!(o.id)) : allOptions;
+  const availableOptions = filtered.length > 0 ? filtered : allOptions;
 
   const entryByProvider = new Map(snapshot.entries.map((p) => [p.provider, p]));
   const suggestions = suggestRoleModels(availableOptions);

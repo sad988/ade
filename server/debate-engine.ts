@@ -92,7 +92,20 @@ import {
   type AdeMcpServers,
   type ResolvedMemoryConfig,
 } from "./memory";
-import { resolveRoleLaunches, type ResolvedRoleLaunch } from "./provider-selector";
+import {
+  discoverAvailableProviders,
+  pickModeForRole,
+  resolveRoleLaunches,
+  type AgentRoleKind,
+  type ResolvedRoleLaunch,
+} from "./provider-selector";
+import {
+  detectQuotaExhaustion,
+  ExhaustedModels,
+  exhaustedUntilMs,
+  pickFallbackModel,
+  QuotaExhaustedError,
+} from "./provider-fallback";
 import type { ProjectPrefsStore } from "./project-prefs";
 import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJobs, writeInboxResult } from "./inbox";
 import {
@@ -105,6 +118,7 @@ import {
   localDateKey,
 } from "./continuous-extras";
 import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./job-import";
+import { type JobDependencyItem, resolveJobDependencies } from "./job-deps";
 import { type JobTemplateStore, mergeTemplateConfig } from "./job-templates";
 import { capGatePolicy, gatePolicyConfig, RunScheduler, withoutGateFields } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
@@ -116,6 +130,15 @@ const MAX_TURN_ATTEMPTS = 3;
 const TURN_RETRY_DELAY_MS = 2_000;
 const PROVIDER_RESOLVE_ATTEMPTS = 4;
 const PROVIDER_RESOLVE_DELAY_MS = 15_000;
+/** How often a dependency-parked run re-checks its predecessors (also drives settle retries). */
+const DEPENDENCY_RECHECK_MS = 30_000;
+/** Minimum gap between lazy delivery-settle retries triggered by waiting dependents. */
+const SETTLE_RETRY_MS = 30_000;
+/** Consecutive dependent-driven settle failures after which dependents are canceled. */
+const MAX_DEP_SETTLE_FAILURES = 5;
+/** A quota wait never exceeds 10 minutes; longer resets fail the turn instead. */
+const MAX_QUOTA_WAIT_MS = 10 * 60_000;
+type RoleLaunches = Record<"proposer" | "critic" | "synthesizer" | "executor" | "reviewer", ResolvedRoleLaunch>;
 
 /** Run `fn`, retrying failures with linear backoff (abort-aware). */
 async function withRetry<T>(
@@ -188,6 +211,24 @@ export function isRunGreen(run: AdeRun): boolean {
   }
   if (run.formal && run.formal.properties.some((p) => p.status !== "proved")) return false;
   return true;
+}
+
+/** Final-state view of one task dependency for {@link mayStartTask}. */
+export interface TaskDependencyState {
+  /** Execution status of the dependency ("completed", "failed", "skipped", ...). */
+  status: string;
+  /** True for `kind: "formal"` tasks and the FORMAL_TASK_ID task. */
+  formal?: boolean;
+}
+
+/**
+ * In-run dependency start rule (FP-7 `in-run-start-rule`): a task may start once
+ * every dependency completed, or failed as a formal-model task — checklist item
+ * 12 keeps code tasks running when the formal task failed. A failed code task or
+ * a skipped dependency never satisfies the rule, so dependents are skipped.
+ */
+export function mayStartTask(depStates: readonly TaskDependencyState[]): boolean {
+  return depStates.every((d) => d.status === "completed" || (d.status === "failed" && d.formal === true));
 }
 
 type SettingsValues = (typeof adeSettingsSchema)["_output"];
@@ -417,6 +458,8 @@ async function runTurnWithPermissionWait(
   signal: AbortSignal,
   onPermissionPause: () => void,
   onRetry?: (attempt: number, maxAttempts: number, error: string) => void,
+  /** Treat detected quota exhaustion as an ordinary retryable failure (pre-fallback behaviour). */
+  quotaAsOrdinaryError = false,
 ): Promise<{ text: string; result: PaseoAgentRunResult }> {
   for (let attempt = 1; attempt <= MAX_TURN_ATTEMPTS; attempt += 1) {
     if (signal.aborted) {
@@ -456,6 +499,8 @@ async function runTurnWithPermissionWait(
         const refreshed = await agent.refresh().catch(() => null);
         if (refreshed && refreshed.agent.status === "idle" && refreshed.agent.pendingPermissions.length === 0) {
           const text = await extractAssistantText(agent, result);
+          const quota = detectQuotaExhaustion({ status: "idle", text });
+          if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
           return { text, result: { ...result, status: "idle" } };
         }
         result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
@@ -465,6 +510,8 @@ async function runTurnWithPermissionWait(
         throw new Error("Run canceled.");
       }
       if (result.status === "error") {
+        const quota = detectQuotaExhaustion({ status: "error", error: result.error ?? "" });
+        if (quota) throw new QuotaExhaustedError(result.error ?? "Provider quota exhausted.", quota);
         throw new Error(result.error ?? "Agent turn failed.");
       }
       if (result.status === "timeout") {
@@ -472,8 +519,14 @@ async function runTurnWithPermissionWait(
       }
 
       const text = await extractAssistantText(agent, result);
+      const quota = detectQuotaExhaustion({ status: result.status, text });
+      if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
       return { text, result };
     } catch (error) {
+      // Quota exhaustion is not a transient failure: it escapes the retry budget so the
+      // fallback wrapper can switch models instead of retrying the same exhausted one.
+      // When the wrapper asks for the legacy behaviour it is retried like any other error.
+      if (error instanceof QuotaExhaustedError && !quotaAsOrdinaryError) throw error;
       if (signal.aborted || attempt >= MAX_TURN_ATTEMPTS) {
         throw error;
       }
@@ -511,6 +564,33 @@ function sanitizeBranchSlug(name: string): string {
 /** A job as the intake channels hand it to the engine. */
 export type JobSubmission = SubmitJobInput & { source: IntakeSource; inboxFile?: string; externalUrl?: string };
 
+/** The dependency-resolution view of one submitted job. */
+function jobDependencyItem(input: JobSubmission, label: string): JobDependencyItem {
+  return {
+    ...(input.dependsOn ? { dependsOn: input.dependsOn } : {}),
+    ...(input.externalUrl ? { externalId: input.externalUrl } : {}),
+    ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+    label,
+  };
+}
+
+/**
+ * Creation order for a batch: every row comes after the rows it depends on (in-batch edges only;
+ * cycles were already rejected by resolveJobDependencies).
+ */
+function dependencyCreateOrder(rowDeps: readonly number[][]): number[] {
+  const order: number[] = [];
+  const state = new Array<number>(rowDeps.length).fill(0); // 0 unvisited, 1 done
+  const visit = (i: number) => {
+    if (state[i] === 1) return;
+    state[i] = 1;
+    for (const j of rowDeps[i] ?? []) visit(j);
+    order.push(i);
+  };
+  for (let i = 0; i < rowDeps.length; i++) visit(i);
+  return order;
+}
+
 export class AdeDebateEngine {
   private readonly paseo: PaseoApi;
   private readonly store: AdeRunStore;
@@ -529,6 +609,16 @@ export class AdeDebateEngine {
     string,
     GateDecisionInput & { gateKind: "plan" | "final"; gateRequestedAt: string }
   >();
+  /** Delivery settlements in flight, so a run's delivery step runs at most once. */
+  private readonly settlingDeliveries = new Map<string, Promise<void>>();
+  /** Runs parked in waitForRunDependencies, woken when a predecessor's state may have changed. */
+  private readonly dependencyWaiters = new Map<string, Set<() => void>>();
+  /** Last delivery-settle attempt per run (throttles lazy retries from dependent waits). */
+  private readonly settleAttempts = new Map<string, number>();
+  /** Consecutive delivery-settle failures per run, counted on attempts driven by dependent waits. */
+  private readonly settleFailures = new Map<string, number>();
+  /** Dependency ids whose archive lookup was already attempted for queue display (sync path). */
+  private readonly depArchiveProbes = new Set<string>();
   private readonly intervals: ReturnType<typeof setInterval>[] = [];
   private settingsUnsub: (() => void) | null = null;
   private started = false;
@@ -536,6 +626,13 @@ export class AdeDebateEngine {
   private disposing = false;
   private maxResumeAttempts = 3;
   private pauseQueueAfterFailures = 3;
+  /** providerModel → cooldown-until for models that reported quota exhaustion (in memory only). */
+  private readonly exhaustedModels = new ExhaustedModels();
+  /** runId → roleOverrides key → launch picked at swap time (providerModel + modeId). */
+  private readonly overrideLaunches = new Map<string, Map<string, ResolvedRoleLaunch>>();
+  private quotaFallbackEnabled = true;
+  private maxModelFallbacks = 3;
+  private quotaCooldownMinutes = 30;
   private inboxPolling = false;
   private readonly jobTemplates: JobTemplateStore | null;
   private readonly exec: ExecFn;
@@ -568,7 +665,7 @@ export class AdeDebateEngine {
     this.exec = deps.exec ?? defaultExec;
     const meta = this.store.getQueueMeta();
     this.scheduler = new RunScheduler({
-      limit: deps.maxActiveRuns ?? 2,
+      limit: deps.maxActiveRuns ?? 6,
       paused: meta.paused,
       onChange: () => this.publishQueue(),
     });
@@ -591,6 +688,16 @@ export class AdeDebateEngine {
       void this.applySettings();
     });
     this.recoverUnfinishedRuns();
+    // Runs completed before deliverySettledAt existed (or whose settle was cut by a restart)
+    // still owe the delivery step: settle each exactly once, which stamps the signal dependents
+    // of ordered linked jobs wait for.
+    for (const run of this.store.listRuns()) {
+      if (run.status === "completed" && !run.deliverySettledAt) {
+        void this.settleDelivery(run.id).catch((err) =>
+          console.error(`[ADE] Delivery settle failed for ${run.id}:`, err),
+        );
+      }
+    }
     this.ready = true;
     this.publishQueue();
 
@@ -631,7 +738,10 @@ export class AdeDebateEngine {
     const v = state.values;
     this.maxResumeAttempts = v.maxResumeAttempts ?? 3;
     this.pauseQueueAfterFailures = v.pauseQueueAfterFailures ?? 3;
-    this.scheduler.setLimit(v.maxActiveRuns ?? 2);
+    this.scheduler.setLimit(v.maxActiveRuns ?? 6);
+    this.quotaFallbackEnabled = v.quotaFallbackEnabled ?? true;
+    this.maxModelFallbacks = v.maxModelFallbacks ?? 3;
+    this.quotaCooldownMinutes = v.quotaCooldownMinutes ?? 30;
   }
 
   // ---------------------------------------------------------------------------
@@ -650,8 +760,53 @@ export class AdeDebateEngine {
       activeRunIds: snap.activeRunIds,
       waitingRunIds: snap.waitingRunIds,
       gateRunIds: Array.from(this.gateRunIds),
+      waitingOnDependencyRunIds: this.dependencyWaits(),
       engineReady: this.ready,
     };
+  }
+
+  /** Queued runs held back by ordered linked jobs, with the run ids each one waits for. */
+  private dependencyWaits(): { runId: string; waitingOnRunIds: string[] }[] {
+    const out: { runId: string; waitingOnRunIds: string[] }[] = [];
+    this.store.forEachRun((run) => {
+      if (TERMINAL_RUN_STATUSES.has(run.status)) return;
+      const waitingOn = run.dependencyWait?.runIds ?? this.unsettledDependencyIds(run);
+      if (waitingOn.length > 0) {
+        out.push({ runId: run.id, waitingOnRunIds: waitingOn });
+      }
+    });
+    return out;
+  }
+
+  /**
+   * Declared dependencies of a queued run that are not satisfied yet (the run has not been
+   * evaluated by waitForRunDependencies, or is parked before its first check). A dependency is
+   * satisfied once its run completed AND its delivery settled.
+   */
+  private unsettledDependencyIds(run: AdeRun): string[] {
+    if (run.status !== "queued") return [];
+    const ids = run.intake?.dependsOnRunIds;
+    if (!ids || ids.length === 0) return [];
+    return ids.filter((id) => {
+      // Same satisfaction rule as waitForRunDependencies, best-effort synchronous version:
+      // live run, else the archived copy when the archive cache already holds it.
+      const live = this.store.get(id);
+      const dep = live ?? this.store.peekArchived(id);
+      const archived = live === null && dep !== null;
+      if (dep?.status === "completed" && (archived || dep.deliverySettledAt !== undefined)) {
+        return false;
+      }
+      if (!dep && !this.depArchiveProbes.has(id)) {
+        // Not live and not cached: warm the archive cache once so the next queue publish can
+        // apply the archived rule. The authoritative check in waitForRunDependencies reads
+        // the archive directly, so a late-archived run is still handled correctly.
+        this.depArchiveProbes.add(id);
+        void this.store.getArchived(id).then((archived) => {
+          if (archived) this.publishQueue();
+        });
+      }
+      return true;
+    });
   }
 
   private publishQueue(): void {
@@ -834,10 +989,16 @@ export class AdeDebateEngine {
   private async onRunFinished(runId: string): Promise<void> {
     let run = this.store.get(runId);
     if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return;
-    if (run.status === "completed" && !run.delivery) {
-      await this.deliver(runId);
+    if (run.status === "completed") {
+      await this.settleDelivery(runId).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.store.appendLog(runId, "warn", `Delivery settle failed: ${msg}`);
+        console.error(`[ADE] Delivery settle failed for ${runId}:`, err);
+      });
       run = this.store.get(runId) ?? run;
     }
+    // Terminal state reached: parked dependents re-check their wait (satisfied, or cascade-cancel).
+    this.wakeDependencyWaiters(runId);
     if (!run.intake) return;
     if (run.status === "failed") {
       void this.notifications
@@ -869,8 +1030,339 @@ export class AdeDebateEngine {
     }
   }
 
+  /**
+   * Settle a completed run's delivery exactly once: run the deliveryMode step (commit mode commits
+   * the result locally; other modes are a no-op) and stamp `deliverySettledAt`. Ordered linked
+   * jobs wait for this signal before their dependents may start. Single-flight per run.
+   */
+  async settleDelivery(runId: string): Promise<void> {
+    const inFlight = this.settlingDeliveries.get(runId);
+    if (inFlight) return inFlight;
+    const pending = (async () => {
+      try {
+        await this.settleDeliveryInner(runId);
+      } finally {
+        this.settlingDeliveries.delete(runId);
+        // Dependents may start once the delivery signal landed (or failed to).
+        this.wakeDependencyWaiters(runId);
+      }
+    })();
+    this.settlingDeliveries.set(runId, pending);
+    return pending;
+  }
+
+  private async settleDeliveryInner(runId: string): Promise<void> {
+    const run = this.store.get(runId);
+    if (!run || run.status !== "completed" || run.deliverySettledAt) return;
+    const values = await readSettingsValues(this.settings);
+    const mode = values?.deliveryMode ?? "commit";
+    // `delivery` already recorded (a previous settle or a legacy run) means the step ran: only stamp.
+    if (mode === "commit" && run.delivery === undefined) {
+      await this.deliver(runId);
+    }
+    this.store.mutate(runId, (r) => {
+      r.deliverySettledAt = new Date().toISOString();
+    });
+  }
+
+  /** Live run first, then the archive folder (getArchived caches hits, so repeats are cheap). */
+  private async lookupRunAnywhere(runId: string): Promise<{ dep: AdeRun | null; archived: boolean }> {
+    const live = this.store.get(runId);
+    if (live) return { dep: live, archived: false };
+    const archived = await this.store.getArchived(runId);
+    return { dep: archived, archived: archived !== null };
+  }
+
+  /**
+   * Park a dependent run until every intake.dependsOnRunIds predecessor completed AND its
+   * delivery settled. A predecessor evicted to the archive counts too: archived completed is
+   * satisfied (its delivery long predates the signal and can no longer be settled), archived
+   * failed/canceled cancels the dependent like a live one. Records run.dependencyWait while
+   * waiting (shown in the queue), clears it once satisfied. Returns false when a predecessor
+   * ended without completing — the dependent is then canceled itself (the cancel cascades to
+   * its own dependents) and the lifecycle must stop. Throws "Run canceled." when the
+   * lifecycle's signal aborts.
+   */
+  private async waitForRunDependencies(runId: string, signal: AbortSignal): Promise<boolean> {
+    const depIds = this.store.get(runId)?.intake?.dependsOnRunIds ?? [];
+    if (depIds.length === 0) return true;
+    // Satisfied: completed, and either live with its delivery settled or archived (an archived
+    // run's settle can never run again, so its stamp is not required).
+    const satisfied = (d: { dep: AdeRun | null; archived: boolean }) =>
+      d.dep?.status === "completed" && (d.archived || d.dep.deliverySettledAt !== undefined);
+    const cancelDependent = (msg: string): false => {
+      this.store.mutate(runId, (r) => {
+        r.status = "canceled";
+        r.pendingGate = null;
+        r.error = msg;
+        delete r.dependencyWait;
+      });
+      this.store.appendLog(runId, "warn", msg);
+      this.publishQueue();
+      return false;
+    };
+    for (;;) {
+      if (signal.aborted) throw new Error("Run canceled.");
+      const run = this.store.get(runId);
+      if (!run || TERMINAL_RUN_STATUSES.has(run.status)) return false;
+      const deps = await Promise.all(depIds.map((id) => this.lookupRunAnywhere(id)));
+      // Only a predecessor that ended without completing blocks the dependent. A completed run
+      // whose delivery has not settled yet (e.g. a crash cut it short) keeps the dependent
+      // waiting — never canceled.
+      const blockedAt = deps.findIndex(
+        (d) => !d.dep || (d.dep.status !== "completed" && TERMINAL_RUN_STATUSES.has(d.dep.status)),
+      );
+      if (blockedAt >= 0) {
+        const depId = depIds[blockedAt]!;
+        const dep = deps[blockedAt]!.dep;
+        return cancelDependent(`Canceled: dependency "${dep?.title ?? depId}" ${dep ? dep.status : "missing"}.`);
+      }
+      // A live completed predecessor whose delivery never settled owes the step. Dependents
+      // await settleDelivery themselves (single-flight); after MAX_DEP_SETTLE_FAILURES
+      // consecutive failures the wait is bounded and the dependent is canceled with a reason.
+      const undeliverableAt = deps.findIndex(
+        (d, i) =>
+          !d.archived &&
+          d.dep?.status === "completed" &&
+          d.dep.deliverySettledAt === undefined &&
+          (this.settleFailures.get(depIds[i]!) ?? 0) >= MAX_DEP_SETTLE_FAILURES,
+      );
+      if (undeliverableAt >= 0) {
+        return cancelDependent(`Canceled: dependency "${deps[undeliverableAt]!.dep!.title}" could not settle its delivery.`);
+      }
+      const waitingOn = depIds.filter((_, i) => !satisfied(deps[i]));
+      if (waitingOn.length === 0) {
+        this.store.mutate(runId, (r) => {
+          delete r.dependencyWait;
+        });
+        return true;
+      }
+      const current = run.dependencyWait?.runIds ?? [];
+      if (current.length !== waitingOn.length || current.some((id, i) => id !== waitingOn[i])) {
+        this.store.mutate(runId, (r) => {
+          r.dependencyWait = { runIds: waitingOn, since: r.dependencyWait?.since ?? new Date().toISOString() };
+        });
+        this.publishQueue();
+      }
+      // Drive owed settles inline (spec: the dependent awaits settleDelivery). Throttled per
+      // predecessor; a successful settle is re-checked immediately instead of sleeping.
+      let attempted = false;
+      for (const [i, d] of deps.entries()) {
+        if (!d.archived && d.dep?.status === "completed" && d.dep.deliverySettledAt === undefined) {
+          if (await this.trySettleDependency(depIds[i]!, signal)) attempted = true;
+        }
+      }
+      if (attempted) continue;
+      await this.waitForDependencyChange(depIds, signal);
+    }
+  }
+
+  /**
+   * Await a predecessor's delivery settle on behalf of a waiting dependent. settleDelivery is
+   * single-flight, so concurrent dependents share one attempt; an attempt already in flight is
+   * awaited without counting as a new try. Returns true when a settle attempt ran to
+   * completion (success or failure — the caller re-checks state), false when the per-run
+   * throttle skipped it. Failures started here are counted toward MAX_DEP_SETTLE_FAILURES.
+   */
+  private async trySettleDependency(predId: string, signal: AbortSignal): Promise<boolean> {
+    const inFlight = this.settlingDeliveries.has(predId);
+    const last = this.settleAttempts.get(predId) ?? 0;
+    const started = !inFlight && Date.now() - last >= SETTLE_RETRY_MS;
+    if (!inFlight && !started) return false;
+    if (started) this.settleAttempts.set(predId, Date.now());
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new Error("Run canceled."));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([this.settleDelivery(predId), aborted]);
+      this.settleFailures.delete(predId);
+    } catch (err) {
+      if (signal.aborted) throw new Error("Run canceled.");
+      if (started) {
+        this.settleFailures.set(predId, (this.settleFailures.get(predId) ?? 0) + 1);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.store.appendLog(predId, "warn", `Delivery settle failed: ${msg}`);
+        console.error(`[ADE] Delivery settle failed for ${predId}:`, err);
+      }
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+    return true;
+  }
+
+  /** Resolve on the next wake-up for any of these run ids, a recheck timeout, or signal abort. */
+  private waitForDependencyChange(depIds: readonly string[], signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const wake = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error("Run canceled."));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        for (const id of depIds) {
+          const set = this.dependencyWaiters.get(id);
+          set?.delete(wake);
+          if (set && set.size === 0) this.dependencyWaiters.delete(id);
+        }
+      };
+      // Periodic recheck: covers a missed wake and drives the throttled settle retry.
+      const timer = setTimeout(wake, DEPENDENCY_RECHECK_MS);
+      signal.addEventListener("abort", onAbort, { once: true });
+      for (const id of depIds) {
+        let set = this.dependencyWaiters.get(id);
+        if (!set) this.dependencyWaiters.set(id, (set = new Set()));
+        set.add(wake);
+      }
+    });
+  }
+
+  /** Wake every run parked on this run id (its state may now satisfy or block them). */
+  private wakeDependencyWaiters(runId: string): void {
+    const set = this.dependencyWaiters.get(runId);
+    if (!set) return;
+    this.dependencyWaiters.delete(runId);
+    for (const wake of [...set]) wake();
+  }
+
+  /** Current branch of a git worktree, or null when it cannot be determined. */
+  private async currentGitBranch(cwd: string): Promise<string | null> {
+    try {
+      const res = await this.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeoutMs: 15_000 });
+      return res.stdout.trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Ordered linked jobs: this run's workspaces branched off the project root, so merge every
+   * settled predecessor's delivered commit (delivery[].commitSha, per project) into each git
+   * target — but only into ADE-created worktrees (ade/* branches). A directory fallback or a
+   * user-picked workspace sits on the user's own branch: merging there would rewrite their
+   * checkout, so it is skipped with a warning instead. Every skipped merge (failed merge,
+   * missing commitSha, unmapped project, non-ADE target) is logged and posted to the forum;
+   * the run continues from the project HEAD rather than failing.
+   */
+  private async mergeDependencyCommits(runId: string, signal: AbortSignal): Promise<void> {
+    const run = this.store.get(runId);
+    const depIds = run?.intake?.dependsOnRunIds ?? [];
+    if (!run || depIds.length === 0 || signal.aborted) return;
+    const problems: string[] = [];
+    const warn = (msg: string) => {
+      problems.push(msg);
+      this.store.appendLog(runId, "warn", msg);
+    };
+
+    // Resolve each predecessor's delivered commits first (live run or archive).
+    const depInfos: { depId: string; label: string; shasByProject: Map<string, Set<string>> }[] = [];
+    for (const depId of depIds) {
+      if (signal.aborted) return;
+      // The predecessor may have been evicted to the archive: its delivery record (and the
+      // commit shas) survive there, so an archived predecessor's work still merges.
+      const dep = (await this.lookupRunAnywhere(depId)).dep;
+      const label = dep ? `"${dep.title}" (${depId})` : depId;
+      const withSha = (dep?.delivery ?? []).filter((e) => e.commitSha);
+      if (!dep || withSha.length === 0) {
+        warn(
+          `Predecessor ${label} has no delivered commit to merge (${
+            !dep
+              ? "run not found"
+              : dep.delivery?.length
+                ? "delivery without commitSha (branch mode, skipped or errored)"
+                : "no delivery record"
+          }); this run starts from the project HEAD.`,
+        );
+        continue;
+      }
+      // Which project each delivered worktree belongs to: its target cwd, or an execution cwd
+      // under one (task worktrees). Entries whose project is unknown are not merged anywhere.
+      const projectByCwd = new Map<string, string>();
+      for (const t of dep.targets) projectByCwd.set(t.cwd, t.projectName);
+      for (const ex of dep.executions) {
+        if (ex.executionCwd && ex.targetCwd && !projectByCwd.has(ex.executionCwd)) {
+          const owner = dep.targets.find((t) => t.cwd === ex.targetCwd)?.projectName;
+          if (owner) projectByCwd.set(ex.executionCwd, owner);
+        }
+      }
+      const shasByProject = new Map<string, Set<string>>();
+      for (const entry of withSha) {
+        const project = projectByCwd.get(entry.cwd);
+        if (!project) {
+          warn(`Predecessor ${label} commit ${entry.commitSha} maps to no known project; it is not merged.`);
+          continue;
+        }
+        const set = shasByProject.get(project) ?? new Set<string>();
+        set.add(entry.commitSha!);
+        shasByProject.set(project, set);
+      }
+      if (shasByProject.size > 0) depInfos.push({ depId, label, shasByProject });
+    }
+
+    // Merge targets: only ADE-created worktrees. materializeProjectTargets falls back to a
+    // directory workspace at the project root when worktree creation fails (and non-queue
+    // runs can target the user's own checkout): those are on the user's branch, never merged.
+    const cwdsByProject = new Map<string, string[]>();
+    for (const t of run.targets) {
+      if (!isExecutionTarget(t) || !t.isGit) continue;
+      if (signal.aborted) return;
+      const branch = await this.currentGitBranch(t.cwd);
+      if (branch?.startsWith("ade/")) {
+        const list = cwdsByProject.get(t.projectName) ?? [];
+        list.push(t.cwd);
+        cwdsByProject.set(t.projectName, list);
+      } else {
+        warn(
+          `Skipped dependency merge into ${t.cwd}: not an ADE worktree (branch ${branch ?? "unknown"}); it starts from the project HEAD.`,
+        );
+      }
+    }
+
+    for (const info of depInfos) {
+      for (const [project, cwds] of cwdsByProject) {
+        const shas = info.shasByProject.get(project);
+        if (!shas) {
+          warn(`No delivered commit of ${info.label} maps to project "${project}"; those targets start from the project HEAD.`);
+          continue;
+        }
+        for (const cwd of cwds) {
+          for (const sha of shas) {
+            if (signal.aborted) return;
+            try {
+              await this.exec("git", ["merge", "--no-edit", sha], { cwd, timeoutMs: 120_000 });
+              this.store.appendLog(runId, "info", `Merged predecessor ${info.depId} commit ${sha} into ${cwd}.`);
+            } catch (error) {
+              const msg = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+              await this.exec("git", ["merge", "--abort"], { cwd, timeoutMs: 30_000 }).catch(() => {});
+              warn(`Could not merge predecessor ${info.label} commit ${sha} into ${cwd}: ${msg}. Continuing without it.`);
+            }
+          }
+        }
+      }
+    }
+
+    if (problems.length > 0) {
+      this.ensureBaseThreads(runId);
+      this.store.addForumPost(runId, {
+        threadId: GENERAL_THREAD_ID,
+        authorRole: "system",
+        agentId: null,
+        kind: "status",
+        summary: `Dependency merge incomplete (${problems.length} issue${problems.length === 1 ? "" : "s"})`,
+        body: problems.join("\n"),
+      });
+    }
+  }
+
   /** deliveryMode commit: commit the result locally (Conventional Commits) in the run's ADE worktrees. Never pushes. */
-  async deliver(runId: string): Promise<void> {
+  private async deliver(runId: string): Promise<void> {
     const values = await readSettingsValues(this.settings);
     const mode = values?.deliveryMode ?? "commit";
     if (mode !== "commit") return;
@@ -967,6 +1459,7 @@ export class AdeDebateEngine {
               submittedBy: job.submittedBy ?? "inbox folder",
               dedupeKey: job.dedupeKey,
               ...(job.ref ? { externalUrl: job.ref } : {}),
+              ...(job.dependsOn?.length ? { dependsOn: job.dependsOn } : {}),
               source: "inbox_folder" as const,
               inboxFile: dest,
             })),
@@ -1072,14 +1565,18 @@ export class AdeDebateEngine {
   }> {
     const prepared = await this.prepareJob(input);
     if (prepared.existing) return { run: prepared.existing, deduplicated: true };
-    return { run: await prepared.create(), deduplicated: false };
+    const deps = await resolveJobDependencies([jobDependencyItem(input, "job")], this.store);
+    return { run: await prepared.create(deps[0]!.runIds), deduplicated: false };
   }
 
   /**
    * Queue several jobs at once (a job file). Every job is validated first; if any is invalid
    * nothing is queued and the error names each failing job.
    */
-  async submitJobs(inputs: readonly (JobSubmission & { label?: string })[]): Promise<{ runs: AdeRun[]; deduplicated: number }> {
+  async submitJobs(
+    inputs: readonly (JobSubmission & { label?: string })[],
+    opts: { sequential?: boolean } = {},
+  ): Promise<{ runs: AdeRun[]; deduplicated: number }> {
     if (inputs.length === 0) throw new Error("No jobs to queue.");
     const prepared: Awaited<ReturnType<AdeDebateEngine["prepareJob"]>>[] = [];
     const errors: string[] = [];
@@ -1093,17 +1590,36 @@ export class AdeDebateEngine {
     if (errors.length > 0) {
       throw new Error(errors.slice(0, 10).join("; ") + (errors.length > 10 ? ` (+${errors.length - 10} more)` : ""));
     }
-    const runs: AdeRun[] = [];
+    // Ordered linked jobs: every dependsOn reference is resolved before anything is queued;
+    // one bad reference rejects the whole batch.
+    const resolved = await resolveJobDependencies(
+      inputs.map((input, i) => jobDependencyItem(input, input.label ?? `job ${i + 1}`)),
+      this.store,
+      { sequential: opts.sequential === true },
+    );
+    // Create in dependency order so a row's in-batch predecessors already have run ids
+    // (deduplicated rows resolve to the existing run).
+    const order = dependencyCreateOrder(resolved.map((r) => r.rowDeps));
+    const runIdByRow = new Array<string | undefined>(inputs.length);
+    const runsByRow = new Array<AdeRun | undefined>(inputs.length);
     let deduplicated = 0;
-    for (const p of prepared) {
+    for (const i of order) {
+      const p = prepared[i]!;
+      let run: AdeRun;
       if (p.existing) {
         deduplicated += 1;
-        runs.push(p.existing);
+        run = p.existing;
       } else {
-        runs.push(await p.create());
+        const depRunIds = [
+          ...resolved[i]!.runIds,
+          ...resolved[i]!.rowDeps.map((j) => runIdByRow[j]!),
+        ].filter((id, k, all) => all.indexOf(id) === k);
+        run = await p.create(depRunIds.length > 0 ? depRunIds : undefined);
       }
+      runIdByRow[i] = run.id;
+      runsByRow[i] = run;
     }
-    return { runs, deduplicated };
+    return { runs: runsByRow.map((r) => r!), deduplicated };
   }
 
   /**
@@ -1118,6 +1634,7 @@ export class AdeDebateEngine {
     projectId?: string;
     projectPath?: string;
     submittedBy?: string;
+    sequential?: boolean;
   }): Promise<{ runs: AdeRun[]; deduplicated: number }> {
     let content = input.content ?? "";
     let filePath: string | undefined;
@@ -1156,15 +1673,17 @@ export class AdeDebateEngine {
           referenceUrls: job.referenceUrls,
           submittedBy: job.submittedBy ?? input.submittedBy ?? (filePath ? path.basename(filePath) : "file import"),
           ...(job.id ? { dedupeKey: `job:${sourceKey}:${job.id}`, externalUrl: job.id } : {}),
+          ...(job.dependsOn?.length ? { dependsOn: job.dependsOn } : {}),
           source: "file_import" as const,
         };
       }),
+      { sequential: input.sequential === true },
     );
   }
 
   /** Validate a job and resolve everything it needs; `create()` then queues it. */
   private async prepareJob(input: JobSubmission): Promise<
-    { existing: AdeRun; create?: undefined } | { existing?: undefined; create: () => Promise<AdeRun> }
+    { existing: AdeRun; create?: undefined } | { existing?: undefined; create: (dependsOnRunIds?: string[]) => Promise<AdeRun> }
   > {
     const goal = input.goal.trim();
     if (!goal) throw new Error("Job goal must not be empty.");
@@ -1196,7 +1715,7 @@ export class AdeDebateEngine {
     const commitType = input.commitType ?? template?.commitType;
 
     return {
-      create: async () => {
+      create: async (dependsOnRunIds?: string[]) => {
         const intake: RunIntake = {
           source: input.source,
           ...(input.submittedBy ? { submittedBy: input.submittedBy } : {}),
@@ -1208,6 +1727,7 @@ export class AdeDebateEngine {
           queuedAt: new Date().toISOString(),
           ...(input.inboxFile ? { inboxFile: input.inboxFile } : {}),
           ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+          ...(dependsOnRunIds && dependsOnRunIds.length > 0 ? { dependsOnRunIds } : {}),
         };
         const fullGoal = template?.instructions.trim()
           ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
@@ -1775,6 +2295,224 @@ export class AdeDebateEngine {
     }
   }
 
+  /** Launch config for a role, honoring a persisted quota-fallback override. */
+  private effectiveLaunch(
+    runId: string,
+    launches: RoleLaunches,
+    role: keyof RoleLaunches,
+    overrideKey: string = role,
+  ): ResolvedRoleLaunch {
+    const override = this.store.get(runId)?.roleOverrides?.[overrideKey];
+    if (!override || override === launches[role].providerModel) return launches[role];
+    // roleOverrides always names the model the role's current agent runs on, so the
+    // override is returned even while it sits on cooldown: the turn wrapper marks it
+    // and swaps again. modeId belongs to the override's provider; reuse the mode
+    // picked at swap time so later agents keep the run's permission-mode behaviour.
+    const picked = this.overrideLaunches.get(runId)?.get(overrideKey);
+    return { providerModel: override, ...(picked?.modeId ? { modeId: picked.modeId } : {}) };
+  }
+
+  /** Provider name part of a "provider/model" id. */
+  private providerPart(providerModel: string): string {
+    const slash = providerModel.indexOf("/");
+    return slash > 0 ? providerModel.slice(0, slash) : providerModel;
+  }
+
+  /** Best non-exhausted, non-current model for `role`, ranked by scoreModelForRole. */
+  private async pickFallbackModelFor(
+    role: AgentRoleKind,
+    current: string,
+    counterpartProvider?: string,
+    alsoExhausted?: ReadonlySet<string>,
+  ) {
+    const options = await discoverAvailableProviders(this.paseo).catch(() => []);
+    if (options.length === 0) return undefined;
+    return pickFallbackModel(options, role, {
+      isExhausted: (id) => this.exhaustedModels.isExhausted(id) || (alsoExhausted?.has(id) ?? false),
+      current,
+      counterpartProvider,
+    });
+  }
+
+  /** Best-effort cleanup of an agent replaced by a quota fallback. */
+  private retireAgent(agent: PaseoAgentHandle): void {
+    const archive = (agent as { archive?: () => Promise<unknown> }).archive;
+    if (typeof archive !== "function") return;
+    void archive.call(agent).catch(() => undefined);
+  }
+
+  /**
+   * Runs one agent turn, switching to another model when the provider reports quota
+   * exhaustion. Each swap recreates the agent in the same workspace with the same
+   * labels/MCP extras and the mode picked for the new provider, prepends a handoff
+   * block to the prompt, persists the agent id and `run.roleOverrides[role]`, and
+   * emits one forum status post plus one warn log. Swaps per turn are bounded by
+   * `maxModelFallbacks`; when no swap is left the turn waits for a quota reset of at
+   * most 10 minutes or fails with "All models for <role> are out of quota".
+   */
+  private async runRoleTurnWithFallback(
+    runId: string,
+    slot: { agent: PaseoAgentHandle; providerModel: string },
+    opts: {
+      role: AgentRoleKind;
+      /** Key under run.roleOverrides (defaults to role; "prover" for the formal prover). */
+      overrideKey?: string;
+      counterpartProvider?: () => string | undefined;
+      workspace: PaseoWorkspaceHandle;
+      recreate: (providerModel: string, modeId: string | undefined) => Promise<PaseoAgentHandle>;
+      forumThreadId?: string;
+      /** Goal/spec/task context + previous agent's last summary, evaluated at swap time. */
+      handoffContext?: () => string;
+      /** Adds the "partial edits may exist; run git status/git diff" note (executor-like roles). */
+      executorNote?: boolean;
+      signal: AbortSignal;
+      prompt: string;
+      onPermissionPause: () => void;
+      onRetry?: (attempt: number, maxAttempts: number, error: string) => void;
+      onAgentChange?: (agent: PaseoAgentHandle, providerModel: string) => void;
+    },
+  ): Promise<{ text: string; result: PaseoAgentRunResult }> {
+    const basePrompt = opts.prompt;
+    let prompt = basePrompt;
+    const s = await readSettingsValues(this.settings);
+    const enabled = s?.quotaFallbackEnabled ?? this.quotaFallbackEnabled;
+    const maxSwaps = s?.maxModelFallbacks ?? this.maxModelFallbacks;
+    const cooldownMinutes = s?.quotaCooldownMinutes ?? this.quotaCooldownMinutes;
+    const run = this.store.get(runId);
+    const permissionMode = run?.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
+    const roleLabel = opts.role;
+
+    let swaps = 0;
+    let waits = 0;
+    /** Candidates whose swap failed (e.g. agent creation); skipped for this turn. */
+    const unavailablePicks = new Set<string>();
+    for (;;) {
+      try {
+        return await runTurnWithPermissionWait(
+          slot.agent,
+          prompt,
+          opts.signal,
+          opts.onPermissionPause,
+          opts.onRetry,
+          !enabled,
+        );
+      } catch (error) {
+        if (!(error instanceof QuotaExhaustedError) || opts.signal.aborted || !enabled) throw error;
+
+        this.exhaustedModels.mark(
+          slot.providerModel,
+          exhaustedUntilMs(error.quota, Date.now(), cooldownMinutes),
+        );
+
+        const pick = await this.pickFallbackModelFor(
+          opts.role,
+          slot.providerModel,
+          opts.counterpartProvider?.(),
+          unavailablePicks,
+        );
+
+        if (pick && swaps < maxSwaps) {
+          swaps += 1;
+          const previousModel = slot.providerModel;
+          const previousAgent = slot.agent;
+          try {
+            const snapshot = await this.paseo.providers.snapshot().catch(() => null);
+            const modes = snapshot?.entries.find((e) => e.provider === pick.option.provider)?.modes;
+            const modeId = pickModeForRole(opts.role, modes, permissionMode);
+            const nextAgent = await opts.recreate(pick.option.id, modeId);
+            slot.agent = nextAgent;
+            slot.providerModel = pick.option.id;
+            const overrideKey = opts.overrideKey ?? opts.role;
+            this.store.mutate(runId, (r) => {
+              r.roleOverrides = { ...(r.roleOverrides ?? {}), [overrideKey]: pick.option.id };
+            });
+            let byKey = this.overrideLaunches.get(runId);
+            if (!byKey) {
+              byKey = new Map();
+              this.overrideLaunches.set(runId, byKey);
+            }
+            byKey.set(overrideKey, { providerModel: pick.option.id, ...(modeId ? { modeId } : {}) });
+            opts.onAgentChange?.(nextAgent, pick.option.id);
+            if (previousAgent !== nextAgent) this.retireAgent(previousAgent);
+
+            const handoff = [
+              "## Model Fallback Handoff",
+              `The previous agent (${previousModel}) exhausted its provider quota; you are continuing the same task on ${pick.option.id}.`,
+              opts.handoffContext?.(),
+              opts.executorNote
+                ? "Partial edits may exist from the previous agent; run `git status` and `git diff` first to see the current state."
+                : "",
+            ]
+              .filter((part): part is string => Boolean(part && part.trim().length > 0))
+              .join("\n\n");
+            prompt = `${handoff}\n\n${basePrompt}`;
+
+            const note = `${roleLabel} quota exhausted on ${previousModel}; switched to ${pick.option.id}${pick.breaksDistinct ? " (reuses the counterpart provider)" : ""}.`;
+            this.store.addForumPost(runId, {
+              threadId: opts.forumThreadId ?? GENERAL_THREAD_ID,
+              authorRole: "system",
+              agentId: null,
+              kind: "status",
+              provider: pick.option.id,
+              summary: note,
+            });
+            this.store.appendLog(runId, "warn", note);
+            continue;
+          } catch (swapError) {
+            // The swap itself failed (e.g. agent creation): skip this candidate and
+            // let the next quota failure try another model within the same budget.
+            unavailablePicks.add(pick.option.id);
+            const msg = swapError instanceof Error ? swapError.message : String(swapError);
+            this.store.appendLog(
+              runId,
+              "warn",
+              `${roleLabel} fallback to ${pick.option.id} failed: ${msg}.`,
+            );
+            continue;
+          }
+        }
+
+        // No swap left: wait for the earliest quota reset (at most 10 minutes) or fail clearly.
+        const earliest = this.exhaustedModels.earliestReset();
+        const now = Date.now();
+        if (waits < maxSwaps && earliest !== undefined && earliest - now <= MAX_QUOTA_WAIT_MS) {
+          waits += 1;
+          const waitMs = Math.max(earliest - now, 0);
+          this.store.appendLog(
+            runId,
+            "info",
+            `All models for ${roleLabel} are out of quota; waiting ${Math.ceil(waitMs / 1000)}s for the earliest reset (${new Date(earliest).toISOString()}).`,
+          );
+          await sleepWithAbort(waitMs + 500, opts.signal);
+          if (opts.signal.aborted) throw new Error("Run canceled.");
+          continue;
+        }
+
+        if (error.quota?.resetMs === undefined) {
+          // No stated reset and nothing to swap to: keep the pre-fallback behaviour of
+          // retrying the turn as an ordinary failure rather than failing instantly.
+          return runTurnWithPermissionWait(
+            slot.agent,
+            prompt,
+            opts.signal,
+            opts.onPermissionPause,
+            opts.onRetry,
+            true,
+          );
+        }
+
+        if (pick) {
+          throw new Error(
+            `Model fallback budget exhausted for ${roleLabel} after ${swaps} swap(s) (maxModelFallbacks=${maxSwaps}); candidates such as ${pick.option.id} remain (earliest reset ${earliest !== undefined ? new Date(earliest).toISOString() : "unknown"}).`,
+          );
+        }
+        throw new Error(
+          `All models for ${roleLabel} are out of quota (earliest reset ${earliest !== undefined ? new Date(earliest).toISOString() : "unknown"}).`,
+        );
+      }
+    }
+  }
+
   cancelRun(runId: string): AdeRun | null {
     const controller = this.activeAbortControllers.get(runId);
     controller?.abort();
@@ -1790,6 +2528,7 @@ export class AdeDebateEngine {
       if (run.status !== "completed" && run.status !== "failed") {
         run.status = "canceled";
         run.pendingGate = null;
+        delete run.dependencyWait;
       }
     });
   }
@@ -2090,6 +2829,12 @@ export class AdeDebateEngine {
       const queued = this.store.get(runId);
       if (!queued) return;
 
+      // 0. Ordered linked jobs: a dependent holds no slot and does no work until every
+      // predecessor completed and its delivery settled (or it is canceled by the cascade).
+      if ((resumeFrom === "start" || resumeFrom === "execute") && !(await this.waitForRunDependencies(runId, signal))) {
+        return;
+      }
+
       // 0. Scheduler slot. Gates hold no slot, so a run resumed at a gate starts without one.
       if (resumeFrom === "start" || resumeFrom === "execute") {
         const kind = queued.startedAt ? "resume" : "fresh";
@@ -2123,6 +2868,12 @@ export class AdeDebateEngine {
         delete r.interruptedAt;
       });
       await this.materializeDeferredTargets(runId);
+      // Ordered linked jobs: the workspaces above branched off the project root; pull each
+      // settled predecessor's delivered commit in before any work starts (first start only —
+      // resumes and gate returns must not re-merge into a dirty tree).
+      if (resumeFrom === "start") {
+        await this.mergeDependencyCommits(runId, signal);
+      }
 
       const initialRun = this.store.get(runId);
       if (!initialRun) return;
@@ -2142,18 +2893,25 @@ export class AdeDebateEngine {
         initialRun.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
       // Providers can still be starting right after a daemon restart: retry with backoff.
       const launches = await withRetry(
-        () =>
-          resolveRoleLaunches(
+        () => {
+          // Quota-fallback overrides from earlier turns/runs seed the requested providers;
+          // models on cooldown are skipped inside resolveRoleLaunches.
+          const overrides = initialRun.roleOverrides ?? {};
+          return resolveRoleLaunches(
             this.paseo,
             {
-              proposer: initialRun.config.proposerProvider,
-              critic: initialRun.config.criticProvider,
-              synthesizer: initialRun.config.synthesizerProvider,
-              executor: initialRun.config.executorProvider,
-              reviewer: initialRun.config.reviewerProvider,
+              proposer: overrides.proposer ?? initialRun.config.proposerProvider,
+              critic: overrides.critic ?? initialRun.config.criticProvider,
+              synthesizer: overrides.synthesizer ?? initialRun.config.synthesizerProvider,
+              executor: overrides.executor ?? overrides.prover ?? initialRun.config.executorProvider,
+              reviewer: overrides.reviewer ?? initialRun.config.reviewerProvider,
             },
-            { permissionMode },
-          ),
+            {
+              permissionMode,
+              isExhausted: (id) => this.exhaustedModels.isExhausted(id),
+            },
+          );
+        },
         {
           attempts: PROVIDER_RESOLVE_ATTEMPTS,
           delayMs: PROVIDER_RESOLVE_DELAY_MS,
@@ -2819,7 +3577,7 @@ export class AdeDebateEngine {
         ex.executionWorkspaceId = task.targetWorkspaceId;
         ex.isWorktree = false;
         ex.status = "executing";
-        ex.executorProvider = launches.executor.providerModel;
+        ex.executorProvider = this.effectiveLaunch(runId, launches, "executor", "prover").providerModel;
         ex.partsTotal = maxAttempts;
         ex.partsCompleted = 0;
       });
@@ -2855,6 +3613,7 @@ export class AdeDebateEngine {
         ? this.paseo.workspaces.ref(task.targetWorkspaceId)
         : await this.paseo.workspaces.open(task.targetCwd);
       const existing = run.executions.find((e) => e.taskId === task.id);
+      const proverLaunch = this.effectiveLaunch(runId, launches, "executor", "prover");
       let prover: PaseoAgentHandle;
       if (existing?.executorAgentId) {
         prover = this.paseo.agents.ref(existing.executorAgentId);
@@ -2866,17 +3625,23 @@ export class AdeDebateEngine {
         });
         prover = await workspace.agents.create({
           config: {
-            provider: launches.executor.providerModel,
-            ...(launches.executor.modeId ? { modeId: launches.executor.modeId } : {}),
+            provider: proverLaunch.providerModel,
+            ...(proverLaunch.modeId ? { modeId: proverLaunch.modeId } : {}),
             ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
           },
           title: `[ADE Prover] ${run.title.slice(0, 34)}`,
           labels: extras.labels,
         });
       }
+      // A resumed prover keeps the provider it was actually created with.
+      const proverProviderModel = existing?.executorAgentId
+        ? (existing.executorProvider ?? proverLaunch.providerModel)
+        : proverLaunch.providerModel;
       updateTask((ex) => {
         ex.executorAgentId = prover.id;
+        ex.executorProvider = proverProviderModel;
       });
+      const proverSlot = { agent: prover, providerModel: proverProviderModel };
 
       const activeSpec =
         (run.config.specMode ?? "embedded") !== "off" && run.spec?.markdown.trim()
@@ -2922,20 +3687,62 @@ export class AdeDebateEngine {
             threadId: FORMAL_THREAD_ID,
             ...(lastPostId ? { parentId: lastPostId } : {}),
             authorRole: "prover",
-            agentId: prover.id,
-            provider: launches.executor.providerModel,
+            agentId: proverSlot.agent.id,
+            provider: proverSlot.providerModel,
             kind: "proof",
             partId: `attempt-${attempt}`,
             summary: `Attempt ${attempt}/${maxAttempts}: writing model & proofs…`,
           },
           async () => {
-            const { text } = await runTurnWithPermissionWait(
-              prover,
-              prompt,
+            const { text } = await this.runRoleTurnWithFallback(runId, proverSlot, {
+              role: "executor",
+              overrideKey: "prover",
+              counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "reviewer").providerModel),
+              workspace,
+              forumThreadId: FORMAL_THREAD_ID,
+              executorNote: true,
+              handoffContext: () =>
+                [
+                  `Goal: ${run.goal}`,
+                  `Task: ${task.title} (${task.id}) — AnTT model & proofs in ${formal.root}.`,
+                  activeSpec
+                    ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
+                    : "",
+                  `Approved properties: ${current.properties.map((p) => `${p.id}: ${p.statement}`).join("\n")}`,
+                  issues.length > 0 ? `Outstanding issues:\n${issues.map((i) => `- ${i}`).join("\n")}` : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              recreate: (providerModel, modeId) => {
+                const extras = this.memoryAgentExtras(runId, "executor", memory, {
+                  "ade/role": "prover",
+                  "ade/task": task.id,
+                  "ade/formal": "true",
+                });
+                return workspace.agents.create({
+                  config: {
+                    provider: providerModel,
+                    ...(modeId ? { modeId } : {}),
+                    ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                  },
+                  title: `[ADE Prover] ${run.title.slice(0, 34)}`,
+                  labels: extras.labels,
+                });
+              },
               signal,
-              () => this.store.appendLog(runId, "warn", "Prover paused awaiting permission in Paseo."),
-              (a, max, err) => this.store.appendLog(runId, "warn", `Prover turn failed (attempt ${a}/${max}): ${err}. Retrying...`),
-            );
+              prompt,
+              onPermissionPause: () => this.store.appendLog(runId, "warn", "Prover paused awaiting permission in Paseo."),
+              onRetry: (a, max, err) => this.store.appendLog(runId, "warn", `Prover turn failed (attempt ${a}/${max}): ${err}. Retrying...`),
+              onAgentChange: (agent, providerModel) => {
+                prover = agent;
+                this.store.updateForumPost(runId, proofPostId, { agentId: agent.id, provider: providerModel });
+                updateTask((ex) => {
+                  ex.executorAgentId = agent.id;
+                  ex.executorProvider = providerModel;
+                });
+              },
+            });
+            prover = proverSlot.agent;
             const out = text || "Prover finished without text output.";
             return { text: out, value: out };
           },
@@ -3230,26 +4037,28 @@ export class AdeDebateEngine {
 
       // Proposer turn
       const proposerIsFresh = !state.proposerAgent;
+      const proposerLaunch = this.effectiveLaunch(runId, launches, "proposer");
       if (!state.proposerAgent) {
         const extras = this.memoryAgentExtras(runId, "proposer", memory);
         state.proposerAgent = await debateWs.agents.create({
           config: {
-            provider: launches.proposer.providerModel,
-            ...(launches.proposer.modeId ? { modeId: launches.proposer.modeId } : {}),
+            provider: proposerLaunch.providerModel,
+            ...(proposerLaunch.modeId ? { modeId: proposerLaunch.modeId } : {}),
             ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
           },
           title: `[ADE Debate] Proposer — ${run.title.slice(0, 32)}`,
           labels: extras.labels,
         });
       }
+      const proposerSlot = { agent: state.proposerAgent!, providerModel: proposerLaunch.providerModel };
 
       const proposerMsgId = makeId("msg");
       const proposerPlaceholder: DebateMessage = {
         id: proposerMsgId,
         round,
         role: "proposer",
-        agentId: state.proposerAgent.id,
-        provider: launches.proposer.providerModel,
+        agentId: proposerSlot.agent.id,
+        provider: proposerSlot.providerModel,
         title: `Round ${round} — Proposer`,
         status: "running",
         summary: "Drafting proposal...",
@@ -3289,7 +4098,6 @@ export class AdeDebateEngine {
         debateReplies ? `${baseProposerPrompt}\n\n${debateReplies}` : baseProposerPrompt
       }`;
 
-      const proposerAgent = state.proposerAgent;
       const proposalPostId = makeId("post");
       const { text: proposalText, parsed: parsedProposal } = await this.forumTurn(
         runId,
@@ -3298,24 +4106,66 @@ export class AdeDebateEngine {
           threadId: DEBATE_THREAD_ID,
           ...(lastDebatePostId ? { parentId: lastDebatePostId } : {}),
           authorRole: "proposer",
-          agentId: proposerAgent.id,
-          provider: launches.proposer.providerModel,
+          agentId: proposerSlot.agent.id,
+          provider: proposerSlot.providerModel,
           kind: "proposal",
           summary: `Round ${round}: drafting proposal…`,
         },
         async () => {
-          const { text } = await runTurnWithPermissionWait(
-            proposerAgent,
-            proposerPrompt,
+          const { text } = await this.runRoleTurnWithFallback(runId, proposerSlot, {
+            role: "proposer",
+            counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "critic").providerModel),
+            workspace: debateWs,
+            forumThreadId: DEBATE_THREAD_ID,
+            handoffContext: () =>
+              [
+                `Goal: ${run.goal}`,
+                run.spec?.markdown.trim()
+                  ? `Specification (${run.spec.title}):\n${capSpecMarkdown(run.spec.markdown, 4000)}`
+                  : "",
+                `Debate round ${round}; you are the Proposer.`,
+                state.latestProposalText
+                  ? `Previous agent's last proposal:\n${state.latestProposalText.slice(0, 4000)}`
+                  : state.latestCriticFeedback
+                    ? `Latest critic feedback:\n${state.latestCriticFeedback.slice(0, 2000)}`
+                    : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+            recreate: (providerModel, modeId) => {
+              const extras = this.memoryAgentExtras(runId, "proposer", memory);
+              return debateWs.agents.create({
+                config: {
+                  provider: providerModel,
+                  ...(modeId ? { modeId } : {}),
+                  ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                },
+                title: `[ADE Debate] Proposer — ${run.title.slice(0, 32)}`,
+                labels: extras.labels,
+              });
+            },
             signal,
-            () => this.store.appendLog(runId, "warn", "Proposer paused awaiting permission in Paseo."),
-            (attempt, maxAttempts, err) =>
+            prompt: proposerPrompt,
+            onPermissionPause: () =>
+              this.store.appendLog(runId, "warn", "Proposer paused awaiting permission in Paseo."),
+            onRetry: (attempt, maxAttempts, err) =>
               this.store.appendLog(
                 runId,
                 "warn",
                 `Proposer turn failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
               ),
-          );
+            onAgentChange: (agent, providerModel) => {
+              state.proposerAgent = agent;
+              this.store.updateForumPost(runId, proposalPostId, { agentId: agent.id, provider: providerModel });
+              this.store.mutate(runId, (r) => {
+                const msg = r.debateMessages.find((m) => m.id === proposerMsgId);
+                if (msg) {
+                  msg.agentId = agent.id;
+                  msg.provider = providerModel;
+                }
+              });
+            },
+          });
           const parsed = parseProposalOutput(
             text,
             run.targets,
@@ -3337,6 +4187,8 @@ export class AdeDebateEngine {
       this.store.mutate(runId, (r) => {
         const msg = r.debateMessages.find((m) => m.id === proposerMsgId);
         if (msg) {
+          msg.agentId = proposerSlot.agent.id;
+          msg.provider = proposerSlot.providerModel;
           msg.status = "completed";
           msg.verdict = round === 1 ? "PROPOSAL" : "PLAN_READY";
           msg.summary = latestProposal.summary;
@@ -3347,18 +4199,20 @@ export class AdeDebateEngine {
 
       // Critic turn
       const isFirstCriticTurn = !state.criticAgent;
+      const criticLaunch = this.effectiveLaunch(runId, launches, "critic");
       if (!state.criticAgent) {
         const extras = this.memoryAgentExtras(runId, "critic", memory);
         state.criticAgent = await debateWs.agents.create({
           config: {
-            provider: launches.critic.providerModel,
-            ...(launches.critic.modeId ? { modeId: launches.critic.modeId } : {}),
+            provider: criticLaunch.providerModel,
+            ...(criticLaunch.modeId ? { modeId: criticLaunch.modeId } : {}),
             ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
           },
           title: `[ADE Debate] Critic — ${run.title.slice(0, 32)}`,
           labels: extras.labels,
         });
       }
+      const criticSlot = { agent: state.criticAgent!, providerModel: criticLaunch.providerModel };
 
       const criticMsgId = makeId("msg");
       this.store.mutate(runId, (r) => {
@@ -3366,8 +4220,8 @@ export class AdeDebateEngine {
           id: criticMsgId,
           round,
           role: "critic",
-          agentId: state.criticAgent!.id,
-          provider: launches.critic.providerModel,
+          agentId: criticSlot.agent.id,
+          provider: criticSlot.providerModel,
           title: `Round ${round} — Critic`,
           status: "running",
           summary: "Reviewing proposal...",
@@ -3386,7 +4240,6 @@ export class AdeDebateEngine {
         formal: formalOn,
       });
 
-      const criticAgent = state.criticAgent;
       const critiquePostId = makeId("post");
       const { text: criticText, parsed: parsedCritique } = await this.forumTurn(
         runId,
@@ -3395,24 +4248,65 @@ export class AdeDebateEngine {
           threadId: DEBATE_THREAD_ID,
           parentId: proposalPostId,
           authorRole: "critic",
-          agentId: criticAgent.id,
-          provider: launches.critic.providerModel,
+          agentId: criticSlot.agent.id,
+          provider: criticSlot.providerModel,
           kind: "critique",
           summary: `Round ${round}: reviewing proposal…`,
         },
         async () => {
-          const { text } = await runTurnWithPermissionWait(
-            criticAgent,
-            criticPrompt,
+          const { text } = await this.runRoleTurnWithFallback(runId, criticSlot, {
+            role: "critic",
+            counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "proposer").providerModel),
+            workspace: debateWs,
+            forumThreadId: DEBATE_THREAD_ID,
+            handoffContext: () =>
+              [
+                `Goal: ${run.goal}`,
+                run.spec?.markdown.trim()
+                  ? `Specification (${run.spec.title}):\n${capSpecMarkdown(run.spec.markdown, 4000)}`
+                  : "",
+                `Debate round ${round}; you are the Critic reviewing the Proposer's plan.`,
+                `Proposal under review:\n${proposalText.slice(0, 6000)}`,
+                state.latestCriticFeedback
+                  ? `Previous agent's last critique:\n${state.latestCriticFeedback.slice(0, 3000)}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+            recreate: (providerModel, modeId) => {
+              const extras = this.memoryAgentExtras(runId, "critic", memory);
+              return debateWs.agents.create({
+                config: {
+                  provider: providerModel,
+                  ...(modeId ? { modeId } : {}),
+                  ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                },
+                title: `[ADE Debate] Critic — ${run.title.slice(0, 32)}`,
+                labels: extras.labels,
+              });
+            },
             signal,
-            () => this.store.appendLog(runId, "warn", "Critic paused awaiting permission in Paseo."),
-            (attempt, maxAttempts, err) =>
+            prompt: criticPrompt,
+            onPermissionPause: () =>
+              this.store.appendLog(runId, "warn", "Critic paused awaiting permission in Paseo."),
+            onRetry: (attempt, maxAttempts, err) =>
               this.store.appendLog(
                 runId,
                 "warn",
                 `Critic turn failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
               ),
-          );
+            onAgentChange: (agent, providerModel) => {
+              state.criticAgent = agent;
+              this.store.updateForumPost(runId, critiquePostId, { agentId: agent.id, provider: providerModel });
+              this.store.mutate(runId, (r) => {
+                const msg = r.debateMessages.find((m) => m.id === criticMsgId);
+                if (msg) {
+                  msg.agentId = agent.id;
+                  msg.provider = providerModel;
+                }
+              });
+            },
+          });
           return { text, value: { text, parsed: parseCritiqueOutput(text) } };
         },
         ({ parsed }) => ({
@@ -3426,6 +4320,8 @@ export class AdeDebateEngine {
       this.store.mutate(runId, (r) => {
         const msg = r.debateMessages.find((m) => m.id === criticMsgId);
         if (msg) {
+          msg.agentId = criticSlot.agent.id;
+          msg.provider = criticSlot.providerModel;
           msg.status = "completed";
           msg.verdict = verdictToDebateBadge(parsedCritique.verdict);
           msg.summary = parsedCritique.summary;
@@ -3462,16 +4358,18 @@ export class AdeDebateEngine {
         )
         .join("\n\n---\n\n");
 
+      const synthLaunch = this.effectiveLaunch(runId, launches, "synthesizer");
       const synthExtras = this.memoryAgentExtras(runId, "synthesizer", memory);
       const synthAgent = await debateWs.agents.create({
         config: {
-          provider: launches.synthesizer.providerModel,
-          ...(launches.synthesizer.modeId ? { modeId: launches.synthesizer.modeId } : {}),
+          provider: synthLaunch.providerModel,
+          ...(synthLaunch.modeId ? { modeId: synthLaunch.modeId } : {}),
           ...(synthExtras.mcpServers ? { mcpServers: synthExtras.mcpServers } : {}),
         },
         title: `[ADE Debate] Synthesizer — ${run.title.slice(0, 30)}`,
         labels: synthExtras.labels,
       });
+      const synthSlot = { agent: synthAgent, providerModel: synthLaunch.providerModel };
 
       const synthMsgId = makeId("msg");
       this.store.mutate(runId, (r) => {
@@ -3479,8 +4377,8 @@ export class AdeDebateEngine {
           id: synthMsgId,
           round: updatedRun.currentRound,
           role: "synthesizer",
-          agentId: synthAgent.id,
-          provider: launches.synthesizer.providerModel,
+          agentId: synthSlot.agent.id,
+          provider: synthSlot.providerModel,
           title: "Moderator Synthesis",
           status: "running",
           summary: "Synthesizing final agreed plan...",
@@ -3489,35 +4387,75 @@ export class AdeDebateEngine {
         });
       });
 
+      const synthPostId = makeId("post");
       const { text: synthText, parsed: parsedPlan } = await this.forumTurn(
         runId,
         {
+          id: synthPostId,
           threadId: DEBATE_THREAD_ID,
           ...(lastDebatePostId ? { parentId: lastDebatePostId } : {}),
           authorRole: "synthesizer",
-          agentId: synthAgent.id,
-          provider: launches.synthesizer.providerModel,
+          agentId: synthSlot.agent.id,
+          provider: synthSlot.providerModel,
           kind: "synthesis",
           summary: "Synthesizing final agreed plan…",
         },
         async () => {
-          const { text } = await runTurnWithPermissionWait(
-            synthAgent,
-            buildSynthesizerPrompt({
-              goal: run.goal,
-              debateTranscript: transcript,
-              specMode: effectiveSpecMode,
-              formal: formalOn,
-            }),
+          const synthPrompt = buildSynthesizerPrompt({
+            goal: run.goal,
+            debateTranscript: transcript,
+            specMode: effectiveSpecMode,
+            formal: formalOn,
+          });
+          const { text } = await this.runRoleTurnWithFallback(runId, synthSlot, {
+            role: "synthesizer",
+            counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "critic").providerModel),
+            workspace: debateWs,
+            forumThreadId: DEBATE_THREAD_ID,
+            handoffContext: () =>
+              [
+                `Goal: ${run.goal}`,
+                run.spec?.markdown.trim()
+                  ? `Specification (${run.spec.title}):\n${capSpecMarkdown(run.spec.markdown, 4000)}`
+                  : "",
+                "You are the Synthesizer locking the final agreed plan after the debate.",
+                `Debate transcript (tail):\n${transcript.slice(-6000)}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+            recreate: (providerModel, modeId) => {
+              const extras = this.memoryAgentExtras(runId, "synthesizer", memory);
+              return debateWs.agents.create({
+                config: {
+                  provider: providerModel,
+                  ...(modeId ? { modeId } : {}),
+                  ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                },
+                title: `[ADE Debate] Synthesizer — ${run.title.slice(0, 30)}`,
+                labels: extras.labels,
+              });
+            },
             signal,
-            () => this.store.appendLog(runId, "warn", "Synthesizer paused awaiting permission."),
-            (attempt, maxAttempts, err) =>
+            prompt: synthPrompt,
+            onPermissionPause: () =>
+              this.store.appendLog(runId, "warn", "Synthesizer paused awaiting permission."),
+            onRetry: (attempt, maxAttempts, err) =>
               this.store.appendLog(
                 runId,
                 "warn",
                 `Synthesizer turn failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
               ),
-          );
+            onAgentChange: (agent, providerModel) => {
+              this.store.updateForumPost(runId, synthPostId, { agentId: agent.id, provider: providerModel });
+              this.store.mutate(runId, (r) => {
+                const msg = r.debateMessages.find((m) => m.id === synthMsgId);
+                if (msg) {
+                  msg.agentId = agent.id;
+                  msg.provider = providerModel;
+                }
+              });
+            },
+          });
           const parsed = parseProposalOutput(
             text,
             run.targets,
@@ -3541,6 +4479,8 @@ export class AdeDebateEngine {
       this.store.mutate(runId, (r) => {
         const msg = r.debateMessages.find((m) => m.id === synthMsgId);
         if (msg) {
+          msg.agentId = synthSlot.agent.id;
+          msg.provider = synthSlot.providerModel;
           msg.status = "completed";
           msg.verdict = "PLAN_READY";
           msg.summary = parsedPlan.summary;
@@ -3659,21 +4599,73 @@ export class AdeDebateEngine {
     }
     const inFlightPromises = new Map<string, Promise<void>>();
 
+    const planTaskIds = new Set(tasks.map((t) => t.id));
+    const isFormalTaskId = (id: string) => id === FORMAL_TASK_ID || tasks.find((t) => t.id === id)?.kind === "formal";
+
+    const markTaskSkipped = (task: WorkspaceTaskPlan, reason: string) => {
+      pendingTaskIds.delete(task.id);
+      this.store.mutate(runId, (r) => {
+        const ex = r.executions.find((e) => e.taskId === task.id);
+        if (ex) {
+          ex.status = "skipped";
+          ex.error = reason;
+          ex.updatedAt = new Date().toISOString();
+        }
+      });
+      this.store.appendLog(runId, "warn", `Task "${task.title}" skipped: ${reason}.`);
+      const threadId = forumThreadIdForTask(task.id);
+      this.store.ensureForumThread(runId, { id: threadId, kind: "task", taskId: task.id, title: task.title });
+      this.store.addForumPost(runId, {
+        threadId,
+        authorRole: "system",
+        agentId: null,
+        kind: "status",
+        summary: `Task skipped: ${reason}`,
+        body: `Task "${task.title}" was skipped because ${reason}.`,
+      });
+    };
+
     while (pendingTaskIds.size > 0 || inFlightPromises.size > 0) {
       if (signal.aborted) throw new Error("Run canceled.");
 
-      let readyTasks = tasks.filter(
+      // A task may start only when every dependency completed — or failed as a
+      // formal-model task (checklist item 12). Once all of a pending task's
+      // dependencies are finished but the rule rejects it, the task is skipped
+      // without an agent turn; skipping cascades because a skipped dependency is
+      // finished but never "completed". Dependencies outside the plan (e.g. a
+      // task deselected at the plan gate) never blocked scheduling and still don't.
+      for (;;) {
+        const exStatus = new Map(
+          (this.store.get(runId)?.executions ?? []).map((e) => [e.taskId, e.status] as const),
+        );
+        const depFinished = (dep: string) => !pendingTaskIds.has(dep) && !inFlightPromises.has(dep);
+        const depState = (dep: string): TaskDependencyState | null =>
+          planTaskIds.has(dep) ? { status: exStatus.get(dep) ?? "pending", formal: isFormalTaskId(dep) } : null;
+        const skippable = tasks.find((t) => {
+          if (!pendingTaskIds.has(t.id) || !t.dependsOn.every(depFinished)) return false;
+          return !mayStartTask(t.dependsOn.map(depState).filter((s): s is TaskDependencyState => s !== null));
+        });
+        if (!skippable) break;
+        const unmet = skippable.dependsOn.find((dep) => {
+          const st = depState(dep);
+          return st !== null && !(st.status === "completed" || (st.status === "failed" && st.formal === true));
+        });
+        markTaskSkipped(skippable, `dependency ${unmet ?? "?"} did not complete`);
+      }
+
+      const readyTasks = tasks.filter(
         (t) =>
           pendingTaskIds.has(t.id) &&
           t.dependsOn.every((dep) => !pendingTaskIds.has(dep) && !inFlightPromises.has(dep)),
       );
 
-      // Only break dependency cycles when nothing is currently in flight
+      // Nothing can start and nothing is in flight: the remaining tasks are stuck
+      // in a dependency cycle. Skip them instead of running them in a broken order.
       if (readyTasks.length === 0 && inFlightPromises.size === 0 && pendingTaskIds.size > 0) {
-        const fallback = tasks.find((t) => pendingTaskIds.has(t.id));
-        if (fallback) {
-          readyTasks = [fallback];
+        for (const t of tasks) {
+          if (pendingTaskIds.has(t.id)) markTaskSkipped(t, "dependency cycle or unmet dependency");
         }
+        continue;
       }
 
       const availableSlots = Number.isFinite(concurrencyLimit)
@@ -3824,30 +4816,38 @@ export class AdeDebateEngine {
         ex.executionCwd = executionCwd;
         ex.isWorktree = isWorktree;
         ex.status = "executing";
-        ex.executorProvider = launches.executor.providerModel;
       });
 
+      const execLaunch = this.effectiveLaunch(runId, launches, "executor");
       let executorAgent: PaseoAgentHandle;
+      // A resumed executor keeps the provider it was actually created with; the run-level
+      // override may name a different model than this task's agent.
+      let executorProviderModel: string;
       if (existingExec?.executorAgentId) {
         executorAgent = this.paseo.agents.ref(existingExec.executorAgentId);
+        executorProviderModel = existingExec.executorProvider ?? execLaunch.providerModel;
       } else {
         const execExtras = this.memoryAgentExtras(runId, "executor", memory, {
           "ade/task": task.id,
         });
         executorAgent = await execWorkspace.agents.create({
           config: {
-            provider: launches.executor.providerModel,
-            ...(launches.executor.modeId ? { modeId: launches.executor.modeId } : {}),
+            provider: execLaunch.providerModel,
+            ...(execLaunch.modeId ? { modeId: execLaunch.modeId } : {}),
             ...(execExtras.mcpServers ? { mcpServers: execExtras.mcpServers } : {}),
           },
           title: `[ADE Exec] ${task.title.slice(0, 36)}`,
           labels: execExtras.labels,
         });
+        executorProviderModel = execLaunch.providerModel;
       }
 
       updateTask((ex) => {
         ex.executorAgentId = executorAgent.id;
+        ex.executorProvider = executorProviderModel;
       });
+      const executorSlot = { agent: executorAgent, providerModel: executorProviderModel };
+      const reviewerLaunch = this.effectiveLaunch(runId, launches, "reviewer");
 
       const dependencyOutputs = task.dependsOn
         .map((depId) => {
@@ -3923,26 +4923,35 @@ export class AdeDebateEngine {
       let reviewerAgent: PaseoAgentHandle | undefined = existingExec?.reviewerAgentId
         ? this.paseo.agents.ref(existingExec.reviewerAgentId)
         : undefined;
+      // The reviewer slot must name the model the agent was actually created with —
+      // a resumed reviewer or a post-swap agent can differ from the run-level override.
+      let reviewerProviderModel =
+        existingExec?.reviewerAgentId !== undefined
+          ? (existingExec.reviewerProvider ?? reviewerLaunch.providerModel)
+          : reviewerLaunch.providerModel;
       let lastTaskPostId: string | undefined;
 
       const ensureReviewer = async (): Promise<PaseoAgentHandle> => {
         if (reviewerAgent) return reviewerAgent;
+        // Resolve fresh: a quota swap on another role may have updated the override.
+        const revLaunch = this.effectiveLaunch(runId, launches, "reviewer");
         const revExtras = this.memoryAgentExtras(runId, "reviewer", memory, {
           "ade/task": task.id,
         });
         const created = await execWorkspace!.agents.create({
           config: {
-            provider: launches.reviewer.providerModel,
-            ...(launches.reviewer.modeId ? { modeId: launches.reviewer.modeId } : {}),
+            provider: revLaunch.providerModel,
+            ...(revLaunch.modeId ? { modeId: revLaunch.modeId } : {}),
             ...(revExtras.mcpServers ? { mcpServers: revExtras.mcpServers } : {}),
           },
           title: `[ADE Review] ${task.title.slice(0, 34)}`,
           labels: revExtras.labels,
         });
         reviewerAgent = created;
+        reviewerProviderModel = revLaunch.providerModel;
         updateTask((ex) => {
           ex.reviewerAgentId = created.id;
-          ex.reviewerProvider = launches.reviewer.providerModel;
+          ex.reviewerProvider = revLaunch.providerModel;
         });
         return created;
       };
@@ -3996,30 +5005,70 @@ export class AdeDebateEngine {
             threadId,
             ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
             authorRole: "executor",
-            agentId: executorAgent.id,
-            provider: launches.executor.providerModel,
+            agentId: executorSlot.agent.id,
+            provider: executorSlot.providerModel,
             kind: issuesForPart.length > 0 ? "fix" : "progress",
             partId: part.id,
             summary: `Part ${i + 1}/${parts.length}: ${part.title} — working…`,
           },
           async () => {
-            const { text } = await runTurnWithPermissionWait(
-              executorAgent,
-              partPrompt,
+            const { text } = await this.runRoleTurnWithFallback(runId, executorSlot, {
+              role: "executor",
+              counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "reviewer").providerModel),
+              workspace: execWorkspace!,
+              forumThreadId: threadId,
+              executorNote: true,
+              handoffContext: () =>
+                [
+                  `Goal: ${run.goal}`,
+                  `Task: ${task.title} (${task.id}) — part ${i + 1}/${parts.length}: ${part.title}`,
+                  activeSpec
+                    ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
+                    : "",
+                  latestExecOutput
+                    ? `Previous agent's last output:\n${latestExecOutput.slice(0, 4000)}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              recreate: (providerModel, modeId) => {
+                const extras = this.memoryAgentExtras(runId, "executor", memory, {
+                  "ade/task": task.id,
+                });
+                return execWorkspace!.agents.create({
+                  config: {
+                    provider: providerModel,
+                    ...(modeId ? { modeId } : {}),
+                    ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                  },
+                  title: `[ADE Exec] ${task.title.slice(0, 36)}`,
+                  labels: extras.labels,
+                });
+              },
               signal,
-              () =>
+              prompt: partPrompt,
+              onPermissionPause: () =>
                 this.store.appendLog(
                   runId,
                   "warn",
                   `Executor for "${task.title}" paused awaiting permission in Paseo.`,
                 ),
-              (attempt, maxAttempts, err) =>
+              onRetry: (attempt, maxAttempts, err) =>
                 this.store.appendLog(
                   runId,
                   "warn",
                   `Executor turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                 ),
-            );
+              onAgentChange: (agent, providerModel) => {
+                executorAgent = agent;
+                this.store.updateForumPost(runId, partPostId, { agentId: agent.id, provider: providerModel });
+                updateTask((ex) => {
+                  ex.executorAgentId = agent.id;
+                  ex.executorProvider = providerModel;
+                });
+              },
+            });
+            executorAgent = executorSlot.agent;
             const output = text || "Executor finished without text output.";
             diff = target.isGit ? await collectGitDiff(executionCwd) : { diffStat: "", diffFiles: [] };
             return { text: output, value: output };
@@ -4047,47 +5096,95 @@ export class AdeDebateEngine {
             if (signal.aborted) return;
             try {
               const reviewer = await ensureReviewer();
+              const reviewerSlot = {
+                agent: reviewer,
+                providerModel: reviewerProviderModel,
+              };
+              const partReviewPostId = makeId("post");
               const parsed = await this.forumTurn(
                 runId,
                 {
+                  id: partReviewPostId,
                   threadId,
                   parentId: partPostId,
                   authorRole: "reviewer",
-                  agentId: reviewer.id,
-                  provider: launches.reviewer.providerModel,
+                  agentId: reviewerSlot.agent.id,
+                  provider: reviewerSlot.providerModel,
                   kind: "review",
                   partId: part.id,
                   summary: `Reviewing part ${i + 1}/${parts.length}: ${part.title}…`,
                 },
                 async () => {
-                  const { text } = await runTurnWithPermissionWait(
-                    reviewer,
-                    buildPartReviewerPrompt({
-                      goal: run.goal,
-                      taskTitle: task.title,
-                      taskDescription: task.description,
-                      acceptanceCriteria: task.acceptanceCriteria,
-                      partIndex: i,
-                      partCount: parts.length,
-                      part,
-                      executorOutput: snapshotOutput,
-                      diffStat: snapshotDiff,
-                      spec: activeSpec,
-                    }),
+                  const partReviewPrompt = buildPartReviewerPrompt({
+                    goal: run.goal,
+                    taskTitle: task.title,
+                    taskDescription: task.description,
+                    acceptanceCriteria: task.acceptanceCriteria,
+                    partIndex: i,
+                    partCount: parts.length,
+                    part,
+                    executorOutput: snapshotOutput,
+                    diffStat: snapshotDiff,
+                    spec: activeSpec,
+                  });
+                  const { text } = await this.runRoleTurnWithFallback(runId, reviewerSlot, {
+                    role: "reviewer",
+                    counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "executor").providerModel),
+                    workspace: execWorkspace!,
+                    forumThreadId: threadId,
+                    handoffContext: () =>
+                      [
+                        `Goal: ${run.goal}`,
+                        `Task: ${task.title} (${task.id}) — reviewing part ${i + 1}/${parts.length}: ${part.title}`,
+                        activeSpec
+                          ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
+                          : "",
+                        `Executor output under review:\n${snapshotOutput.slice(0, 4000)}`,
+                      ]
+                        .filter(Boolean)
+                        .join("\n\n"),
+                    recreate: (providerModel, modeId) => {
+                      const extras = this.memoryAgentExtras(runId, "reviewer", memory, {
+                        "ade/task": task.id,
+                      });
+                      return execWorkspace!.agents.create({
+                        config: {
+                          provider: providerModel,
+                          ...(modeId ? { modeId } : {}),
+                          ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                        },
+                        title: `[ADE Review] ${task.title.slice(0, 34)}`,
+                        labels: extras.labels,
+                      });
+                    },
                     signal,
-                    () =>
+                    prompt: partReviewPrompt,
+                    onPermissionPause: () =>
                       this.store.appendLog(
                         runId,
                         "warn",
                         `Reviewer for "${task.title}" paused awaiting permission.`,
                       ),
-                    (attempt, maxAttempts, err) =>
+                    onRetry: (attempt, maxAttempts, err) =>
                       this.store.appendLog(
                         runId,
                         "warn",
                         `Part reviewer turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                       ),
-                  );
+                    onAgentChange: (agent, providerModel) => {
+                      reviewerAgent = agent;
+                      reviewerProviderModel = providerModel;
+                      this.store.updateForumPost(runId, partReviewPostId, {
+                        agentId: agent.id,
+                        provider: providerModel,
+                      });
+                      updateTask((ex) => {
+                        ex.reviewerAgentId = agent.id;
+                        ex.reviewerProvider = providerModel;
+                      });
+                    },
+                  });
+                  reviewerAgent = reviewerSlot.agent;
                   return { text, value: parseReviewOutput(text) };
                 },
                 (review) => ({
@@ -4141,8 +5238,8 @@ export class AdeDebateEngine {
             threadId,
             ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
             authorRole: "executor",
-            agentId: executorAgent.id,
-            provider: launches.executor.providerModel,
+            agentId: executorSlot.agent.id,
+            provider: executorSlot.providerModel,
             kind: "fix",
             summary: `Addressing ${lateIssues.length} outstanding part review issue(s)…`,
           },
@@ -4151,28 +5248,70 @@ export class AdeDebateEngine {
               ex.status = "fixing";
               ex.openIssues = 0;
             });
-            const { text } = await runTurnWithPermissionWait(
-              executorAgent,
-              [
-                "## Outstanding Reviewer Feedback From Part Reviews",
-                lateIssues.map((issue) => `- ${issue}`).join("\n"),
-                "",
-                "Please fix these issues, rerun checks, and report the updated result.",
-              ].join("\n"),
+            const fixPrompt = [
+              "## Outstanding Reviewer Feedback From Part Reviews",
+              lateIssues.map((issue) => `- ${issue}`).join("\n"),
+              "",
+              "Please fix these issues, rerun checks, and report the updated result.",
+            ].join("\n");
+            const { text } = await this.runRoleTurnWithFallback(runId, executorSlot, {
+              role: "executor",
+              counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "reviewer").providerModel),
+              workspace: execWorkspace!,
+              forumThreadId: threadId,
+              executorNote: true,
+              handoffContext: () =>
+                [
+                  `Goal: ${run.goal}`,
+                  `Task: ${task.title} (${task.id}) — fixing outstanding part-review feedback`,
+                  activeSpec
+                    ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
+                    : "",
+                  `Outstanding issues:\n${lateIssues.map((issue) => `- ${issue}`).join("\n")}`,
+                  latestExecOutput
+                    ? `Previous agent's last output:\n${latestExecOutput.slice(0, 4000)}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              recreate: (providerModel, modeId) => {
+                const extras = this.memoryAgentExtras(runId, "executor", memory, {
+                  "ade/task": task.id,
+                });
+                return execWorkspace!.agents.create({
+                  config: {
+                    provider: providerModel,
+                    ...(modeId ? { modeId } : {}),
+                    ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                  },
+                  title: `[ADE Exec] ${task.title.slice(0, 36)}`,
+                  labels: extras.labels,
+                });
+              },
               signal,
-              () =>
+              prompt: fixPrompt,
+              onPermissionPause: () =>
                 this.store.appendLog(
                   runId,
                   "warn",
                   `Executor for "${task.title}" paused awaiting permission during fix.`,
                 ),
-              (attempt, maxAttempts, err) =>
+              onRetry: (attempt, maxAttempts, err) =>
                 this.store.appendLog(
                   runId,
                   "warn",
                   `Executor fix turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                 ),
-            );
+              onAgentChange: (agent, providerModel) => {
+                executorAgent = agent;
+                this.store.updateForumPost(runId, fixPostId, { agentId: agent.id, provider: providerModel });
+                updateTask((ex) => {
+                  ex.executorAgentId = agent.id;
+                  ex.executorProvider = providerModel;
+                });
+              },
+            });
+            executorAgent = executorSlot.agent;
             const output = text || latestExecOutput;
             if (target.isGit) diff = await collectGitDiff(executionCwd);
             return { text: output, value: output };
@@ -4207,10 +5346,14 @@ export class AdeDebateEngine {
         updateTask((ex) => {
           ex.status = "reviewing";
           ex.reviewCycles = cycle;
-          ex.reviewerProvider = launches.reviewer.providerModel;
+          ex.reviewerProvider = reviewerProviderModel;
         });
 
         const reviewer = await ensureReviewer();
+        const reviewerSlot = {
+          agent: reviewer,
+          providerModel: reviewerProviderModel,
+        };
         const baseReviewPrompt = buildReviewerPrompt({
           goal: run.goal,
           taskTitle: task.title,
@@ -4230,29 +5373,67 @@ export class AdeDebateEngine {
             threadId,
             ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
             authorRole: "reviewer",
-            agentId: reviewer.id,
-            provider: launches.reviewer.providerModel,
+            agentId: reviewerSlot.agent.id,
+            provider: reviewerSlot.providerModel,
             kind: "review",
             summary: `Final review cycle ${cycle}…`,
           },
           async () => {
-            const { text } = await runTurnWithPermissionWait(
-              reviewer,
-              reviewPrompt,
+            const { text } = await this.runRoleTurnWithFallback(runId, reviewerSlot, {
+              role: "reviewer",
+              counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "executor").providerModel),
+              workspace: execWorkspace!,
+              forumThreadId: threadId,
+              handoffContext: () =>
+                [
+                  `Goal: ${run.goal}`,
+                  `Task: ${task.title} (${task.id}) — final review cycle ${cycle}`,
+                  activeSpec
+                    ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
+                    : "",
+                  `Executor output under review:\n${latestExecOutput.slice(0, 4000)}`,
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              recreate: (providerModel, modeId) => {
+                const extras = this.memoryAgentExtras(runId, "reviewer", memory, {
+                  "ade/task": task.id,
+                });
+                return execWorkspace!.agents.create({
+                  config: {
+                    provider: providerModel,
+                    ...(modeId ? { modeId } : {}),
+                    ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                  },
+                  title: `[ADE Review] ${task.title.slice(0, 34)}`,
+                  labels: extras.labels,
+                });
+              },
               signal,
-              () =>
+              prompt: reviewPrompt,
+              onPermissionPause: () =>
                 this.store.appendLog(
                   runId,
                   "warn",
                   `Reviewer for "${task.title}" paused awaiting permission.`,
                 ),
-              (attempt, maxAttempts, err) =>
+              onRetry: (attempt, maxAttempts, err) =>
                 this.store.appendLog(
                   runId,
                   "warn",
                   `Reviewer turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                 ),
-            );
+              onAgentChange: (agent, providerModel) => {
+                reviewerAgent = agent;
+                reviewerProviderModel = providerModel;
+                this.store.updateForumPost(runId, reviewPostId, { agentId: agent.id, provider: providerModel });
+                updateTask((ex) => {
+                  ex.reviewerAgentId = agent.id;
+                  ex.reviewerProvider = providerModel;
+                });
+              },
+            });
+            reviewerAgent = reviewerSlot.agent;
             return { text, value: { text, parsed: parseReviewOutput(text) } };
           },
           ({ parsed }) => ({
@@ -4319,29 +5500,70 @@ export class AdeDebateEngine {
               threadId,
               parentId: reviewPostId,
               authorRole: "executor",
-              agentId: executorAgent.id,
-              provider: launches.executor.providerModel,
+              agentId: executorSlot.agent.id,
+              provider: executorSlot.providerModel,
               kind: "fix",
               summary: `Fixing review cycle ${cycle} feedback…`,
             },
             async () => {
-              const { text: fixedOutput } = await runTurnWithPermissionWait(
-                executorAgent,
-                fixPrompt,
+              const { text: fixedOutput } = await this.runRoleTurnWithFallback(runId, executorSlot, {
+                role: "executor",
+                counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "reviewer").providerModel),
+                workspace: execWorkspace!,
+                forumThreadId: threadId,
+                executorNote: true,
+                handoffContext: () =>
+                  [
+                    `Goal: ${run.goal}`,
+                    `Task: ${task.title} (${task.id}) — fixing review cycle ${cycle} feedback`,
+                    activeSpec
+                      ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
+                      : "",
+                    `Reviewer feedback:\n${fixPrompt.slice(0, 4000)}`,
+                    latestExecOutput
+                      ? `Previous agent's last output:\n${latestExecOutput.slice(0, 4000)}`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                recreate: (providerModel, modeId) => {
+                  const extras = this.memoryAgentExtras(runId, "executor", memory, {
+                    "ade/task": task.id,
+                  });
+                  return execWorkspace!.agents.create({
+                    config: {
+                      provider: providerModel,
+                      ...(modeId ? { modeId } : {}),
+                      ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+                    },
+                    title: `[ADE Exec] ${task.title.slice(0, 36)}`,
+                    labels: extras.labels,
+                  });
+                },
                 signal,
-                () =>
+                prompt: fixPrompt,
+                onPermissionPause: () =>
                   this.store.appendLog(
                     runId,
                     "warn",
                     `Executor for "${task.title}" paused awaiting permission during fix.`,
                   ),
-                (attempt, maxAttempts, err) =>
+                onRetry: (attempt, maxAttempts, err) =>
                   this.store.appendLog(
                     runId,
                     "warn",
                     `Executor fix turn for "${task.title}" failed (attempt ${attempt}/${maxAttempts}): ${err}. Retrying...`,
                   ),
-              );
+                onAgentChange: (agent, providerModel) => {
+                  executorAgent = agent;
+                  this.store.updateForumPost(runId, fixPostId, { agentId: agent.id, provider: providerModel });
+                  updateTask((ex) => {
+                    ex.executorAgentId = agent.id;
+                    ex.executorProvider = providerModel;
+                  });
+                },
+              });
+              executorAgent = executorSlot.agent;
               const output = fixedOutput || latestExecOutput;
               if (target.isGit) diff = await collectGitDiff(executionCwd);
               return { text: output, value: output };

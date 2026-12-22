@@ -5,9 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AdeDebateEngine, isRunGreen, resumePointFor } from "../server/debate-engine";
 import { registerAdeHooks, unattendedPermissionReply } from "../server/hooks";
+import { resolveJobDependencies } from "../server/job-deps";
 import { inboxJobFromText, parseInboxMarkdown } from "../server/inbox";
 import { AGING_PASSES, gatePolicyConfig, RunScheduler } from "../server/scheduler";
-import { AdeRunStore } from "../server/store";
+import { AdeRunStore, runsDirFor } from "../server/store";
+import type { ExecFn } from "../server/continuous-extras";
 import { type AdeRun, type WorkspaceTargetInput } from "../shared/contracts";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
 
@@ -183,7 +185,7 @@ function target(wsDir: string): WorkspaceTargetInput {
   return { workspaceId: "wks_full", cwd: wsDir, name: "app", projectName: "app", isGit: false, targetRole: "full" };
 }
 
-async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings>; storeFile?: string } = {}) {
+async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings>; storeFile?: string; exec?: ExecFn } = {}) {
   const dir = await makeTmpDir();
   const wsDir = path.join(dir, "ws");
   await mkdir(wsDir, { recursive: true });
@@ -197,6 +199,7 @@ async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettin
     settings: settingsWith(opts.settings) as never,
     notifications: notifications as never,
     maxActiveRuns: opts.settings?.maxActiveRuns ?? 2,
+    ...(opts.exec ? { exec: opts.exec } : {}),
   });
   engines.push(engine);
   return { dir, wsDir, store, engine, ...fake };
@@ -318,7 +321,7 @@ describe("settings v6", () => {
     const migrated = adeSettingsSchema.parse(adeSettings.migrate!({ defaultMaxDebateRounds: 2 }, 5));
     expect(migrated).toMatchObject({
       defaultMaxDebateRounds: 2,
-      maxActiveRuns: 2,
+      maxActiveRuns: 6,
       pauseQueueAfterFailures: 3,
       maxResumeAttempts: 3,
       intakeDefaultGatePolicy: "review_plan",
@@ -878,6 +881,817 @@ describe("intake", () => {
   });
 });
 
+describe("job dependencies (ordered linked jobs)", () => {
+  const depProjects = (root: string) => [
+    { projectId: "prj_dep", projectDisplayName: "dep", projectRootPath: root, projectKind: "directory" as const },
+  ];
+
+  /** Write a finished run into the store's archive folder before the store loads it. */
+  async function seedArchivedRun(storeFile: string, run: AdeRun) {
+    const archiveDir = path.join(runsDirFor(storeFile), "archive");
+    await mkdir(archiveDir, { recursive: true });
+    await writeFile(path.join(archiveDir, `${run.id}.json`), JSON.stringify(run), "utf8");
+  }
+
+  it("resolveJobDependencies resolves run ids, external ids and dedupe keys; rejects unknown, ambiguous and cyclic", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
+    await store.init();
+    const intake = (extra: Record<string, unknown> = {}) => ({
+      source: "rpc" as const,
+      priority: 5,
+      queuedAt: "2026-12-20T00:00:00.000Z",
+      ...extra,
+    });
+    store.upsert(persistedRun(wsDir, { id: "run_a", status: "queued", intake: intake({ dedupeKey: "job:k:a", externalUrl: "T-1" }) }));
+    store.upsert(persistedRun(wsDir, { id: "run_b", status: "completed", intake: intake({ externalUrl: "T-9" }) }));
+
+    const res = await resolveJobDependencies(
+      [{ dependsOn: ["run_a", "T-9", "job:k:a"], label: "row 1" }],
+      store,
+    );
+    expect(res[0]).toEqual({ runIds: ["run_a", "run_b"], rowDeps: [] });
+
+    await expect(resolveJobDependencies([{ dependsOn: ["nope"], label: "row 1" }], store)).rejects.toThrow(
+      /row 1: unknown dependency "nope"/,
+    );
+
+    store.upsert(persistedRun(wsDir, { id: "run_c", status: "queued", intake: intake({ dedupeKey: "job:k:c", externalUrl: "T-1" }) }));
+    await expect(resolveJobDependencies([{ dependsOn: ["T-1"], label: "row 1" }], store)).rejects.toThrow(
+      /several unfinished runs/,
+    );
+
+    await expect(
+      resolveJobDependencies(
+        [
+          { externalId: "x", dependsOn: ["y"], label: "row 1" },
+          { externalId: "y", dependsOn: ["x"], label: "row 2" },
+        ],
+        store,
+      ),
+    ).rejects.toThrow(/dependency cycle/);
+    await expect(
+      resolveJobDependencies([{ externalId: "self", dependsOn: ["self"], label: "row 1" }], store),
+    ).rejects.toThrow(/dependency cycle/);
+
+    const seq = await resolveJobDependencies([{}, {}, {}], store, { sequential: true });
+    expect(seq.map((r) => r.rowDeps)).toEqual([[], [0], [1]]);
+  });
+
+  it("submitJob and submitJobs resolve dependsOn into intake.dependsOnRunIds", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+    engine.setQueuePaused(true);
+
+    const a = await engine.submitJob({
+      goal: "Job A",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dedupeKey: "k-a",
+      externalUrl: "T-1",
+      source: "rpc",
+    });
+    const b = await engine.submitJob({
+      goal: "Job B",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dependsOn: [a.run.id, "T-1", "k-a"],
+      source: "rpc",
+    });
+    expect(store.get(b.run.id)?.intake?.dependsOnRunIds).toEqual([a.run.id]);
+
+    // A reference to a finished run's external id resolves to that (already satisfied) run.
+    const done = await engine.submitJob({
+      goal: "Done earlier",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      gatePolicy: "full_auto",
+      configOverrides: { maxReviewCycles: 0 },
+      externalUrl: "T-9",
+      source: "ui",
+    });
+    engine.setQueuePaused(false);
+    await waitFor(() => store.get(done.run.id)?.status === "completed", 5000, "done completed");
+    engine.setQueuePaused(true);
+    const c = await engine.submitJob({
+      goal: "Job C",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dependsOn: ["T-9"],
+      source: "rpc",
+    });
+    expect(store.get(c.run.id)?.intake?.dependsOnRunIds).toEqual([done.run.id]);
+
+    // Unknown references reject the submission and queue nothing.
+    const before = store.listUnfinished().length;
+    await expect(
+      engine.submitJob({
+        goal: "Job X",
+        projectPath: root,
+        knowledgePaths: [],
+        referenceUrls: [],
+        dependsOn: ["missing-ref"],
+        source: "rpc",
+      }),
+    ).rejects.toThrow(/unknown dependency "missing-ref"/);
+    expect(store.listUnfinished()).toHaveLength(before);
+  });
+
+  it("importJobs: in-file ids, forward references and sequential chains; a cycle rejects the file", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+    engine.setQueuePaused(true);
+
+    const content = JSON.stringify([
+      { title: "One", id: "j1", goal: "g1" },
+      { title: "Two", id: "j2", goal: "g2", dependsOn: ["j1"] },
+      { title: "Three", id: "j3", goal: "g3" },
+    ]);
+    const { runs } = await engine.importJobs({ content, projectPath: root, sequential: true });
+    expect(runs).toHaveLength(3);
+    expect(store.get(runs[1]!.id)?.intake?.dependsOnRunIds).toEqual([runs[0]!.id]);
+    expect(store.get(runs[2]!.id)?.intake?.dependsOnRunIds).toEqual([runs[1]!.id]);
+
+    // A forward reference to a later row's id still resolves (created in dependency order).
+    const fwd = await engine.importJobs({
+      content: JSON.stringify([
+        { title: "F", id: "f", goal: "g", dependsOn: ["z"] },
+        { title: "Z", id: "z", goal: "g" },
+      ]),
+      projectPath: root,
+    });
+    expect(store.get(fwd.runs[0]!.id)?.intake?.dependsOnRunIds).toEqual([fwd.runs[1]!.id]);
+
+    const before = store.listUnfinished().length;
+    await expect(
+      engine.importJobs({
+        content: JSON.stringify([
+          { title: "A", id: "a", goal: "g", dependsOn: ["b"] },
+          { title: "B", id: "b", goal: "g", dependsOn: ["a"] },
+        ]),
+        projectPath: root,
+      }),
+    ).rejects.toThrow(/dependency cycle/);
+    await expect(
+      engine.importJobs({
+        content: JSON.stringify([{ title: "B", goal: "g", dependsOn: ["missing"] }]),
+        projectPath: root,
+      }),
+    ).rejects.toThrow(/unknown dependency "missing"/);
+    expect(store.listUnfinished()).toHaveLength(before);
+  });
+
+  it("inbox files: dependsOn links rows of one file; an unresolvable reference moves the file to failed/", async () => {
+    const dir = await makeTmpDir();
+    const projectRoot = path.join(dir, "repo");
+    const inbox = path.join(projectRoot, ".ade", "inbox");
+    await mkdir(inbox, { recursive: true });
+    const old = new Date(Date.now() - 60_000);
+    await writeFile(
+      path.join(inbox, "good.json"),
+      JSON.stringify([
+        { title: "First", goal: "g1", id: "i1" },
+        { title: "Second", goal: "g2", id: "i2", dependsOn: ["i1"] },
+      ]),
+      "utf8",
+    );
+    await writeFile(path.join(inbox, "bad.json"), JSON.stringify([{ title: "Bad", goal: "g", dependsOn: ["nope"] }]), "utf8");
+    for (const name of ["good.json", "bad.json"]) await utimes(path.join(inbox, name), old, old);
+
+    const { engine, store } = await setup({
+      settings: { maxActiveRuns: 6 },
+      projects: depProjects(projectRoot),
+    });
+    engine.setQueuePaused(true);
+    const res = await engine.pollInboxOnce();
+    expect(res.queued).toHaveLength(2);
+    expect(res.failed).toEqual([path.join(inbox, "bad.json")]);
+    const runs = res.queued.map((id) => store.get(id)!);
+    expect(store.get(runs[1]!.id)?.intake?.dependsOnRunIds).toEqual([runs[0]!.id]);
+    const failedNote = await readdir(path.join(inbox, "failed"));
+    expect(await readFile(path.join(inbox, "failed", failedNote.find((f) => f.endsWith(".ade.txt"))!), "utf8")).toMatch(
+      /unknown dependency "nope"/,
+    );
+  });
+
+  it("a dependent holds no slot and starts only after its predecessor's delivery settles", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+
+    const a = await engine.submitJob({
+      goal: "Job A",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      gatePolicy: "full_auto",
+      source: "ui",
+    });
+    const b = await engine.submitJob({
+      goal: "Job B",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dependsOn: [a.run.id],
+      gatePolicy: "full_auto",
+      source: "ui",
+    });
+
+    // B parks on its dependency without taking a scheduler slot, even though slots are free.
+    const parked = await waitFor(() => {
+      const r = store.get(b.run.id);
+      return r?.dependencyWait?.runIds.includes(a.run.id) ? r : null;
+    }, 5000);
+    expect(parked.status).toBe("queued");
+    expect(engine.getQueueState().activeRunIds).not.toContain(b.run.id);
+    expect(engine.getQueueState().waitingOnDependencyRunIds).toEqual([{ runId: b.run.id, waitingOnRunIds: [a.run.id] }]);
+
+    const doneA = await waitFor(() => {
+      const r = store.get(a.run.id);
+      return r?.status === "completed" && r.deliverySettledAt ? r : null;
+    }, 8000);
+    const doneB = await waitFor(() => {
+      const r = store.get(b.run.id);
+      return r?.status === "completed" ? r : null;
+    }, 8000);
+    expect(Date.parse(doneB.startedAt!)).toBeGreaterThanOrEqual(Date.parse(doneA.deliverySettledAt!));
+    expect(store.get(b.run.id)!.dependencyWait).toBeUndefined();
+  });
+
+  it("canceling a predecessor cascades to its dependents, transitively", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+    engine.setQueuePaused(true); // keep every run queued so the cancel hits parked dependents
+
+    const a = await engine.submitJob({ goal: "A", projectPath: root, knowledgePaths: [], referenceUrls: [], source: "ui" });
+    const b = await engine.submitJob({
+      goal: "B",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dependsOn: [a.run.id],
+      source: "ui",
+    });
+    const c = await engine.submitJob({
+      goal: "C",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dependsOn: [b.run.id],
+      source: "ui",
+    });
+
+    engine.cancelRun(a.run.id);
+    await waitFor(
+      () =>
+        ["canceled", "failed", "completed"].includes(store.get(b.run.id)?.status ?? "") &&
+        ["canceled", "failed", "completed"].includes(store.get(c.run.id)?.status ?? "")
+          ? true
+          : null,
+      5000,
+      "cascade",
+    );
+    expect(store.get(a.run.id)!.status).toBe("canceled");
+    expect(store.get(b.run.id)).toMatchObject({ status: "canceled" });
+    expect(store.get(b.run.id)!.error).toMatch(/dependency .* canceled/);
+    expect(store.get(c.run.id)).toMatchObject({ status: "canceled" });
+    expect(store.get(c.run.id)!.error).toMatch(/dependency .* canceled/);
+  });
+
+  it("a dependent is canceled when its predecessor failed or no longer exists", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+
+    const intake = (dependsOnRunIds: string[]) => ({
+      source: "rpc" as const,
+      priority: 5,
+      queuedAt: "2026-12-20T00:00:00.000Z",
+      dependsOnRunIds,
+    });
+    store.upsert(persistedRun(root, { id: "run_dead", title: "Dead predecessor", status: "failed", error: "boom" }));
+    store.upsert(persistedRun(root, { id: "run_dep_failed", status: "queued", intake: intake(["run_dead"]) }));
+    store.upsert(persistedRun(root, { id: "run_dep_ghost", status: "queued", intake: intake(["run_ghost"]) }));
+
+    expect(engine.resumeRun("run_dep_failed")).toBe(true);
+    expect(engine.resumeRun("run_dep_ghost")).toBe(true);
+    const failed = await waitFor(() => (store.get("run_dep_failed")?.status === "canceled" ? store.get("run_dep_failed") : null), 5000);
+    expect(failed.error).toMatch(/dependency "Dead predecessor" failed/);
+    const ghost = await waitFor(() => (store.get("run_dep_ghost")?.status === "canceled" ? store.get("run_dep_ghost") : null), 5000);
+    expect(ghost.error).toMatch(/dependency "run_ghost" missing/);
+  });
+
+  it("a dependent waits while its predecessor's delivery is unsettled (crash before delivery), then proceeds", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    // Hold every git call open: the predecessor's delivery stays in flight, so it remains
+    // completed-but-unsettled for as long as the test needs. The dependent's own wait is what
+    // drives settleDelivery here (no engine.start(), so no boot sweep).
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const gitCalls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      if (cmd === "git") {
+        gitCalls.push(args.join(" "));
+        await gate;
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({
+      settings: { maxActiveRuns: 6, deliveryMode: "commit" },
+      projects: depProjects(root),
+      exec: execFake,
+    });
+
+    const now = "2026-12-20T00:00:00.000Z";
+    store.upsert(
+      persistedRun(root, {
+        id: "run_pred",
+        status: "completed",
+        createdWorkspaceIds: ["wks_full"],
+        targets: [{ workspaceId: "wks_full", cwd: root, name: "app", projectName: "app", isGit: true, targetRole: "full" }],
+        executions: [
+          { taskId: "t1", title: "T", description: "T", targetCwd: root, isWorktree: false, status: "completed", reviewCycles: 0, updatedAt: now },
+        ],
+        intake: { source: "rpc", priority: 5, queuedAt: now },
+      }),
+    );
+    store.upsert(
+      persistedRun(root, {
+        id: "run_waiter",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: now, dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    expect(engine.resumeRun("run_waiter")).toBe(true);
+
+    // Completed but unsettled is NOT a failure: the dependent parks, it is not canceled.
+    const parked = await waitFor(() => {
+      const r = store.get("run_waiter");
+      return r?.dependencyWait ? r : null;
+    }, 5000);
+    expect(parked.dependencyWait?.runIds).toEqual(["run_pred"]);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(store.get("run_waiter")!.status).toBe("queued");
+    expect(store.get("run_pred")!.deliverySettledAt).toBeUndefined();
+
+    // The lazy settle retry is already in flight (single-flight): releasing git lets it finish,
+    // stamp the predecessor and wake the dependent.
+    release();
+    await waitFor(() => (store.get("run_pred")?.deliverySettledAt ? store.get("run_pred") : null), 5000);
+    // The dependent triggered the settle itself: the delivery's git calls ran.
+    expect(gitCalls.some((c) => c.includes("rev-parse"))).toBe(true);
+    await waitFor(() => {
+      const r = store.get("run_waiter");
+      return r && !r.dependencyWait ? r : null;
+    }, 5000);
+    expect(store.get("run_waiter")!.status).not.toBe("canceled");
+    engine.cancelRun("run_waiter");
+  });
+
+  it("a dependent on an archived completed run proceeds; on an archived failed run it is canceled", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const storeFile = path.join(dir, "runs.json");
+    const intake = (dependsOnRunIds: string[]) => ({
+      source: "rpc" as const,
+      priority: 5,
+      queuedAt: "2026-12-20T00:00:00.000Z",
+      dependsOnRunIds,
+    });
+    // The completed one deliberately has no deliverySettledAt: an archived run can never be
+    // settled again, so archived completed must count as satisfied on its own.
+    await seedArchivedRun(storeFile, persistedRun(root, { id: "run_old_ok", title: "Old completed", status: "completed" }));
+    await seedArchivedRun(storeFile, persistedRun(root, { id: "run_old_bad", title: "Old failed", status: "failed" }));
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), storeFile });
+    expect(store.get("run_old_ok")).toBeNull();
+    expect(await store.getArchived("run_old_ok")).toMatchObject({ status: "completed" });
+
+    store.upsert(persistedRun(root, { id: "run_dep_ok", status: "queued", intake: intake(["run_old_ok"]) }));
+    store.upsert(persistedRun(root, { id: "run_dep_bad", status: "queued", intake: intake(["run_old_bad"]) }));
+    expect(engine.resumeRun("run_dep_ok")).toBe(true);
+    expect(engine.resumeRun("run_dep_bad")).toBe(true);
+
+    const bad = await waitFor(() => (store.get("run_dep_bad")?.status === "canceled" ? store.get("run_dep_bad") : null), 5000);
+    expect(bad.error).toMatch(/dependency "Old failed" failed/);
+    const ok = await waitFor(() => {
+      const r = store.get("run_dep_ok");
+      return r && r.status !== "queued" && !r.dependencyWait ? r : null;
+    }, 8000);
+    expect(ok.status).not.toBe("canceled");
+  });
+
+  it("queue state stops listing an archived completed predecessor as a wait", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const storeFile = path.join(dir, "runs.json");
+    await seedArchivedRun(storeFile, persistedRun(root, { id: "run_old_ok", title: "Old completed", status: "completed" }));
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), storeFile });
+    store.upsert(
+      persistedRun(root, {
+        id: "run_dep_ok",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "2026-12-20T00:00:00.000Z", dependsOnRunIds: ["run_old_ok"] },
+      }),
+    );
+
+    // The archive cache starts cold (the dep may be listed once); the display probe warms it
+    // and the satisfied archived run drops out of waitingOnDependencyRunIds.
+    await waitFor(
+      () => (engine.getQueueState().waitingOnDependencyRunIds.some((w) => w.runId === "run_dep_ok") ? null : true),
+      5000,
+    );
+  });
+
+  it("a dependency waiter re-parks after a restart and starts once the predecessor settles", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const storeFile = path.join(dir, "runs.json");
+    const now = "2026-12-20T00:00:00.000Z";
+    const noGates = {
+      maxDebateRounds: 2,
+      maxReviewCycles: 0,
+      requirePlanApproval: false,
+      requireFinalApproval: false,
+      approvalTimeoutMinutes: 0,
+      onPlanTimeout: "auto_approve" as const,
+      onFinalTimeout: "auto_approve" as const,
+      autoCreateWorktree: false,
+      proposerProvider: "auto",
+      criticProvider: "auto",
+      synthesizerProvider: "auto",
+      executorProvider: "auto",
+      reviewerProvider: "auto",
+    };
+    // Persist an unfinished predecessor and its queued dependent as a previous process left them.
+    const seed = trackStore(new AdeRunStore(storeFile));
+    await seed.init();
+    seed.upsert(
+      persistedRun(root, { id: "run_a", title: "Predecessor", status: "queued", config: noGates, intake: { source: "rpc", priority: 5, queuedAt: now } }),
+    );
+    seed.upsert(
+      persistedRun(root, {
+        id: "run_b",
+        title: "Dependent",
+        status: "queued",
+        config: noGates,
+        startedAt: undefined, // a queued run has not started; the lifecycle stamps it
+        intake: { source: "rpc", priority: 5, queuedAt: now, dependsOnRunIds: ["run_a"] },
+      }),
+    );
+    await seed.flush();
+
+    // execDelayMs keeps the predecessor's executor turn on a real timer, so the dependent's
+    // parked state is observable across macrotasks instead of draining in one microtask flush.
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), storeFile, execDelayMs: 50 });
+    await engine.start();
+    // The new engine re-parks the dependent instead of starting it alongside its predecessor.
+    const parked = await waitFor(() => {
+      const r = store.get("run_b");
+      return r?.dependencyWait?.runIds.includes("run_a") ? r : null;
+    }, 8000);
+    expect(parked.status).toBe("queued");
+    expect(engine.getQueueState().activeRunIds).not.toContain("run_b");
+
+    const doneA = await waitFor(() => {
+      const r = store.get("run_a");
+      return r?.status === "completed" && r.deliverySettledAt ? r : null;
+    }, 10000);
+    const doneB = await waitFor(() => {
+      const r = store.get("run_b");
+      return r?.status === "completed" ? r : null;
+    }, 10000);
+    expect(Date.parse(doneB.startedAt!)).toBeGreaterThanOrEqual(Date.parse(doneA.deliverySettledAt!));
+  }, 20000);
+
+  it("an A→B→C chain never has two linked runs active at once", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+
+    const submit = (goal: string, dependsOn?: string[]) =>
+      engine.submitJob({
+        goal,
+        projectPath: root,
+        knowledgePaths: [],
+        referenceUrls: [],
+        gatePolicy: "full_auto",
+        source: "ui",
+        ...(dependsOn ? { dependsOn } : {}),
+      });
+    const a = await submit("Chain A");
+    const b = await submit("Chain B", [a.run.id]);
+    const c = await submit("Chain C", [b.run.id]);
+    const linked = new Set([a.run.id, b.run.id, c.run.id]);
+
+    let maxActive = 0;
+    const sampler = setInterval(() => {
+      maxActive = Math.max(maxActive, engine.getQueueState().activeRunIds.filter((id) => linked.has(id)).length);
+    }, 5);
+    try {
+      await waitFor(() => (store.get(c.run.id)?.status === "completed" ? store.get(c.run.id) : null), 20000, "chain done");
+    } finally {
+      clearInterval(sampler);
+    }
+    expect(maxActive).toBeLessThanOrEqual(1);
+    const [ra, rb, rc] = [store.get(a.run.id)!, store.get(b.run.id)!, store.get(c.run.id)!];
+    expect(Date.parse(rb.startedAt!)).toBeGreaterThanOrEqual(Date.parse(ra.deliverySettledAt!));
+    expect(Date.parse(rc.startedAt!)).toBeGreaterThanOrEqual(Date.parse(rb.deliverySettledAt!));
+  });
+
+  it("a dependent holds no slot while its predecessor sits at an approval gate; an independent job starts anyway", async () => {
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+
+    const a = await engine.submitJob({ goal: "Gated A", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "manual", source: "ui" });
+    const b = await engine.submitJob({
+      goal: "Dependent B",
+      projectPath: root,
+      knowledgePaths: [],
+      referenceUrls: [],
+      dependsOn: [a.run.id],
+      gatePolicy: "full_auto",
+      source: "ui",
+    });
+    const c = await engine.submitJob({ goal: "Independent C", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui" });
+
+    await waitFor(() => (store.get(a.run.id)?.status === "awaiting_plan_approval" ? store.get(a.run.id) : null), 8000, "A at plan gate");
+    const parked = await waitFor(() => {
+      const r = store.get(b.run.id);
+      return r?.dependencyWait ? r : null;
+    }, 5000);
+    expect(parked.status).toBe("queued");
+    expect(engine.getQueueState().activeRunIds).not.toContain(b.run.id);
+
+    // With 6 slots and only a gate-held A, C runs to completion while B stays parked.
+    const doneC = await waitFor(() => (store.get(c.run.id)?.status === "completed" ? store.get(c.run.id) : null), 10000);
+    expect(doneC.startedAt).toBeTruthy();
+    expect(store.get(a.run.id)!.status).toBe("awaiting_plan_approval");
+    expect(store.get(b.run.id)!.status).toBe("queued");
+    expect(engine.getQueueState().activeRunIds).not.toContain(b.run.id);
+    engine.cancelRun(a.run.id); // cascades to B
+  });
+
+  const TERMINAL = new Set(["completed", "failed", "canceled"]);
+  const depSatisfied = (store: AdeRunStore, id: string) => {
+    const r = store.get(id);
+    return !!r && r.status === "completed" && !!r.deliverySettledAt;
+  };
+
+  it("FP-1: a job is active or finished only if every predecessor is completed and settled", async () => {
+    // Varied dependency shapes and slot limits over the real engine.
+    const shapes: { name: string; count: number; depsOf: number[][] }[] = [
+      { name: "linear", count: 4, depsOf: [[], [0], [1], [2]] },
+      { name: "fork-join", count: 4, depsOf: [[], [0], [0], [1, 2]] },
+      { name: "diamond", count: 5, depsOf: [[], [0], [0], [1, 2], [3]] },
+    ];
+    for (const limit of [1, 2, 6]) {
+      for (const shape of shapes) {
+        const label = `FP-1 ${shape.name} limit=${limit}`;
+        const dir = await makeTmpDir();
+        const root = path.join(dir, "repo");
+        await mkdir(root, { recursive: true });
+        const { engine, store } = await setup({ settings: { maxActiveRuns: limit }, projects: depProjects(root), execDelayMs: 10 });
+
+        const submitted: { run: AdeRun }[] = [];
+        for (let i = 0; i < shape.count; i += 1) {
+          const deps = shape.depsOf[i].map((p) => submitted[p].run.id);
+          submitted.push(
+            await engine.submitJob({
+              goal: `${label}-job${i}`,
+              projectPath: root,
+              knowledgePaths: [],
+              referenceUrls: [],
+              gatePolicy: "full_auto",
+              source: "ui",
+              ...(deps.length ? { dependsOn: deps } : {}),
+            }),
+          );
+        }
+        const edges = shape.depsOf
+          .map((preds, i) => ({ id: submitted[i].run.id, preds: preds.map((p) => submitted[p].run.id) }))
+          .filter((e) => e.preds.length > 0);
+
+        const violations: string[] = [];
+        const sampler = setInterval(() => {
+          const active = new Set(engine.getQueueState().activeRunIds);
+          for (const e of edges) {
+            const r = store.get(e.id);
+            const started = !!r?.startedAt || r?.status === "completed";
+            const isActive = active.has(e.id) || (r ? ["reading_docs", "debating", "executing"].includes(r.status) : false);
+            if ((started || isActive) && e.preds.some((p) => !depSatisfied(store, p))) {
+              violations.push(`${e.id} status=${r?.status} while ${e.preds.filter((p) => !depSatisfied(store, p)).join(",")} unsettled`);
+            }
+          }
+        }, 5);
+        try {
+          await waitFor(
+            () => submitted.every((s) => TERMINAL.has(store.get(s.run.id)?.status ?? "")),
+            30000,
+            label,
+          );
+        } finally {
+          clearInterval(sampler);
+        }
+        expect(violations, label).toEqual([]);
+        for (const s of submitted) {
+          const r = store.get(s.run.id)!;
+          expect(r.status, `${label}: ${s.run.id}`).toBe("completed");
+        }
+        for (const e of edges) {
+          const r = store.get(e.id)!;
+          for (const p of e.preds) {
+            const pr = store.get(p)!;
+            expect(pr.status, `${label}: pred ${p} of ${e.id}`).toBe("completed");
+            expect(Date.parse(r.startedAt!), `${label}: ${e.id} startedAt`).toBeGreaterThanOrEqual(
+              Date.parse(pr.deliverySettledAt!),
+            );
+          }
+        }
+      }
+    }
+  }, 120000);
+
+  it("FP-2: at most one linked job is active, for slot limits 1, 2, 6 and 8", async () => {
+    for (const limit of [1, 2, 6, 8]) {
+      const label = `FP-2 limit=${limit}`;
+      const dir = await makeTmpDir();
+      const root = path.join(dir, "repo");
+      await mkdir(root, { recursive: true });
+      const { engine, store } = await setup({ settings: { maxActiveRuns: limit }, projects: depProjects(root), execDelayMs: 10 });
+
+      // A chain of four linked jobs plus one independent job that may use free slots.
+      const chain: { run: AdeRun }[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const deps = i === 0 ? undefined : [chain[i - 1].run.id];
+        chain.push(
+          await engine.submitJob({
+            goal: `${label}-chain${i}`,
+            projectPath: root,
+            knowledgePaths: [],
+            referenceUrls: [],
+            gatePolicy: "full_auto",
+            source: "ui",
+            ...(deps ? { dependsOn: deps } : {}),
+          }),
+        );
+      }
+      const independent = await engine.submitJob({
+        goal: `${label}-independent`,
+        projectPath: root,
+        knowledgePaths: [],
+        referenceUrls: [],
+        gatePolicy: "full_auto",
+        source: "ui",
+      });
+      const linked = new Set(chain.map((s) => s.run.id));
+
+      let maxLinkedActive = 0;
+      const sampler = setInterval(() => {
+        maxLinkedActive = Math.max(
+          maxLinkedActive,
+          engine.getQueueState().activeRunIds.filter((id) => linked.has(id)).length,
+        );
+      }, 5);
+      try {
+        await waitFor(
+          () => [...chain, independent].every((s) => TERMINAL.has(store.get(s.run.id)?.status ?? "")),
+          30000,
+          label,
+        );
+      } finally {
+        clearInterval(sampler);
+      }
+      expect(maxLinkedActive, label).toBeLessThanOrEqual(1);
+      for (let i = 0; i < chain.length; i += 1) {
+        const r = store.get(chain[i].run.id)!;
+        expect(r.status, `${label}: chain${i}`).toBe("completed");
+        if (i > 0) {
+          const prev = store.get(chain[i - 1].run.id)!;
+          expect(Date.parse(r.startedAt!), `${label}: chain${i} startedAt`).toBeGreaterThanOrEqual(
+            Date.parse(prev.deliverySettledAt!),
+          );
+        }
+      }
+      expect(store.get(independent.run.id)!.status).toBe("completed");
+    }
+  }, 120000);
+
+  it("FP-3: after a cancel or failure at position k, no later linked job ever starts", async () => {
+    // Cancel at each position of a four-job chain.
+    for (const k of [0, 1, 2]) {
+      const label = `FP-3 cancel k=${k}`;
+      const dir = await makeTmpDir();
+      const root = path.join(dir, "repo");
+      await mkdir(root, { recursive: true });
+      const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), execDelayMs: 60 });
+
+      const chain: { run: AdeRun }[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const deps = i === 0 ? undefined : [chain[i - 1].run.id];
+        chain.push(
+          await engine.submitJob({
+            goal: `${label}-job${i}`,
+            projectPath: root,
+            knowledgePaths: [],
+            referenceUrls: [],
+            gatePolicy: "full_auto",
+            source: "ui",
+            ...(deps ? { dependsOn: deps } : {}),
+          }),
+        );
+      }
+      const later = chain.slice(k + 1).map((s) => s.run.id);
+      const laterStarted: string[] = [];
+      const sampler = setInterval(() => {
+        for (const id of later) {
+          const r = store.get(id);
+          if (r?.startedAt || engine.getQueueState().activeRunIds.includes(id)) laterStarted.push(id);
+        }
+      }, 5);
+
+      // Cancel the k-th job while it holds a slot (its predecessors already settled).
+      await waitFor(
+        () => {
+          const r = store.get(chain[k].run.id);
+          return !!r?.startedAt || engine.getQueueState().activeRunIds.includes(chain[k].run.id);
+        },
+        30000,
+        `${label}: job${k} active`,
+      );
+      engine.cancelRun(chain[k].run.id);
+      try {
+        await waitFor(
+          () => chain.every((s) => TERMINAL.has(store.get(s.run.id)?.status ?? "")),
+          20000,
+          label,
+        );
+      } finally {
+        clearInterval(sampler);
+      }
+
+      expect(laterStarted, `${label}: later jobs never held a slot`).toEqual([]);
+      for (const id of later) {
+        const r = store.get(id)!;
+        expect(r.status, `${label}: ${id}`).toBe("canceled");
+        expect(r.startedAt, `${label}: ${id} never started`).toBeUndefined();
+        expect(r.error ?? "", `${label}: ${id} cancel reason`).toMatch(/dependency/i);
+      }
+      for (let i = 0; i < k; i += 1) {
+        expect(store.get(chain[i].run.id)!.status, `${label}: job${i}`).toBe("completed");
+      }
+      expect(store.get(chain[k].run.id)!.status, `${label}: job${k}`).toBe("canceled");
+    }
+
+    // A real failure (executor turn throws on every attempt) cascades the same way.
+    const label = "FP-3 executor failure";
+    const dir = await makeTmpDir();
+    const root = path.join(dir, "repo");
+    await mkdir(root, { recursive: true });
+    const { engine, store } = await setup({
+      settings: { maxActiveRuns: 6 },
+      projects: depProjects(root),
+      execDelayMs: 5,
+      onExec: (_title, prompt) => {
+        if (prompt.includes("fp3-fail")) throw new Error("executor exploded");
+        return "Executed cleanly.";
+      },
+    });
+    const a = await engine.submitJob({ goal: "fp3-ok-a", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui" });
+    const b = await engine.submitJob({ goal: "fp3-fail-b", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui", dependsOn: [a.run.id] });
+    const c = await engine.submitJob({ goal: "fp3-ok-c", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui", dependsOn: [b.run.id] });
+
+    await waitFor(() => store.get(b.run.id)?.status === "failed", 40000, `${label}: b failed`);
+    await waitFor(() => TERMINAL.has(store.get(c.run.id)?.status ?? ""), 15000, `${label}: c terminal`);
+    const rc = store.get(c.run.id)!;
+    expect(rc.status).toBe("canceled");
+    expect(rc.startedAt).toBeUndefined();
+    expect(rc.error ?? "").toMatch(/dependency/i);
+    expect(store.get(a.run.id)!.status).toBe("completed");
+  }, 120000);
+});
+
 describe("agent intake tools", () => {
   it("attaches ade_submit_job/ade_job_status to ordinary interactive agents, not history or ADE agents", async () => {
     const dir = await makeTmpDir();
@@ -914,6 +1728,7 @@ describe("agent intake tools", () => {
           maxActiveRuns: 2,
           activeRunIds: [],
           waitingRunIds: ["run_tool"],
+          waitingOnDependencyRunIds: [],
           gateRunIds: [],
           engineReady: true,
         }),
@@ -963,6 +1778,45 @@ describe("agent intake tools", () => {
     );
     expect(imported[0]).toMatchObject({ path: "/home/u/repo/backlog.csv", submittedBy: "agent Helper" });
     expect(imp.text).toContain("Queued 1 job(s) from /home/u/repo/backlog.csv");
+
+    const linked = await submit.execute(
+      { goal: "Linked follow-up", dependsOn: ["run_prev"] },
+      { agent: { id: "agt_1", title: "Helper", cwd: "/home/u/repo" }, paseo: "P", signal: new AbortController().signal },
+    );
+    expect(linked.isError).toBeUndefined();
+    expect(submitted[2]).toMatchObject({ dependsOn: ["run_prev"] });
+
+    await importTool.execute(
+      { path: "chain.csv", sequential: true },
+      { agent: { id: "agt_1", title: "Helper", cwd: "/home/u/repo" }, paseo: "P", signal: new AbortController().signal },
+    );
+    expect(imported[1]).toMatchObject({ path: "/home/u/repo/chain.csv", sequential: true });
+
+    // "Waiting on" shows only while a run actually waits: a completed dependent with declared
+    // deps must not look blocked, a queued one must.
+    const statusTool = res.tools.find((t) => t.name === "ade_job_status")!;
+    const ctx = { agent: { id: "agt_1", title: "Helper", cwd: "/home/u/repo" }, paseo: "P", signal: new AbortController().signal };
+    store.upsert(persistedRun("/w", { id: "run_pred", title: "Prep work" }));
+    store.upsert(
+      persistedRun("/w", {
+        id: "run_done_dep",
+        title: "Done dependent",
+        status: "completed",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    store.upsert(
+      persistedRun("/w", {
+        id: "run_queued_dep",
+        title: "Queued dependent",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    const doneText = (await statusTool.execute({ runId: "run_done_dep" }, ctx)).text as string;
+    expect(doneText).not.toContain("Waiting on");
+    const queuedText = (await statusTool.execute({ runId: "run_queued_dep" }, ctx)).text as string;
+    expect(queuedText).toContain("Waiting on: Prep work");
   });
 });
 
@@ -993,4 +1847,77 @@ describe("unattended permission replies", () => {
     expect(unattendedPermissionReply({ kind: "tool", name: "Bash" })).toBeNull();
     expect(unattendedPermissionReply({ kind: "mode", name: "switch" })).toBeNull();
   });
+});
+
+describe("in-run task dependencies", () => {
+  it("FP-7: dependents of a failed code task are skipped without an agent turn, cascading", async () => {
+    const { engine, store, wsDir, turns } = await setup({
+      tasks: [
+        { id: "t1", title: "First step" },
+        { id: "t2", title: "Second step", dependsOn: ["t1"] },
+        { id: "t3", title: "Third step", dependsOn: ["t2"] },
+        { id: "t4", title: "Independent step" },
+      ],
+      onExec: (title) => {
+        if (title.includes("First step")) throw new Error("executor exploded");
+        return "Executed cleanly.";
+      },
+    });
+    const run = await engine.startRun({
+      goal: "Deps",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    await waitFor(
+      () => ["completed", "failed", "canceled"].includes(store.get(run.id)?.status ?? ""),
+      30000,
+      "run terminal",
+    );
+    const done = store.get(run.id)!;
+    const byId = new Map(done.executions.map((e) => [e.taskId, e]));
+    expect(byId.get("t1")?.status).toBe("failed");
+    expect(byId.get("t2")?.status).toBe("skipped");
+    expect(byId.get("t2")?.error).toMatch(/dependency t1 did not complete/);
+    expect(byId.get("t3")?.status).toBe("skipped");
+    expect(byId.get("t3")?.error).toMatch(/dependency t2 did not complete/);
+    expect(byId.get("t4")?.status).toBe("completed");
+    const execTitles = turns.filter((t) => t.title.includes("Exec")).map((t) => t.title);
+    expect(execTitles.some((t) => t.includes("Second step") || t.includes("Third step"))).toBe(false);
+    expect(execTitles.some((t) => t.includes("Independent step"))).toBe(true);
+    expect(done.logs.some((l) => l.message.includes('Task "Second step" skipped: dependency t1 did not complete'))).toBe(true);
+  }, 45000);
+
+  it("FP-7: a cyclic plan skips the stuck tasks without starting them", async () => {
+    const { engine, store, wsDir, turns } = await setup({
+      tasks: [
+        { id: "a", title: "Task A", dependsOn: ["b"] },
+        { id: "b", title: "Task B", dependsOn: ["a"] },
+        { id: "c", title: "Task C" },
+      ],
+    });
+    const run = await engine.startRun({
+      goal: "Cycle",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    await waitFor(
+      () => ["completed", "failed", "canceled"].includes(store.get(run.id)?.status ?? ""),
+      30000,
+      "run terminal",
+    );
+    const done = store.get(run.id)!;
+    const byId = new Map(done.executions.map((e) => [e.taskId, e]));
+    expect(byId.get("a")?.status).toBe("skipped");
+    expect(byId.get("a")?.error).toMatch(/dependency cycle or unmet dependency/);
+    expect(byId.get("b")?.status).toBe("skipped");
+    expect(byId.get("b")?.error).toMatch(/dependency cycle or unmet dependency/);
+    expect(byId.get("c")?.status).toBe("completed");
+    const execTitles = turns.filter((t) => t.title.includes("Exec")).map((t) => t.title);
+    expect(execTitles.some((t) => t.includes("Task A") || t.includes("Task B"))).toBe(false);
+    expect(execTitles.some((t) => t.includes("Task C"))).toBe(true);
+  }, 45000);
 });

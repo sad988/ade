@@ -92,6 +92,46 @@ describe("Markdown job lists", () => {
   });
 });
 
+describe("dependsOn field", () => {
+  it("parses dependsOn and its aliases in JSON, as arrays or delimited strings", () => {
+    const res = parseJobsJson(
+      JSON.stringify([
+        { title: "A", id: "T-1" },
+        { title: "B", dependsOn: ["T-1", "run_abc"] },
+        { title: "C", after: "T-1, run_xyz" },
+        { title: "D", blockedBy: ["T-2"] },
+        { title: "E", requires: "T-3" },
+      ]),
+    );
+    expect(res.errors).toEqual([]);
+    expect(res.jobs.map((j) => j.dependsOn)).toEqual([
+      undefined,
+      ["T-1", "run_abc"],
+      ["T-1", "run_xyz"],
+      ["T-2"],
+      ["T-3"],
+    ]);
+  });
+
+  it("reads a dependsOn CSV column and a Markdown field line", () => {
+    const csv = parseJobsCsv("title,dependsOn,goal\nB,T-1,Do B\n");
+    expect(csv.jobs[0]).toMatchObject({ dependsOn: ["T-1"] });
+    const md = parseJobsMarkdown("## Job B\ndependsOn: T-1, T-2\nDo B.\n");
+    expect(md.jobs[0]).toMatchObject({ dependsOn: ["T-1", "T-2"] });
+    // "depends" alias works as a Markdown field too.
+    const md2 = parseJobsMarkdown("## Job C\ndepends: T-9\nDo C.\n");
+    expect(md2.jobs[0]).toMatchObject({ dependsOn: ["T-9"] });
+  });
+
+  it("rejects a dependsOn list over 50 entries instead of truncating it", () => {
+    const res = parseJobsJson(
+      JSON.stringify([{ title: "B", dependsOn: Array.from({ length: 51 }, (_, i) => `T-${i}`) }]),
+    );
+    expect(res.jobs).toEqual([]);
+    expect(res.errors[0]).toMatch(/dependsOn lists at most 50/);
+  });
+});
+
 describe("format detection and inbox rows", () => {
   it("detects the format from the extension, else from the content", () => {
     expect(detectJobFormat("a.CSV", "")).toBe("csv");

@@ -307,19 +307,33 @@ export interface AdeIntakeBridge {
   ): Promise<{ run: AdeRun; deduplicated: boolean }>;
   /** Queue every job of a JSON / CSV / Markdown job file on this host. */
   importJobs(
-    input: { path: string; projectPath?: string; submittedBy?: string },
+    input: { path: string; projectPath?: string; submittedBy?: string; sequential?: boolean },
     paseo: PaseoApi,
   ): Promise<{ runs: AdeRun[]; deduplicated: number }>;
   queueState(): QueueState | null;
 }
 
+/** Dependency ids worth reporting as "waiting": a recorded wait, or the declared deps of a still-queued run. */
+function displayedDependencyIds(run: AdeRun): string[] {
+  return run.dependencyWait?.runIds ?? (run.status === "queued" ? (run.intake?.dependsOnRunIds ?? []) : []);
+}
+
 /** One-line status of a run for agent tool output. */
-export function describeRunForAgent(run: AdeRun, queue: QueueState | null): string {
+export function describeRunForAgent(
+  run: AdeRun,
+  queue: QueueState | null,
+  resolveTitle: (runId: string) => string | undefined = () => undefined,
+): string {
   const position = queue?.waitingRunIds.indexOf(run.id) ?? -1;
+  const depIds = displayedDependencyIds(run);
+  const depNames = depIds.map((id) => resolveTitle(id) ?? id);
   const lines = [
     `Run ${run.id} — "${run.title}"`,
     `Status: ${run.status}${position >= 0 ? ` (position ${position + 1} in queue)` : ""}${run.pendingGate ? ` — waiting for ${run.pendingGate.kind} approval in the ADE screen` : ""}`,
   ];
+  if (depNames.length > 0) {
+    lines.push(`Waiting on: ${depNames.join(", ")}`);
+  }
   if (run.intake) lines.push(`Priority ${run.intake.priority}, gate policy ${run.intake.gatePolicy ?? "run config"}`);
   if (run.executions.length > 0) {
     lines.push("Tasks:");
@@ -378,6 +392,13 @@ export function registerAdeHooks(
       commitType: z.string().max(20).optional().describe(
         "Conventional Commits type for ADE's local commit: feat, fix (a bug), chore, docs, refactor, test, perf, style, build, ci. Default: from the template, else inferred.",
       ),
+      dependsOn: z
+        .array(z.string().min(1).max(200))
+        .max(50)
+        .optional()
+        .describe(
+          "Run ids (or external job ids / dedupe keys) this job must wait for: ordered linked jobs run one after another even when run slots are free.",
+        ),
     }),
     async execute(input, { agent, paseo }) {
       if (!intake) return { text: "ADE intake is not available in this plugin build.", isError: true };
@@ -395,6 +416,7 @@ export function registerAdeHooks(
             ...(input.gatePolicy ? { gatePolicy: input.gatePolicy } : {}),
             ...(input.template ? { template: input.template } : {}),
             ...(commitType ? { commitType } : {}),
+            ...(input.dependsOn?.length ? { dependsOn: input.dependsOn } : {}),
             knowledgePaths: [],
             referenceUrls: input.referenceUrls ?? [],
             submittedBy: `agent ${agent.title ?? agent.id}`,
@@ -422,13 +444,22 @@ export function registerAdeHooks(
         .string()
         .optional()
         .describe("Paseo project for rows without their own project. Default: the project containing the file."),
+      sequential: z
+        .boolean()
+        .optional()
+        .describe("True: queue the jobs strictly one after another (each waits for the previous row)."),
     }),
     async execute(input, { agent, paseo }) {
       if (!intake) return { text: "ADE intake is not available in this plugin build.", isError: true };
       try {
         const file = path.isAbsolute(input.path) ? input.path : path.resolve(agent.cwd, input.path);
         const { runs, deduplicated } = await intake.importJobs(
-          { path: file, ...(input.projectPath ? { projectPath: input.projectPath } : {}), submittedBy: `agent ${agent.title ?? agent.id}` },
+          {
+            path: file,
+            ...(input.projectPath ? { projectPath: input.projectPath } : {}),
+            ...(input.sequential ? { sequential: true } : {}),
+            submittedBy: `agent ${agent.title ?? agent.id}`,
+          },
           paseo,
         );
         const queue = intake.queueState();
@@ -455,9 +486,10 @@ export function registerAdeHooks(
     async execute({ runId }, { paseo }) {
       intake?.onPaseo(paseo);
       const queue = intake?.queueState() ?? null;
+      const resolveTitle = (id: string) => store.get(id)?.title;
       if (runId) {
         const run = store.get(runId);
-        return { text: run ? describeRunForAgent(run, queue) : `No ADE run ${runId}.` };
+        return { text: run ? describeRunForAgent(run, queue, resolveTitle) : `No ADE run ${runId}.` };
       }
       const unfinished = store.listUnfinished();
       if (unfinished.length === 0) return { text: "The ADE queue is empty: no unfinished runs." };
@@ -465,7 +497,15 @@ export function registerAdeHooks(
         ? `Queue ${queue.paused ? `PAUSED (${queue.pausedReason ?? "by user"})` : "running"}: ${queue.activeRunIds.length}/${queue.maxActiveRuns} working, ${queue.waitingRunIds.length} waiting, ${queue.gateRunIds.length} at approval gates.`
         : "ADE engine not started yet.";
       return {
-        text: [header, ...unfinished.map((r) => `- ${r.id} "${r.title}": ${r.status}${r.intake ? ` (priority ${r.intake.priority})` : ""}`)].join("\n"),
+        text: [
+          header,
+          ...unfinished.map((r) => {
+            const depIds = displayedDependencyIds(r);
+            const depText =
+              depIds.length > 0 ? ` — waiting on ${depIds.map((id) => resolveTitle(id) ?? id).join(", ")}` : "";
+            return `- ${r.id} "${r.title}": ${r.status}${r.intake ? ` (priority ${r.intake.priority})` : ""}${depText}`;
+          }),
+        ].join("\n"),
       };
     },
   });

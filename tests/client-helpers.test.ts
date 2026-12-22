@@ -273,7 +273,7 @@ describe("ADE client helpers", () => {
   });
 });
 
-import { COMMIT_TYPE_OPTIONS, GATE_POLICY_OPTIONS, importRequestFromText, queueSections, relativeTime } from "../client/lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, GATE_POLICY_OPTIONS, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../client/lib/queue-helpers";
 import type { AdeRunSummary } from "../shared/contracts";
 
 describe("queue helpers (Continuous Mode)", () => {
@@ -316,6 +316,7 @@ describe("queue helpers (Continuous Mode)", () => {
       maxActiveRuns: 1,
       activeRunIds: ["c"],
       waitingRunIds: ["f", "a", "b"],
+      waitingOnDependencyRunIds: [],
       gateRunIds: ["d"],
       engineReady: true,
     });
@@ -330,6 +331,36 @@ describe("queue helpers (Continuous Mode)", () => {
     expect(relativeTime("2026-12-17T12:00:00.000Z", now)).toBe("3 ngày trước");
     expect(relativeTime("nope", now)).toBe("");
     expect(GATE_POLICY_OPTIONS.map((o) => o.value)).toEqual(["manual", "review_plan", "auto_if_green", "full_auto"]);
+  });
+
+  it("resolves dependency wait titles for queue rows, falling back to the run id", () => {
+    const run = summary("b", "queued");
+    const queue = {
+      paused: false,
+      consecutiveFailures: 0,
+      maxActiveRuns: 6,
+      activeRunIds: ["a"],
+      waitingRunIds: [],
+      waitingOnDependencyRunIds: [
+        { runId: "b", waitingOnRunIds: ["a", "archived_pred"] },
+        { runId: "other", waitingOnRunIds: ["a"] },
+      ],
+      gateRunIds: [],
+      engineReady: true,
+    };
+    const titles = new Map([["a", "First job"]]);
+    expect(dependencyWaitTitles(run, queue, (id) => titles.get(id))).toEqual(["First job", "archived_pred"]);
+    expect(dependencyWaitTitles(summary("other", "queued"), queue, (id) => titles.get(id))).toEqual(["First job"]);
+    expect(dependencyWaitTitles(summary("c", "queued"), queue, (id) => titles.get(id))).toEqual([]);
+    expect(dependencyWaitTitles(run, null, (id) => titles.get(id))).toEqual([]);
+  });
+
+  it("parses the Quick-add dependsOn field into a deduped id list", () => {
+    expect(parseDependsOnInput("")).toEqual([]);
+    expect(parseDependsOnInput("   \n ,  ")).toEqual([]);
+    expect(parseDependsOnInput("run_abc")).toEqual(["run_abc"]);
+    expect(parseDependsOnInput("run_a, run_b\nrun_c;run_a")).toEqual(["run_a", "run_b", "run_c"]);
+    expect(parseDependsOnInput("job-1 job-2  job-1")).toEqual(["job-1", "job-2"]);
   });
 });
 

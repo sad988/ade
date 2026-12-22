@@ -38,6 +38,8 @@ export interface InboxJob {
   ref?: string;
   dedupeKey: string;
   template?: string;
+  /** Ordered linked jobs: raw dependency references (run ids, ids in the same file, job ids/keys). */
+  dependsOn?: string[];
 }
 
 /** Split `---` frontmatter (simple `key: value` lines) from the body. */
@@ -80,6 +82,7 @@ export function inboxJobsFromText(text: string, file: string, root: string, mtim
         // An id makes re-imports idempotent while the run is active; otherwise the file version decides.
         dedupeKey: job.id ? `job:${path.resolve(root)}:${job.id}` : `inbox:${file}:${Math.floor(mtimeMs)}:${job.row}`,
         ...(job.template ? { template: job.template } : {}),
+        ...(job.dependsOn?.length ? { dependsOn: job.dependsOn } : {}),
       });
     } catch (error) {
       errors.push(`row ${job.row}: ${error instanceof Error ? error.message : String(error)}`);

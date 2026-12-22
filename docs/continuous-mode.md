@@ -27,7 +27,8 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
                                                                         release slot, record outcome
 ```
 
-- **Scheduler** (`server/scheduler.ts`): at most `maxActiveRuns` runs hold a slot. Waiters are ordered by a score, highest first: priority (0–9), plus 10 for runs that already started (returning from a gate or resumed after a restart), plus 1 for every 2 times the waiter was passed over; then queue time. So started runs go first and priority decides among equals, but ageing bounds every wait: runs cycling through gates or a stream of higher-priority jobs cannot keep a job waiting forever. A paused queue starts no fresh run; started runs keep going. A run waiting at a gate holds no slot. `acquire` is idempotent (one waiter per run). Lowering `maxActiveRuns` evicts nobody: active runs drain first.
+- **Scheduler** (`server/scheduler.ts`): at most `maxActiveRuns` runs hold a slot. `maxActiveRuns` is the queue's "hàng chạy" — the `x/y đang chạy` counter in the Queue view counts *runs*, not the tasks inside a run; the tasks of one run are capped separately by `maxConcurrentTasks` / `maxAutoConcurrency` (`1–16`, default `6`). Waiters are ordered by a score, highest first: priority (0–9), plus 10 for runs that already started (returning from a gate or resumed after a restart), plus 1 for every 2 times the waiter was passed over; then queue time. So started runs go first and priority decides among equals, but ageing bounds every wait: runs cycling through gates or a stream of higher-priority jobs cannot keep a job waiting forever. A paused queue starts no fresh run; started runs keep going. A run waiting at a gate holds no slot. `acquire` is idempotent (one waiter per run). Lowering `maxActiveRuns` evicts nobody: active runs drain first.
+  - **Dependency wait happens before `acquire`**: a run with unresolved `dependsOn` predecessors is parked in `waitForRunDependencies` while still `queued` — it holds no slot and never reaches the scheduler until every predecessor completed *and* its delivery settled (see "Ordered linked jobs"). The wait itself ignores a paused queue; the `acquire` that follows it respects the pause.
   - Formally checked in AnTT (`proofs/`, checked by `npm test` when AnTT is available; model and differential test against `RunScheduler`, 12,000 random steps): no step starts a run past the limit; the started waiter has the highest score among those allowed to start; a run at a gate holds no slot; no slot stays free while an eligible run waits; and a waiting run with base score *b* (priority + 10 if resumed) starts within 2·(20 − *b*) + (queue length after that phase) starts. The bound counts starts, not time, and is not first-come-first-served: a higher-scoring run that arrives before a waiter has aged still goes ahead of it.
 - **Resumable lifecycle** (`executeRunLifecycle(runId, signal, resumeFrom)`): phases `start | plan_gate | execute | final_gate`, derived from persisted state by `resumePointFor`.
   - `start`: the plan phase is restarted cleanly. Debate turns are cheap; running posts are marked failed.
@@ -49,12 +50,13 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
 
 | Channel | How | Project | Notes |
 |---|---|---|---|
-| Queue view → Quick add | ADE screen → Queue card | picked from Paseo projects | priority, gate policy, commit type |
-| Queue view → Import job file | paste a JSON / CSV / Markdown job list, or a file path on the host | the project picked in Quick add, or each row's `project` | RPC `ade.jobs.import`; see "Job files" |
-| Agent tool `ade_submit_job` | ask any Paseo agent "give this to ADE…" | agent's cwd (or `projectPath`) | optional `commitType`; `ade_job_status` reports progress; ADE's own agents never get these tools (`submitToolScope`) |
-| Agent tool `ade_import_jobs` | ask an agent "import backlog.csv into ADE" | the project containing the file (or `projectPath`) | same parser and rules as the Import box |
+| Queue view → Quick add | ADE screen → Queue card | picked from Paseo projects | priority, gate policy, commit type, `dependsOn` (run ids to wait for) |
+| Queue view → Import job file | paste a JSON / CSV / Markdown job list, or a file path on the host | the project picked in Quick add, or each row's `project` | RPC `ade.jobs.import`; `sequential` chains the rows; see "Job files" |
+| Agent tool `ade_submit_job` | ask any Paseo agent "give this to ADE…" | agent's cwd (or `projectPath`) | optional `commitType`, `dependsOn`; `ade_job_status` reports progress ("Waiting on: …"); ADE's own agents never get these tools (`submitToolScope`) |
+| Agent tool `ade_import_jobs` | ask an agent "import backlog.csv into ADE" | the project containing the file (or `projectPath`) | same parser and rules as the Import box; `sequential` chains the rows |
 | Inbox folder | `<project>/.ade/inbox/*.{md,json,csv}` | the project root (or each row's `project` sub-path) | polled every `inboxPollSeconds`. The jobs are written to disk before the file moves to `processed/` (`<file>.result.json` lists each job's run as it finishes). A file with any invalid row goes to `failed/` with the reasons (appended to Markdown, `<file>.ade.txt` for JSON/CSV) and nothing from it is queued. Add `.ade/` to `.gitignore` |
-| RPC `ade.jobs.submit` | other plugins / tooling | `projectId` or `projectPath` | `dedupeKey` returns the existing unfinished run instead of queuing twice |
+| RPC `ade.jobs.submit` | other plugins / tooling | `projectId` or `projectPath` | `dedupeKey` returns the existing unfinished run instead of queuing twice; `dependsOn` for ordered linked jobs |
+| RPC `ade.jobs.import` | other plugins / tooling | `projectId`/`projectPath` or each row's `project` | `sequential: true` makes every row wait for the previous one |
 | Recurring | a Paseo schedule whose agent calls `ade_submit_job` | — | no separate scheduler in ADE |
 
 ADE does not connect to issue trackers (no GitHub, no Linear). Issues come in as files you provide.
@@ -72,6 +74,7 @@ One file holds one or many jobs. The same fields work in every format; names are
 | `gate` | gatepolicy, policy | `manual`, `review_plan`, `auto_if_green`, `full_auto` |
 | `labels` | tags | a commit type and `p0`…`p9` among the labels are used |
 | `template`, `project`, `by`, `urls`, `id` | path; author, reporter; links; key, ref, issue, ticket | `id` is kept as the commit's `Refs:` and makes re-importing the same row a no-op while its run is active |
+| `dependsOn` | after, depends, blockedby, requires | run ids this job must wait for (ordered linked jobs — see below); a list, max 50 |
 
 ```json
 [
@@ -104,6 +107,31 @@ Write an FAQ from the support tickets.
 
 Every row is validated first (fields, project, template). If any row is invalid, nothing from the file is queued and the error lists the rows (`row 3: priority must be …`; CSV rows are numbered like a spreadsheet, header = 1).
 
+## Ordered linked jobs (`dependsOn`)
+
+Some jobs must run strictly one after another even when run slots are free — e.g. task B edits what task A just delivered. Every intake path accepts them: `dependsOn` on `ade.jobs.submit`, `ade_submit_job`, Quick add and job-file rows (aliases `after`, `depends`, `blockedby`, `requires`), and `sequential: true` on `ade.jobs.import`, `ade_import_jobs` and the Import box (each row after the first waits for the previous row).
+
+**Reference resolution** (`server/job-deps.ts`, before anything is queued). Each reference resolves, in order, to:
+
+1. the `id` of a row in the same batch (a job file's `id` / external id — rows may reference each other);
+2. a run id (live store or archive);
+3. an external job id / `dedupeKey` of an earlier run: the unique *unfinished* run with that key, or — when none is unfinished — the most recent `completed` run (already satisfied).
+
+The whole submission or file is rejected when a reference matches nothing, matches several unfinished runs (or several rows in the file), or closes a dependency cycle over the batch plus the queued runs it points at. Cycles are checked before any run exists, so a self-reference or A→B→A is caught the same way. An inbox file with such a row goes to `failed/` like any other invalid row.
+
+**Waiting.** Resolved dependencies land in `run.intake.dependsOnRunIds`. Before the run asks the scheduler for a slot it parks in `waitForRunDependencies` (status stays `queued`, shown in the Queue view as **Chờ: \<title\>** and reported by `ade_job_status` as "Waiting on: …"). Per predecessor:
+
+- `completed` **and** `deliverySettledAt` stamped → satisfied. `deliverySettledAt` is set by `onRunFinished` after the delivery step in *every* `deliveryMode` (commit, branch, skipped entries); `settleDelivery(runId)` is single-flight and idempotent, so a crash between completion and stamping is recovered by the dependent itself — and by a startup sweep — instead of waiting forever. An archived completed run counts as satisfied (its settle can no longer run).
+- `completed` without the stamp → the dependent awaits `settleDelivery` (after repeated settle failures it is canceled with a reason rather than hanging).
+- `failed` / `canceled`, or missing entirely (not in the store or the archive) → the dependent is canceled (`canceled`, error "Canceled: dependency \<title\> \<status|missing\>"). This cancel is breaker-neutral — it does not count toward `pauseQueueAfterFailures` — and cascades to the dependent's own dependents.
+- anything else → keep waiting on the predecessor's terminal transition.
+
+Resume re-enters the same wait, so nothing waits forever across restarts; the wait ignores a paused queue but the `acquire` after it respects the pause.
+
+**Branch base & commit merge.** The dependent's worktree is created from the project root exactly like any queued job's (`branch-off`), then `mergeDependencyCommits` merges each satisfied predecessor's delivered commit into every ADE-created `ade/*` worktree target of the same project: `git merge --no-edit <commitSha>` where `commitSha` is the full `git rev-parse HEAD` recorded per delivery entry (the commit object survives worktree archiving — worktrees share one object store). Merges never touch non-ADE targets (a directory fallback or the user's own checkout is skipped with a warning). A missing commit object or a conflict runs `git merge --abort` and the run continues from the project HEAD; every skipped or failed merge is logged and posted once to **Run coordination**. With `deliveryMode: branch` there is no commit to merge — the run warns and starts from the project HEAD.
+
+**Tasks inside a run.** The plan's `dependsOn` between tasks follows the same spirit: a task starts once every dependency is `completed`, or `failed` as a `formal` task / `formal-model` (checklist item 12 — code tasks still run when the formal proof failed). A task whose dependencies are all finished but rejected by that rule is marked `skipped` ("dependency \<id\> did not complete") without an agent turn, and the skip cascades; leftover tasks in a dependency cycle are skipped ("dependency cycle or unmet dependency") rather than run in a broken order.
+
 ## Job templates
 
 Templates are presets for a job: gate policy, priority, debate/review depth (`configOverrides`), standing instructions appended to the goal, and extra docs/URLs. Every intake channel accepts one: `template` in the agent tool, `template:` in inbox frontmatter, the chip row in Quick add, and `template` in the RPC. Explicit job settings override the template's, except the gate fields (approvals, timeouts, auto-approve): those always come from the job's gate policy, so a template cannot turn a `manual` job into one without gates.
@@ -133,6 +161,8 @@ Inbox files use the formats in "Job files" above.
 
 Queued jobs get their worktree workspace only when they get a slot. The branch then starts from the base as it is at that moment, and a waiting job holds no worktree.
 
+**Delivery settle signal.** When a run completes, `onRunFinished` stamps `run.deliverySettledAt` after the delivery step in every `deliveryMode` — `commit` commits as usual, `branch` and skipped/errored entries are a no-op but still stamp. With `deliveryMode: commit`, `deliverRun` also records `delivery[].commitSha` (the full `git rev-parse HEAD`) per worktree, whether ADE committed or the agent's own commits exist; ordered dependents merge those commits (see "Ordered linked jobs"). `settleDelivery(runId)` is single-flight and idempotent: if a run is `completed` without the stamp — e.g. a crash cut the step short, or the run predates the field — the next dependent (or the startup sweep) runs the delivery step once and stamps it. A `completed` run whose delivery already has a `delivery` record is only stamped, never re-delivered.
+
 ## Gate policies
 
 | Policy | Plan gate | Final gate |
@@ -150,19 +180,22 @@ Without a final gate (`full_auto`), a run counts as completed only when every ta
 
 Runs created from the New Run form keep the existing timeout behaviour.
 
-## Settings (`ade-config` v7)
+## Settings (`ade-config` v9)
 
 - **v6:** `maxActiveRuns` (1–8, 2), `pauseQueueAfterFailures` (0–20, 3), `maxResumeAttempts` (0–10, 3), `intakeDefaultGatePolicy` (`review_plan`), `submitToolScope` (`all_agents` / `off`), `inboxFolderEnabled` (on), `inboxProjectRoots`, `inboxPollSeconds` (10–3600, 30), `autoArchiveWorktreesDays` (0–365, 0 = off).
 - **v7:** `deliveryMode`, `blockAutoApproveOnConflicts` (on), `dailyDigestHour` (-1–23, 18).
 - **v8:** `deliveryMode` is `commit` (default) or `branch`; `pull_request` and the GitHub/Linear intake settings are removed. Migrating from v7 turns `branch` (the old default) and `pull_request` into `commit`. `intakeMaxGatePolicy` (`review_plan`) caps the gate policy of jobs from agents, files and the inbox.
+- **v9:** `maxActiveRuns` default `2`→`6` — a stored `2` cannot be told apart from the old default, so it is raised too (a deliberately chosen `2` migrates as well; every other stored value is kept). New quota-fallback settings: `quotaFallbackEnabled` (on), `maxModelFallbacks` (`0–5`, 3), `quotaCooldownMinutes` (`1–240`, 30) — see OVERVIEW.md, "Quota fallback".
 
-**Product defaults (confirmed by the owner, 2026-12-22):** 2 runs working at once; queued jobs use `review_plan`; results are committed locally on the ADE branch with Conventional Commits names and never pushed (pushing is the user's decision); only local users of this machine submit jobs, issues come in as JSON / CSV / Markdown files (no GitHub, no Linear).
+**Product defaults (confirmed by the owner, 2026-12-22):** 6 runs working at once (raised from 2 in v9); queued jobs use `review_plan`; results are committed locally on the ADE branch with Conventional Commits names and never pushed (pushing is the user's decision); only local users of this machine submit jobs, issues come in as JSON / CSV / Markdown files (no GitHub, no Linear).
 
 ## Plan status
 
 | Plan item | Status |
 |---|---|
-| 0.1 Scheduler (slots, priority, gates release slots) | done |
+| 0.1 Scheduler (slots, priority, gates release slots) | done; `maxActiveRuns` default raised to 6 (v9) |
+| Ordered linked jobs (`dependsOn` / `sequential`, delivery settle, predecessor commit merge) | done |
+| Quota fallback to another model | done (see OVERVIEW.md, "Quota fallback") |
 | 0.2 Phase checkpoints / resume after restart | done (debate restarts from round 1; execution resumes per task) |
 | 0.3 Durable gates (re-open, deadlines, early decisions) | done |
 | 0.4 Engine bootstrap without the app | done (hooks + RPC); confirmed live 12-22 (first hook/RPC after restart) |

@@ -48,7 +48,7 @@ export const adeSettingsSchema = z.object({
   finalKernelRecheck: z.boolean().default(true),
   // Continuous Mode (ade-config v6): run queue, intake, unattended operation.
   /** Runs working at the same time (docs/debate/execution). Runs waiting at a gate hold no slot. */
-  maxActiveRuns: z.number().int().min(1).max(8).default(2),
+  maxActiveRuns: z.number().int().min(1).max(8).default(6),
   /** Pause the queue after this many runs fail in a row (0 = never). */
   pauseQueueAfterFailures: z.number().int().min(0).max(20).default(3),
   /** Resume interrupted runs at most this many times before marking them failed. */
@@ -77,6 +77,13 @@ export const adeSettingsSchema = z.object({
   blockAutoApproveOnConflicts: z.boolean().default(true),
   /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
   dailyDigestHour: z.number().int().min(-1).max(23).default(18),
+  // Quota fallback (ade-config v9): when a provider/model runs out of quota, retry the turn on another model.
+  /** Automatically switch an agent role to another model when its provider reports quota exhaustion. */
+  quotaFallbackEnabled: z.boolean().default(true),
+  /** Model swaps allowed per agent turn before ADE waits for a quota reset or fails (0–5). */
+  maxModelFallbacks: z.number().int().min(0).max(5).default(3),
+  /** Minutes a model stays on cooldown after quota exhaustion when the provider gave no reset time (1–240). */
+  quotaCooldownMinutes: z.number().int().min(1).max(240).default(30),
 });
 
 export type AdeSettings = z.infer<typeof adeSettingsSchema>;
@@ -84,7 +91,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 8,
+  version: 9,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
@@ -92,6 +99,11 @@ export const adeSettings = defineSettings({
     // v7 default, so both become "commit". GitHub/Linear intake fields are dropped by the schema.
     if (fromVersion < 8 && (raw.deliveryMode === "pull_request" || raw.deliveryMode === "branch")) {
       raw.deliveryMode = "commit";
+    }
+    // v9: the run queue default rises from 2 to 6. A stored 2 cannot be told apart from the old
+    // default, so it is raised too; every other stored value is kept.
+    if (fromVersion < 9 && raw.maxActiveRuns === 2) {
+      raw.maxActiveRuns = 6;
     }
     return adeSettingsSchema.parse(raw);
   },
