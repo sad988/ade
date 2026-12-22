@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,8 +9,12 @@ import {
   applyConformance,
   applyVerification,
   approvedPropertiesHash,
+  ensureFormalProject,
+  ensureSpecProject,
   extractSignatureText,
+  fingerprintWorkspaceTarget,
   FORMAL_LIBRARY_NAME,
+  type AnttConfig,
   initialPropertyStates,
   linkPropertiesToTask,
   locateTheorem,
@@ -18,7 +23,12 @@ import {
   outputsAgree,
   parseReport,
   resolveFormalRoot,
+  specProjectDirForRun,
+  theoremSignature,
+  verifyFormalProject,
+  writeSpecSource,
 } from "../server/formal";
+import { runProcess } from "../server/process-runner";
 import { formalWriteViolation, registerAdeHooks } from "../server/hooks";
 import { AdeRunStore } from "../server/store";
 import type { AdeRun } from "../shared/contracts";
@@ -41,7 +51,7 @@ afterEach(async () => {
   await Promise.all(tmpDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
-const FIXTURE = path.join(__dirname, "fixtures", "formal-pipeline");
+const FIXTURE = path.join(__dirname, "..", "server", "fixtures", "formal-pipeline");
 const FP_INPUT = [
   {
     id: "FP-1",
@@ -262,8 +272,257 @@ describe("formal: settings and contracts", () => {
     const result = await tool!.execute({ command: "check" }, { agent: { id: "prover" } });
     expect(result.structuredContent).toBeUndefined();
     expect(String(result.text)).toContain("$ antt check --allow-holes");
-    expect(String(result.text)).toContain("(exit 1)");
-    expect(String(result.text)).toContain("rejected");
+    // --allow-holes admits the `?` signature hole, like real antt: exit 0.
+    expect(String(result.text)).toContain("(exit 0)");
+    expect(String(result.text)).toContain("accepted");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Spec gate primitives: allowHoles, requiredModule, signatures
+// ---------------------------------------------------------------------------
+
+describe("formal: spec gate primitives", () => {
+  const SPEC_SIG = "(n : Nat) → n ≤ n + 1";
+
+  function specConfig(tmp: string, bins: { antt: string; core: string }): AnttConfig {
+    return {
+      binary: bins.antt,
+      coreBinary: bins.core,
+      libPath: "",
+      timeoutMs: 30_000,
+      cacheDir: path.join(tmp, "cache"),
+      allowedAxioms: [],
+      nativeExtensions: [],
+    };
+  }
+
+  async function writeSpecProject(root: string, specSource: string): Promise<void> {
+    await mkdir(path.join(root, "src"), { recursive: true });
+    await writeFile(path.join(root, "src", "Lib.antt"), "pub mod Spec\n", "utf8");
+    await writeFile(path.join(root, "src", "Spec.antt"), specSource, "utf8");
+  }
+
+  const HOLED_SPEC = `pub spec-bound : ${SPEC_SIG}\nspec-bound n = ?proof\n`;
+
+  function specProperty() {
+    return initialPropertyStates(
+      normalizeFormalProperties([
+        {
+          id: "FP-1",
+          statement: "n ≤ n + 1 for every n",
+          theorem: "spec-bound",
+          signature: SPEC_SIG,
+          requiredModule: "model.Spec",
+          requirementIds: ["REQ-1"],
+        },
+      ]),
+      FORMAL_LIBRARY_NAME,
+    )[0]!;
+  }
+
+  it("keeps requiredModule through normalization and pins the qualified name", () => {
+    const props = normalizeFormalProperties([
+      { id: "FP-1", statement: "s", theorem: "spec-bound", requiredModule: "model.Spec" },
+      { id: "FP-2", statement: "s", theorem: "other", requiredModule: "Spec" },
+      { id: "FP-3", statement: "s", theorem: "plain" },
+    ]);
+    expect(props[0]?.requiredModule).toBe("model.Spec");
+    const states = initialPropertyStates(props, "model");
+    expect(states[0]?.qualifiedName).toBe("model.Spec.spec-bound");
+    expect(states[1]?.qualifiedName).toBe("model.Spec.other");
+    expect(states[2]?.qualifiedName).toBe("model.plain");
+    // The approval hash covers the required module.
+    const withModule = approvedPropertiesHash(normalizeFormalProperties([{ id: "FP-1", statement: "s", theorem: "t", requiredModule: "model.Spec" }]));
+    const without = approvedPropertiesHash(normalizeFormalProperties([{ id: "FP-1", statement: "s", theorem: "t" }]));
+    expect(withModule).not.toBe(without);
+  });
+
+  it("locateTheorem honors requiredModule", () => {
+    const declared = {
+      model: [],
+      "model.Spec": ["spec-bound"],
+      "model.Pipeline": ["spec-bound", "lag-bound"],
+    };
+    expect(locateTheorem(declared, "model", "spec-bound", "model.Spec")).toEqual({
+      qualifiedName: "model.Spec.spec-bound",
+      module: "model.Spec",
+    });
+    expect(locateTheorem(declared, "model", "spec-bound", "Spec")).toEqual({
+      qualifiedName: "model.Spec.spec-bound",
+      module: "model.Spec",
+    });
+    expect(locateTheorem(declared, "model", "spec-bound", "model.Pipeline")).toEqual({
+      qualifiedName: "model.Pipeline.spec-bound",
+      module: "model.Pipeline",
+    });
+    expect(locateTheorem(declared, "model", "lag-bound", "model.Spec")).toBeNull();
+    expect(locateTheorem(declared, "model", "spec-bound")).toEqual({
+      qualifiedName: "model.Spec.spec-bound",
+      module: "model.Spec",
+    });
+  });
+
+  it("verifyFormalProject: holes refuse by default, pass with allowHoles; requiredModule and signature enforced", async () => {
+    const tmp = await makeTmpDir();
+    const bins = await installFakeAntt(tmp);
+    process.env.PASEO_HOME = path.join(tmp, "paseo-home");
+    const root = path.join(tmp, "formal");
+    await writeSpecProject(root, HOLED_SPEC);
+    const cfg = specConfig(tmp, bins);
+    const prop = specProperty();
+    expect(prop.qualifiedName).toBe("model.Spec.spec-bound");
+    expect(prop.requiredModule).toBe("model.Spec");
+
+    const strict = await verifyFormalProject({ cfg, root, libraryName: "model", properties: [prop] });
+    expect(strict.ok).toBe(false);
+    expect(strict.issues.join("\n")).toContain("holes");
+
+    const res = await verifyFormalProject({ cfg, root, libraryName: "model", properties: [prop], allowHoles: true });
+    expect(res.holes).toBe(1);
+    expect(res.ok).toBe(true);
+    expect(res.properties[0]).toMatchObject({ propertyId: "FP-1", qualifiedName: "model.Spec.spec-bound", status: "proved" });
+
+    // theoremSignature reads the holed declaration's signature.
+    expect(
+      await theoremSignature({ cfg, root, libraryName: "model", qualifiedName: "model.Spec.spec-bound" }),
+    ).toBe(SPEC_SIG);
+
+    // The prover moves the theorem out of Spec → missing.
+    await writeFile(path.join(root, "src", "Lib.antt"), "pub mod Spec\npub mod Other\n", "utf8");
+    await writeFile(path.join(root, "src", "Other.antt"), HOLED_SPEC, "utf8");
+    await writeFile(path.join(root, "src", "Spec.antt"), "-- moved\n", "utf8");
+    const moved = await verifyFormalProject({ cfg, root, libraryName: "model", properties: [prop], allowHoles: true });
+    expect(moved.ok).toBe(false);
+    expect(moved.properties[0]?.status).toBe("missing");
+    expect(moved.properties[0]?.error).toContain("model.Spec");
+
+    // A changed signature is refused.
+    await writeFile(path.join(root, "src", "Lib.antt"), "pub mod Spec\n", "utf8");
+    await writeFile(path.join(root, "src", "Spec.antt"), "pub spec-bound : (n : Nat) → n ≤ n\nspec-bound n = ?proof\n", "utf8");
+    await rm(path.join(root, "src", "Other.antt"), { force: true });
+    const changed = await verifyFormalProject({ cfg, root, libraryName: "model", properties: [prop], allowHoles: true });
+    expect(changed.ok).toBe(false);
+    expect(changed.properties[0]?.status).toBe("tampered");
+  });
+
+  it("ensureSpecProject scaffolds Lib.antt with `pub mod Spec` and the project file", async () => {
+    const tmp = await makeTmpDir();
+    const bins = await installFakeAntt(tmp);
+    const root = specProjectDirForRun("run-x", path.join(tmp, "cache-root"));
+    expect(root).toBe(path.join(tmp, "cache-root", "run-x", "spec"));
+    const cfg = specConfig(tmp, bins);
+    await ensureSpecProject(root, "model", cfg);
+    const lib = await readFile(path.join(root, "src", "Lib.antt"), "utf8");
+    expect(lib).toContain("pub mod Spec");
+    const project = JSON.parse(await readFile(path.join(root, "antt-project.json"), "utf8"));
+    expect(project.name).toBe("model");
+    // Idempotent: an existing Lib.antt gains `pub mod Spec` when missing.
+    await writeFile(path.join(root, "src", "Lib.antt"), "-- header\n", "utf8");
+    await ensureSpecProject(root, "model", cfg);
+    expect(await readFile(path.join(root, "src", "Lib.antt"), "utf8")).toContain("pub mod Spec");
+    await writeSpecSource(root, HOLED_SPEC);
+    expect(await readFile(path.join(root, "src", "Spec.antt"), "utf8")).toBe(HOLED_SPEC);
+  });
+
+  it("fingerprintWorkspaceTarget detects diffs, untracked files and model-source changes", async () => {
+    const tmp = await makeTmpDir();
+    const cwd = path.join(tmp, "ws");
+    await mkdir(cwd, { recursive: true });
+    const git = async (args: string[]) => {
+      const r = await runProcess("git", ["-C", cwd, ...args], { cwd, timeoutMs: 30_000 });
+      expect(r.outcome).toBe("accepted");
+    };
+    await git(["init", "-q"]);
+    await git(["config", "user.email", "t@t"]);
+    await git(["config", "user.name", "t"]);
+    await writeFile(path.join(cwd, "a.txt"), "one\n", "utf8");
+    await git(["add", "-A"]);
+    await git(["commit", "-qm", "init"]);
+
+    const fp1 = await fingerprintWorkspaceTarget(cwd, "formal");
+    expect(fp1.git).toBe(true);
+    expect(await fingerprintWorkspaceTarget(cwd, "formal")).toEqual(fp1);
+
+    // Tracked modification → diff hash changes.
+    await writeFile(path.join(cwd, "a.txt"), "two\n", "utf8");
+    const fp2 = await fingerprintWorkspaceTarget(cwd, "formal");
+    expect(fp2.diffHash).not.toBe(fp1.diffHash);
+    await git(["checkout", "--", "a.txt"]);
+
+    // New untracked file → untracked hash changes.
+    await writeFile(path.join(cwd, "new.txt"), "new\n", "utf8");
+    const fp3 = await fingerprintWorkspaceTarget(cwd, "formal");
+    expect(fp3.untrackedHash).not.toBe(fp1.untrackedHash);
+    await rm(path.join(cwd, "new.txt"));
+
+    // Model sources under <cwd>/formal change → model hash changes.
+    await mkdir(path.join(cwd, "formal", "src"), { recursive: true });
+    await writeFile(path.join(cwd, "formal", "src", "Spec.antt"), "pub x : Nat\nx = ?\n", "utf8");
+    const fp4 = await fingerprintWorkspaceTarget(cwd, "formal");
+    expect(fp4.modelHash).not.toBe(fp1.modelHash);
+    expect(fp4.untrackedHash).not.toBe(fp1.untrackedHash); // formal/ is untracked too
+  });
+
+  it("ade_spec_write is attached to the formalizer only and returns the antt report", async () => {
+    const tmp = await makeTmpDir();
+    const bins = await installFakeAntt(tmp);
+    process.env.PASEO_HOME = path.join(tmp, "paseo-home");
+    const run = {
+      id: "run-spec",
+      formal: null,
+      specGate: { status: "running", agentId: "formalizer", attempts: 1 },
+      executions: [],
+    } as unknown as AdeRun;
+    const store = {
+      findRunByAgentId: (id: string) => (id === "formalizer" || id === "other" ? run : null),
+      get: () => run,
+    };
+    const hooks: Record<string, (event: unknown) => Promise<unknown>> = {};
+    const server = {
+      addHook(name: string, fn: (event: unknown) => Promise<unknown>) {
+        hooks[name] = fn;
+        return () => {};
+      },
+    };
+    registerAdeHooks(server as never, {
+      store: store as never,
+      settings: makeSettingsPlugin({ anttBinaryPath: bins.antt }) as never,
+    });
+    const openFor = async (role: string) =>
+      (await hooks["agent.open.before"]!({
+        request: {
+          purpose: "run",
+          labels: { "ade/tools": "true", "ade/role": role, "ade/run": "run-spec" },
+          capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
+          tools: [],
+          appendSystemPrompt: [],
+        },
+      })) as { tools: Array<{ name: string; execute: (input: unknown, ctx: unknown) => Promise<Record<string, unknown>> }> };
+
+    const opened = await openFor("formalizer");
+    const names = opened.tools.map((t) => t.name);
+    expect(names).toContain("ade_spec_write");
+    expect(names).toContain("ade_antt_check");
+    const specTool = opened.tools.find((t) => t.name === "ade_spec_write")!;
+
+    // A non-formalizer agent is refused even though it resolved the run.
+    const refused = await specTool.execute({ content: HOLED_SPEC }, { agent: { id: "other" } });
+    expect(String(refused.text)).toContain("Refused");
+
+    const result = await specTool.execute({ content: HOLED_SPEC }, { agent: { id: "formalizer" } });
+    expect(String(result.text)).toContain("$ antt report src --declared --allow-holes");
+    expect(String(result.text)).toContain("accepted");
+    const specRoot = specProjectDirForRun("run-spec", path.join(tmp, "paseo-home", "ade-antt-cache"));
+    expect(await readFile(path.join(specRoot, "src", "Spec.antt"), "utf8")).toBe(HOLED_SPEC);
+    expect(await readFile(path.join(specRoot, "src", "Lib.antt"), "utf8")).toContain("pub mod Spec");
+
+    // The formalizer's ade_antt_check targets the spec project.
+    const checkTool = opened.tools.find((t) => t.name === "ade_antt_check")!;
+    const check = await checkTool.execute({ command: "check" }, { agent: { id: "formalizer" } });
+    expect(String(check.text)).toContain("accepted");
+    const fmt = await checkTool.execute({ command: "fmt" }, { agent: { id: "formalizer" } });
+    expect(String(fmt.text)).toContain("Refused");
   });
 });
 
@@ -273,7 +532,8 @@ describe("formal: settings and contracts", () => {
 
 /** A stand-in for antt/antt-core that reads the sources like the real tools' outputs look. */
 const FAKE_ANTT = String.raw`#!/usr/bin/env node
-const fs = require("fs"), path = require("path");
+import fs from "node:fs";
+import path from "node:path";
 const args = process.argv.slice(2);
 const flags = new Set(args.filter((a) => a.startsWith("--")));
 const pos = args.filter((a) => !a.startsWith("--"));
@@ -293,7 +553,10 @@ function scan(src) {
     modules.push({ name: mod, file: f });
   }
   const notAccepted = axioms.filter((a) => !(project.axioms || []).includes(a));
-  const verdict = holes > 0 || notAccepted.length ? "rejected:user" : axioms.length ? "accepted:with-axioms" : "accepted";
+  const allowHoles = flags.has("--allow-holes");
+  const verdict = notAccepted.length ? "rejected:user"
+    : holes > 0 ? (allowHoles ? "accepted:with-holes" : "rejected:user")
+    : axioms.length ? "accepted:with-axioms" : "accepted";
   return { verdict, exit_status: verdict.startsWith("accepted") ? 0 : 1, declared, modules, axioms, notAccepted, holes };
 }
 if (process.env.FAKE_ANTT_CORE) {
@@ -344,7 +607,12 @@ interface Turn {
   prompt: string;
 }
 
-function makeFakePaseo(wsDir: string, turns: Turn[], onRun: (title: string, prompt: string, n: number) => Promise<string>) {
+function makeFakePaseo(
+  wsDir: string,
+  turns: Turn[],
+  onRun: (title: string, prompt: string, n: number) => Promise<string>,
+  opts?: { noPlanMode?: boolean },
+) {
   const makeAgent = (title: string) => {
     let n = 0;
     return {
@@ -381,10 +649,12 @@ function makeFakePaseo(wsDir: string, turns: Turn[], onRun: (title: string, prom
               status: "ready",
               label: "Fake",
               models: [{ provider: "fake", id: "m", label: "M", isDefault: true }],
-              modes: [
-                { id: "plan", label: "Plan" },
-                { id: "auto", label: "Auto", isUnattended: true },
-              ],
+              modes: opts?.noPlanMode
+                ? [{ id: "auto", label: "Auto", isUnattended: true }]
+                : [
+                    { id: "plan", label: "Plan" },
+                    { id: "auto", label: "Auto", isUnattended: true },
+                  ],
             },
           ],
         };
@@ -429,11 +699,33 @@ async function waitForTerminal(store: AdeRunStore, runId: string, timeoutMs = 12
 const REAL_ANTT = process.env.ANTT_BIN;
 const REAL_LIB = process.env.ANTT_LIB ?? "";
 
-async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }) {
+// Spec-gate source the fake formalizer "writes" via ade_spec_write: both approved
+// properties as holed declarations in module Spec (FP-1 keeps the debated signature).
+const SPEC_GATE_SOURCE = `pub lag-bound : (acts : List Act) → (run init acts).started ≤ (run init acts).reviewed + 2
+lag-bound acts = ?
+
+pub review-after-work : (acts : List Act) → True
+review-after-work acts = ?
+`;
+
+async function runLifecycle(opts: {
+  real: boolean;
+  firstAttemptBroken: boolean;
+  specGate?: boolean;
+  /** Custom formalizer turn body (receives appDir + runId); default writes SPEC_GATE_SOURCE. */
+  formalizer?: (appDir: string, runId: string) => Promise<string>;
+  /** Runs after the app dir is created, before the run starts (e.g. git init). */
+  beforeStart?: (appDir: string) => Promise<void>;
+  /** Provider has no plan mode → the spec gate must skip. */
+  noPlanMode?: boolean;
+  /** Whether the gate reaches "ready" (default true when specGate); false for failure paths. */
+  specReady?: boolean;
+}) {
   const tmp = await makeTmpDir();
   const appDir = path.join(tmp, "app");
   await mkdir(appDir, { recursive: true });
   await writeFile(path.join(appDir, "README.md"), "# Pool\nREQ-1: pipelined review must not lag.", "utf8");
+  await opts.beforeStart?.(appDir);
   const bins = opts.real
     ? { antt: REAL_ANTT!, core: process.env.ANTT_CORE_BIN ?? path.join(path.dirname(REAL_ANTT!), "antt-core") }
     : await installFakeAntt(tmp);
@@ -443,8 +735,17 @@ async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }
   const store = new AdeRunStore(path.join(tmp, "runs.json"));
   await store.init();
   const turns: Turn[] = [];
+  const runRef: { id?: string } = {};
   const engine = new AdeDebateEngine({
     paseo: makeFakePaseo(appDir, turns, async (title, prompt, n) => {
+      if (title.includes("Formalizer")) {
+        if (opts.formalizer) return opts.formalizer(appDir, runRef.id!);
+        // Simulates the formalizer's ade_spec_write call: Spec.antt with holed statements.
+        const specRoot = specProjectDirForRun(runRef.id!);
+        await mkdir(path.join(specRoot, "src"), { recursive: true });
+        await writeFile(path.join(specRoot, "src", "Spec.antt"), SPEC_GATE_SOURCE, "utf8");
+        return "Wrote Spec.antt with holed statements for FP-1 and FP-2.";
+      }
       if (title.includes("Proposer")) {
         return `<ade_proposal>${JSON.stringify({
           summary: "Pipelined pool",
@@ -465,6 +766,20 @@ async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }
       if (title.includes("Critic")) return `<ade_critic>{"verdict":"CONSENSUS","summary":"ok"}</ade_critic>`;
       if (title.includes("Prover")) {
         await cp(path.join(FIXTURE, "src"), path.join(formalRoot, "src"), { recursive: true });
+        if (opts.specGate && opts.specReady !== false) {
+          // The prover keeps the spec-gate declarations in Spec and fills the holes
+          // (the fixture copy overwrote Lib.antt, dropping `pub mod Spec`).
+          const lib = path.join(formalRoot, "src", "Lib.antt");
+          const libText = await readFile(lib, "utf8");
+          if (!/^\s*pub\s+mod\s+Spec\b/m.test(libText)) {
+            await writeFile(lib, `${libText.trimEnd()}\n\npub mod Spec\n`, "utf8");
+          }
+          await writeFile(
+            path.join(formalRoot, "src", "Spec.antt"),
+            SPEC_GATE_SOURCE.replaceAll("= ?", "= 0"),
+            "utf8",
+          );
+        }
         if (opts.firstAttemptBroken && n === 1) {
           const f = path.join(formalRoot, "src", "Pipeline.antt");
           await writeFile(f, (await readFile(f, "utf8")).replace("step-inv s review h = grind", "step-inv s review h = ?todo"), "utf8");
@@ -493,7 +808,7 @@ async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }
         return `<ade_review>{"verdict":"APPROVED","summary":"matches model","issues":[],"conformance":{"FP-1":"ok","FP-2":"ok"}}</ade_review>`;
       }
       return "done";
-    }) as never,
+    }, opts.noPlanMode ? { noPlanMode: true } : undefined) as never,
     store,
     settings: makeSettingsPlugin({
       verificationMode: "antt",
@@ -503,6 +818,7 @@ async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }
       conformanceMode: "property_tests",
       maxProofAttempts: 2,
       finalKernelRecheck: true,
+      formalSpecGate: opts.specGate === true,
     }) as never,
     notifications: { async send() { return { status: "sent" as const }; } } as never,
   });
@@ -523,6 +839,7 @@ async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }
         onPlanTimeout: "auto_approve",
       },
     });
+    runRef.id = started.id;
     // Approve the plan gate as the human would.
     for (let i = 0; i < 400; i++) {
       const r = store.get(started.id);
@@ -532,7 +849,7 @@ async function runLifecycle(opts: { real: boolean; firstAttemptBroken: boolean }
     const gated = store.get(started.id)!;
     engine.resolveApproval({ runId: started.id, decision: "approve" });
     const finished = await waitForTerminal(store, started.id);
-    return { finished, gated, turns, formalRoot };
+    return { finished, gated, turns, formalRoot, appDir };
   } finally {
     engine.dispose();
     await store.flush();
@@ -544,6 +861,124 @@ describe("formal: full lifecycle", () => {
   it("plans, proves (after a refused attempt), checks conformance and rechecks at the end (fake antt)", async () => {
     const { finished, gated, turns, formalRoot } = await runLifecycle({ real: false, firstAttemptBroken: true });
     expectLifecycle(finished, gated, turns, formalRoot);
+  }, 120_000);
+
+  it("runs the AnTT spec gate: formalizer writes Spec.antt, signatures pinned, prover fills holes (fake antt)", async () => {
+    const { finished, gated, turns, formalRoot } = await runLifecycle({ real: false, firstAttemptBroken: false, specGate: true });
+    expect(finished.error).toBeUndefined();
+    expect(finished.status).toBe("completed");
+
+    // The spec gate ran and locked the statements into module model.Spec.
+    expect(finished.specGate?.status).toBe("ready");
+    expect(finished.specGate?.specHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(finished.forum.posts.some((p) => p.verdict === "SPEC_READY")).toBe(true);
+    const formalizerTurn = turns.find((t) => t.title.includes("Formalizer"));
+    expect(formalizerTurn?.prompt).toContain("ade_spec_write");
+    expect(formalizerTurn?.prompt).toContain("lag-bound");
+
+    // Plan gate showed the 'AnTT statements' and the pinned module/signature.
+    expect(gated.pendingGate?.summary).toContain("## AnTT statements (spec gate)");
+    expect(gated.pendingGate?.summary).toContain("pub lag-bound");
+    expect(gated.pendingGate?.summary).toContain("model.Spec.lag-bound");
+
+    const formal = finished.formal!;
+    for (const p of formal.properties) {
+      expect(p.status).toBe("proved");
+      expect(p.qualifiedName).toMatch(/^model\.Spec\./);
+      expect(p.signature).toBeTruthy();
+    }
+    expect(formal.properties.find((p) => p.id === "FP-1")?.signature).toBe(
+      "(acts : List Act) → (run init acts).started ≤ (run init acts).reviewed + 2",
+    );
+
+    // After approval the spec source was installed into the formal project.
+    const installed = await readFile(path.join(formalRoot, "src", "Spec.antt"), "utf8");
+    expect(installed).toContain("pub lag-bound");
+    expect(installed).not.toContain("= ?");
+    expect(await readFile(path.join(formalRoot, "src", "Lib.antt"), "utf8")).toMatch(/pub mod Spec/);
+  }, 120_000);
+
+  it("spec gate fails when the formalizer touches the workspace — nothing restored, NL properties kept", async () => {
+    const { finished, turns, appDir } = await runLifecycle({
+      real: false,
+      firstAttemptBroken: false,
+      specGate: true,
+      specReady: false,
+      beforeStart: async (dir) => {
+        const git = (args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+        git(["init", "-q"]);
+        git(["add", "README.md"]);
+        git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+      },
+      formalizer: async (dir, runId) => {
+        const specRoot = specProjectDirForRun(runId);
+        await mkdir(path.join(specRoot, "src"), { recursive: true });
+        await writeFile(path.join(specRoot, "src", "Spec.antt"), SPEC_GATE_SOURCE, "utf8");
+        // Read-only violation: an untracked file whose non-ASCII name git C-quotes without -z.
+        await writeFile(path.join(dir, "tệp.txt"), "tampered\n", "utf8");
+        return "Wrote Spec.antt.";
+      },
+    });
+    expect(finished.status).toBe("completed");
+    expect(finished.specGate?.status).toBe("failed");
+    expect(finished.forum.posts.some((p) => p.verdict === "SPEC_FAILED")).toBe(true);
+    // The gate stopped after the first turn — verification never ran.
+    expect(turns.filter((t) => t.title.includes("Formalizer")).length).toBe(1);
+    // Nothing restored: the file the formalizer created is still there.
+    expect(await readFile(path.join(appDir, "tệp.txt"), "utf8")).toBe("tampered\n");
+    // Natural-language properties kept: nothing pinned to model.Spec.
+    for (const p of finished.formal!.properties) {
+      expect(p.qualifiedName).not.toMatch(/^model\.Spec\./);
+    }
+  }, 120_000);
+
+  it("spec gate skips with a notice when the provider has no plan mode", async () => {
+    const { finished, gated, turns } = await runLifecycle({
+      real: false,
+      firstAttemptBroken: false,
+      specGate: true,
+      noPlanMode: true,
+      specReady: false,
+    });
+    expect(finished.status).toBe("completed");
+    expect(finished.specGate?.status).toBe("skipped");
+    expect(finished.specGate?.notice).toContain("plan mode");
+    expect(turns.some((t) => t.title.includes("Formalizer"))).toBe(false);
+    // The plan gate warns that the gate did not produce statements.
+    expect(gated.pendingGate?.summary).toContain("## AnTT spec gate");
+    expect(gated.pendingGate?.summary).toContain("skipped");
+    for (const p of finished.formal!.properties) {
+      expect(p.qualifiedName).not.toMatch(/^model\.Spec\./);
+    }
+  }, 120_000);
+
+  it("spec gate fails after exhausting fix attempts on a refused Spec.antt", async () => {
+    const { finished, turns } = await runLifecycle({
+      real: false,
+      firstAttemptBroken: false,
+      specGate: true,
+      specReady: false,
+      formalizer: async (_dir, runId) => {
+        const specRoot = specProjectDirForRun(runId);
+        await mkdir(path.join(specRoot, "src"), { recursive: true });
+        // Missing FP-2's declaration → ADE refuses every attempt.
+        await writeFile(
+          path.join(specRoot, "src", "Spec.antt"),
+          "pub lag-bound : (acts : List Act) → (run init acts).started ≤ (run init acts).reviewed + 2\nlag-bound acts = ?\n",
+          "utf8",
+        );
+        return "Wrote Spec.antt.";
+      },
+    });
+    expect(finished.status).toBe("completed");
+    expect(finished.specGate?.status).toBe("failed");
+    expect(finished.specGate?.notice).toBeTruthy();
+    expect(finished.forum.posts.filter((p) => p.verdict === "SPEC_FAILED").length).toBe(1);
+    // maxProofAttempts is 2 in this harness: initial attempt + one fix attempt.
+    expect(turns.filter((t) => t.title.includes("Formalizer")).length).toBe(2);
+    for (const p of finished.formal!.properties) {
+      expect(p.qualifiedName).not.toMatch(/^model\.Spec\./);
+    }
   }, 120_000);
 
   it.skipIf(!REAL_ANTT || !REAL_LIB)("does the same with the real antt and antt-core", async () => {

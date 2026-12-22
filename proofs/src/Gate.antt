@@ -1,9 +1,9 @@
 from Prim.Native.Nat use suc, ℕ, ◌≤◌
 from native.Bool use eqb, ltb, leb
-from std.Bool use Bool, cond, false, true, not, true≢false, ◌&&◌, ◌||◌
+from std.Bool use Bool, So, and-eq-true_iff, and-true, and-false, cond, false, false≢true, not, or-eq-true_iff, true, true≢false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, cons-ne-nil
 from std.Option use Option, none, some
-from std.Logic use ◌≢◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌∨₁◌
 from std.Path use refl, sym, ◌≡◌
 from adeself.Breaker use Ev, evCompleted, evFailed, runQ, q0, tripped, B1b-three-failures-trip
 
@@ -390,10 +390,10 @@ pub allOk : List Exec → Bool
 allOk [] = true
 allOk (e ∷ es) = exOk e && allOk es
 
--- formalOk: !(run.formal && some property is not "proved")
-pub isRunGreen : Bool → List Exec → Bool
-isRunGreen formalOk [] = false
-isRunGreen formalOk (e ∷ es) = allOk (e ∷ es) && formalOk
+-- formalOk: !(run.formal && some property is not "proved"); gatesOk: every quality gate green.
+pub isRunGreen : Bool → Bool → List Exec → Bool
+isRunGreen formalOk _ [] = false
+isRunGreen formalOk gatesOk (e ∷ es) = allOk (e ∷ es) && formalOk && gatesOk
 
 pub data AllEx (P : Exec → Type 0) : List Exec → Type 0 where
   allNil : AllEx P []
@@ -421,14 +421,10 @@ approved-eq (some changes_requested) h = absurd (true≢false (sym h))
 approved-eq (some error) h = absurd (true≢false (sym h))
 approved-eq none h = absurd (true≢false (sym h))
 
-pub and-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
-and-true true b h = (refl, h)
-and-true false b h = grind_qf
-
 pub exOk-sound : (e : Exec) → exOk e ≡ true → GoodEx e
 unfolding exOk GoodEx
 exOk-sound e h =
-  let p = and-true (isCompleted e.status) (e.isFormal || isApproved e.verdict) h in
+  let p = (and-eq-true_iff _ _).0 h in
   (completed-eq e.status p.0,
    λ f. let ap : isApproved e.verdict ≡ true = grind_qf (f, p.1) in approved-eq e.verdict ap)
 
@@ -436,39 +432,41 @@ pub allOk-sound : (es : List Exec) → allOk es ≡ true → AllEx GoodEx es
 unfolding allOk
 allOk-sound [] h = allNil
 allOk-sound (e ∷ es) h =
-  let p = and-true (exOk e) (allOk es) h in
+  let p = (and-eq-true_iff _ _).0 h in
   allCons (exOk-sound e p.0) (allOk-sound es p.1)
 
 -- G7 (PROVED, stronger than before). green ⇒ at least one task, every task completed, every code
--- (non-formal) task has an APPROVED review — whatever maxReviewCycles is — and every formal
--- property is proved.
+-- (non-formal) task has an APPROVED review — whatever maxReviewCycles is — every formal
+-- property is proved, and the quality gates are green.
 pub G7-green-sound :
-  (formalOk : Bool) (es : List Exec) → isRunGreen formalOk es ≡ true →
-  (es ≢ []) × AllEx GoodEx es × (formalOk ≡ true)
+  (formalOk gatesOk : Bool) (es : List Exec) → isRunGreen formalOk gatesOk es ≡ true →
+  (es ≢ []) × AllEx GoodEx es × (formalOk ≡ true) × (gatesOk ≡ true)
 unfolding isRunGreen
-G7-green-sound formalOk [] h = absurd (true≢false (sym h))
-G7-green-sound formalOk (e ∷ es) h =
-  let p = and-true (allOk (e ∷ es)) formalOk h in
-  (cons-ne-nil e es, allOk-sound (e ∷ es) p.0, p.1)
+G7-green-sound formalOk gatesOk [] h = absurd (true≢false (sym h))
+G7-green-sound formalOk gatesOk (e ∷ es) h =
+  let outer = (and-eq-true_iff _ _).0 h in
+  let inner = (and-eq-true_iff _ _).0 outer.0 in
+  (cons-ne-nil e es, allOk-sound (e ∷ es) inner.0, inner.1, outer.1)
 
 -- G8 (was a counterexample, now PROVED). Whenever the final gate auto-approves, every code task
 -- has an APPROVED review (the gate-history note at 2350 is now true).
 pub G8-auto-approved-means-reviewed :
-  (c : GateCfg) (rg conflict : Bool) (blk : Option Bool) (formalOk : Bool) (es : List Exec) →
-  finalStep c rg (isRunGreen formalOk es) conflict blk ≡ autoApproved → AllEx GoodEx es
-G8-auto-approved-means-reviewed c rg conflict blk formalOk es h =
-  (G7-green-sound formalOk es (G3-auto-approve-only-if-green c rg (isRunGreen formalOk es) conflict blk h).0).1
+  (c : GateCfg) (rg conflict : Bool) (blk : Option Bool) (formalOk gatesOk : Bool) (es : List Exec) →
+  finalStep c rg (isRunGreen formalOk gatesOk es) conflict blk ≡ autoApproved → AllEx GoodEx es
+G8-auto-approved-means-reviewed c rg conflict blk formalOk gatesOk es h =
+  (G7-green-sound formalOk gatesOk es (G3-auto-approve-only-if-green c rg (isRunGreen formalOk gatesOk es) conflict blk h).0).1
 
 pub unreviewed : Exec
 unreviewed = record { status = completed; verdict = none; isFormal = false }
 
-pub G8b-old-counterexample-fixed : isRunGreen true (unreviewed ∷ []) ≡ false
+pub G8b-old-counterexample-fixed : isRunGreen true true (unreviewed ∷ []) ≡ false
 unfolding isRunGreen allOk exOk isCompleted isApproved unreviewed
 G8b-old-counterexample-fixed = refl
 
 -- ---------------------------------------------------------------------------
 -- Run status without a final approval gate (2299-2313):
---   allDone = total > 0 && completedCount === total; status = allDone ? "completed" : "failed"
+--   allDone = total > 0 && completedCount === total && gatesOk;
+--   status = allDone ? "completed" : "failed"
 pub data RunStatus : Type 0 where
   st_completed : RunStatus
   st_failed : RunStatus
@@ -481,8 +479,8 @@ pub countDone : List Exec → ℕ
 countDone [] = 0
 countDone (e ∷ es) = cond (isCompleted e.status) (suc (countDone es)) (countDone es)
 
-pub noGateStatus : List Exec → RunStatus
-noGateStatus es = cond (ltb 0 (lenE es) && eqb (countDone es) (lenE es)) st_completed st_failed
+pub noGateStatus : Bool → List Exec → RunStatus
+noGateStatus gatesOk es = cond (ltb 0 (lenE es) && eqb (countDone es) (lenE es) && gatesOk) st_completed st_failed
 
 pub countDone-le : (es : List Exec) → countDone es ≤ lenE es
 unfolding countDone lenE
@@ -510,15 +508,15 @@ pub lt0 : (n : ℕ) → ltb 0 (suc n) ≡ true
 lt0 n = grind
 
 -- G9 (was FALSE, now PROVED). Without a final gate a run is "completed" exactly when it has at
--- least one task and every task completed; otherwise it is "failed".
-pub G9-no-gate-completed-iff-all-done : (es : List Exec) →
-  (noGateStatus es ≡ st_completed → (es ≢ []) × AllEx Done es) ×
-  ((es ≢ []) → AllEx Done es → noGateStatus es ≡ st_completed)
+-- least one task, every task completed, and the quality gates are green; otherwise "failed".
+pub G9-no-gate-completed-iff-all-done : (gatesOk : Bool) (es : List Exec) →
+  (noGateStatus gatesOk es ≡ st_completed → (es ≢ []) × AllEx Done es × (gatesOk ≡ true)) ×
+  ((es ≢ []) → AllEx Done es → gatesOk ≡ true → noGateStatus gatesOk es ≡ st_completed)
 unfolding noGateStatus lenE
-G9-no-gate-completed-iff-all-done [] = (λ h. absurd (grind_qf h), λ ne a. absurd (ne refl))
-G9-no-gate-completed-iff-all-done (e ∷ es) =
-  (λ h. (cons-ne-nil e es, all-done (e ∷ es) (grind_qf h)),
-   λ ne a. rw (all-done-back (e ∷ es) a, lt0 (lenE es)) refl)
+G9-no-gate-completed-iff-all-done gatesOk [] = (λ h. absurd (grind_qf h), λ ne a g. absurd (ne refl))
+G9-no-gate-completed-iff-all-done gatesOk (e ∷ es) =
+  (λ h. (cons-ne-nil e es, all-done (e ∷ es) (grind_qf h), grind_qf h),
+   λ ne a g. rw (all-done-back (e ∷ es) a, lt0 (lenE es), g) refl)
 
 pub failedEx : Exec
 failedEx = record { status = failed; verdict = some changes_requested; isFormal = false }
@@ -535,7 +533,93 @@ evOf st_failed = evFailed
 -- it is not delivered and counts for the circuit breaker (three such runs in a row trip it at
 -- threshold 3).
 pub G9b-old-counterexample-fixed :
-  (noGateStatus (failedEx ∷ okEx ∷ []) ≡ st_failed) × (noGateStatus [] ≡ st_failed) ×
-  (tripped (runQ 3 q0 (evFailed ∷ evFailed ∷ evOf (noGateStatus (failedEx ∷ okEx ∷ [])) ∷ [])) ≡ true)
+  (noGateStatus true (failedEx ∷ okEx ∷ []) ≡ st_failed) × (noGateStatus true [] ≡ st_failed) ×
+  (noGateStatus false (okEx ∷ []) ≡ st_failed) ×
+  (tripped (runQ 3 q0 (evFailed ∷ evFailed ∷ evOf (noGateStatus true (failedEx ∷ okEx ∷ [])) ∷ [])) ≡ true)
 unfolding noGateStatus countDone lenE isCompleted failedEx okEx evOf
-G9b-old-counterexample-fixed = (refl, refl, B1b-three-failures-trip)
+G9b-old-counterexample-fixed = (refl, refl, refl, B1b-three-failures-trip)
+
+-- ---------------------------------------------------------------------------
+-- Quality gates (server/gates/quality-gates.ts). A gate is enabled or not; an enabled gate
+-- passed or not. `gatesOkBool` is the code's `gatesOk` over the effective results:
+-- every enabled gate passed (skipped counts as passed — here `passed` covers it).
+pub record Gate : Type 0 where
+  enabled : Bool
+  passed : Bool
+
+abbrev pub gatesOkBool : List Gate → Bool
+gatesOkBool [] = true
+gatesOkBool (g ∷ gs) = cond g.enabled g.passed true && gatesOkBool gs
+
+-- isRunGreen's green once quality gates count: greenOld && gatesOk.
+abbrev pub greenWithGates : Bool → List Gate → Bool
+greenWithGates greenOld gates = greenOld && gatesOkBool gates
+
+-- The proposition form of "every enabled gate passed".
+pub data GatesOk : List Gate → Type 0 where
+  ok-nil : GatesOk []
+  ok-cons : {g : Gate} {gs : List Gate} → (So g.enabled → So g.passed) → GatesOk gs → GatesOk (g ∷ gs)
+
+pub cond_enabled_passed_iff : (e p : Bool) → So (cond e p true) ↔ (So e → So p)
+cond_enabled_passed_iff true p = (λ e _. e, λ h. h refl)
+cond_enabled_passed_iff false p = (λ _ h. absurd (false≢true h), λ _. refl)
+
+pub gatesOk_of_bool : (gates : List Gate) → So (gatesOkBool gates) → GatesOk gates
+gatesOk_of_bool [] _ = ok-nil
+gatesOk_of_bool (g ∷ gs) e =
+  let both = (and-eq-true_iff _ _).0 e in
+  let headOk = ((cond_enabled_passed_iff g.enabled g.passed).0 both.0) in
+  ok-cons headOk (gatesOk_of_bool gs both.1)
+
+pub data AllDisabled : List Gate → Type 0 where
+  disabled-nil : AllDisabled []
+  disabled-cons : {g : Gate} {gs : List Gate} → g.enabled ≡ false → AllDisabled gs → AllDisabled (g ∷ gs)
+
+pub cond_false_true : {e p : Bool} → e ≡ false → cond e p true ≡ true
+cond_false_true {e = false} _ = refl
+cond_false_true {e = true} h = absurd (true≢false h)
+
+pub gatesOkBool_true_of_disabled : (gates : List Gate) → AllDisabled gates → gatesOkBool gates ≡ true
+gatesOkBool_true_of_disabled [] _ = refl
+gatesOkBool_true_of_disabled (g ∷ gs) (disabled-cons h t) =
+  let rest = gatesOkBool_true_of_disabled gs t in
+  rw (cond_false_true h) rest
+
+-- G12. With every gate disabled the gates change nothing (gates-off parity); a green run
+-- with gates on has every enabled gate passed.
+pub G12-green-with-gates :
+    (greenOld : Bool) (gates : List Gate) →
+      (AllDisabled gates → greenWithGates greenOld gates ≡ greenOld) ×
+      (So (greenWithGates greenOld gates) → greenOld ≡ true × GatesOk gates)
+G12-green-with-gates greenOld gates =
+  (λ h. rw (gatesOkBool_true_of_disabled gates h) (and-true greenOld),
+   λ e. let both = (and-eq-true_iff _ _).0 e in
+          (both.0, gatesOk_of_bool gates both.1))
+
+-- ---------------------------------------------------------------------------
+-- Delivery (deliver / deliveryAllowed, debate-engine.ts). A run may be committed only when
+-- it completed AND (the gates are green OR a person approved the final gate). runCompleted
+-- models the ways a run reaches "completed": no final gate (allDone and gatesOk), a person's
+-- approval, a green auto-approval, or a timed-out auto-approve — the latter two still
+-- requiring gatesOk.
+abbrev pub runCompleted : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+  (not finalGate && allDone && gatesOk) ||
+  (finalGate && (human || (autoIfGreen && greenOld && gatesOk) || (timedOut && gatesOk)))
+
+abbrev pub runCommit : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+  runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human &&
+  (gatesOk || human)
+
+-- G13. A commit implies gatesOk or a person's approval; with neither, no commit — a failed
+-- gate with no human approval never reaches delivery.
+pub G13-failed-gate-needs-human-to-commit :
+    (finalGate allDone greenOld gatesOk autoIfGreen timedOut human : Bool) →
+      (So (runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human) →
+          So gatesOk ∨₁ So human) ×
+      ((gatesOk ≡ false) → (human ≡ false) →
+          runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human ≡ false)
+G13-failed-gate-needs-human-to-commit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+  (λ e. (or-eq-true_iff gatesOk human).0 ((and-eq-true_iff _ _).0 e).1,
+   λ hg hh. rw (hg, hh) (and-false _))

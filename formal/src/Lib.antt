@@ -1,0 +1,382 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌, ◌<◌, ◌+◌
+from std.Bool use Bool, Bool-discrete, So-prop, and-eq-true_iff, and-false, and-true, cond, false, false≢true, not, or-eq-true_iff, or-true, true, true≢false, So, ◌&&◌, ◌||◌
+from std.List use List, Mem, Mem-prop, [], cons≢nil, eq-nil_iff_forall_not-mem, filter, filter-sublist, length, mem-cons, mem-cons_of_mem, mem-filter, mem-append_left, not-mem-nil, ◌∷◌, ◌++◌
+from std.Logic use ⊎_elim, ◌↔◌, ◌≢◌, ◌∨₁◌, ◌⊎◌
+from std.Logic.Dec use and
+use std.Logic.Or
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+use std.List.Sublist
+use std.Nat as StdNat
+
+pub record Gate : Type 0 where
+  enabled : Bool
+  passed : Bool
+
+abbrev pub gatesOkBool : List Gate → Bool
+gatesOkBool [] = true
+gatesOkBool (g ∷ gs) = cond g.enabled g.passed true && gatesOkBool gs
+
+abbrev pub greenWithGates : Bool → List Gate → Bool
+greenWithGates greenOld gates = greenOld && gatesOkBool gates
+
+pub data GatesOk : List Gate → Type 0 where
+  ok-nil : GatesOk []
+  ok-cons : {g : Gate} {gs : List Gate} → (So g.enabled → So g.passed) → GatesOk gs → GatesOk (g ∷ gs)
+
+pub cond_enabled_passed_iff : (e p : Bool) → So (cond e p true) ↔ (So e → So p)
+cond_enabled_passed_iff true p = (λ e _. e, λ h. h refl)
+cond_enabled_passed_iff false p = (λ _ h. absurd (false≢true h), λ _. refl)
+
+pub gatesOk_of_bool : (gates : List Gate) → So (gatesOkBool gates) → GatesOk gates
+gatesOk_of_bool [] _ = ok-nil
+gatesOk_of_bool (g ∷ gs) e =
+  let both = (and-eq-true_iff _ _).0 e in
+  let headOk = ((cond_enabled_passed_iff g.enabled g.passed).0 both.0) in
+  ok-cons headOk (gatesOk_of_bool gs both.1)
+
+pub data AllDisabled : List Gate → Type 0 where
+  disabled-nil : AllDisabled []
+  disabled-cons : {g : Gate} {gs : List Gate} → g.enabled ≡ false → AllDisabled gs → AllDisabled (g ∷ gs)
+
+pub cond_false_true : {e p : Bool} → e ≡ false → cond e p true ≡ true
+cond_false_true {e = false} _ = refl
+cond_false_true {e = true} h = absurd (true≢false h)
+
+pub gatesOkBool_true_of_disabled : (gates : List Gate) → AllDisabled gates → gatesOkBool gates ≡ true
+gatesOkBool_true_of_disabled [] _ = refl
+gatesOkBool_true_of_disabled (g ∷ gs) (disabled-cons h t) =
+  let rest = gatesOkBool_true_of_disabled gs t in
+  rw (cond_false_true h) rest
+
+pub green-with-gates :
+    (greenOld : Bool) (gates : List Gate) →
+      (AllDisabled gates → greenWithGates greenOld gates ≡ greenOld) ×
+      (So (greenWithGates greenOld gates) → greenOld ≡ true × GatesOk gates)
+green-with-gates greenOld gates =
+  (λ h. rw (gatesOkBool_true_of_disabled gates h) (and-true greenOld),
+   λ e. let both = (and-eq-true_iff greenOld (gatesOkBool gates)).0 e in
+          (both.0, gatesOk_of_bool gates both.1))
+
+-- FP-6: deslop attribution over (lint,key) codes represented by natural numbers.
+abbrev pub memN : ℕ → List ℕ → Bool
+memN _ [] = false
+memN x (y ∷ ys) = eqb x y || memN x ys
+
+abbrev pub FreshP : List ℕ → List ℕ → ℕ → Type 0
+FreshP baseline inherited x = (memN x baseline ≡ false) × (memN x inherited ≡ false)
+
+abbrev pub freshDec : (baseline inherited : List ℕ) → (x : ℕ) → Dec (FreshP baseline inherited x)
+freshDec baseline inherited x = and (Bool-discrete (memN x baseline) false) (Bool-discrete (memN x inherited) false)
+
+abbrev pub counted : List ℕ → List ℕ → List ℕ → List ℕ
+counted baseline inherited current = filter (freshDec baseline inherited) current
+
+pub bool_false_of_no_true : {b : Bool} → ¬ So b → b ≡ false
+bool_false_of_no_true {b = false} _ = refl
+bool_false_of_no_true {b = true} n = absurd (n refl)
+
+pub mem_memN_true : (x : ℕ) (xs : List ℕ) → Mem x xs → So (memN x xs)
+mem_memN_true x [] m = absurd (not-mem-nil m)
+mem_memN_true x (y ∷ ys) m =
+  let o = (mem-cons).0 m in
+  Or.elim (So-prop (memN x (y ∷ ys))) o
+    (λ e. rw ((eqb-eq-true_iff x y).1 e) refl)
+    (λ m'. let ih = mem_memN_true x ys m' in rw ih (or-true (eqb x y)))
+
+pub memN_true_mem : (x : ℕ) (xs : List ℕ) → So (memN x xs) → Mem x xs
+memN_true_mem x [] e = absurd (false≢true e)
+memN_true_mem x (y ∷ ys) e =
+  let o = (or-eq-true_iff (eqb x y) (memN x ys)).0 e in
+  Or.elim Mem-prop o
+    (λ eb. (mem-cons).1 (Or.inl ((eqb-eq-true_iff x y).0 eb)))
+    (λ m'. mem-cons_of_mem y (memN_true_mem x ys m'))
+
+pub memN_false_not_mem : (x : ℕ) (xs : List ℕ) → memN x xs ≡ false → ¬ Mem x xs
+memN_false_not_mem x xs h m = false≢true (sym h ∙ mem_memN_true x xs m)
+
+pub memN_false_of_append : (x : ℕ) (s t : List ℕ) → memN x (s ++ t) ≡ false → memN x s ≡ false
+memN_false_of_append x s t h =
+  bool_false_of_no_true (λ k. absurd (true≢false (sym (mem_memN_true x (s ++ t) (mem-append_left t (memN_true_mem x s k))) ∙ h)))
+
+pub counted_mem : (baseline inherited current : List ℕ) → (x : ℕ) → Mem x (counted baseline inherited current) → Mem x current × FreshP baseline inherited x
+counted_mem baseline inherited current x m = (mem-filter (freshDec baseline inherited)).0 m
+
+pub counted_length_le : (baseline inherited current : List ℕ) → StdNat.◌≤◌ (length (counted baseline inherited current)) (length current)
+counted_length_le baseline inherited current = Sublist.length-le (filter-sublist (freshDec baseline inherited) {l = current})
+
+pub counted_empty_of_covered :
+    (baseline inherited current : List ℕ) →
+      ((x : ℕ) → Mem x current → (memN x baseline ≡ true) ⊎ (memN x inherited ≡ true)) →
+      counted baseline inherited current ≡ []
+counted_empty_of_covered baseline inherited current cover =
+  (eq-nil_iff_forall_not-mem).1 (λ a m. step a m)
+  where
+    step : (a : ℕ) → Mem a (counted baseline inherited current) → ⊥
+    step a m =
+      let mf = (mem-filter (freshDec baseline inherited)).0 m in
+      ⊎_elim (λ hb. absurd (false≢true (sym mf.1.0 ∙ hb)))
+        (λ hi. absurd (false≢true (sym mf.1.1 ∙ hi)))
+        (cover a mf.0)
+
+pub counted_mono_append : (baseline inherited extra current : List ℕ) → (x : ℕ) → Mem x (counted baseline (inherited ++ extra) current) → Mem x (counted baseline inherited current)
+counted_mono_append baseline inherited extra current x m =
+  let mf = (mem-filter (freshDec baseline (inherited ++ extra))).0 m in
+  (mem-filter (freshDec baseline inherited)).1 (mf.0, (mf.1.0, memN_false_of_append x inherited extra mf.1.1))
+
+pub deslop-attribution :
+    (baseline inherited current : List ℕ) →
+      ((x : ℕ) → Mem x (counted baseline inherited current) → Mem x current × FreshP baseline inherited x) ×
+      (StdNat.◌≤◌ (length (counted baseline inherited current)) (length current)) ×
+      (((x : ℕ) → Mem x current → (memN x baseline ≡ true) ⊎ (memN x inherited ≡ true)) → counted baseline inherited current ≡ []) ×
+      ((extra : List ℕ) → (x : ℕ) → Mem x (counted baseline (inherited ++ extra) current) → Mem x (counted baseline inherited current))
+deslop-attribution baseline inherited current =
+  (λ x m. counted_mem baseline inherited current x m,
+   counted_length_le baseline inherited current,
+   λ cover. counted_empty_of_covered baseline inherited current cover,
+   λ extra x m. counted_mono_append baseline inherited extra current x m)
+
+-- FP-4: setup permission classification. Token flags abstract the real classifier's risk
+-- booleans; `hasDestructive` is any destructive token and `hasRisk` is any other risk flag.
+pub record Token : Type 0 where
+  destructive : Bool
+  privileged : Bool
+  remoteScript : Bool
+  pathOutside : Bool
+  outward : Bool
+  cdUnparseable : Bool
+
+pub data SetupVerdict : Type 0 where
+  verdict-auto : SetupVerdict
+  verdict-needs-bypass : SetupVerdict
+  verdict-deny : SetupVerdict
+
+abbrev pub verdictCode : SetupVerdict → Type 0
+verdictCode verdict-auto = Unit
+verdictCode verdict-needs-bypass = ⊥
+verdictCode verdict-deny = ⊥
+
+pub auto≢needs : verdict-auto ≢ verdict-needs-bypass
+auto≢needs e = subst verdictCode e tt
+
+pub auto≢deny : verdict-auto ≢ verdict-deny
+auto≢deny e = subst verdictCode e tt
+
+pub needs≢auto : verdict-needs-bypass ≢ verdict-auto
+needs≢auto e = auto≢needs (sym e)
+
+pub deny≢auto : verdict-deny ≢ verdict-auto
+deny≢auto e = auto≢deny (sym e)
+
+abbrev pub tokenRisk : Token → Bool
+tokenRisk t = t.privileged || t.remoteScript || t.pathOutside || t.outward || t.cdUnparseable
+
+abbrev pub hasDestructive : List Token → Bool
+hasDestructive [] = false
+hasDestructive (t ∷ ts) = t.destructive || hasDestructive ts
+
+abbrev pub hasRisk : List Token → Bool
+hasRisk [] = false
+hasRisk (t ∷ ts) = tokenRisk t || hasRisk ts
+
+abbrev pub classifyBool : Bool → Bool → Bool → SetupVerdict
+classifyBool d r t = cond d verdict-deny (cond (t && not r) verdict-auto verdict-needs-bypass)
+
+abbrev pub classifySetupPermission : List Token → Bool → SetupVerdict
+classifySetupPermission tokens isTool = classifyBool (hasDestructive tokens) (hasRisk tokens) isTool
+
+pub classifyBool_auto_cases : (d r t : Bool) → classifyBool d r t ≡ verdict-auto → (d ≡ false) × (r ≡ false) × (t ≡ true)
+classifyBool_auto_cases true r t h = absurd (deny≢auto h)
+classifyBool_auto_cases false true true h = absurd (needs≢auto h)
+classifyBool_auto_cases false true false h = absurd (needs≢auto h)
+classifyBool_auto_cases false false true h = (refl, refl, refl)
+classifyBool_auto_cases false false false h = absurd (needs≢auto h)
+
+pub classifyBool_needs : (d r t : Bool) → d ≡ false → ((r ≡ true) ⊎ (t ≡ false)) → classifyBool d r t ≡ verdict-needs-bypass
+classifyBool_needs true r t hd o = absurd (true≢false hd)
+classifyBool_needs false true t hd o = rw (and-false t) refl
+classifyBool_needs false false true hd o =
+  ⊎_elim (λ h. absurd (false≢true h)) (λ h. absurd (true≢false h)) o
+classifyBool_needs false false false hd o = refl
+
+pub setup-classifier-token-safety :
+    (tokens : List Token) (isTool : Bool) →
+      ((classifySetupPermission tokens isTool ≡ verdict-auto) →
+          (isTool ≡ true) × (hasDestructive tokens ≡ false) × (hasRisk tokens ≡ false)) ×
+      ((hasDestructive tokens ≡ true) → classifySetupPermission tokens isTool ≡ verdict-deny) ×
+      ((hasDestructive tokens ≡ false) →
+          ((hasRisk tokens ≡ true) ⊎ (isTool ≡ false)) →
+          classifySetupPermission tokens isTool ≡ verdict-needs-bypass)
+setup-classifier-token-safety tokens isTool =
+  (λ e. let c = classifyBool_auto_cases (hasDestructive tokens) (hasRisk tokens) isTool e in
+          (c.2, c.0, c.1),
+   λ hd. rw hd refl,
+   λ hd o. classifyBool_needs (hasDestructive tokens) (hasRisk tokens) isTool hd o)
+
+-- FP-5: applySetupReport may write settings only for a non-empty report whose paths are all
+-- inside the allowed roots and verified, and only with confirmation or auto-apply.
+pub record SetupPath : Type 0 where
+  inRoots : Bool
+  verified : Bool
+
+pub data AllOk : List SetupPath → Type 0 where
+  paths-ok-nil : AllOk []
+  paths-ok-cons : {p : SetupPath} {ps : List SetupPath} → (So p.inRoots × So p.verified) → AllOk ps → AllOk (p ∷ ps)
+
+abbrev pub pathsOk : List SetupPath → Bool
+pathsOk [] = true
+pathsOk (p ∷ ps) = p.inRoots && p.verified && pathsOk ps
+
+abbrev pub nonemptyPaths : List SetupPath → Bool
+nonemptyPaths [] = false
+nonemptyPaths (_ ∷ _) = true
+
+abbrev pub writesSettings : List SetupPath → Bool → Bool → Bool
+writesSettings paths confirmed autoApply = nonemptyPaths paths && pathsOk paths && (confirmed || autoApply)
+
+pub pathsOk_of_bool : (paths : List SetupPath) → So (pathsOk paths) → AllOk paths
+pathsOk_of_bool [] _ = paths-ok-nil
+pathsOk_of_bool (p ∷ ps) e =
+  let outer = (and-eq-true_iff _ _).0 e in
+  let head = (and-eq-true_iff _ _).0 outer.0 in
+  paths-ok-cons (head.0, head.1) (pathsOk_of_bool ps outer.1)
+
+pub nonemptyPaths_true_ne_nil : (paths : List SetupPath) → So (nonemptyPaths paths) → paths ≢ []
+nonemptyPaths_true_ne_nil [] e = absurd (false≢true e)
+nonemptyPaths_true_ne_nil (_ ∷ _) _ = λ eq. cons≢nil eq
+
+pub setup-write-needs-verify-and-consent :
+    (paths : List SetupPath) (confirmed autoApply : Bool) →
+      (So (writesSettings paths confirmed autoApply) →
+          (paths ≢ []) × AllOk paths × (So confirmed ∨₁ So autoApply)) ×
+      ((confirmed ≡ false) → (autoApply ≡ false) → writesSettings paths confirmed autoApply ≡ false)
+setup-write-needs-verify-and-consent paths confirmed autoApply =
+  (λ e.
+    let outer = (and-eq-true_iff _ _).0 e in
+    let inner = (and-eq-true_iff _ _).0 outer.0 in
+    let nonempty = inner.0 in
+    let ok = inner.1 in
+    let consent = (or-eq-true_iff confirmed autoApply).0 outer.1 in
+    (nonemptyPaths_true_ne_nil paths nonempty,
+     pathsOk_of_bool paths ok,
+     consent),
+   λ hc ha. rw (hc, ha) (and-false _))
+
+-- FP-3: holistic review loop. Each cycle outcome is a pass, a gate-only failure, or any
+-- other failure. The bound starts at maxReview and grows by one extra cycle only after a
+-- processed gate-only failure while fewer than maxGate extra cycles have been granted, so
+-- at most maxGate - 1 extra cycles are ever added.
+pub data CycleOutcome : Type 0 where
+  out-pass : CycleOutcome
+  out-gate-fail : CycleOutcome
+  out-other-fail : CycleOutcome
+
+abbrev pub isPassOutcome : CycleOutcome → Bool
+isPassOutcome out-pass = true
+isPassOutcome _ = false
+
+abbrev pub isGateFailOutcome : CycleOutcome → Bool
+isGateFailOutcome out-gate-fail = true
+isGateFailOutcome _ = false
+
+pub record LoopState : Type 0 where
+  extra : ℕ
+  cycles : ℕ
+  done : List CycleOutcome
+  halted : Bool
+
+abbrev pub loopInit : LoopState
+loopInit = record { extra = zero; cycles = zero; done = []; halted = false }
+
+abbrev pub loopStep : (maxReview maxGate : ℕ) → CycleOutcome → LoopState → LoopState
+loopStep maxReview maxGate o s =
+  cond (s.halted || not (ltb s.cycles (maxReview + s.extra)))
+    s
+    (record {
+      extra = cond (isGateFailOutcome o && ltb (suc s.extra) maxGate) (suc s.extra) s.extra;
+      cycles = suc s.cycles;
+      done = o ∷ s.done;
+      halted = isPassOutcome o })
+
+abbrev pub loopRun : (maxReview maxGate : ℕ) → List CycleOutcome → LoopState → LoopState
+loopRun _ _ [] s = s
+loopRun maxReview maxGate (o ∷ os) s = loopRun maxReview maxGate os (loopStep maxReview maxGate o s)
+
+abbrev pub doneHead : List CycleOutcome → CycleOutcome
+doneHead [] = out-other-fail
+doneHead (o ∷ _) = o
+
+abbrev pub LoopInv : (maxReview maxGate : ℕ) → LoopState → Type 0
+LoopInv maxReview maxGate s =
+  (suc s.extra ≤ maxGate) ×
+  (s.cycles ≤ maxReview + s.extra) ×
+  ((So s.halted) → So (isPassOutcome (doneHead s.done)))
+
+pub loopStep-inv : (maxReview maxGate : ℕ) → (o : CycleOutcome) → (s : LoopState) →
+    LoopInv maxReview maxGate s → LoopInv maxReview maxGate (loopStep maxReview maxGate o s)
+loopStep-inv maxReview maxGate o s h = grind
+
+pub loopRun-inv : (maxReview maxGate : ℕ) → (os : List CycleOutcome) → (s : LoopState) →
+    LoopInv maxReview maxGate s → LoopInv maxReview maxGate (loopRun maxReview maxGate os s)
+loopRun-inv _ _ [] s h = h
+loopRun-inv maxReview maxGate (o ∷ os) s h =
+  loopRun-inv maxReview maxGate os (loopStep maxReview maxGate o s) (loopStep-inv maxReview maxGate o s h)
+
+pub loopInit-inv : (maxReview maxGate : ℕ) → zero < maxGate → LoopInv maxReview maxGate loopInit
+loopInit-inv maxReview maxGate hmg = (omega, omega, λ h. absurd (false≢true h))
+
+pub isPassOutcome_eq_pass : (o : CycleOutcome) → So (isPassOutcome o) → o ≡ out-pass
+isPassOutcome_eq_pass out-pass _ = refl
+isPassOutcome_eq_pass out-gate-fail h = absurd (false≢true h)
+isPassOutcome_eq_pass out-other-fail h = absurd (false≢true h)
+
+abbrev pub countNonPass : List CycleOutcome → ℕ
+countNonPass [] = zero
+countNonPass (o ∷ os) = cond (isPassOutcome o) (countNonPass os) (suc (countNonPass os))
+
+abbrev pub loopFixes : List CycleOutcome → ℕ
+loopFixes [] = zero
+loopFixes (_ ∷ rest) = countNonPass rest
+
+pub loopRun_zero : (maxGate : ℕ) → (os : List CycleOutcome) → loopRun zero maxGate os loopInit ≡ loopInit
+loopRun_zero maxGate [] = refl
+loopRun_zero maxGate (o ∷ os) = loopRun_zero maxGate os
+
+pub gate-review-loop-bounded :
+    (maxReview maxGate : ℕ) → zero < maxGate → (outcomes : List CycleOutcome) →
+      let s = loopRun maxReview maxGate outcomes loopInit in
+      (suc s.extra ≤ maxGate) ×
+      (suc s.cycles ≤ maxReview + maxGate) ×
+      ((So s.halted) → doneHead s.done ≡ out-pass) ×
+      (maxReview ≡ zero → loopFixes s.done ≡ zero)
+gate-review-loop-bounded maxReview maxGate hmg outcomes =
+  let s = loopRun maxReview maxGate outcomes loopInit in
+  let inv = loopRun-inv maxReview maxGate outcomes loopInit (loopInit-inv maxReview maxGate hmg) in
+  (inv.0,
+   omega,
+   λ h. isPassOutcome_eq_pass (doneHead s.done) (inv.2 h),
+   λ h. rw h (rw (loopRun_zero maxGate outcomes) refl))
+
+-- FP-2: delivery safety. A run completes either with no final gate (allDone and gatesOk),
+-- or through the final gate by a person's approval, green auto-approval, or a timed-out
+-- auto-approve — the latter two still requiring gatesOk. A commit needs completion and
+-- (gatesOk or a person's approval), so a failed gate with no human approval never commits.
+abbrev pub runCompleted : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+  (not finalGate && allDone && gatesOk) ||
+  (finalGate && (human || (autoIfGreen && greenOld && gatesOk) || (timedOut && gatesOk)))
+
+abbrev pub runCommit : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+  runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human &&
+  (gatesOk || human)
+
+pub failed-gate-needs-human-to-commit :
+    (finalGate allDone greenOld gatesOk autoIfGreen timedOut human : Bool) →
+      (So (runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human) →
+          So gatesOk ∨₁ So human) ×
+      ((gatesOk ≡ false) → (human ≡ false) →
+          runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human ≡ false)
+failed-gate-needs-human-to-commit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+  (λ e. (or-eq-true_iff gatesOk human).0 ((and-eq-true_iff _ _).0 e).1,
+   λ hg hh. rw (hg, hh) (and-false _))

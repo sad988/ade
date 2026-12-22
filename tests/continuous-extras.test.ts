@@ -22,8 +22,8 @@ import {
 } from "../server/continuous-extras";
 import { AdeDebateEngine, isRunGreen } from "../server/debate-engine";
 import { capGatePolicy, gatePolicyConfig, withoutGateFields } from "../server/scheduler";
-import { inboxJobFromText } from "../server/inbox";
-import { BUILT_IN_TEMPLATES, JobTemplateStore, mergeTemplateConfig } from "../server/job-templates";
+import { inboxJobFromText } from "../server/jobs/inbox";
+import { BUILT_IN_TEMPLATES, JobTemplateStore, mergeTemplateConfig } from "../server/jobs/job-templates";
 import { AdeRunStore } from "../server/store";
 import { type AdeRun, submitJobRpc } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";

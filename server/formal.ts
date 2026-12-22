@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -19,10 +18,9 @@ import {
   normalizeTheoremName,
 } from "../shared/formal";
 import type { AdeSettings } from "../shared/settings";
-import { isWithinRoot, resolveUserPath } from "./docs-reader";
+import { isWithinRoot, resolveToolPath, resolveUserPath } from "./docs-reader";
+import { argvExe, DANGEROUS_ARGV, runProcess, runProcessCapture } from "./process-runner";
 
-/** Output kept from one antt/conformance process (each stream). */
-const MAX_CAPTURE_CHARS = 200_000;
 /** Text of errors handed to the prover per attempt. */
 const MAX_ISSUE_CHARS = 6_000;
 
@@ -38,14 +36,6 @@ export interface AnttConfig {
   nativeExtensions: string[];
 }
 
-export interface ProcessResult {
-  outcome: AnttOutcome;
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-  durationMs: number;
-}
-
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
@@ -55,71 +45,6 @@ function tail(text: string, max = MAX_ISSUE_CHARS): string {
   return trimmed.length <= max ? trimmed : `…${trimmed.slice(trimmed.length - max)}`;
 }
 
-/** Map an antt exit status to an outcome (0 accepted, 1 refused, 2 wrong call, 3 limit). */
-export function outcomeForExit(code: number | null): AnttOutcome {
-  if (code === 0) return "accepted";
-  if (code === 1) return "refused";
-  if (code === 2) return "usage";
-  if (code === 3) return "limit";
-  return "refused";
-}
-
-/** Run a program without a shell, with a timeout, abort signal and bounded output. */
-export function runProcess(
-  file: string,
-  args: string[],
-  opts: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
-): Promise<ProcessResult> {
-  const started = Date.now();
-  return new Promise((resolve) => {
-    execFile(
-      file,
-      args,
-      {
-        cwd: opts.cwd,
-        env: opts.env ?? process.env,
-        timeout: opts.timeoutMs,
-        killSignal: "SIGKILL",
-        maxBuffer: MAX_CAPTURE_CHARS * 4,
-        ...(opts.signal ? { signal: opts.signal } : {}),
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        const durationMs = Date.now() - started;
-        const out = String(stdout ?? "").slice(0, MAX_CAPTURE_CHARS);
-        const err = String(stderr ?? "").slice(0, MAX_CAPTURE_CHARS);
-        if (!error) {
-          resolve({ outcome: "accepted", exitCode: 0, stdout: out, stderr: err, durationMs });
-          return;
-        }
-        const e = error as NodeJS.ErrnoException & { killed?: boolean; code?: unknown; signal?: string | null };
-        if (e.code === "ENOENT" || e.code === "EACCES") {
-          resolve({
-            outcome: "unavailable",
-            exitCode: null,
-            stdout: out,
-            stderr: `${file}: ${e.code === "ENOENT" ? "not found" : "not executable"}. ${err}`.trim(),
-            durationMs,
-          });
-          return;
-        }
-        if (e.killed || e.signal === "SIGKILL" || e.name === "AbortError") {
-          resolve({
-            outcome: "timeout",
-            exitCode: null,
-            stdout: out,
-            stderr: `${err}\n${file} stopped after ${Math.round(durationMs / 1000)}s (timeout or cancel).`.trim(),
-            durationMs,
-          });
-          return;
-        }
-        const exitCode = typeof e.code === "number" ? e.code : null;
-        resolve({ outcome: outcomeForExit(exitCode), exitCode, stdout: out, stderr: err, durationMs });
-      },
-    );
-  });
-}
-
 /** AnTT config for one run from host settings; a run's own formal state pins axioms/extensions. */
 export function anttConfigFromSettings(
   s: Partial<AdeSettings> | null,
@@ -127,8 +52,10 @@ export function anttConfigFromSettings(
   formal?: { allowedAxioms: string[]; nativeExtensions: string[] } | null,
 ): AnttConfig {
   return {
-    binary: resolveUserPath(s?.anttBinaryPath?.trim() || "antt"),
-    coreBinary: resolveUserPath(s?.anttCoreBinaryPath?.trim() || "antt-core"),
+    // resolveToolPath keeps bare names bare (PATH lookup) — the same resolution the
+    // ade.gates.preflight probes use, so a green preflight means the gate finds the tool.
+    binary: resolveToolPath(s?.anttBinaryPath?.trim() || "antt"),
+    coreBinary: resolveToolPath(s?.anttCoreBinaryPath?.trim() || "antt-core"),
     libPath: s?.anttLibPath?.trim() ? resolveUserPath(s.anttLibPath.trim()) : "",
     timeoutMs: (s?.anttCheckTimeoutSeconds ?? 600) * 1000,
     cacheDir: anttCacheDirForRun(runId),
@@ -274,7 +201,9 @@ export function extractSignatureText(source: string, name: string): string | nul
 }
 
 /** Hash identifying the approved property list (what the human approved at the plan gate). */
-export function approvedPropertiesHash(properties: readonly Pick<FormalProperty, "id" | "statement" | "theorem" | "signature">[]): string {
+export function approvedPropertiesHash(
+  properties: readonly Pick<FormalProperty, "id" | "statement" | "theorem" | "signature" | "requiredModule">[],
+): string {
   const canonical = [...properties]
     .sort((a, b) => a.id.localeCompare(b.id))
     .map((p) => ({
@@ -282,12 +211,41 @@ export function approvedPropertiesHash(properties: readonly Pick<FormalProperty,
       statement: normalizeStatementText(p.statement),
       theorem: p.theorem,
       signature: p.signature ? normalizeStatementText(p.signature) : "",
+      requiredModule: p.requiredModule ?? "",
     }));
   return sha256(JSON.stringify(canonical));
 }
 
 export function statementHash(typeText: string): string {
   return sha256(normalizeStatementText(typeText));
+}
+
+/**
+ * The signature (`antt type` output, normalized) of a qualified theorem name — what the
+ * spec gate stores as `FP.signature`. `antt type` refuses declarations that are only
+ * admitted by signature (holes under `--allow-holes`), so the source signature is the
+ * fallback; both denote the same approved statement.
+ */
+export async function theoremSignature(input: {
+  cfg: AnttConfig;
+  root: string;
+  libraryName: string;
+  qualifiedName: string;
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  const { cfg, root, libraryName, qualifiedName } = input;
+  const file = moduleFileForQualifiedName(root, libraryName, qualifiedName);
+  await mkdir(cfg.cacheDir, { recursive: true });
+  const res = await runProcess(cfg.binary, ["type", file, qualifiedName], {
+    cwd: root,
+    env: anttEnv(cfg.cacheDir),
+    timeoutMs: cfg.timeoutMs,
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+  if (res.outcome === "accepted" && res.stdout.trim()) return normalizeStatementText(res.stdout);
+  const name = qualifiedName.split(".").pop() ?? qualifiedName;
+  const source = await readFile(file, "utf8").catch(() => "");
+  return extractSignatureText(source, name);
 }
 
 // ---------------------------------------------------------------------------
@@ -359,12 +317,24 @@ export function parseReport(stdout: string): ParsedReport | null {
   };
 }
 
-/** Find where a theorem is declared: returns the fully qualified name and its module. */
+/**
+ * Find where a theorem is declared: returns the fully qualified name and its module.
+ * With `requiredModule` (e.g. `model.Spec` for spec-gate properties) only a declaration
+ * inside that module counts; a bare module name is read under `libraryName`.
+ */
 export function locateTheorem(
   declared: Record<string, string[]>,
   libraryName: string,
   theorem: string,
+  requiredModule?: string,
 ): { qualifiedName: string; module: string } | null {
+  if (requiredModule) {
+    const mod =
+      requiredModule === libraryName || requiredModule.startsWith(`${libraryName}.`)
+        ? requiredModule
+        : `${libraryName}.${requiredModule}`;
+    return declared[mod]?.includes(theorem) ? { qualifiedName: `${mod}.${theorem}`, module: mod } : null;
+  }
   const modules = Object.keys(declared).filter((m) => m === libraryName || m.startsWith(`${libraryName}.`));
   modules.sort((a, b) => a.length - b.length || a.localeCompare(b));
   for (const mod of modules) {
@@ -449,8 +419,9 @@ function tailOf(text: string, max: number): string {
 
 /**
  * The server-side proof gate. Never trusts the agent: restores the project file, runs
- * `antt report <root>/src --declared` (no holes allowed), checks axioms, locates every
- * approved theorem, verifies approved signatures and locked statement hashes.
+ * `antt report <root>/src --declared` (no holes unless `allowHoles`), checks axioms,
+ * locates every approved theorem (inside `requiredModule` when set), verifies approved
+ * signatures and locked statement hashes.
  */
 export async function verifyFormalProject(input: {
   cfg: AnttConfig;
@@ -459,9 +430,16 @@ export async function verifyFormalProject(input: {
   properties: readonly FormalPropertyState[];
   /** When set, any change to the model sources since this hash was taken marks the proofs tampered. */
   lockedModelHash?: string | undefined;
+  /**
+   * Spec-gate mode: run `antt report --allow-holes` so declarations admitted by their
+   * signature (holes still to be proved) count as present. Holes then do not fail the
+   * check; every other rule (axioms, signatures, required modules) still applies.
+   */
+  allowHoles?: boolean;
   signal?: AbortSignal;
 }): Promise<FormalVerification> {
   const { cfg, root, libraryName, properties, signal } = input;
+  const allowHoles = input.allowHoles === true;
   const started = Date.now();
   const issues: string[] = [];
   const integrity = await ensureFormalProject(root, libraryName, cfg);
@@ -477,7 +455,8 @@ export async function verifyFormalProject(input: {
   const env = anttEnv(cfg.cacheDir);
   const srcDir = path.join(root, "src");
 
-  const report = await runProcess(cfg.binary, ["report", srcDir, "--declared"], {
+  const reportArgs = ["report", srcDir, "--declared", ...(allowHoles ? ["--allow-holes"] : [])];
+  const report = await runProcess(cfg.binary, reportArgs, {
     cwd: root,
     env,
     timeoutMs: cfg.timeoutMs,
@@ -509,12 +488,12 @@ export async function verifyFormalProject(input: {
     if (unexpected.length > 0 && parsed.axiomsNotAccepted.length === 0) {
       issues.push(`Proof rests on axioms outside the approved list: ${unexpected.join(", ")}.`);
     }
-    if (parsed.holes > 0) issues.push(`${parsed.holes} module(s) still have holes.`);
+    if (parsed.holes > 0 && !allowHoles) issues.push(`${parsed.holes} module(s) still have holes.`);
   }
 
   if (report.outcome !== "accepted") {
     // Human-readable errors for the prover (same cache, so this is quick).
-    const check = await runProcess(cfg.binary, ["check", srcDir], {
+    const check = await runProcess(cfg.binary, ["check", srcDir, ...(allowHoles ? ["--allow-holes"] : [])], {
       cwd: root,
       env,
       timeoutMs: cfg.timeoutMs,
@@ -530,7 +509,7 @@ export async function verifyFormalProject(input: {
     parsed !== null &&
     parsed.axiomsNotAccepted.length === 0 &&
     parsed.axioms.every((a) => cfg.allowedAxioms.includes(a)) &&
-    parsed.holes === 0;
+    (allowHoles || parsed.holes === 0);
 
   const sources = new Map<string, string>();
   const readSource = async (file: string): Promise<string> => {
@@ -542,13 +521,14 @@ export async function verifyFormalProject(input: {
 
   const results: PropertyCheck[] = [];
   for (const prop of properties) {
-    const located = parsed ? locateTheorem(parsed.declared, libraryName, prop.theorem) : null;
+    const located = parsed ? locateTheorem(parsed.declared, libraryName, prop.theorem, prop.requiredModule) : null;
     if (!located) {
+      const where = prop.requiredModule ? ` in module \`${prop.requiredModule}\`` : "";
       results.push({
         propertyId: prop.id,
         qualifiedName: prop.qualifiedName,
         status: "missing",
-        error: `Theorem \`${prop.theorem}\` (${prop.id}) is not declared in the model library \`${libraryName}\`.`,
+        error: `Theorem \`${prop.theorem}\` (${prop.id}) is not declared${where} in the model library \`${libraryName}\`.`,
       });
       issues.push(`Missing theorem \`${prop.theorem}\` for ${prop.id}: ${prop.statement}`);
       continue;
@@ -556,19 +536,6 @@ export async function verifyFormalProject(input: {
     const file = moduleFileFor(root, libraryName, located.module, parsed?.moduleFiles ?? {});
     const source = await readSource(file);
     const sourceSignature = extractSignatureText(source, prop.theorem);
-    if (prop.signature && sourceSignature !== null && sourceSignature !== normalizeStatementText(prop.signature)) {
-      results.push({
-        propertyId: prop.id,
-        qualifiedName: located.qualifiedName,
-        status: "tampered",
-        file,
-        error: `Signature of \`${prop.theorem}\` differs from the approved one.`,
-      });
-      issues.push(
-        `${prop.id}: the signature of \`${prop.theorem}\` must be exactly the approved one:\n  ${prop.signature}\nFound:\n  ${sourceSignature}`,
-      );
-      continue;
-    }
     const typeRes = await runProcess(cfg.binary, ["type", file, located.qualifiedName], {
       cwd: root,
       env,
@@ -577,6 +544,26 @@ export async function verifyFormalProject(input: {
     });
     const typeText = typeRes.outcome === "accepted" ? typeRes.stdout.trim() : "";
     const hash = typeText ? statementHash(typeText) : undefined;
+    // The approved signature must match the checker's canonical type (`antt type`).
+    // `antt type` refuses declarations admitted only by signature (holes under
+    // allowHoles), so the source signature is the fallback form.
+    const signatureForms = [typeText, sourceSignature ?? ""]
+      .map((t) => normalizeStatementText(t))
+      .filter((t) => t.length > 0);
+    const approvedSignature = prop.signature ? normalizeStatementText(prop.signature) : "";
+    if (approvedSignature && signatureForms.length > 0 && !signatureForms.includes(approvedSignature)) {
+      results.push({
+        propertyId: prop.id,
+        qualifiedName: located.qualifiedName,
+        status: "tampered",
+        file,
+        error: `Signature of \`${prop.theorem}\` differs from the approved one.`,
+      });
+      issues.push(
+        `${prop.id}: the signature of \`${prop.theorem}\` must be exactly the approved one:\n  ${prop.signature}\nFound:\n  ${signatureForms.join("\n  ")}`,
+      );
+      continue;
+    }
     if (prop.lockedHash && hash && hash !== prop.lockedHash) {
       results.push({
         propertyId: prop.id,
@@ -725,12 +712,17 @@ export function normalizeFormalProperties(raw: unknown): FormalProperty[] {
     seenIds.add(id);
     seenTheorems.add(theorem);
     const signature = typeof obj.signature === "string" && obj.signature.trim() ? normalizeStatementText(obj.signature) : undefined;
+    const requiredModule =
+      typeof obj.requiredModule === "string" && obj.requiredModule.trim()
+        ? obj.requiredModule.trim().replace(/\s+/g, " ")
+        : undefined;
     const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()) : []);
     out.push({
       id,
       statement,
       theorem,
       ...(signature ? { signature } : {}),
+      ...(requiredModule ? { requiredModule } : {}),
       requirementIds: strings(obj.requirementIds).map((r) => r.toUpperCase()),
       codeRefs: strings(obj.codeRefs),
     });
@@ -739,14 +731,21 @@ export function normalizeFormalProperties(raw: unknown): FormalProperty[] {
 }
 
 export function initialPropertyStates(properties: readonly FormalProperty[], libraryName: string): FormalPropertyState[] {
-  return properties.map((p) => ({
-    ...p,
-    qualifiedName: `${libraryName}.${p.theorem}`,
-    status: "pending",
-    kernelRecheck: "not_run",
-    conformance: "none",
-    conformanceEvidence: [],
-  }));
+  return properties.map((p) => {
+    const modulePrefix = p.requiredModule
+      ? p.requiredModule === libraryName || p.requiredModule.startsWith(`${libraryName}.`)
+        ? p.requiredModule
+        : `${libraryName}.${p.requiredModule}`
+      : libraryName;
+    return {
+      ...p,
+      qualifiedName: `${modulePrefix}.${p.theorem}`,
+      status: "pending",
+      kernelRecheck: "not_run",
+      conformance: "none",
+      conformanceEvidence: [],
+    };
+  });
 }
 
 /** Apply a verification to the stored properties; locks statements the first time they pass. */
@@ -778,10 +777,8 @@ export function applyVerification(state: FormalState, result: FormalVerification
 // Conformance (model ↔ code)
 // ---------------------------------------------------------------------------
 
-const DANGEROUS_ARGV = [/^rm$/, /^dd$/, /^mkfs/, /^sudo$/, /^shutdown$/, /^reboot$/, /^git$/];
-
 function argvProblem(argv: readonly string[]): string | null {
-  const exe = path.basename(argv[0] ?? "");
+  const exe = argvExe(argv);
   if (!exe) return "empty command";
   if (DANGEROUS_ARGV.some((re) => re.test(exe))) return `command \`${exe}\` is not allowed for conformance checks`;
   return null;
@@ -1049,4 +1046,124 @@ export function linkPropertiesToTask<P extends Pick<FormalProperty, "id" | "requ
 export function resolveFormalRoot(primaryCwd: string, formalDir: string): string {
   const dir = formalDir.trim() || "formal";
   return path.isAbsolute(dir) ? path.resolve(dir) : path.resolve(primaryCwd, dir);
+}
+
+// ---------------------------------------------------------------------------
+// AnTT spec gate: per-run spec project + workspace fingerprinting
+// ---------------------------------------------------------------------------
+
+/** The spec-gate AnTT project lives inside the per-run AnTT cache (deleted with the run). */
+export function specProjectDirForRun(runId: string, root = defaultAnttCacheRoot()): string {
+  return path.join(anttCacheDirForRun(runId, root), "spec");
+}
+
+const SPEC_LIB_HEADER = (libraryName: string) =>
+  `-- AnTT model library ${libraryName} (spec gate). Managed by ADE; do not edit by hand.\n`;
+
+/**
+ * Scaffold the spec-gate project: `src/Lib.antt` declares `pub mod Spec` (the module every
+ * approved property must live in) and `ensureFormalProject` owns `antt-project.json`.
+ */
+export async function ensureSpecProject(
+  root: string,
+  libraryName: string,
+  cfg: Pick<AnttConfig, "libPath" | "nativeExtensions" | "allowedAxioms">,
+): Promise<void> {
+  await mkdir(path.join(root, "src"), { recursive: true });
+  const libPath = path.join(root, "src", "Lib.antt");
+  const lib = await readFile(libPath, "utf8").catch(() => null);
+  if (lib === null) {
+    await writeFile(libPath, `${SPEC_LIB_HEADER(libraryName)}pub mod Spec\n`, "utf8");
+  } else if (!/^\s*pub\s+mod\s+Spec\b/m.test(lib)) {
+    await writeFile(libPath, `${lib.trimEnd()}\n\npub mod Spec\n`, "utf8");
+  }
+  await ensureFormalProject(root, libraryName, cfg);
+}
+
+/** Write the formalizer's `Spec.antt` (module `<libraryName>.Spec`). */
+export async function writeSpecSource(root: string, content: string): Promise<void> {
+  await mkdir(path.join(root, "src"), { recursive: true });
+  await writeFile(path.join(root, "src", "Spec.antt"), content, "utf8");
+}
+
+const sha256Text = (text: string) => createHash("sha256").update(text).digest("hex");
+const sha256File = async (file: string) =>
+  createHash("sha256").update(await readFile(file)).digest("hex");
+
+export interface WorkspaceFingerprint {
+  /** false when `cwd` is not a git worktree (only the model hash is meaningful then). */
+  git: boolean;
+  /** sha256 of `git rev-parse HEAD` — a commit by the "read-only" agent changes this. */
+  headHash: string;
+  /** sha256 of the FULL `git diff HEAD --binary` output (streamed, never truncated). */
+  diffHash: string;
+  /** sha256 over every untracked file (`-z`, so quoted names survive): content hash for the
+   *  first FINGERPRINT_UNTRACKED_CAP entries, name-only markers beyond it, `<unreadable>`
+   *  markers for files that cannot be read. */
+  untrackedHash: string;
+  modelHash: string;
+  /** false when a git command failed, timed out or was truncated — the gate must fail. */
+  ok: boolean;
+}
+
+const FINGERPRINT_UNTRACKED_CAP = 5000;
+
+/**
+ * Fingerprint a full target before/after a read-only (spec-gate) turn: HEAD, sha256 of
+ * `git diff HEAD --binary` (staged + unstaged vs HEAD), sha256 of every untracked file's
+ * content, and the hash of the AnTT model sources under `<cwd>/<formalDir>`. Git output is
+ * captured with a hard byte cap that fails `ok` rather than truncating silently. `ok:false`
+ * means the fingerprint itself failed and the spec gate must refuse.
+ */
+export async function fingerprintWorkspaceTarget(cwd: string, formalDir: string): Promise<WorkspaceFingerprint> {
+  const modelHash = await modelSourceHash(resolveFormalRoot(cwd, formalDir)).catch(() => "unreadable");
+  const empty = { git: false, headHash: "", diffHash: "", untrackedHash: "", modelHash, ok: true };
+
+  const probe = await runProcessCapture("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
+    cwd,
+    timeoutMs: 15_000,
+  });
+  if (!probe.ok) {
+    // git answered (exit != 0, e.g. 128 "not a git repository") → not a repo, model hash only.
+    // Spawn failure or timeout → the fingerprint itself failed.
+    if (probe.exitCode !== null) return empty;
+    return { ...empty, ok: false };
+  }
+  if (probe.stdout.trim() !== "true") return empty;
+
+  const head = await runProcessCapture("git", ["-C", cwd, "rev-parse", "HEAD"], { cwd, timeoutMs: 15_000 });
+  const diff = await runProcessCapture("git", ["-C", cwd, "diff", "HEAD", "--binary"], {
+    cwd,
+    timeoutMs: 60_000,
+  });
+  // -z: NUL-separated, no C-quoting — non-ASCII filenames stay intact.
+  const untracked = await runProcessCapture("git", ["-C", cwd, "ls-files", "-o", "--exclude-standard", "-z"], {
+    cwd,
+    timeoutMs: 60_000,
+  });
+
+  const entries: string[] = [];
+  if (untracked.ok) {
+    const paths = untracked.stdout.split("\0").filter((p) => p.length > 0);
+    for (const [i, rel] of paths.entries()) {
+      if (i >= FINGERPRINT_UNTRACKED_CAP) {
+        entries.push(`${rel}\0<over-cap>`);
+        continue;
+      }
+      try {
+        entries.push(`${rel}\0${await sha256File(path.join(cwd, rel))}`);
+      } catch {
+        entries.push(`${rel}\0<unreadable>`);
+      }
+    }
+  }
+
+  return {
+    git: true,
+    headHash: sha256Text(head.ok ? head.stdout : ""),
+    diffHash: sha256Text(diff.ok ? diff.stdout : ""),
+    untrackedHash: sha256Text(entries.join("\n")),
+    modelHash,
+    ok: head.ok && diff.ok && untracked.ok,
+  };
 }

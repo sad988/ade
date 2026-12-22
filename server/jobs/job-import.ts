@@ -32,8 +32,8 @@ import {
   normalizeCommitType,
   RUN_PRIORITY_MAX,
   RUN_PRIORITY_MIN,
-} from "../shared/contracts";
-import { splitCommitPrefix } from "./continuous-extras";
+} from "../../shared/contracts";
+import { splitCommitPrefix } from "../continuous-extras";
 
 export const MAX_JOB_FILE_BYTES = 500_000;
 export const MAX_JOBS_PER_FILE = 200;

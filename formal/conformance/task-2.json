@@ -1,0 +1,43 @@
+{
+  "testCommand": ["npx", "vitest", "run", "tests/formal"],
+  "properties": {
+    "FP-1": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts",
+        "server/debate-engine.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-1 green-with-gates"
+      ]
+    },
+    "FP-2": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts",
+        "server/debate-engine.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-2 failed-gate-needs-human-to-commit"
+      ]
+    },
+    "FP-3": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts",
+        "server/debate-engine.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-3 gate-only-extra-cycles",
+        "tests/continuous.test.ts > engine queue > runs deslop after an approved review, grants one extra cycle for a gate-only failure, and posts gate results",
+        "tests/continuous.test.ts > engine queue > does not grant an extra review cycle when maxGateAttempts is 1",
+        "tests/continuous.test.ts > engine queue > still runs deslop when reviews are off and a failed gate fails the run"
+      ]
+    },
+    "FP-6": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-6 deslop-attribution-counts-only-fresh"
+      ]
+    }
+  }
+}

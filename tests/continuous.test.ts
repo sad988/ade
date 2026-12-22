@@ -5,10 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AdeDebateEngine, isRunGreen, resumePointFor } from "../server/debate-engine";
 import { registerAdeHooks, unattendedPermissionReply } from "../server/hooks";
-import { inboxJobFromText, parseInboxMarkdown } from "../server/inbox";
+import { inboxJobFromText, parseInboxMarkdown } from "../server/jobs/inbox";
 import { AGING_PASSES, gatePolicyConfig, RunScheduler } from "../server/scheduler";
 import { AdeRunStore } from "../server/store";
-import { type AdeRun, type WorkspaceTargetInput } from "../shared/contracts";
+import { type AdeRun, type GateResult, type WorkspaceTargetInput, type WorkspaceTaskExecution } from "../shared/contracts";
+import type { ExecFn } from "../server/continuous-extras";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
 
 const tmpDirs: string[] = [];
@@ -53,6 +54,38 @@ const notifications = {
     return { status: "sent" as const };
   },
 };
+
+const FAKE_DESLOP = path.join(__dirname, "fixtures", "fake-deslop.mjs");
+const FAKE_E2E = path.join(__dirname, "fixtures", "fake-e2e.mjs");
+
+function gateSettings(
+  overrides: {
+    deslop?: boolean;
+    e2e?: { enabled: boolean; command?: string[]; commandSource?: "settings" | "manifest" };
+    maxGateAttempts?: number;
+    deliveryMode?: "branch" | "commit";
+  } = {},
+): Partial<AdeSettings> {
+  return {
+    deliveryMode: overrides.deliveryMode ?? "branch",
+    maxGateAttempts: overrides.maxGateAttempts ?? 2,
+    qualityGates: {
+      deslop: {
+        enabled: overrides.deslop ?? false,
+        binaryPath: FAKE_DESLOP,
+        lang: "auto",
+        ignoreLints: [],
+        timeoutSeconds: 30,
+      },
+      e2e: {
+        enabled: overrides.e2e?.enabled ?? false,
+        command: overrides.e2e?.command ?? [],
+        commandSource: overrides.e2e?.commandSource ?? "settings",
+        timeoutSeconds: 30,
+      },
+    },
+  };
+}
 
 interface FakeOptions {
   wsDir: string;
@@ -183,7 +216,12 @@ function target(wsDir: string): WorkspaceTargetInput {
   return { workspaceId: "wks_full", cwd: wsDir, name: "app", projectName: "app", isGit: false, targetRole: "full" };
 }
 
-async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings>; storeFile?: string } = {}) {
+interface SetupExtra {
+  exec?: ExecFn;
+  resolveTimeoutMs?: (minutes: number) => number;
+}
+
+async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings>; storeFile?: string } & SetupExtra = {}) {
   const dir = await makeTmpDir();
   const wsDir = path.join(dir, "ws");
   await mkdir(wsDir, { recursive: true });
@@ -197,6 +235,8 @@ async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettin
     settings: settingsWith(opts.settings) as never,
     notifications: notifications as never,
     maxActiveRuns: opts.settings?.maxActiveRuns ?? 2,
+    ...(opts.exec ? { exec: opts.exec } : {}),
+    ...(opts.resolveTimeoutMs ? { resolveTimeoutMs: opts.resolveTimeoutMs } : {}),
   });
   engines.push(engine);
   return { dir, wsDir, store, engine, ...fake };
@@ -434,6 +474,226 @@ describe("engine queue", () => {
     expect(store.get(run.id)?.pendingGate?.expiresAt).toBeUndefined();
     engine.cancelRun(run.id);
   }, 10000);
+
+  it("runs deslop after an approved review, grants one extra cycle for a gate-only failure, and posts gate results", async () => {
+    let wsDir = "";
+    let execCalls = 0;
+    const { engine, store, turns, wsDir: dir } = await setup({
+      reviewVerdict: "APPROVED",
+      settings: gateSettings({ deslop: true, maxGateAttempts: 2 }),
+      onExec: async () => {
+        execCalls += 1;
+        await writeFile(
+          path.join(wsDir, ".deslop-fixture.json"),
+          JSON.stringify({ diagnostics: execCalls === 1 ? [{ lint: "long-file", key: "a.ts" }] : [] }),
+          "utf8",
+        );
+        return "done";
+      },
+    });
+    wsDir = dir;
+    const oldPaseoHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = path.join(dir, "paseo-home");
+    try {
+      const run = await engine.startRun({
+        goal: "Gate fix",
+        targets: [target(wsDir)],
+        knowledgePaths: [],
+        referenceUrls: [],
+        configOverrides: { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 1 },
+      });
+      const done = await waitFor(
+        () => {
+          const r = store.get(run.id);
+          return r && (r.status === "completed" || r.status === "failed") ? r : null;
+        },
+        8000,
+        "run settled",
+      );
+      expect(done.status).toBe("completed");
+      expect(execCalls).toBe(2);
+      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(2);
+      // The gate failure became a fix turn, and the final APPROVED verdict only
+      // came after the re-review that followed a passing last gate cycle.
+      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(1);
+      expect(done.executions[0]?.lastReviewVerdict).toBe("APPROVED");
+      const deslop = (done.gates ?? []).filter((g) => g.gate === "deslop");
+      expect(deslop.map((g) => g.status)).toEqual(["failed", "passed"]);
+      expect(deslop.at(-1)?.attempts).toBe(2);
+      expect(deslop.at(-1)?.counted).toEqual([]);
+      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("Deslop gate FAILED"))).toBe(true);
+      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("Deslop gate PASSED"))).toBe(true);
+    } finally {
+      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = oldPaseoHome;
+    }
+  }, 12000);
+
+  it("does not grant an extra review cycle when maxGateAttempts is 1", async () => {
+    let wsDir = "";
+    let execCalls = 0;
+    const { engine, store, turns, wsDir: dir } = await setup({
+      reviewVerdict: "APPROVED",
+      settings: gateSettings({ deslop: true, maxGateAttempts: 1 }),
+      onExec: async () => {
+        execCalls += 1;
+        await writeFile(
+          path.join(wsDir, ".deslop-fixture.json"),
+          JSON.stringify({ diagnostics: [{ lint: "tangle", key: "b.ts" }] }),
+          "utf8",
+        );
+        return "done";
+      },
+    });
+    wsDir = dir;
+    const oldPaseoHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = path.join(dir, "paseo-home");
+    try {
+      const run = await engine.startRun({
+        goal: "Gate exhausted",
+        targets: [target(wsDir)],
+        knowledgePaths: [],
+        referenceUrls: [],
+        configOverrides: { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 1 },
+      });
+      const done = await waitFor(() => (store.get(run.id)?.status === "failed" ? store.get(run.id) : null), 8000, "failed run");
+      expect(done.status).toBe("failed");
+      expect(execCalls).toBe(1);
+      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(1);
+      // The single allowed gate attempt was spent: no fix turn ran.
+      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(0);
+      expect((done.gates ?? []).filter((g) => g.gate === "deslop").map((g) => g.status)).toEqual(["failed"]);
+      expect(done.executions[0]?.lastReviewVerdict).toBe("CHANGES_REQUESTED");
+    } finally {
+      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = oldPaseoHome;
+    }
+  }, 12000);
+
+  it("still runs deslop when reviews are off and a failed gate fails the run", async () => {
+    let wsDir = "";
+    let execCalls = 0;
+    const { engine, store, turns, wsDir: dir } = await setup({
+      settings: gateSettings({ deslop: true }),
+      onExec: async () => {
+        execCalls += 1;
+        await writeFile(
+          path.join(wsDir, ".deslop-fixture.json"),
+          JSON.stringify({ diagnostics: [{ lint: "wide-directory", key: "src" }] }),
+          "utf8",
+        );
+        return "done";
+      },
+    });
+    wsDir = dir;
+    const oldPaseoHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = path.join(dir, "paseo-home");
+    try {
+      const run = await engine.startRun({
+        goal: "No reviews",
+        targets: [target(wsDir)],
+        knowledgePaths: [],
+        referenceUrls: [],
+        configOverrides: noGates,
+      });
+      const done = await waitFor(() => (store.get(run.id)?.status === "failed" ? store.get(run.id) : null), 8000, "failed run");
+      expect(done.status).toBe("failed");
+      expect(execCalls).toBe(1);
+      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(0);
+      // maxReviewCycles = 0: the failed gate fails the run without any fix turn.
+      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(0);
+      expect((done.gates ?? []).filter((g) => g.gate === "deslop").map((g) => g.status)).toEqual(["failed"]);
+      expect(done.error).toContain("quality gate");
+    } finally {
+      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = oldPaseoHome;
+    }
+  }, 12000);
+
+  it("runs the manifest e2e command, includes the gate table in the final summary, and posts the result", async () => {
+    const { engine, store, wsDir } = await setup({
+      reviewVerdict: "APPROVED",
+      settings: gateSettings({ e2e: { enabled: true, commandSource: "manifest" } }),
+    });
+    await mkdir(path.join(wsDir, ".ade"), { recursive: true });
+    await writeFile(path.join(wsDir, ".ade", "e2e.json"), JSON.stringify({ command: ["/bin/true"] }), "utf8");
+    const run = await engine.startRun({
+      goal: "E2E gate",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: {
+        requirePlanApproval: false,
+        requireFinalApproval: true,
+        approvalTimeoutMinutes: 0,
+        finalAutoApproveIfGreen: false,
+        maxReviewCycles: 1,
+      },
+    });
+    const waiting = await waitFor(() => (store.get(run.id)?.status === "awaiting_final_approval" ? store.get(run.id) : null), 8000, "final gate");
+    expect(waiting.pendingGate?.summary).toContain("| e2e | t1 | PASSED | 1 |");
+    expect(waiting.pendingGate?.summary).toContain("Quality gates");
+    expect(waiting.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate PASSED"))).toBe(true);
+    engine.resolveApproval({ runId: run.id, decision: "approve" });
+    await waitFor(() => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null), 4000, "completed");
+  }, 12000);
+
+  it("runs the settings e2e command after an approved review, grants an extra cycle for a gate-only failure, and posts gate results", async () => {
+    let wsDir = "";
+    let execCalls = 0;
+    const { engine, store, turns, wsDir: dir } = await setup({
+      reviewVerdict: "APPROVED",
+      settings: gateSettings({ e2e: { enabled: true, command: ["node", FAKE_E2E] }, maxGateAttempts: 2 }),
+      onExec: async () => {
+        execCalls += 1;
+        // First execution leaves the workspace failing; the fix turn clears it.
+        if (execCalls === 1) {
+          await writeFile(path.join(wsDir, ".e2e-fixture-fail"), "fail", "utf8");
+        } else {
+          await rm(path.join(wsDir, ".e2e-fixture-fail"), { force: true });
+        }
+        return "done";
+      },
+    });
+    wsDir = dir;
+    const oldPaseoHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = path.join(dir, "paseo-home");
+    try {
+      const run = await engine.startRun({
+        goal: "E2E gate fix",
+        targets: [target(wsDir)],
+        knowledgePaths: [],
+        referenceUrls: [],
+        configOverrides: { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 1 },
+      });
+      const done = await waitFor(
+        () => {
+          const r = store.get(run.id);
+          return r && (r.status === "completed" || r.status === "failed") ? r : null;
+        },
+        8000,
+        "run settled",
+      );
+      expect(done.status).toBe("completed");
+      expect(execCalls).toBe(2);
+      // The executor was told about the e2e gate up front.
+      expect(turns.some((t) => t.prompt.includes("e2e quality gate"))).toBe(true);
+      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(2);
+      // The failed gate became exactly one fix turn; APPROVED only came after
+      // the re-review that followed the passing gate.
+      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(1);
+      expect(done.executions[0]?.lastReviewVerdict).toBe("APPROVED");
+      const e2e = (done.gates ?? []).filter((g) => g.gate === "e2e");
+      expect(e2e.map((g) => g.status)).toEqual(["failed", "passed"]);
+      expect(e2e.at(-1)?.attempts).toBe(2);
+      expect(e2e.at(-1)?.cwd).toBe(wsDir);
+      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate FAILED"))).toBe(true);
+      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate PASSED"))).toBe(true);
+    } finally {
+      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = oldPaseoHome;
+    }
+  }, 12000);
 });
 
 function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
@@ -499,7 +759,7 @@ function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
 }
 
 /** Write a run into a store file as if a previous process had left it there, then load a fresh store. */
-async function restartWith(run: AdeRun, opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings> } = {}) {
+async function restartWith(run: AdeRun, opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings> } & SetupExtra = {}) {
   const dir = await makeTmpDir();
   const storeFile = path.join(dir, "runs.json");
   const before = trackStore(new AdeRunStore(storeFile));
@@ -992,5 +1252,135 @@ describe("unattended permission replies", () => {
     expect(unattendedPermissionReply({ kind: "question", name: "AskUserQuestion" })).toMatch(/No human is available/);
     expect(unattendedPermissionReply({ kind: "tool", name: "Bash" })).toBeNull();
     expect(unattendedPermissionReply({ kind: "mode", name: "switch" })).toBeNull();
+  });
+});
+
+describe("quality gate delivery safety (AC-7)", () => {
+  const now = "2026-12-20T00:00:00.000Z";
+  const failedGate = (wsDir: string, gate: GateResult["gate"] = "deslop"): GateResult => ({
+    gate,
+    taskId: "t1",
+    cwd: wsDir,
+    status: "failed",
+    attempts: 1,
+    counted: [{ lint: "shallow-module", key: "x.ts" }],
+    inherited: [],
+    outputTail: "1 diagnostic",
+    at: now,
+    finished: true,
+  });
+  const doneExec = (wsDir: string, taskId: string): WorkspaceTaskExecution => ({
+    taskId,
+    title: taskId,
+    description: "Do it",
+    targetCwd: wsDir,
+    isWorktree: false,
+    status: "completed",
+    reviewCycles: 0,
+    lastExecutorOutput: "done",
+    updatedAt: now,
+  });
+
+  it("(i) without a final gate, a failed gate means failed — no commit", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const run = persistedRun(wsDir, {
+      status: "executing",
+      executions: [doneExec(wsDir, "t1"), doneExec(wsDir, "t2")],
+      gates: [failedGate(wsDir)],
+    });
+    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "commit" } });
+    await engine.start();
+    const done = await waitFor(() => {
+      const r = store.get("run_resume");
+      return r?.status === "failed" ? r : null;
+    }, 6000, "failed");
+    expect(done.error).toMatch(/quality gate/i);
+    expect(done.delivery).toBeUndefined();
+  });
+
+  it("(ii) final-gate auto_approve timeout with a failed gate keeps waiting and notifies", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const base = persistedRun(wsDir, {});
+    const run = persistedRun(wsDir, {
+      status: "awaiting_final_approval",
+      pendingGate: {
+        kind: "final",
+        requestedAt: new Date(Date.now() - 1_000).toISOString(),
+        expiresAt: new Date(Date.now()).toISOString(),
+        timeoutAction: "auto_approve",
+        summary: "Final",
+      },
+      executions: [doneExec(wsDir, "t1"), doneExec(wsDir, "t2")],
+      gates: [failedGate(wsDir, "e2e")],
+      config: { ...base.config, requireFinalApproval: true, approvalTimeoutMinutes: 5, onFinalTimeout: "auto_approve" },
+    });
+    const notesBefore = notifications.sent.length;
+    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "branch" } });
+    await engine.start();
+    // The persisted deadline fires ~1s after the gate re-opens; it must not auto-approve.
+    await new Promise((r) => setTimeout(r, 2_000));
+    const waiting = store.get("run_resume");
+    expect(waiting?.status).toBe("awaiting_final_approval");
+    expect(waiting?.pendingGate?.kind).toBe("final");
+    expect(waiting?.gateHistory.some((g) => g.decision === "auto_approved")).toBe(false);
+    expect(notifications.sent.slice(notesBefore).some((n) => n.title.includes("quality gate"))).toBe(true);
+    // A person can still approve explicitly: that is the only way a failed gate completes.
+    engine.resolveApproval({ runId: "run_resume", decision: "approve" });
+    const done = await waitFor(() => {
+      const r = store.get("run_resume");
+      return r?.status === "completed" ? r : null;
+    }, 4000, "completed");
+    expect(done.gateHistory.at(-1)?.decision).toBe("approved");
+  }, 10000);
+
+  it("(iv) deliver() refuses to commit a failed gate without a person's approval", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const calls: string[] = [];
+    const exec: ExecFn = async (_cmd, args) => {
+      calls.push(args.join(" "));
+      return { stdout: "", stderr: "" };
+    };
+    const run = persistedRun(wsDir, {
+      status: "completed",
+      executions: [{ ...doneExec(wsDir, "t1"), isWorktree: true, executionCwd: wsDir }],
+      gates: [failedGate(wsDir)],
+      gateHistory: [],
+    });
+    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "commit" }, exec });
+    await engine.deliver("run_resume");
+    const delivery = store.get("run_resume")?.delivery ?? [];
+    expect(delivery.length).toBeGreaterThan(0);
+    expect(delivery.every((e) => e.skipped?.includes("quality gate"))).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("(iii) deliver() commits a failed gate that a person approved", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const calls: string[] = [];
+    const exec: ExecFn = async (_cmd, args) => {
+      calls.push(args.join(" "));
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/task-1\n", stderr: "" };
+      if (args[0] === "rev-list") return { stdout: "0\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const run = persistedRun(wsDir, {
+      status: "completed",
+      executions: [{ ...doneExec(wsDir, "t1"), isWorktree: true, executionCwd: wsDir }],
+      gates: [failedGate(wsDir)],
+      gateHistory: [{ kind: "final", requestedAt: now, resolvedAt: now, decision: "approved", summary: "ok" }],
+    });
+    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "commit" }, exec });
+    await engine.deliver("run_resume");
+    const delivery = store.get("run_resume")?.delivery ?? [];
+    expect(calls.length).toBeGreaterThan(0);
+    expect(delivery.every((e) => e.skipped !== "quality gate failed and no person approved the final gate")).toBe(true);
   });
 });

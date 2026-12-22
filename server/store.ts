@@ -3,10 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   AdeRunSchema,
+  SetupSessionSchema,
   type AdeEvent,
   type AdeRun,
   type AdeRunSummary,
   type RunLogEntry,
+  type SetupAuditEntry,
+  type SetupSession,
+  type SetupSessionStatus,
 } from "../shared/contracts";
 import {
   capForumBody,
@@ -32,6 +36,9 @@ export const MAX_STORED_RUNS = 200;
 /** Writes are coalesced: a burst of mutations to a run produces one file write. */
 const PERSIST_DEBOUNCE_MS = 120;
 const QUEUE_META_FILE = "_queue.json";
+const SETUP_SESSIONS_FILE = "_setup.json";
+/** Gate-setup installer sessions kept at once; the oldest finished ones are evicted first. */
+export const MAX_SETUP_SESSIONS = 20;
 const PERSIST_RETRY_MS = 5_000;
 
 const ACTIVE_STATUSES = new Set<AdeRun["status"]>(["queued", "reading_docs", "debating", "executing"]);
@@ -112,6 +119,8 @@ export class AdeRunStore {
   private readonly archived = new Map<string, AdeRun>();
   private queueMeta: QueueMeta = { ...DEFAULT_QUEUE_META };
   private queueMetaDirty = false;
+  private readonly setupSessions = new Map<string, SetupSession>();
+  private setupSessionsDirty = false;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   /** Error of the last failed write batch (null once a batch succeeds). */
   private lastPersistError: unknown = null;
@@ -163,6 +172,16 @@ export class AdeRunStore {
                   : 0,
               ...(typeof meta.lastDigestDate === "string" ? { lastDigestDate: meta.lastDigestDate } : {}),
             };
+            continue;
+          }
+          if (entry.name === SETUP_SESSIONS_FILE) {
+            const sessions = (parsed as { sessions?: unknown }).sessions;
+            if (Array.isArray(sessions)) {
+              for (const item of sessions) {
+                const res = SetupSessionSchema.safeParse(item);
+                if (res.success) this.setupSessions.set(res.data.id, res.data);
+              }
+            }
             continue;
           }
           loaded.push(parsed);
@@ -241,6 +260,75 @@ export class AdeRunStore {
     return { ...next };
   }
 
+  // ------------------------------------------------------------------
+  // Gate-setup installer sessions (ade.gates.setup). In-memory + _setup.json.
+  // ------------------------------------------------------------------
+
+  listSetupSessions(): SetupSession[] {
+    return Array.from(this.setupSessions.values())
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((s) => structuredClone(s));
+  }
+
+  getSetupSession(id: string): SetupSession | null {
+    const session = this.setupSessions.get(id);
+    return session ? structuredClone(session) : null;
+  }
+
+  /** The session whose installer agent has this agent id (permission hook lookup). */
+  findSetupSessionByAgentId(agentId: string): SetupSession | null {
+    for (const session of this.setupSessions.values()) {
+      if (session.agentId === agentId) return structuredClone(session);
+    }
+    return null;
+  }
+
+  upsertSetupSession(session: SetupSession): SetupSession {
+    const clone = structuredClone(session);
+    clone.updatedAt = new Date().toISOString();
+    this.setupSessions.set(clone.id, clone);
+    this.enforceSetupSessionCap();
+    this.setupSessionsDirty = true;
+    this.schedulePersist();
+    return structuredClone(clone);
+  }
+
+  /** Append an audit entry to a session; returns the updated session or null. */
+  appendSetupAudit(id: string, entry: Omit<SetupAuditEntry, "at"> & { at?: string }): SetupSession | null {
+    const existing = this.setupSessions.get(id);
+    if (!existing) return null;
+    return this.upsertSetupSession({
+      ...existing,
+      audit: [...existing.audit, { ...entry, at: entry.at ?? new Date().toISOString() }],
+    });
+  }
+
+  deleteSetupSession(id: string): boolean {
+    const existed = this.setupSessions.delete(id);
+    if (existed) {
+      this.setupSessionsDirty = true;
+      this.schedulePersist();
+    }
+    return existed;
+  }
+
+  /** Cap the session list: evict the oldest finished sessions first, then the oldest overall. */
+  private enforceSetupSessionCap(): void {
+    if (this.setupSessions.size <= MAX_SETUP_SESSIONS) return;
+    const active = new Set<SetupSessionStatus>(["launching", "running"]);
+    const byAge = Array.from(this.setupSessions.values()).sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt),
+    );
+    for (const pass of [false, true]) {
+      for (const session of byAge) {
+        if (this.setupSessions.size <= MAX_SETUP_SESSIONS) return;
+        if (this.setupSessions.has(session.id) && (pass || !active.has(session.status))) {
+          this.setupSessions.delete(session.id);
+        }
+      }
+    }
+  }
+
   /** A run evicted to the archive folder (read on demand; not kept in memory beyond a small cache). */
   async getArchived(runId: string): Promise<AdeRun | null> {
     const cached = this.archived.get(runId);
@@ -278,6 +366,9 @@ export class AdeRunStore {
           (e) => e.executorAgentId === agentId || e.reviewerAgentId === agentId,
         )
       ) {
+        return run;
+      }
+      if (run.specGate?.agentId === agentId) {
         return run;
       }
     }
@@ -423,7 +514,12 @@ export class AdeRunStore {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
-    if (this.dirty.size === 0 && this.removed.size === 0 && !this.queueMetaDirty) {
+    if (
+      this.dirty.size === 0 &&
+      this.removed.size === 0 &&
+      !this.queueMetaDirty &&
+      !this.setupSessionsDirty
+    ) {
       return this.writeQueue;
     }
     return this.persist();
@@ -485,10 +581,14 @@ export class AdeRunStore {
     const removals = Array.from(this.removed);
     const archives = Array.from(this.pendingArchive.values()).map((r) => ({ id: r.id, json: JSON.stringify(r, null, 2) }));
     const meta = this.queueMetaDirty ? JSON.stringify(this.queueMeta, null, 2) : null;
+    const setupSessions = this.setupSessionsDirty
+      ? JSON.stringify({ sessions: Array.from(this.setupSessions.values()) }, null, 2)
+      : null;
     this.dirty.clear();
     this.removed.clear();
     this.pendingArchive.clear();
     this.queueMetaDirty = false;
+    this.setupSessionsDirty = false;
 
     this.writeQueue = this.writeQueue
       .then(async () => {
@@ -511,6 +611,9 @@ export class AdeRunStore {
         if (meta !== null) {
           await atomicWrite(path.join(this.runsDir, QUEUE_META_FILE), meta);
         }
+        if (setupSessions !== null) {
+          await atomicWrite(path.join(this.runsDir, SETUP_SESSIONS_FILE), setupSessions);
+        }
         this.lastPersistError = null;
         } catch (error) {
           // Nothing is dropped: re-queue the batch (newer in-memory state wins) and retry later.
@@ -520,6 +623,7 @@ export class AdeRunStore {
           for (const id of removals) if (!this.runs.has(id)) this.removed.add(id);
           for (const a of archives) if (!this.runs.has(a.id)) this.pendingArchive.set(a.id, JSON.parse(a.json) as AdeRun);
           if (meta !== null) this.queueMetaDirty = true;
+          if (setupSessions !== null) this.setupSessionsDirty = true;
           if (this.persistTimer === null) {
             this.persistTimer = setTimeout(() => {
               this.persistTimer = null;

@@ -464,6 +464,9 @@ describe("provider-selector permission modes", () => {
     expect(pickModeForRole("critic", modesWithUnattended, "guarded")).toBe("plan");
     expect(pickModeForRole("reviewer", modesWithoutPlan, "autonomous")).toBe("yolo");
     expect(pickModeForRole("synthesizer", modesLegacyExecutor, "autonomous")).toBeUndefined();
+    // The spec-gate formalizer is read-only like the debate roles.
+    expect(pickModeForRole("formalizer", modesWithUnattended, "autonomous")).toBe("plan");
+    expect(pickModeForRole("formalizer", modesWithUnattended, "provider_default")).toBeUndefined();
 
     expect(pickModeForRole("executor", modesWithUnattended, "autonomous")).toBe("yolo");
     expect(pickModeForRole("executor", modesWithUnattended, "guarded")).toBe("yolo");

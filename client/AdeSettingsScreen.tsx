@@ -25,6 +25,7 @@ import {
   validateAllDocLimits,
   validateDocLimitField,
 } from "./lib/ade-helpers";
+import { QualityGatesSection } from "./components/QualityGatesPanel";
 
 type FormalTextKey =
   | "anttBinaryPath"
@@ -938,6 +939,16 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               void saveAll(next);
             }}
           />
+          <SettingsSwitch
+            label="Cổng đặc tả AnTT (Spec.antt)"
+            hint="Sau khi thống nhất, một agent chỉ-đọc (chế độ plan) viết các thuộc tính đã duyệt thành khai báo AnTT có lỗ hổng trong module Spec; ADE kiểm tra với --allow-holes, ghim chữ ký và bắt buộc mọi định lý nằm trong <lib>.Spec trước cổng duyệt kế hoạch. Cần provider có chế độ plan."
+            value={draft.formalSpecGate}
+            onValueChange={(formalSpecGate) => {
+              const next = { ...draft, formalSpecGate };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
           <SettingsSelect
             label="Thời gian chờ kiểm tra AnTT"
             value={String(draft.anttCheckTimeoutSeconds)}
@@ -1019,6 +1030,17 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+
+      <QualityGatesSection
+        hostId={host.id}
+        draft={draft}
+        saving={settingsState.saving}
+        theme={theme}
+        onChange={(next) => {
+          setDraft(next);
+          void saveAll(next);
+        }}
+      />
 
       <SettingsSection
         title="Quét tài liệu"

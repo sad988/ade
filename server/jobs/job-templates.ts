@@ -6,7 +6,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type JobTemplate, JobTemplateSchema, type RunConfig } from "../shared/contracts";
+import { type JobTemplate, JobTemplateSchema, type RunConfig } from "../../shared/contracts";
 
 export const BUILT_IN_TEMPLATES: JobTemplate[] = [
   {

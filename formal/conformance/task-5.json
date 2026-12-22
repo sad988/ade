@@ -1,0 +1,23 @@
+{
+  "testCommand": ["npx", "vitest", "run", "tests/formal"],
+  "properties": {
+    "FP-4": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts#classifySetupPermission",
+        "server/gates/quality-gates.ts#tokenizeShell",
+        "server/hooks.ts#agent.permission.before"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-4 setup-classifier-token-safety"
+      ]
+    },
+    "FP-5": {
+      "codeRefs": [
+        "server/gates/gate-setup.ts#applySetupReport"
+      ],
+      "propertyTests": [
+        "tests/formal/gate-setup.formal.test.ts > FP-5 setup-write-needs-verify-and-consent"
+      ]
+    }
+  }
+}

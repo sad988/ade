@@ -10,6 +10,10 @@ import {
   deleteRunRpc,
   forumPostRpc,
   deleteJobTemplateRpc,
+  gatesPreflightRpc,
+  gatesSessionsListRpc,
+  gatesSetupApplyRpc,
+  gatesSetupRpc,
   getQueueRpc,
   getRunRpc,
   listJobTemplatesRpc,
@@ -30,8 +34,10 @@ import { adeSettings } from "./shared/settings";
 import { AdeDebateEngine } from "./server/debate-engine";
 import { mergeUniqueStrings, scanDocumentation } from "./server/docs-reader";
 import { anttCacheDirForRun } from "./server/formal";
+import { removeGateCacheForRun } from "./server/gates/quality-gates";
+import { applySetupReport, runGatesPreflight, startGateSetup } from "./server/gates/gate-setup";
 import { registerAdeHooks } from "./server/hooks";
-import { JobTemplateStore } from "./server/job-templates";
+import { JobTemplateStore } from "./server/jobs/job-templates";
 import { ProjectPrefsStore } from "./server/project-prefs";
 import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
 import { AdeRunStore } from "./server/store";
@@ -82,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
   const stopHooks = registerAdeHooks(server, {
     store,
     settings,
+    notifications: server.notifications,
     intake: {
       onPaseo: (paseo) => {
         if (!stopped) ensureEngine(paseo);
@@ -223,8 +230,9 @@ export default function contribute(server: PluginServerContext) {
     engine?.cancelRun(runId);
     const deleted = store.delete(runId);
     if (deleted) {
-      // The run's private AnTT cache is useless (and must not be reused) once the run is gone.
+      // The run's private AnTT and gate caches are useless (and must not be reused) once the run is gone.
       await rm(anttCacheDirForRun(runId), { recursive: true, force: true }).catch(() => {});
+      await removeGateCacheForRun(runId).catch(() => {});
     }
     return { deleted };
   });
@@ -232,6 +240,51 @@ export default function contribute(server: PluginServerContext) {
   server.handle(cleanupWorktreesRpc, async ({ runId, force }, { paseo }) => {
     await initPromise;
     return ensureEngine(paseo).cleanupWorktrees(runId, force);
+  });
+
+  server.handle(gatesPreflightRpc, async () => {
+    await initPromise;
+    const state = await settings.read();
+    const s = state.status === "ready" ? state.values : null;
+    return runGatesPreflight({ settings: s });
+  });
+
+  server.handle(gatesSessionsListRpc, async () => {
+    await initPromise;
+    return { sessions: store.listSetupSessions() };
+  });
+
+  server.handle(gatesSetupRpc, async (input, { paseo }) => {
+    await initPromise;
+    const state = await settings.read();
+    const values = state.status === "ready" ? state.values : null;
+    const session = await startGateSetup(
+      { paseo, store, settingsValues: values, notifications: server.notifications },
+      input,
+    );
+    return { session };
+  });
+
+  server.handle(gatesSetupApplyRpc, async ({ sessionId }) => {
+    await initPromise;
+    const state = await settings.read();
+    const values = state.status === "ready" ? state.values : null;
+    if (!values) {
+      const session = store.getSetupSession(sessionId);
+      if (!session) throw new Error(`Unknown setup session ${sessionId}`);
+      return { session, applied: false, reason: "ade-config settings are unavailable" };
+    }
+    const res = await applySetupReport({
+      store,
+      sessionId,
+      confirmed: true,
+      settingsValues: values,
+    });
+    return {
+      session: res.session,
+      applied: res.applied,
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
   });
 
   server.handle(forumPostRpc, async (input, { paseo }) => {

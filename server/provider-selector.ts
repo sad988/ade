@@ -52,7 +52,7 @@ export async function discoverAvailableProviders(paseo: PaseoApi): Promise<Provi
 }
 
 export function pickModeForRole(
-  role: AgentRoleKind,
+  role: AgentRoleKind | "formalizer",
   modes: { id: string; label?: string; isUnattended?: boolean }[] | undefined,
   permissionMode: AgentPermissionMode = "autonomous",
 ): string | undefined {
@@ -60,7 +60,13 @@ export function pickModeForRole(
   if (!modes || modes.length === 0) return undefined;
   const ids = new Set(modes.map((m) => m.id));
 
-  if (role === "proposer" || role === "critic" || role === "synthesizer" || role === "reviewer") {
+  if (
+    role === "proposer" ||
+    role === "critic" ||
+    role === "synthesizer" ||
+    role === "reviewer" ||
+    role === "formalizer"
+  ) {
     if (ids.has("plan")) return "plan";
     const unattended = modes.find((m) => m.isUnattended === true);
     if (unattended) return unattended.id;

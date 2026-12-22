@@ -722,6 +722,8 @@ export function buildExecutorPrompt(input: {
   dependencyOutputs: string[];
   spec?: { title?: string; markdown: string } | null;
   maxSpecChars?: number;
+  /** True when the run's e2e quality gate is enabled for this task. */
+  e2eGate?: boolean;
 }): string {
   const specSection = formatSpecSection(input.spec, input.maxSpecChars ?? MAX_PROMPT_SPEC_CHARS);
   return [
@@ -736,6 +738,9 @@ export function buildExecutorPrompt(input: {
     specSection,
     `## Your Assigned Task: ${input.taskTitle}\n${input.taskDescription}`,
     `## Acceptance Criteria\n${input.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`,
+    input.e2eGate
+      ? "## Quality Gates\nAn e2e quality gate runs after your work is reviewed: ADE executes the configured end-to-end command in this workspace and it must exit 0. Write or update the e2e tests it runs so they pass before you finish. Do NOT install system packages or change global tooling; if the command needs a missing tool, say so in your report — a person installs it through the Quality Gates setup."
+      : "",
     input.dependencyOutputs.length > 0
       ? `## Outputs from Completed Prerequisite Tasks\n${input.dependencyOutputs.join("\n\n")}`
       : "",
@@ -905,6 +910,11 @@ export function buildProverPrompt(input: {
     "## Where And How",
     `- The AnTT project is at \`${input.formalRoot}\` (library \`${input.libraryName}\`). Write modules under \`${input.formalRoot}/src/\`; the root module is \`src/Lib.antt\`. A file is a module only if its parent names it (\`pub mod Pipeline\` in Lib.antt makes \`src/Pipeline.antt\` the module \`${input.libraryName}.Pipeline\`).`,
     "- Declare every theorem with EXACTLY the approved name, in any module of the library. Mark theorems and the definitions they mention `pub`.",
+    ...(input.properties.some((p) => p.requiredModule)
+      ? [
+          `- Approved theorems pinned to a module (e.g. \`${input.properties.find((p) => p.requiredModule)?.requiredModule}\`) MUST stay in that module: keep the spec-gate declarations where they are and fill their \`?\` holes. Helper lemmas may live in other modules.`,
+        ]
+      : []),
     "- Do NOT edit `antt-project.json` (ADE owns it and restores it). Do NOT declare `axiom`s" +
       (input.allowedAxioms.length > 0 ? ` other than: ${input.allowedAxioms.join(", ")}` : "") +
       ". No holes may remain.",
@@ -1010,4 +1020,74 @@ export function buildFormalReviewerSection(input: {
       : "Also check that the property tests listed in the conformance manifest really state each property (not a weaker one) and exercise the real code.",
     'Add to your `<ade_review>` JSON a `"conformance"` object: `{ "FP-1": "ok" | "mismatch" }` for every property id above, and list each mismatch in `issues`.',
   ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// AnTT spec gate (formalizer)
+// ---------------------------------------------------------------------------
+
+function formatSpecGatePropertyList(properties: readonly FormalPropertyState[]): string {
+  return properties
+    .map((p) => {
+      const lines = [
+        `- **${p.id}** → theorem \`${p.theorem}\` in module \`${p.qualifiedName.replace(/\.[^.]+$/, "")}\``,
+        `  Statement: ${p.statement}`,
+      ];
+      if (p.signature) lines.push(`  Signature draft from the debate (a hint — replace it if it is not valid AnTT): \`${p.signature}\``);
+      if (p.codeRefs.length > 0) lines.push(`  Code it models: ${p.codeRefs.join(", ")}`);
+      return lines.join("\n");
+    })
+    .join("\n");
+}
+
+/** First spec-gate turn: the formalizer writes Spec.antt with one holed theorem per property. */
+export function buildFormalizerPrompt(input: {
+  goal: string;
+  agreedPlanSummary: string;
+  spec?: { title?: string; markdown: string } | null;
+  properties: readonly FormalPropertyState[];
+  libraryName: string;
+  maxAttempts: number;
+  contextBrief?: string;
+}): string {
+  const specSection = formatSpecSection(input.spec, MAX_PROMPT_SPEC_CHARS);
+  return [
+    "You are the **ADE Formalizer**. You turn the approved natural-language formal properties into precise AnTT theorem STATEMENTS inside a dedicated spec module.",
+    "You are READ-ONLY: never edit files with editor tools. The only way to write is the `ade_spec_write` tool, which replaces `src/Spec.antt` in the spec project and returns the checker's report.",
+    "",
+    `## Overall Goal\n${input.goal}`,
+    `## Agreed Plan Summary\n${input.agreedPlanSummary}`,
+    specSection,
+    "## Properties To Formalize (approved by the human)",
+    "Every property below MUST appear as a `pub` declaration in module `Spec` (file `src/Spec.antt`) with EXACTLY this name: a signature line `pub <name> : <type>` followed by a definition whose proof is a hole, e.g. `pub lag-bound : (n : ℕ) → lag n ≤ n + 1` then `lag-bound n = ?`.",
+    formatSpecGatePropertyList(input.properties),
+    "",
+    "## Rules",
+    `- The library name is \`${input.libraryName}\`; the spec module is \`${input.libraryName}.Spec\`. You may add \`pub\` definitions the statements need, but keep the file small.`,
+    "- When a signature draft is shown, prefer it — but it is a hint, not a lock: if it is not valid AnTT, write the most faithful type you can instead (declarations only — no proofs, no axioms). ADE locks whatever signature your accepted Spec.antt declares.",
+    "- Do NOT prove anything: every declaration keeps its `?` proof hole. Helper `def`s/lemmas are allowed but not required.",
+    "- Add the `from ... use ...` prelude imports the signatures need (see the AnTT skill reference).",
+    "- Iterate: call `ade_spec_write` with the full file content, read the returned `antt report` output, fix parse/type errors, and repeat until every property is declared and accepted (holes allowed).",
+    `- ADE verifies the result itself afterwards; you get up to ${input.maxAttempts} attempt(s) total.`,
+    "- Do NOT touch any other file or folder. Do NOT run shell commands that write files.",
+    "",
+    "## Report",
+    "When `ade_spec_write` reports every property declared, end with a one-paragraph summary of the statements you wrote and any modeling choices.",
+    input.contextBrief ? `\n${input.contextBrief}` : "",
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+}
+
+/** Spec-gate fix turn after ADE's verification refused the module. */
+export function buildFormalizerFixPrompt(input: {
+  attempt: number;
+  maxAttempts: number;
+  issues: readonly string[];
+}): string {
+  return [
+    `## ADE Spec Gate Refused Spec.antt (attempt ${input.attempt}/${input.maxAttempts})`,
+    input.issues.map((i) => `- ${i}`).join("\n"),
+    "Fix `src/Spec.antt` via `ade_spec_write` (full file content): every approved theorem must be declared in module `Spec` with the exact name; keep the signature from your previous draft unless ADE's issue says otherwise, proof left as a `?` hole. Re-check with `ade_antt_check` / the report `ade_spec_write` returns.",
+  ].join("\n\n");
 }

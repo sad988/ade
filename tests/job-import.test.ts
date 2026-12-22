@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { detectJobFormat, parseCsvRows, parseJobFile, parseJobsCsv, parseJobsJson, parseJobsMarkdown } from "../server/job-import";
-import { inboxJobsFromText } from "../server/inbox";
+import { detectJobFormat, parseCsvRows, parseJobFile, parseJobsCsv, parseJobsJson, parseJobsMarkdown } from "../server/jobs/job-import";
+import { inboxJobsFromText } from "../server/jobs/inbox";
 import { normalizeCommitType } from "../shared/contracts";
 import { adeSettings, adeSettingsSchema } from "../shared/settings";
 

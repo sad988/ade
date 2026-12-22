@@ -6,9 +6,10 @@
 import { describe, expect, it } from "vitest";
 import { commitSubject, splitCommitPrefix } from "../server/continuous-extras";
 import { isRunGreen } from "../server/debate-engine";
-import { mergeTemplateConfig } from "../server/job-templates";
+import { deliveryAllowed, gatesOk } from "../server/gates/quality-gates";
+import { mergeTemplateConfig } from "../server/jobs/job-templates";
 import { AGING_PASSES, capGatePolicy, gatePolicyConfig, type GatePolicyName, RESUME_BOOST, RunScheduler, withoutGateFields } from "../server/scheduler";
-import { CommitTypeSchema, normalizeCommitType } from "../shared/contracts";
+import { CommitTypeSchema, normalizeCommitType, type GateResult } from "../shared/contracts";
 
 const req = (kind: "fresh" | "resume", priority: number, q: number, bypassPause = false) => ({
   kind,
@@ -144,6 +145,88 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
     ).toBe(true);
     expect(isRunGreen({ executions: [{ taskId: "f", status: "completed" }], tasksPlan: [{ id: "f", kind: "formal" }], formal: null, config: {} } as never)).toBe(true);
     expect(isRunGreen({ executions: [], tasksPlan: [], formal: null, config: {} } as never)).toBe(false);
+  });
+
+  it("G12: gates off is v8 parity; a failed gate makes a green run not green", () => {
+    const greenRun = {
+      executions: [{ taskId: "t1", status: "completed", lastReviewVerdict: "APPROVED" }],
+      tasksPlan: [{ id: "t1", kind: "code" }],
+      formal: null,
+      config: {},
+    };
+    const gate = (status: GateResult["status"], finished = true): GateResult => ({
+      gate: "deslop",
+      taskId: "t1",
+      cwd: "/w",
+      status,
+      attempts: 1,
+      counted: [],
+      inherited: [],
+      exitCode: status === "passed" ? 0 : 1,
+      outputTail: "",
+      at: "2026-01-01T00:00:00.000Z",
+      finished,
+    });
+    // No gates at all (settings v8 shape): unchanged behaviour.
+    expect(isRunGreen(greenRun as never)).toBe(true);
+    // Every effective result passed or skipped: still green.
+    for (const status of ["passed", "skipped"] as const) {
+      expect(isRunGreen({ ...greenRun, gates: [gate(status)] } as never)).toBe(true);
+    }
+    // A failed or unfinished gate turns green off — and a later pass turns it back on
+    // (latest result per gate+task+cwd decides).
+    for (const status of ["failed", "error"] as const) {
+      expect(isRunGreen({ ...greenRun, gates: [gate(status)] } as never)).toBe(false);
+    }
+    expect(isRunGreen({ ...greenRun, gates: [gate("failed"), gate("passed")] } as never)).toBe(true);
+    expect(isRunGreen({ ...greenRun, gates: [gate("passed", false)] } as never)).toBe(false);
+    expect(gatesOk([])).toBe(true);
+  });
+
+  it("G13: deliveryAllowed — a commit needs green gates or a person's final approval", () => {
+    const failed = {
+      gate: "e2e" as const,
+      taskId: "t1",
+      cwd: "/w",
+      status: "failed" as const,
+      attempts: 1,
+      counted: [],
+      inherited: [],
+      at: "2026-01-01T00:00:00.000Z",
+      finished: true,
+    };
+    const passed = { ...failed, status: "passed" as const };
+    // No gates, no approval: deliverable (gates-off parity).
+    expect(deliveryAllowed({ gateHistory: [] })).toBe(true);
+    // Green gates: deliverable.
+    expect(deliveryAllowed({ gates: [passed], gateHistory: [] })).toBe(true);
+    // Failed gate, nobody approved: NOT deliverable.
+    expect(deliveryAllowed({ gates: [failed], gateHistory: [] })).toBe(false);
+    // Auto-approval does not count as a person's approval.
+    expect(deliveryAllowed({ gates: [failed], gateHistory: [{ kind: "final", decision: "auto_approved" }] })).toBe(false);
+    // A person's approval of the final gate does.
+    expect(deliveryAllowed({ gates: [failed], gateHistory: [{ kind: "final", decision: "approved" }] })).toBe(true);
+    // A plan-gate approval is not a final-gate approval.
+    expect(deliveryAllowed({ gates: [failed], gateHistory: [{ kind: "plan", decision: "approved" }] })).toBe(false);
+    // The LAST final-gate entry decides.
+    expect(
+      deliveryAllowed({
+        gates: [failed],
+        gateHistory: [
+          { kind: "final", decision: "approved" },
+          { kind: "final", decision: "changes_requested" },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      deliveryAllowed({
+        gates: [failed],
+        gateHistory: [
+          { kind: "final", decision: "changes_requested" },
+          { kind: "final", decision: "approved" },
+        ],
+      }),
+    ).toBe(true);
   });
 });
 

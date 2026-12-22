@@ -209,6 +209,12 @@ Here is the proposal.
 
       expect(store1.findRunByAgentId("agt_proposer_1")?.id).toBe("run_active");
 
+      // The spec-gate formalizer resolves its run through run.specGate.agentId.
+      store1.mutate("run_gate", (r) => {
+        r.specGate = { status: "running", agentId: "agt_formalizer", attempts: 1 };
+      });
+      expect(store1.findRunByAgentId("agt_formalizer")?.id).toBe("run_gate");
+
       // Continuous Mode: a restart no longer fails active runs; they keep their phase and are
       // marked interrupted so the engine can resume them.
       const store2 = new AdeRunStore(storePath);

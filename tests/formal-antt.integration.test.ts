@@ -4,7 +4,7 @@
  *   ANTT_CORE_BIN=~/vendor/rattle/antt/target/release/antt-core \
  *   ANTT_LIB=~/vendor/antt-lib npx vitest run tests/formal-antt.integration.test.ts
  */
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -15,8 +15,10 @@ import {
   finalKernelRecheck,
   FORMAL_LIBRARY_NAME,
   initialPropertyStates,
+  normalizeFormalProperties,
   runAnttForAgent,
   runConformance,
+  theoremSignature,
   verifyFormalProject,
 } from "../server/formal";
 
@@ -24,7 +26,7 @@ const ANTT_BIN = process.env.ANTT_BIN;
 const ANTT_CORE_BIN = process.env.ANTT_CORE_BIN ?? (ANTT_BIN ? path.join(path.dirname(ANTT_BIN), "antt-core") : "");
 const ANTT_LIB = process.env.ANTT_LIB ?? "";
 const enabled = Boolean(ANTT_BIN && ANTT_LIB);
-const FIXTURE = path.join(__dirname, "fixtures", "formal-pipeline");
+const FIXTURE = path.join(__dirname, "..", "server", "fixtures", "formal-pipeline");
 
 describe.skipIf(!enabled)("formal verification against the real antt", () => {
   let dir: string;
@@ -273,6 +275,66 @@ describe.skipIf(!enabled)("formal verification against the real antt", () => {
     });
     expect(bad.perProperty["FP-1"]?.level).toBe("property_tested");
     expect(bad.issues.join("\n")).toMatch(/disagrees with the model/);
+  }, 600_000);
+
+  // The AnTT spec gate: Spec.antt holds the approved statements as holes; the gate
+  // accepts them with --allow-holes, requires every theorem in <lib>.Spec, and the
+  // approved signature is the antt-reported type of the declaration.
+  it("spec gate: holed Spec module accepted with allowHoles; requiredModule and signature enforced", async () => {
+    const specRoot = path.join(dir, "spec-formal");
+    const srcDir = path.join(specRoot, "src");
+    await mkdir(srcDir, { recursive: true });
+    const SIG = "(n : ℕ) → n ≤ n + 1";
+    const specSource = (sig: string) =>
+      `from Prim.Native.Nat use ℕ, ◌≤◌, ◌+◌\n\npub spec-bound : ${sig}\nspec-bound n = ?proof\n`;
+    const libFile = path.join(srcDir, "Lib.antt");
+    const specFile = path.join(srcDir, "Spec.antt");
+    const otherFile = path.join(srcDir, "Other.antt");
+    await writeFile(libFile, "pub mod Spec\n", "utf8");
+    await writeFile(specFile, specSource(SIG), "utf8");
+    const specCfg: AnttConfig = { ...cfg, cacheDir: path.join(dir, "spec-cache") };
+    const prop = initialPropertyStates(
+      normalizeFormalProperties([
+        {
+          id: "FP-1",
+          statement: "n ≤ n + 1 for every n",
+          theorem: "spec-bound",
+          signature: SIG,
+          requiredModule: "model.Spec",
+          requirementIds: ["REQ-1"],
+        },
+      ]),
+      FORMAL_LIBRARY_NAME,
+    )[0]!;
+    expect(prop.qualifiedName).toBe("model.Spec.spec-bound");
+
+    // Without allowHoles the holes refuse the project.
+    const strict = await verifyFormalProject({ cfg: specCfg, root: specRoot, libraryName: FORMAL_LIBRARY_NAME, properties: [prop] });
+    expect(strict.ok).toBe(false);
+
+    const res = await verifyFormalProject({ cfg: specCfg, root: specRoot, libraryName: FORMAL_LIBRARY_NAME, properties: [prop], allowHoles: true });
+    expect(res.ok).toBe(true);
+    expect(res.holes).toBe(1);
+    expect(res.properties[0]).toMatchObject({ propertyId: "FP-1", qualifiedName: "model.Spec.spec-bound", status: "proved" });
+
+    // antt type refuses the holed declaration; theoremSignature falls back to the source signature.
+    expect(await theoremSignature({ cfg: specCfg, root: specRoot, libraryName: FORMAL_LIBRARY_NAME, qualifiedName: "model.Spec.spec-bound" })).toBe(SIG);
+
+    // The prover moves the theorem out of Spec → missing.
+    await writeFile(libFile, "pub mod Spec\npub mod Other\n", "utf8");
+    await writeFile(otherFile, specSource(SIG), "utf8");
+    await writeFile(specFile, "-- moved\n", "utf8");
+    const moved = await verifyFormalProject({ cfg: specCfg, root: specRoot, libraryName: FORMAL_LIBRARY_NAME, properties: [prop], allowHoles: true });
+    expect(moved.ok).toBe(false);
+    expect(moved.properties[0]?.status).toBe("missing");
+
+    // A changed signature is refused.
+    await writeFile(libFile, "pub mod Spec\n", "utf8");
+    await writeFile(specFile, specSource("(n : ℕ) → n ≤ n"), "utf8");
+    await rm(otherFile, { force: true });
+    const changed = await verifyFormalProject({ cfg: specCfg, root: specRoot, libraryName: FORMAL_LIBRARY_NAME, properties: [prop], allowHoles: true });
+    expect(changed.ok).toBe(false);
+    expect(changed.properties[0]?.status).toBe("tampered");
   }, 600_000);
 
   it("serves the agent tool inside the formal folder only", async () => {

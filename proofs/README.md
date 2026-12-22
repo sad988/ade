@@ -5,7 +5,7 @@ A model of ADE's run scheduler, gate policy, circuit breaker and commit types, w
 | Module | Models | Code |
 |---|---|---|
 | `src/Scheduler.antt` | `RunScheduler`: slots, waiting order (score = priority + 10 if resumed + passes/2, then queue time, then arrival), pause, abort, forget; also the order of the breaker's pause and the slot release | `server/scheduler.ts`, `server/debate-engine.ts` (`recordOutcome`, `forget`) |
-| `src/Gate.antt` | gate policies, how a job's config is built (`prepareJob`), the cap for non-UI jobs, "green", the final status without a final gate | `server/scheduler.ts` (`gatePolicyConfig`, `capGatePolicy`, `withoutGateFields`), `server/debate-engine.ts` (`prepareJob`, `isRunGreen`, lifecycle) |
+| `src/Gate.antt` | gate policies, how a job's config is built (`prepareJob`), the cap for non-UI jobs, "green" (including quality gates), the final status without a final gate, delivery needing green gates or a person's approval | `server/scheduler.ts` (`gatePolicyConfig`, `capGatePolicy`, `withoutGateFields`), `server/debate-engine.ts` (`prepareJob`, `isRunGreen`, lifecycle), `server/gates/quality-gates.ts` (`gatesOk`, `deliveryAllowed`) |
 | `src/Breaker.antt` | the consecutive-failure counter | `server/debate-engine.ts` (`recordOutcome`) |
 | `src/CommitType.antt` | `normalizeCommitType`, the title prefix | `shared/contracts.ts`, `server/continuous-extras.ts` |
 
@@ -18,11 +18,12 @@ A model of ADE's run scheduler, gate policy, circuit breaker and commit types, w
 - **I1, I2:** `acquire` of a waiting run changes nothing; there is at most one waiter per run.
 - **L1–L3 (liveness):** with the queue running, a waiting run with base score *b* (priority + 10 if resumed) starts within 2·(20 − *b*) starts plus the number of waiters still ahead of it once it has aged. The bound is tight. It counts starts, not time, and is not first-come-first-served. **L4:** the round-1 starvation cases end.
 - **B1, B2:** the breaker trips at its threshold, and pauses the queue before the failed run's slot is freed.
-- **G1–G3, G6–G11:**
+- **G1–G3, G6–G13:**
   - `full_auto` never waits and `manual` always waits.
   - A job's gate fields always equal its policy's (G6), and its gates never time out (G6b).
-  - Green means every code task has an approved review (G7, G8).
-  - Without a final gate, a run is completed only if all its tasks completed (G9).
+  - Green means every code task has an approved review (G7, G8) and every enabled quality gate passed (G12: all gates disabled ⇒ green is unchanged).
+  - Without a final gate, a run is completed only if all its tasks completed and the gates are green (G9).
+  - A commit happens only with green gates or a person's final-gate approval; a failed gate with neither never reaches delivery (G13).
   - Jobs not from the UI never exceed the cap (G10, G10b), including RPC calls without a source (G11).
 - **C1–C5:** normalization is idempotent; the title-prefix regex accepts exactly the words `normalizeCommitType` accepts, and strips them.
 

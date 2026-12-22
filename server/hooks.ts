@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   defineAgentTool,
   type PluginHookEvents,
+  type PluginNotifications,
   type PluginServerContext,
   type PluginSettings,
 } from "@getpaseo/plugin/server";
@@ -21,19 +22,26 @@ import {
 } from "../shared/contracts";
 import type { adeSettingsSchema } from "../shared/settings";
 import { isWithinRoot, readDocSafe, resolveUserPath } from "./docs-reader";
-import { anttConfigFromSettings, runAnttForAgent } from "./formal";
+import {
+  anttConfigFromSettings,
+  anttEnv,
+  ensureSpecProject,
+  FORMAL_LIBRARY_NAME,
+  runAnttForAgent,
+  specProjectDirForRun,
+  writeSpecSource,
+} from "./formal";
+import { runProcess } from "./process-runner";
+import { applySetupReport, verifySetupPaths } from "./gates/gate-setup";
+import {
+  classifySetupPermission,
+  DESTRUCTIVE_COMMAND_PATTERNS,
+  tokenizeShell,
+  type SetupPermissionVerdict,
+} from "./gates/quality-gates";
 import type { AdeRunStore } from "./store";
 
 type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
-
-const DESTRUCTIVE_COMMAND_PATTERNS = [
-  /\brm(?=(?:[^\n;&|]*\s)(?:-[a-zA-Z]*r[a-zA-Z]*(?=\s|$)|--recursive(?=\s|$)))(?=(?:[^\n;&|]*\s)(?:-[a-zA-Z]*f[a-zA-Z]*(?=\s|$)|--force(?=\s|$)))\s+[^\n;&|]+/i,
-  /\bgit\s+push\b[^\n;&|]*(?:--force|-f)(?:\s|$)/i,
-  /\bgit\s+reset\b[^\n;&|]*--hard(?:\s|$)/i,
-  /\bgit\s+clean\b[^\n;&|]*(?:-(?:[a-zA-Z]*f[a-zA-Z]*d|[a-zA-Z]*d[a-zA-Z]*f)[a-zA-Z]*|-f\b[^\n;&|]*-d\b|-d\b[^\n;&|]*-f\b|--force\b[^\n;&|]*(?:-d\b|--dir\b)|(?:-d\b|--dir\b)[^\n;&|]*--force\b)/i,
-  /\bmkfs\b/i,
-  /\bdd\s+if=/i,
-];
 
 const FILE_MUTATING_TOOL_NAMES = new Set([
   "write",
@@ -343,9 +351,120 @@ export function registerAdeHooks(
     store: AdeRunStore;
     settings: PluginSettings<typeof adeSettingsSchema>;
     intake?: AdeIntakeBridge;
+    notifications?: PluginNotifications;
   },
 ): () => void {
-  const { store, settings, intake } = deps;
+  const { store, settings, intake, notifications } = deps;
+
+  /**
+   * Pending needs_bypass timeouts for installer permission requests (requestId → timer).
+   * In-memory only: a request still pending across a daemon restart is never denied by
+   * ADE — it stays on the Paseo prompt for a person (fail-safe: nothing is auto-approved).
+   */
+  const setupPermissionTimers = new Map<string, NodeJS.Timeout>();
+  const SETUP_SESSION_ACTIVE = new Set(["launching", "running", "reported"]);
+
+  /**
+   * REQ-6: the installer runs in an asking mode, so ADE only answers the requests it can
+   * prove safe. `auto` → allow; `deny` → deny; `needs_bypass` → leave the request for the
+   * Paseo prompt, notify the user, audit it, and deny when nobody answers within
+   * `setupPermissionTimeoutMinutes`.
+   */
+  const handleSetupPermission = async (
+    event: PluginHookEvents["agent.permission.before"],
+    context: { paseo: PaseoApi },
+    session: NonNullable<ReturnType<AdeRunStore["findSetupSessionByAgentId"]>>,
+  ): Promise<void> => {
+    const agentRef = context.paseo.agents.ref(event.agent.id);
+    const requestId = event.request.id;
+    const settingsState = await settings.read();
+    const s = settingsState.status === "ready" ? settingsState.values : null;
+    const timeoutMinutes = s?.setupPermissionTimeoutMinutes ?? 15;
+
+    const audit = (verdict: SetupPermissionVerdict, summary: string) =>
+      store.appendSetupAudit(session.id, { kind: "permission", verdict, requestId, summary });
+
+    const isTool = event.request.kind === "tool";
+    // Extract commands for every kind: a destructive payload is denied even on a
+    // non-tool request (the classifier checks destructive before the isTool gate).
+    const commands = extractShellCommands(event.request);
+    let verdict: SetupPermissionVerdict;
+    if (commands.length === 0) {
+      // Only shell commands are provably safe; every other request (edits, plan
+      // exits, questions, MCP calls) goes to the person.
+      verdict = "needs_bypass";
+    } else {
+      const cwd = event.agent.cwd?.trim() || session.projectPath;
+      const roots = [...(s?.setupAllowedRoots ?? []), session.projectPath];
+      // `~` expands against the session's sandbox HOME, not the daemon's real home.
+      const tokens = commands.flatMap((cmd) =>
+        tokenizeShell(cmd, { cwd, roots, ...(session.sandboxHome ? { home: session.sandboxHome } : {}) }),
+      );
+      verdict = classifySetupPermission(tokens, isTool);
+    }
+
+    const label = `${event.request.name || event.request.kind}${commands[0] ? `: ${commands[0].slice(0, 120)}` : ""}`;
+
+    if (verdict === "deny") {
+      // Audit first: a throwing respondToPermission must not lose the decision record.
+      await audit("deny", `denied ${label}`);
+      await agentRef.respondToPermission({
+        requestId,
+        response: { behavior: "deny", message: "Blocked by ADE setup guard: destructive command." },
+      });
+      return;
+    }
+    if (verdict === "auto") {
+      await audit("auto", `auto-approved ${label}`);
+      await agentRef.respondToPermission({ requestId, response: { behavior: "allow" } });
+      return;
+    }
+
+    // needs_bypass: Paseo shows its own prompt; ADE audits, notifies and arms the timeout.
+    await audit("needs_bypass", `needs approval ${label}`);
+    await notifications
+      ?.send({
+        title: "ADE setup needs approval",
+        body: `${event.agent.title ?? event.agent.id}: ${label}`.slice(0, 300),
+        key: `ade-setup-perm-${requestId}`,
+        open: { type: "agent", agentId: event.agent.id },
+      })
+      .catch(() => {});
+
+    // A repeated hook fire for the same requestId replaces the pending timeout.
+    const previous = setupPermissionTimers.get(requestId);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      setupPermissionTimers.delete(requestId);
+      void (async () => {
+        try {
+          // A person may have answered while the timer ran; only deny a request
+          // that is still pending, or the audit would record a deny that never
+          // happened (and the response could race a late approval).
+          await agentRef.refresh();
+          const stillPending = (agentRef.pendingPermissions ?? []).some((p) => p.id === requestId);
+          if (!stillPending) return;
+          await agentRef.respondToPermission({
+            requestId,
+            response: {
+              behavior: "deny",
+              message: `Blocked by ADE setup guard: no approval within ${timeoutMinutes} minute(s).`,
+            },
+          });
+          store.appendSetupAudit(session.id, {
+            kind: "permission",
+            verdict: "deny",
+            requestId,
+            summary: `denied after ${timeoutMinutes} min without approval: ${label}`,
+          });
+        } catch {
+          // The request was already resolved (approved/denied/canceled) — nothing to do.
+        }
+      })();
+    }, timeoutMinutes * 60_000);
+    timer.unref?.();
+    setupPermissionTimers.set(requestId, timer);
+  };
 
   const adeSubmitJobTool = defineAgentTool({
     name: "ade_submit_job",
@@ -522,18 +641,27 @@ export function registerAdeHooks(
     }),
     async execute({ command, file, target }, { agent, signal }) {
       const run = store.findRunByAgentId(agent.id);
-      if (!run?.formal) {
+      const isSpecAgent = run?.specGate?.agentId === agent.id;
+      const root = isSpecAgent ? specProjectDirForRun(run.id) : run?.formal?.root;
+      if (!run || !root) {
         return { text: "This ADE run has no formal model (formal verification is off)." };
       }
-      if (command === "fmt" && formalProverAgentId(run) !== agent.id) {
-        return { text: "Refused: only the ADE prover may format (modify) the locked model." };
+      if (command === "fmt") {
+        if (isSpecAgent) {
+          return { text: "Refused: the spec project is written only via ade_spec_write." };
+        }
+        if (formalProverAgentId(run) !== agent.id) {
+          return { text: "Refused: only the ADE prover may format (modify) the locked model." };
+        }
       }
       const settingsState = await settings.read();
       const values = settingsState.status === "ready" ? settingsState.values : null;
-      const cfg = anttConfigFromSettings(values, run.id, run.formal);
+      const cfg = isSpecAgent
+        ? { ...anttConfigFromSettings(values, run.id, null), cacheDir: path.join(root, "cache") }
+        : anttConfigFromSettings(values, run.id, run.formal);
       const res = await runAnttForAgent({
         cfg,
-        root: run.formal.root,
+        root,
         command,
         ...(file ? { file } : {}),
         ...(target ? { target } : {}),
@@ -542,6 +670,131 @@ export function registerAdeHooks(
       // Text only: some providers (Claude Code) show the model structuredContent in place of
       // text when both are present, which hid the checker's goals and errors from the prover.
       return { text: res.text };
+    },
+  });
+
+  const adeSpecWriteTool = defineAgentTool({
+    name: "ade_spec_write",
+    title: "Write AnTT Spec Module",
+    description:
+      "Write the run's AnTT spec module (src/Spec.antt in the spec-gate project) and return the checker's report. Only the ADE formalizer may use this tool while the spec gate runs.",
+    input: z.object({
+      content: z
+        .string()
+        .min(1)
+        .max(200_000)
+        .describe("Full content of Spec.antt (module Spec): pub declarations plus holed theorems."),
+    }),
+    async execute({ content }, { agent, signal }) {
+      const run = store.findRunByAgentId(agent.id);
+      // Only while the gate is actually running: the formalizer agent outlives it, and a
+      // late write must not change the Spec.antt whose hash the plan gate approved.
+      if (!run || run.specGate?.agentId !== agent.id || run.specGate.status !== "running") {
+        return {
+          text: "Refused: ade_spec_write is only available to the ADE formalizer while the spec gate runs.",
+        };
+      }
+      const settingsState = await settings.read();
+      const values = settingsState.status === "ready" ? settingsState.values : null;
+      const specRoot = specProjectDirForRun(run.id);
+      const cfg = {
+        ...anttConfigFromSettings(values, run.id, null),
+        cacheDir: path.join(specRoot, "cache"),
+      };
+      await ensureSpecProject(specRoot, FORMAL_LIBRARY_NAME, cfg);
+      await writeSpecSource(specRoot, content);
+      const report = await runProcess(cfg.binary, ["report", "src", "--declared", "--allow-holes"], {
+        cwd: specRoot,
+        env: anttEnv(cfg.cacheDir),
+        timeoutMs: cfg.timeoutMs,
+        ...(signal ? { signal } : {}),
+      });
+      const body = [report.stdout, report.stderr].filter(Boolean).join("\n").trim();
+      return {
+        text: `$ antt report src --declared --allow-holes (exit ${report.exitCode ?? report.outcome})\n\n${body || "(no output)"}`,
+      };
+    },
+  });
+
+  const adeGateSetupReportTool = defineAgentTool({
+    name: "ade_gate_setup_report",
+    title: "Report Gate Tool Setup",
+    description:
+      "Report the absolute paths of the quality-gate tools you found or installed for this ADE setup session. ADE verifies every path (inside the allowed roots and passing its own check) and writes the matching ade-config setting only after the user confirms — or immediately when setupAutoApply is on. Call once when done.",
+    input: z.object({
+      paths: z
+        .array(
+          z.object({
+            setting: z
+              .string()
+              .min(1)
+              .max(120)
+              .describe("ade-config key, e.g. anttBinaryPath, anttCoreBinaryPath, anttLibPath, anttSkillPath, qualityGates.deslop.binaryPath."),
+            path: z.string().min(1).max(2000).describe("Absolute path of the artifact."),
+            detail: z.string().max(500).optional().describe("Version or extra context."),
+          }),
+        )
+        .min(1)
+        .max(20),
+      notes: z.string().max(4000).optional().describe("Anything the user should know (e.g. the e2e command file you wrote)."),
+    }),
+    async execute({ paths, notes }, { agent }) {
+      const session = store.findSetupSessionByAgentId(agent.id);
+      if (!session) {
+        return { text: "Refused: ade_gate_setup_report is only available to an ADE gate-setup installer agent." };
+      }
+      if (session.status !== "launching" && session.status !== "running" && session.status !== "reported") {
+        return {
+          text: `Refused: setup session ${session.id} is ${session.status}; the report window is closed.`,
+        };
+      }
+      const settingsState = await settings.read();
+      const values = settingsState.status === "ready" ? settingsState.values : null;
+      const checks = await verifySetupPaths({
+        paths,
+        projectPath: session.projectPath,
+        allowedRoots: values?.setupAllowedRoots ?? [],
+      });
+      const now = new Date().toISOString();
+      store.upsertSetupSession({
+        ...session,
+        status: "reported",
+        report: {
+          paths: checks.map((c) => ({
+            setting: c.setting,
+            path: c.path,
+            verified: c.verified,
+            inRoots: c.inRoots,
+            ...(c.detail ? { detail: c.detail } : {}),
+          })),
+          ...(notes ? { notes } : {}),
+        },
+        updatedAt: now,
+      });
+      store.appendSetupAudit(session.id, {
+        kind: "report",
+        summary: `reported ${paths.length} path(s)`,
+      });
+
+      const lines = checks.map(
+        (c) =>
+          `- ${c.setting} → ${c.path}: ${c.inRoots && c.verified ? "verified" : `not writable (${c.inRoots ? "check failed" : "outside allowed roots"})`}${c.detail ? ` — ${c.detail}` : ""}`,
+      );
+      let applyNote = "";
+      if (values?.setupAutoApply) {
+        const res = await applySetupReport({
+          store,
+          sessionId: session.id,
+          confirmed: false,
+          settingsValues: values,
+        });
+        applyNote = res.applied
+          ? " Settings applied automatically (setupAutoApply)."
+          : ` Settings not applied: ${res.reason ?? "verification failed"}.`;
+      } else {
+        applyNote = " Settings will be written after the user confirms (ade.gates.setup.apply).";
+      }
+      return { text: `Report recorded for setup session ${session.id}.\n${lines.join("\n")}${applyNote}` };
     },
   });
 
@@ -576,6 +829,7 @@ export function registerAdeHooks(
     const role = request.labels["ade/role"] ?? "worker";
     const runId = request.labels["ade/run"] ?? "unknown";
     const hasMemory = request.labels["ade/memory"] === "true";
+    const setupSessionId = request.labels["ade/setup"];
     const runForAgent = runId !== "unknown" ? store.get(runId) : null;
     const formalRoot = runForAgent?.formal?.root;
 
@@ -583,13 +837,19 @@ export function registerAdeHooks(
       ? " Memory tools are attached: call hindsight recall before starting if prior context would help, prefer graphify query/path/explain tools for code-structure questions when a graphify-out graph exists, and retain key outcomes/decisions to hindsight when you finish."
       : "";
 
+    const isFormalizer = role === "formalizer";
+    const isInstaller = role === "installer" || setupSessionId !== undefined;
     const roleHint =
-      role === "proposer" || role === "critic" || role === "synthesizer"
+      isInstaller
+        ? `You are the ADE gate-tools installer (setup session ${setupSessionId ?? "unknown"}). Install or locate the quality-gate tools inside the project and the allowed roots, never use sudo or system package managers, and finish by calling ade_gate_setup_report ONCE with absolute paths. ADE verifies every path and writes settings only after the user confirms.`
+        : role === "proposer" || role === "critic" || role === "synthesizer"
         ? `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Do not edit files during the debate phase; ground all reasoning in documentation.${memoryHint}`
-        : role === "prover"
-          ? `You are acting as ADE PROVER for run ${runId}. Work only inside the formal model folder${formalRoot ? ` ${formalRoot}` : ""}; never edit antt-project.json; use the ade_antt_check tool to check your work.${memoryHint}`
-          : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${formalRoot ? ` The proved formal model in ${formalRoot} is read-only for you.` : ""}${memoryHint}`;
-    const skill = role === "prover" ? await readSkill() : "";
+        : isFormalizer
+          ? `You are acting as ADE FORMALIZER for run ${runId}. You are READ-ONLY: never edit files. Write the AnTT spec module ONLY via the ade_spec_write tool and check it with ade_antt_check.${memoryHint}`
+          : role === "prover"
+            ? `You are acting as ADE PROVER for run ${runId}. Work only inside the formal model folder${formalRoot ? ` ${formalRoot}` : ""}; never edit antt-project.json; use the ade_antt_check tool to check your work.${memoryHint}`
+            : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${formalRoot ? ` The proved formal model in ${formalRoot} is read-only for you.` : ""}${memoryHint}`;
+    const skill = role === "prover" || isFormalizer ? await readSkill() : "";
     const promptAdditions = [roleHint, ...(skill ? [`# AnTT skill reference\n\n${skill}`] : [])];
 
     const canAppendPrompt = request.capabilities.appendSystemPrompt;
@@ -599,9 +859,13 @@ export function registerAdeHooks(
       !request.tools.some((t) => t.name === name);
     const extraTools = [
       ...(canAttach(adeReadDocTool.name) ? [adeReadDocTool] : []),
-      ...(formalRoot && canAttach(adeAnttCheckTool.name) && role !== "proposer" && role !== "critic" && role !== "synthesizer"
+      ...(canAttach(adeAnttCheckTool.name) &&
+      (isFormalizer ||
+        (formalRoot && role !== "proposer" && role !== "critic" && role !== "synthesizer"))
         ? [adeAnttCheckTool]
         : []),
+      ...(isFormalizer && canAttach(adeSpecWriteTool.name) ? [adeSpecWriteTool] : []),
+      ...(isInstaller && canAttach(adeGateSetupReportTool.name) ? [adeGateSetupReportTool] : []),
     ];
 
     return {
@@ -619,6 +883,13 @@ export function registerAdeHooks(
     "agent.permission.before",
     async (event, context) => {
       intake?.onPaseo(context.paseo);
+      // Setup-session lookup first: an installer agent is not part of any run, so the
+      // run-scoped guard below would never see it.
+      const setupSession = store.findSetupSessionByAgentId(event.agent.id);
+      if (setupSession && SETUP_SESSION_ACTIVE.has(setupSession.status)) {
+        await handleSetupPermission(event, context, setupSession);
+        return;
+      }
       const run = store.findRunByAgentId(event.agent.id);
       if (!run) return;
 
@@ -647,7 +918,27 @@ export function registerAdeHooks(
         return;
       }
 
-      // 2. Locked formal model: block edits by anyone but the prover, and to the project file.
+      // 2. The spec-gate formalizer is read-only: deny file-mutating tools outright (plan
+      // mode should already prevent them; this does not rely on the provider).
+      if (run.specGate?.agentId === event.agent.id && isFileMutatingTool(event.request)) {
+        if (guardEnabled) {
+          await context.paseo.agents.ref(event.agent.id).respondToPermission({
+            requestId: event.request.id,
+            response: {
+              behavior: "deny",
+              message: "Blocked by ADE spec gate: the formalizer may only write via ade_spec_write.",
+            },
+          });
+          store.appendLog(
+            run.id,
+            "warn",
+            `Blocked file-mutating tool for spec-gate formalizer ${event.agent.title ?? event.agent.id}: ${event.request.name}`,
+          );
+        }
+        return;
+      }
+
+      // 3. Locked formal model: block edits by anyone but the prover, and to the project file.
       if (run.formal && isFileMutatingTool(event.request)) {
         const violation = formalWriteViolation(
           run,
@@ -758,6 +1049,8 @@ export function registerAdeHooks(
   return () => {
     stopOpenHook();
     stopPermissionHook();
+    for (const timer of setupPermissionTimers.values()) clearTimeout(timer);
+    setupPermissionTimers.clear();
     for (const stop of bootstrapHooks) stop();
   };
 }

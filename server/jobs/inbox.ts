@@ -14,7 +14,7 @@
  */
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { CommitType, GatePolicy } from "../shared/contracts";
+import type { CommitType, GatePolicy } from "../../shared/contracts";
 import { detectJobFormat, isJobFileName, MAX_JOB_FILE_BYTES, parseFrontmatter, parseJobFile } from "./job-import";
 
 export const INBOX_DIR = path.join(".ade", "inbox");

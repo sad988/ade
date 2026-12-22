@@ -36,6 +36,7 @@ export const ForumAuthorRoleSchema = z.enum([
   "executor",
   "reviewer",
   "prover",
+  "formalizer",
   "verifier",
   "human",
   "system",
@@ -65,6 +66,10 @@ export const ForumVerdictSchema = z.enum([
   "CHANGES_REQUESTED",
   "PROVED",
   "PROOF_FAILED",
+  "SPEC_READY",
+  "SPEC_FAILED",
+  "GATE_PASSED",
+  "GATE_FAILED",
   "ERROR",
 ]);
 export type ForumVerdict = z.infer<typeof ForumVerdictSchema>;

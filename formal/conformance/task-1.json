@@ -1,0 +1,31 @@
+{
+  "testCommand": ["npx", "vitest", "run", "tests/formal"],
+  "properties": {
+    "FP-1": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts",
+        "server/debate-engine.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-1 green-with-gates"
+      ]
+    },
+    "FP-2": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts",
+        "server/debate-engine.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-2 failed-gate-needs-human-to-commit"
+      ]
+    },
+    "FP-4": {
+      "codeRefs": [
+        "server/gates/quality-gates.ts"
+      ],
+      "propertyTests": [
+        "tests/formal/quality-gates.formal.test.ts > FP-4 setup-classifier-token-safety"
+      ]
+    }
+  }
+}

@@ -47,6 +47,11 @@ export const FormalPropertySchema = z.object({
   theorem: z.string(),
   /** Draft AnTT signature (type after the colon) agreed in the debate; optional. */
   signature: z.string().optional(),
+  /**
+   * Module the theorem must live in (e.g. `model.Spec` for spec-gate properties). When set,
+   * `locateTheorem` only accepts a declaration inside this module.
+   */
+  requiredModule: z.string().optional(),
   /** Spec requirement ids this property formalizes. */
   requirementIds: z.array(z.string()).default([]),
   /** Functions/modules in the real code that the model describes. */

@@ -145,6 +145,40 @@ export const ApprovalGateSchema = z.object({
 });
 export type ApprovalGate = z.infer<typeof ApprovalGateSchema>;
 
+/** One lint finding attributed by a deslop gate run, keyed by (lint, key). */
+export const GateIssueSchema = z.object({
+  lint: z.string(),
+  key: z.string(),
+});
+export type GateIssue = z.infer<typeof GateIssueSchema>;
+
+/** Output-testing gates (ade-config v9): deslop, e2e and the AnTT spec gate. */
+export const QualityGateKindSchema = z.enum(["deslop", "e2e", "spec"]);
+export type QualityGateKind = z.infer<typeof QualityGateKindSchema>;
+
+export const GateResultStatusSchema = z.enum(["running", "passed", "failed", "error", "skipped"]);
+export type GateResultStatus = z.infer<typeof GateResultStatusSchema>;
+
+/**
+ * One quality-gate evaluation for one task in one cwd. `counted` holds the findings this
+ * run is responsible for (new relative to the baseline and not inherited from an earlier
+ * finished result in the same cwd); `inherited` holds findings already attributed before.
+ */
+export const GateResultSchema = z.object({
+  gate: QualityGateKindSchema,
+  taskId: z.string(),
+  cwd: z.string(),
+  status: GateResultStatusSchema,
+  attempts: z.number().int().nonnegative(),
+  counted: z.array(GateIssueSchema).default([]),
+  inherited: z.array(GateIssueSchema).default([]),
+  exitCode: z.number().int().optional(),
+  outputTail: z.string().optional(),
+  at: z.string(),
+  finished: z.boolean(),
+});
+export type GateResult = z.infer<typeof GateResultSchema>;
+
 export const RunLogEntrySchema = z.object({
   id: z.string(),
   timestamp: z.string(),
@@ -385,6 +419,20 @@ export const AdeRunSchema = z.object({
   forum: ForumStateSchema.default({ threads: [], posts: [] }),
   /** Formal verification state (AnTT model proofs); null when verification is off. */
   formal: FormalStateSchema.nullable().optional(),
+  /** AnTT spec gate (formalSpecGate): the formalizer's read-only pass that turns the approved
+   *  natural-language properties into holed `Spec.antt` statements before the plan gate. */
+  specGate: z
+    .object({
+      status: z.enum(["running", "ready", "failed", "skipped"]).optional(),
+      agentId: z.string().optional(),
+      attempts: z.number().int().nonnegative().default(0),
+      notice: z.string().optional(),
+      /** sha256 of the accepted Spec.antt source (tamper evidence for the plan gate). */
+      specHash: z.string().optional(),
+      /** The accepted Spec.antt source, shown in the plan gate as the 'AnTT statements'. */
+      specSource: z.string().optional(),
+    })
+    .optional(),
   /** Continuous Mode: where the job came from and its queue priority. */
   intake: RunIntakeSchema.optional(),
   /** Queue jobs: projects whose worktree workspaces are created when the run gets a slot. */
@@ -432,6 +480,8 @@ export const AdeRunSchema = z.object({
       }),
     )
     .optional(),
+  /** Quality gate results (deslop / e2e / spec), one entry per evaluation. */
+  gates: z.array(GateResultSchema).optional(),
   /** How many times the run was resumed after a restart. */
   resumeCount: z.number().int().nonnegative().optional(),
   error: z.string().optional(),
@@ -802,6 +852,129 @@ export const importJobsRpc = defineRpc({
     runs: z.array(AdeRunSchema),
     /** Rows matching a still-active run with the same id; not queued again. */
     deduplicated: z.number().int().nonnegative(),
+  }),
+});
+
+// ---------------------------------------------------------------------------
+// Quality-gate setup (ade-config v9): tool preflight and installer sessions.
+// ---------------------------------------------------------------------------
+
+export const SetupSessionStatusSchema = z.enum([
+  "launching",
+  "running",
+  "reported",
+  "applied",
+  "failed",
+  "refused",
+]);
+export type SetupSessionStatus = z.infer<typeof SetupSessionStatusSchema>;
+
+/** One audited event of a setup session (launch, permission decision, report, apply). */
+export const SetupAuditEntrySchema = z.object({
+  at: z.string(),
+  kind: z.enum(["launch", "permission", "report", "apply", "note"]),
+  summary: z.string(),
+  /** Permission verdict when kind === "permission". */
+  verdict: z.enum(["auto", "needs_bypass", "deny"]).optional(),
+  requestId: z.string().optional(),
+});
+export type SetupAuditEntry = z.infer<typeof SetupAuditEntrySchema>;
+
+/** A path the installer reported, with ADE's verification result. */
+export const SetupReportPathSchema = z.object({
+  /** Settings key the path belongs to (e.g. "qualityGates.deslop.binaryPath"). */
+  setting: z.string(),
+  /** Absolute path the installer found or installed. */
+  path: z.string(),
+  verified: z.boolean(),
+  /** Whether the path resolved inside setupAllowedRoots ∪ projectPath ∪ PATH (recomputed at apply). */
+  inRoots: z.boolean().optional(),
+  detail: z.string().optional(),
+});
+export type SetupReportPath = z.infer<typeof SetupReportPathSchema>;
+
+/**
+ * One installer session: an agent that detects/configures the quality-gate tools on the
+ * user's machine and reports candidate paths. ADE verifies the report and only then —
+ * after `ade.gates.setup.apply` or with `setupAutoApply` — writes the settings.
+ */
+export const SetupSessionSchema = z.object({
+  id: z.string(),
+  projectPath: z.string(),
+  tools: z.array(z.string()),
+  sandboxHome: z.string().optional(),
+  agentId: z.string().optional(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  status: SetupSessionStatusSchema,
+  report: z
+    .object({
+      paths: z.array(SetupReportPathSchema),
+      notes: z.string().optional(),
+    })
+    .optional(),
+  appliedAt: z.string().optional(),
+  error: z.string().optional(),
+  audit: z.array(SetupAuditEntrySchema).default([]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type SetupSession = z.infer<typeof SetupSessionSchema>;
+
+/** Result of one tool probe in `ade.gates.preflight`. */
+export const GatePreflightCheckSchema = z.object({
+  id: z.enum(["deslop", "antt", "antt-core", "e2e"]),
+  label: z.string(),
+  status: z.enum(["ok", "missing", "error", "skipped"]),
+  detail: z.string(),
+  command: z.array(z.string()).optional(),
+});
+export type GatePreflightCheck = z.infer<typeof GatePreflightCheckSchema>;
+
+export const gatesPreflightRpc = defineRpc({
+  name: "ade.gates.preflight",
+  input: z.object({}),
+  output: z.object({
+    checks: z.array(GatePreflightCheckSchema),
+    at: z.string(),
+  }),
+});
+
+export const gatesSessionsListRpc = defineRpc({
+  name: "ade.gates.sessions.list",
+  input: z.object({}),
+  output: z.object({
+    sessions: z.array(SetupSessionSchema),
+  }),
+});
+
+/** Launch the gate-tools installer agent (asking mode only). */
+export const gatesSetupRpc = defineRpc({
+  name: "ade.gates.setup",
+  input: z.object({
+    projectPath: z.string().min(1),
+    tools: z.array(z.string().min(1)).min(1).max(12),
+    sandboxHome: z.string().optional(),
+  }),
+  output: z.object({
+    session: SetupSessionSchema,
+  }),
+});
+
+/**
+ * Apply a reported setup: ADE re-verifies every path (absolute, inside the allowed roots,
+ * ADE's own check passes) and writes the settings only then — immediately on `confirmed`,
+ * or without asking when `setupAutoApply` is on.
+ */
+export const gatesSetupApplyRpc = defineRpc({
+  name: "ade.gates.setup.apply",
+  input: z.object({
+    sessionId: z.string().min(1),
+  }),
+  output: z.object({
+    session: SetupSessionSchema,
+    applied: z.boolean(),
+    reason: z.string().optional(),
   }),
 });
 

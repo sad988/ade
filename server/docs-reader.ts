@@ -81,6 +81,21 @@ export function isWithinRoot(candidatePath: string, rootPath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+/**
+ * Resolve a configured tool location the way every gate agrees on: bare names (no path
+ * separator, no `~`) stay bare so the OS PATH lookup applies; anything path-like goes
+ * through `resolveUserPath`. Shared by the preflight probes and the gate runners so a
+ * tool that probes ok is the same tool the gate executes.
+ */
+export function resolveToolPath(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return trimmed;
+  if (/[/\\]/.test(trimmed) || trimmed === "~" || trimmed.startsWith("~/")) {
+    return resolveUserPath(trimmed);
+  }
+  return trimmed;
+}
+
 function scoreDocFile(relativePath: string): number {
   const lower = relativePath.toLowerCase();
   const base = path.basename(lower);

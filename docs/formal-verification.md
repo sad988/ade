@@ -68,6 +68,37 @@ code conformance target, and whether to recheck with the proved kernel at the fi
    (the proved kernel) per theorem, captures `antt print --standalone`, and shows the
    traceability table: Requirement → Property → Theorem → Proof → Kernel → Code conformance.
 
+## AnTT spec gate (optional, `formalSpecGate`)
+
+Part of the v9 quality gates — see [`docs/quality-gates.md`](quality-gates.md) for the
+shared gate loop, green/delivery rules and the setup agent. Between consensus and the
+plan gate, a **formalizer** agent — read-only like the debate
+roles (plan mode, cwd = the primary workspace, labels `ade/role=formalizer`) — turns the
+agreed natural-language properties into precise AnTT statements:
+
+- It writes only through the `ade_spec_write {content}` tool, which replaces
+  `src/Spec.antt` in a per-run spec project at
+  `$PASEO_HOME/ade-antt-cache/<runId>/spec/` (`Lib.antt` declares `pub mod Spec`) and
+  returns `antt report src --declared --allow-holes` as text. `ade_antt_check` targets the
+  same project; `fmt` is refused there.
+- Every approved property must appear as a `pub` declaration in module `Spec` with the
+  exact theorem name, the proof left as a `?` hole. ADE verifies with holes allowed
+  (`requiredModule` + signature rules still apply), then pins `requiredModule =
+  <lib>.Spec` and `signature` (from `antt type`, source signature as fallback for holed
+  declarations) on every property — the plan-gate hash covers them.
+- **Fingerprint guard.** Before and after every formalizer turn ADE fingerprints every
+  full target: sha256 of `git diff HEAD --binary`, sha256 of each untracked file, and the
+  model-source hash. Any difference fails the gate with a warning; nothing is restored.
+- Refusals go back as fix turns up to *max proof attempts*. Exhaustion, a crashed turn, or
+  no plan mode on the provider skips/fails with a notice and keeps the natural-language
+  properties (proofs then proceed without pinned signatures).
+- The plan gate shows the accepted `Spec.antt` under "AnTT statements". On approval ADE
+  copies it into `<formalDir>/src/Spec.antt` and adds `pub mod Spec` to `Lib.antt`; the
+  prover fills the holes and keeps the theorems in `Spec` (`locateTheorem` enforces
+  `requiredModule`). A plan revision regenerates the spec project; cancel/delete removes
+  it with the per-run cache.
+- Outcomes are posted on the formal thread as `SPEC_READY` / `SPEC_FAILED`.
+
 ## Conformance levels (weakest first)
 
 | Level | Meaning |

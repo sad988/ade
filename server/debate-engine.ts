@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PaseoAgentHandle, PaseoAgentRunResult, PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
@@ -10,6 +11,7 @@ import {
   type DebateMessage,
   firstExecutionTarget,
   type GatePolicy,
+  type GateResult,
   type IntakeSource,
   type QueueState,
   RUN_PRIORITY_DEFAULT,
@@ -46,6 +48,8 @@ import {
   buildCriticPrompt,
   buildExecutorPrompt,
   buildFormalExecutorSection,
+  buildFormalizerFixPrompt,
+  buildFormalizerPrompt,
   buildFormalReviewerSection,
   buildProverFixPrompt,
   buildProverPrompt,
@@ -72,6 +76,8 @@ import {
   approvedPropertiesHash,
   conformanceManifestPath,
   ensureFormalProject,
+  ensureSpecProject,
+  fingerprintWorkspaceTarget,
   FORMAL_LIBRARY_NAME,
   type FormalVerification,
   finalKernelRecheck,
@@ -80,8 +86,11 @@ import {
   readConformanceCases,
   resolveFormalRoot,
   runConformance,
-  runProcess,
+  specProjectDirForRun,
+  theoremSignature,
   verifyFormalProject,
+  type WorkspaceFingerprint,
+  writeSpecSource,
 } from "./formal";
 import {
   buildAgentMcpServers,
@@ -92,20 +101,32 @@ import {
   type AdeMcpServers,
   type ResolvedMemoryConfig,
 } from "./memory";
+import { runProcess } from "./process-runner";
+import {
+  buildTaskGateContexts,
+  deliveryAllowed,
+  formatGateSummary,
+  gateCycleBound,
+  gatesOk,
+  removeGateCacheForRun,
+  runTaskQualityGates,
+  type TaskGateContext,
+} from "./gates/quality-gates";
 import { resolveRoleLaunches, type ResolvedRoleLaunch } from "./provider-selector";
 import type { ProjectPrefsStore } from "./project-prefs";
-import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJobs, writeInboxResult } from "./inbox";
+import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJobs, writeInboxResult } from "./jobs/inbox";
 import {
   buildDigest,
   defaultExec,
   deliverRun,
+  deliveryCwds,
   type ExecFn,
   findFileConflicts,
   formatConflicts,
   localDateKey,
 } from "./continuous-extras";
-import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./job-import";
-import { type JobTemplateStore, mergeTemplateConfig } from "./job-templates";
+import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./jobs/job-import";
+import { type JobTemplateStore, mergeTemplateConfig } from "./jobs/job-templates";
 import { capGatePolicy, gatePolicyConfig, RunScheduler, withoutGateFields } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import type { WorkspaceProfileStore } from "./workspace-profiles";
@@ -167,7 +188,8 @@ export function resumePointFor(run: AdeRun): ResumePoint {
 
 /**
  * "Green" for unattended final approval: every task completed, every code task's last review
- * APPROVED (when reviews are on), and every formal property proved.
+ * APPROVED (when reviews are on), every formal property proved, and every recorded quality
+ * gate green (an empty gate list is green, so gate-off runs behave as before).
  */
 /** Short, branch-safe suffix of a run id ("ade-mxxna0pw-60gv6" → "60gv6"). */
 export function runShortId(runId: string): string {
@@ -187,10 +209,12 @@ export function isRunGreen(run: AdeRun): boolean {
     if (!isFormal && ex.lastReviewVerdict !== "APPROVED") return false;
   }
   if (run.formal && run.formal.properties.some((p) => p.status !== "proved")) return false;
+  if (!gatesOk(run.gates ?? [])) return false;
   return true;
 }
 
 type SettingsValues = (typeof adeSettingsSchema)["_output"];
+
 async function readSettingsValues(settings: PluginSettings<typeof adeSettingsSchema>): Promise<SettingsValues | null> {
   const state = await settings.read();
   return state.status === "ready" ? state.values : null;
@@ -876,6 +900,23 @@ export class AdeDebateEngine {
     if (mode !== "commit") return;
     const run = this.store.get(runId);
     if (!run || run.status !== "completed") return;
+    // A failed quality gate is committed only when a person approved the final gate
+    // (decision "approved"); auto-approvals never count.
+    if (!deliveryAllowed(run)) {
+      const entries = deliveryCwds(run).map((cwd) => ({
+        cwd,
+        skipped: "quality gate failed and no person approved the final gate",
+      }));
+      this.store.mutate(runId, (r) => {
+        r.delivery = entries;
+      });
+      this.store.appendLog(
+        runId,
+        "warn",
+        "Local commit skipped: a quality gate failed and no person approved the final gate.",
+      );
+      return;
+    }
     const entries = await deliverRun(run, mode, this.exec);
     this.store.mutate(runId, (r) => {
       r.delivery = entries;
@@ -1778,6 +1819,11 @@ export class AdeDebateEngine {
   cancelRun(runId: string): AdeRun | null {
     const controller = this.activeAbortControllers.get(runId);
     controller?.abort();
+    // The run loop's finally also cleans up; this covers runs canceled outside it (queued,
+    // gate-waiting) and is idempotent (`force: true`).
+    void removeGateCacheForRun(runId).catch((err) =>
+      console.error("[ADE] gate cache cleanup failed:", err),
+    );
     this.earlyDecisions.delete(runId);
     this.scheduler.forget(runId);
     const pending = this.pendingApprovals.get(runId);
@@ -2031,6 +2077,22 @@ export class AdeDebateEngine {
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
           const isAutoApprove = timeoutAction === "auto_approve";
+          // A failed quality gate is never auto-approved: the final gate keeps waiting for a
+          // person (who may still approve explicitly — that is the only way a failed gate
+          // reaches a commit).
+          if (kind === "final" && isAutoApprove && !gatesOk(this.store.get(runId)?.gates ?? [])) {
+            const note =
+              "Final-gate timeout reached, but a quality gate failed: not auto-approving. The gate stays open until a person decides.";
+            this.store.appendLog(runId, "warn", note);
+            void this.notifications
+              .send({
+                title: "ADE: cổng cuối chưa tự duyệt — quality gate thất bại",
+                body: `${run?.title ?? runId}: ${note}`,
+                key: `ade-gate-timeout-gates-${runId}`,
+              })
+              .catch(() => {});
+            return;
+          }
           const note = isAutoApprove
             ? `Auto-approved after ${timeoutMinutes}m without user response.`
             : `Canceled after ${timeoutMinutes}m without user response.`;
@@ -2297,16 +2359,19 @@ export class AdeDebateEngine {
         const completedCount = postExecRun.executions.filter((e) => e.status === "completed").length;
 
         if (!postExecRun.config.requireFinalApproval) {
-          // Nobody approves the result, so only a run whose every task completed counts as
-          // completed (and gets committed). A partial result is a failure: it counts for the
-          // circuit breaker and its finished tasks stay in their worktrees for the user to inspect.
+          // Nobody approves the result, so only a run whose every task completed AND whose
+          // quality gates are green counts as completed (and gets committed). A partial result
+          // or a failed gate is a failure: it counts for the circuit breaker and its finished
+          // tasks stay in their worktrees for the user to inspect.
           const total = postExecRun.executions.length;
-          const allDone = total > 0 && completedCount === total;
+          const gatesGreen = gatesOk(postExecRun.gates ?? []);
+          const allDone = total > 0 && completedCount === total && gatesGreen;
           this.store.mutate(runId, (r) => {
             r.status = allDone ? "completed" : "failed";
             if (!allDone) {
-              r.error =
-                total === 0
+              r.error = !gatesGreen
+                ? "A quality gate failed; without a final approval gate a failed gate is not accepted or committed."
+                : total === 0
                   ? "No task was executed."
                   : `${total - completedCount} of ${total} task(s) did not complete (${failedCount} failed); without a final approval gate a partial result is not accepted or committed.`;
             }
@@ -2337,9 +2402,10 @@ export class AdeDebateEngine {
             body: conflictSection,
           });
         }
+        const gateSummary = formatGateSummary(postExecRun.gates ?? []);
         const finalSummary =
           resumeGate?.summary ??
-          `${completedCount}/${postExecRun.executions.length} tác vụ hoàn thành${failedCount > 0 ? `, ${failedCount} thất bại` : ""}. Xem lại diff trước khi chốt.${formalSummary ? `\n\n${formalSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
+          `${completedCount}/${postExecRun.executions.length} tác vụ hoàn thành${failedCount > 0 ? `, ${failedCount} thất bại` : ""}. Xem lại diff trước khi chốt.${formalSummary ? `\n\n${formalSummary}` : ""}${gateSummary ? `\n\n${gateSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
         const blockOnConflicts = conflicts.length > 0 && (s?.blockAutoApproveOnConflicts ?? true);
 
         if (!resumeGate && postExecRun.config.finalAutoApproveIfGreen && isRunGreen(postExecRun) && !blockOnConflicts) {
@@ -2422,6 +2488,12 @@ export class AdeDebateEngine {
         void this.onRunFinished(runId);
       }
       this.scheduler.forget(runId);
+      const finishedStatus = this.store.get(runId)?.status;
+      if (finishedStatus && TERMINAL_RUN_STATUSES.has(finishedStatus)) {
+        void removeGateCacheForRun(runId).catch((err) =>
+          console.error("[ADE] gate cache cleanup failed:", err),
+        );
+      }
     }
   }
 
@@ -2605,6 +2677,376 @@ export class AdeDebateEngine {
     };
   }
 
+  /** Notice + forum post when the spec gate cannot run; keeps the natural-language properties. */
+  private async specGateSkip(runId: string, notice: string): Promise<null> {
+    this.store.appendLog(runId, "warn", `AnTT spec gate skipped: ${notice}`);
+    this.store.mutate(runId, (r) => {
+      r.specGate = { attempts: r.specGate?.attempts ?? 0, status: "skipped", notice };
+    });
+    this.ensureFormalThread(runId);
+    this.store.addForumPost(runId, {
+      threadId: FORMAL_THREAD_ID,
+      authorRole: "system",
+      agentId: null,
+      kind: "status",
+      summary: `AnTT spec gate skipped: ${notice}`,
+      body: notice,
+    });
+    return null;
+  }
+
+  /** SPEC_FAILED path shared by every spec-gate failure: notice, post, state, cache cleanup. */
+  private async specGateFail(runId: string, body: string): Promise<null> {
+    this.store.appendLog(runId, "warn", `AnTT spec gate failed: ${body}`);
+    this.store.mutate(runId, (r) => {
+      if (r.specGate) {
+        r.specGate.status = "failed";
+        r.specGate.notice = body.slice(0, 500);
+        delete r.specGate.specSource;
+        delete r.specGate.specHash;
+      }
+    });
+    this.ensureFormalThread(runId);
+    this.postVerification(runId, { verdict: "SPEC_FAILED", summary: "Spec gate failed", body });
+    await rm(specProjectDirForRun(runId), { recursive: true, force: true }).catch(() => {});
+    return null;
+  }
+
+  /**
+   * AnTT spec gate (settings.formalSpecGate): after consensus, a read-only formalizer agent
+   * (plan mode, cwd = primary workspace) writes `Spec.antt` — one holed theorem per approved
+   * property — into a per-run spec project via `ade_spec_write`. ADE verifies it with holes
+   * allowed, pins `requiredModule`/`signature`, and fingerprints every full target before and
+   * after each turn: any workspace change fails the gate (nothing is restored). Failure or no
+   * plan mode skips with a notice and keeps the natural-language properties.
+   */
+  private async runFormalSpecGate(input: {
+    runId: string;
+    properties: FormalProperty[];
+    launches: Record<"proposer" | "critic" | "synthesizer" | "executor" | "reviewer", ResolvedRoleLaunch>;
+    memory: ResolvedMemoryConfig;
+    signal: AbortSignal;
+  }): Promise<FormalProperty[] | null> {
+    const { runId, signal } = input;
+    const run = this.store.get(runId);
+    if (!run) return null;
+
+    const settingsState = await this.settings.read();
+    const s = settingsState.status === "ready" ? settingsState.values : null;
+    if (s?.formalSpecGate !== true) {
+      // Disabled since a previous pass: drop stale gate state and spec-project leftovers.
+      this.store.mutate(runId, (r) => {
+        if (r.specGate) delete r.specGate;
+      });
+      await rm(specProjectDirForRun(runId), { recursive: true, force: true }).catch(() => {});
+      return null;
+    }
+
+    const primary =
+      run.targets.find((t) => t.workspaceId === run.primaryWorkspaceId && isExecutionTarget(t)) ??
+      firstExecutionTarget(run.targets);
+    if (!primary) return this.specGateSkip(runId, "no full target workspace for the primary project.");
+
+    if (input.launches.proposer.modeId !== "plan") {
+      return this.specGateSkip(
+        runId,
+        `provider ${input.launches.proposer.providerModel} has no plan mode; the formalizer must be read-only.`,
+      );
+    }
+
+    const { cfg, formalDir } = await this.anttConfigFor(runId);
+    const specRoot = specProjectDirForRun(runId);
+    const specCfg: AnttConfig = { ...cfg, cacheDir: path.join(specRoot, "cache") };
+    const libraryName = FORMAL_LIBRARY_NAME;
+    const requiredModule = `${libraryName}.Spec`;
+
+    // Fresh spec project on every pass (revision / resume regenerate it).
+    await rm(specRoot, { recursive: true, force: true }).catch(() => {});
+    await ensureSpecProject(specRoot, libraryName, specCfg);
+
+    // Every property is pinned to module Spec while the gate runs. The debate's draft
+    // signature is a hint for the formalizer, not a lock: the gate records whatever the
+    // accepted Spec.antt declares (the human approves it at the plan gate).
+    const gatedStates = initialPropertyStates(
+      input.properties.map((p) => ({ ...p, requiredModule, signature: undefined })),
+      libraryName,
+    );
+    // The prompt still shows the debate's draft signature as a hint; only verification
+    // ignores it (whatever the accepted Spec.antt declares becomes the locked signature).
+    const promptStates = initialPropertyStates(
+      input.properties.map((p) => ({ ...p, requiredModule })),
+      libraryName,
+    );
+
+    const fingerprintTargets = async (): Promise<Map<string, WorkspaceFingerprint>> => {
+      const out = new Map<string, WorkspaceFingerprint>();
+      for (const t of run.targets.filter(isExecutionTarget)) {
+        out.set(t.workspaceId, await fingerprintWorkspaceTarget(t.cwd, formalDir));
+      }
+      return out;
+    };
+    const baseline = await fingerprintTargets();
+    if ([...baseline.values()].some((f) => !f.ok)) {
+      return this.specGateFail(runId, "could not fingerprint the workspace targets before the first turn");
+    }
+    const detectWorkspaceChanges = async (): Promise<{ changed: string[]; failed: boolean }> => {
+      const now = await fingerprintTargets();
+      const changed: string[] = [];
+      let failed = false;
+      for (const [key, fp] of now) {
+        if (!fp.ok) failed = true;
+        if (JSON.stringify(baseline.get(key)) !== JSON.stringify(fp)) {
+          const target = run.targets.find((t) => t.workspaceId === key);
+          changed.push(target ? `${target.name} (${target.cwd})` : key);
+        }
+      }
+      return { changed, failed };
+    };
+
+    const specExtras = this.memoryAgentExtras(runId, "proposer", input.memory, {
+      "ade/role": "formalizer",
+      "ade/formal": "true",
+    });
+    const formalizerWs = this.paseo.workspaces.ref(primary.workspaceId);
+    const formalizer = await formalizerWs.agents.create({
+      config: {
+        provider: input.launches.proposer.providerModel,
+        ...(input.launches.proposer.modeId ? { modeId: input.launches.proposer.modeId } : {}),
+        ...(specExtras.mcpServers ? { mcpServers: specExtras.mcpServers } : {}),
+      },
+      title: `[ADE Spec] Formalizer — ${run.title.slice(0, 30)}`,
+      labels: specExtras.labels,
+    });
+    this.store.mutate(runId, (r) => {
+      r.specGate = { status: "running", agentId: formalizer.id, attempts: 0 };
+    });
+    this.ensureFormalThread(runId);
+    this.store.appendLog(
+      runId,
+      "info",
+      `AnTT spec gate: formalizer ${formalizer.id} (${input.launches.proposer.providerModel}) drafting Spec.antt for ${input.properties.length} propert${input.properties.length === 1 ? "y" : "ies"}.`,
+    );
+
+    const maxAttempts = run.config.verification?.maxProofAttempts ?? 3;
+    let issues: string[] = [];
+    let lastPostId: string | undefined;
+
+    // The formalizer is archived however the gate ends (ready, failed, aborted, thrown).
+    try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal.aborted) throw new Error("Run canceled.");
+      this.store.mutate(runId, (r) => {
+        if (r.specGate) r.specGate.attempts = attempt;
+      });
+
+      const prompt =
+        attempt === 1
+          ? buildFormalizerPrompt({
+              goal: run.goal,
+              agreedPlanSummary: run.agreedPlanSummary,
+              spec: run.spec ? { title: run.spec.title, markdown: run.spec.markdown } : null,
+              properties: promptStates,
+              libraryName,
+              maxAttempts,
+            })
+          : buildFormalizerFixPrompt({ attempt, maxAttempts, issues });
+
+      const postId = makeId("post");
+      let turnError: string | null = null;
+      try {
+        await this.forumTurn(
+          runId,
+          {
+            id: postId,
+            threadId: FORMAL_THREAD_ID,
+            ...(lastPostId ? { parentId: lastPostId } : {}),
+            authorRole: "formalizer",
+            agentId: formalizer.id,
+            provider: input.launches.proposer.providerModel,
+            kind: "status",
+            summary:
+              attempt === 1
+                ? "Formalizing approved properties into AnTT statements…"
+                : `Spec gate fix (attempt ${attempt}/${maxAttempts})…`,
+          },
+          async () => {
+            const { text } = await runTurnWithPermissionWait(
+              formalizer,
+              prompt,
+              signal,
+              () => this.store.appendLog(runId, "warn", "Formalizer paused awaiting permission in Paseo."),
+              (a, m, err) =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Formalizer turn failed (attempt ${a}/${m}): ${err}. Retrying...`,
+                ),
+            );
+            return { text, value: { text } };
+          },
+          ({ text }) => ({
+            summary:
+              attempt === 1
+                ? "Spec.antt drafted"
+                : `Spec.antt revised (attempt ${attempt}/${maxAttempts})`,
+            body: text.slice(0, 8000),
+          }),
+        );
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // A failed formalizer turn counts as a refused attempt, like a failed proof gate —
+        // but the fingerprint below still runs: a crashed turn may have touched files.
+        turnError = error instanceof Error ? error.message : String(error);
+      }
+      lastPostId = postId;
+
+      // A "read-only" agent that touched a full target — or a fingerprint that failed —
+      // fails the gate; nothing is restored.
+      const { changed, failed: fingerprintFailed } = await detectWorkspaceChanges();
+      if (changed.length > 0 || fingerprintFailed) {
+        const msg = fingerprintFailed && changed.length === 0
+          ? "The workspace fingerprint failed (a git command errored, timed out or was truncated), so the spec gate cannot prove the formalizer stayed read-only. Spec gate failed; nothing was restored."
+          : `The formalizer modified files outside the spec project (targets: ${changed.join(", ")}). Spec gate failed; nothing was restored — review the diff.`;
+        return this.specGateFail(runId, msg);
+      }
+
+      if (turnError !== null) {
+        issues = [turnError];
+        this.store.appendLog(runId, "warn", `AnTT spec gate attempt ${attempt}/${maxAttempts} failed: ${turnError}`);
+        continue;
+      }
+
+      const result = await verifyFormalProject({
+        cfg: specCfg,
+        root: specRoot,
+        libraryName,
+        properties: gatedStates,
+        allowHoles: true,
+        signal,
+      });
+      if (result.ok) {
+        // Lock signatures from the accepted spec (`antt type`, source signature as fallback
+        // for holed declarations) and pin every property to module Spec. A declaration whose
+        // signature cannot be read is a refusal, not an unpinned pass.
+        const finalProperties: FormalProperty[] = [];
+        const sigIssues: string[] = [];
+        for (const p of input.properties) {
+          const qualifiedName = `${requiredModule}.${p.theorem}`;
+          const signature = await theoremSignature({
+            cfg: specCfg,
+            root: specRoot,
+            libraryName,
+            qualifiedName,
+            signal,
+          });
+          if (!signature) {
+            sigIssues.push(`${p.id}: could not read the AnTT signature of \`${qualifiedName}\` from Spec.antt — is the declaration well-formed?`);
+          }
+          finalProperties.push({
+            ...p,
+            requiredModule,
+            ...(signature ? { signature } : {}),
+          });
+        }
+        if (sigIssues.length > 0) {
+          issues = sigIssues;
+          this.store.appendLog(
+            runId,
+            "warn",
+            `AnTT spec gate attempt ${attempt}/${maxAttempts} refused: ${sigIssues[0]}`,
+          );
+          continue;
+        }
+        const specSource = await readFile(path.join(specRoot, "src", "Spec.antt"), "utf8").catch(() => "");
+        const specHash = createHash("sha256").update(specSource).digest("hex");
+        this.store.mutate(runId, (r) => {
+          r.specGate = {
+            status: "ready",
+            agentId: formalizer.id,
+            attempts: attempt,
+            specHash,
+            specSource: specSource.slice(0, 200000),
+          };
+        });
+        this.postVerification(runId, {
+          verdict: "SPEC_READY",
+          summary: `AnTT statements ready: ${finalProperties.length} propert${finalProperties.length === 1 ? "y" : "ies"} in \`${requiredModule}\` (attempt ${attempt}).`,
+          body: specSource.slice(0, 12000),
+        });
+        this.store.appendLog(
+          runId,
+          "info",
+          `AnTT spec gate ready: ${finalProperties.length} statements in ${requiredModule} (specHash ${specHash.slice(0, 12)}…).`,
+        );
+        return finalProperties;
+      }
+
+      issues = result.issues;
+      this.store.appendLog(
+        runId,
+        "warn",
+        `AnTT spec gate attempt ${attempt}/${maxAttempts} refused: ${issues[0] ?? "verification failed"}`,
+      );
+    }
+
+    const msg = `The formalizer could not produce an acceptable Spec.antt after ${maxAttempts} attempt(s). Keeping the natural-language properties; proofs proceed without pinned signatures.`;
+    const body = issues.slice(0, 20).map((i) => `- ${i}`).join("\n") || msg;
+    return this.specGateFail(runId, body);
+    } finally {
+      try {
+        await formalizer.archive();
+      } catch {
+        // Archiving is best-effort; the agent may already be gone.
+      }
+    }
+  }
+
+  /**
+   * After plan approval: copy the accepted Spec.antt into the formal project and declare
+   * `pub mod Spec` in Lib.antt so the prover fills the holes in place.
+   */
+  private async installSpecSource(runId: string, formalRoot: string): Promise<void> {
+    const run = this.store.get(runId);
+    if (run?.specGate?.status !== "ready") return;
+    const specPath = path.join(specProjectDirForRun(runId), "src", "Spec.antt");
+    const content = await readFile(specPath, "utf8").catch(() => null);
+    if (content === null) {
+      this.store.appendLog(runId, "warn", "Spec gate marked ready but Spec.antt is missing; proving without it.");
+      return;
+    }
+    // The cached file must still be exactly what the gate approved — ade_spec_write only
+    // accepts writes while the gate runs, but verify anyway before installing.
+    if (run.specGate.specHash) {
+      const actual = createHash("sha256").update(content).digest("hex");
+      if (actual !== run.specGate.specHash) {
+        this.store.appendLog(
+          runId,
+          "warn",
+          "Spec.antt in the spec cache no longer matches the approved hash; refusing to install it.",
+        );
+        return;
+      }
+    }
+    const target = path.join(formalRoot, "src", "Spec.antt");
+    const existing = await readFile(target, "utf8").catch(() => null);
+    if (existing !== null) {
+      // Already installed (or the prover has since filled its holes on a resumed run) —
+      // never overwrite prover work with the holed copy.
+      this.store.appendLog(runId, "info", "src/Spec.antt already exists in the formal project; leaving it untouched.");
+    } else {
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content, "utf8");
+      this.store.appendLog(runId, "info", `Installed spec-gate statements: src/Spec.antt in ${formalRoot}.`);
+    }
+    const libPath = path.join(formalRoot, "src", "Lib.antt");
+    const lib = await readFile(libPath, "utf8").catch(() => null);
+    if (lib === null) {
+      await writeFile(libPath, "-- Formal model managed by ADE.\n\npub mod Spec\n", "utf8");
+    } else if (!/^\s*pub\s+mod\s+Spec\b/m.test(lib)) {
+      await writeFile(libPath, `${lib.trimEnd()}\n\npub mod Spec\n`, "utf8");
+    }
+  }
+
   /**
    * Turn the debated `formalProperties` into run state: a formal state rooted in the primary
    * workspace, an ADE-owned `formal-model` task, and dependencies from linked code tasks.
@@ -2670,6 +3112,24 @@ export class AdeDebateEngine {
   /** Markdown for the plan gate: what will be proved, about what, and what it will NOT say. */
   private formalPlanGateSection(run: AdeRun): string {
     if (!run.formal || run.formal.properties.length === 0) return "";
+    const specSource = run.specGate?.specSource?.trim();
+    const specStatements =
+      run.specGate?.status === "ready" && specSource
+        ? [
+            "",
+            "## AnTT statements (spec gate)",
+            "The formalizer's `Spec.antt` — approving locks these signatures and module placement:",
+            "```antt",
+            specSource.slice(0, 20000) + (specSource.length > 20000 ? "\n-- … truncated; the installed file is complete" : ""),
+            "```",
+          ]
+        : run.specGate && run.specGate.status !== "ready"
+          ? [
+              "",
+              "## AnTT spec gate",
+              `The spec gate did not produce statements (${run.specGate.status}${run.specGate.notice ? `: ${run.specGate.notice}` : ""}). Properties will be proven from their natural-language statements without pinned AnTT signatures.`,
+            ]
+          : [];
     return [
       "## Formal Properties To Prove (AnTT model)",
       "Approving locks these statements. Proofs are about a model of the design, not the code itself.",
@@ -2678,6 +3138,7 @@ export class AdeDebateEngine {
           `- **${p.id}** \`${p.qualifiedName}\`${p.requirementIds.length > 0 ? ` (${p.requirementIds.join(", ")})` : ""}: ${p.statement}${p.signature ? `\n  Signature: \`${p.signature}\`` : ""}`,
       ),
       `Conformance target: ${run.formal.conformanceMode}.`,
+      ...specStatements,
     ].join("\n");
   }
 
@@ -2804,6 +3265,8 @@ export class AdeDebateEngine {
       if (!formal) throw new Error("Formal verification state is missing for this run.");
       const { cfg } = await this.anttConfigFor(runId, formal);
       const maxAttempts = run.config.verification?.maxProofAttempts ?? 3;
+      // Plan gate approved: install the spec-gate Spec.antt so the prover fills its holes.
+      await this.installSpecSource(runId, formal.root);
 
       const probe = await runProcess(cfg.binary, ["--version"], { cwd: resolveUserPath(task.targetCwd), timeoutMs: 30_000, signal });
       if (probe.outcome === "unavailable") {
@@ -3554,7 +4017,26 @@ export class AdeDebateEngine {
       this.store.appendLog(runId, "warn", warning);
     }
 
-    const formalPlan = formalOn ? await this.planFormal(runId, finalTasks, finalFormalProperties) : null;
+    // AnTT spec gate: a read-only formalizer turns the agreed properties into holed
+    // `Spec.antt` statements (signatures + requiredModule) before the plan gate locks them.
+    let gatedProperties = finalFormalProperties;
+    if (formalOn && finalFormalProperties.length > 0) {
+      const gated = await this.runFormalSpecGate({
+        runId,
+        properties: finalFormalProperties,
+        launches,
+        memory,
+        signal,
+      });
+      if (gated) gatedProperties = gated;
+    } else {
+      // Gate off (or nothing to formalize): drop any stale spec-gate state from an earlier pass.
+      this.store.mutate(runId, (r) => {
+        if (r.specGate) delete r.specGate;
+      });
+    }
+
+    const formalPlan = formalOn ? await this.planFormal(runId, finalTasks, gatedProperties) : null;
 
     let persistedSpecInfo: { title: string; version: number; length: number } | null = null;
     this.store.mutate(runId, (r) => {
@@ -3626,6 +4108,7 @@ export class AdeDebateEngine {
 
     const settingsState = await this.settings.read();
     const s = settingsState.status === "ready" ? settingsState.values : null;
+    const gateContexts = await buildTaskGateContexts({ store: this.store, runId, run, settings: s, signal });
     // Runs created before scaling existed have no scalingMode and keep the fixed pool.
     const scalingMode = run.config.scalingMode ?? "fixed";
     const rawLimit =
@@ -3709,6 +4192,7 @@ export class AdeDebateEngine {
           completedOutputs,
           revisionNote,
           ...(resumeNote ? { resumeNote } : {}),
+          ...(gateContexts.get(task.id) ? { gateContext: gateContexts.get(task.id) } : {}),
           signal,
         }).finally(() => {
           inFlightPromises.delete(task.id);
@@ -3731,9 +4215,10 @@ export class AdeDebateEngine {
     revisionNote?: string;
     /** Set when the task re-runs after a restart interrupted it. */
     resumeNote?: string;
+    gateContext?: TaskGateContext;
     signal: AbortSignal;
   }): Promise<void> {
-    const { runId, task, launches, memory, completedOutputs, revisionNote, resumeNote, signal } = input;
+    const { runId, task, launches, memory, completedOutputs, revisionNote, resumeNote, gateContext, signal } = input;
     const run = this.store.get(runId);
     if (!run) return;
 
@@ -3909,6 +4394,7 @@ export class AdeDebateEngine {
             contextBrief: run.docsContextSummary,
             dependencyOutputs,
             spec: activeSpec,
+            e2eGate: Boolean(gateContext?.e2e),
           }) + (resumeNote ? `\n\n## Resumed After A Restart\n${resumeNote}` : "");
       const basePrompt = formalExecSection ? `${corePrompt}\n\n${formalExecSection}` : corePrompt;
 
@@ -4200,8 +4686,24 @@ export class AdeDebateEngine {
         });
       }
 
-      // Holistic verification loop (Reviewer vs Executor) over the whole task.
-      for (let cycle = 1; cycle <= run.config.maxReviewCycles; cycle++) {
+      // Reviews off still run the output gates once: a failed deslop/e2e result is recorded and
+      // keeps the run from being green, but there is no reviewer cycle to convert it into a fix.
+      if (run.config.maxReviewCycles === 0 && gateContext) {
+        await runTaskQualityGates(this.store, {
+          runId,
+          task,
+          executionCwd,
+          gateContext,
+          ...(lastTaskPostId ? { parentId: lastTaskPostId } : {}),
+          signal,
+        });
+      }
+
+      // Holistic verification loop (Reviewer vs Executor) over the whole task. Gate-only
+      // failures may extend the bound by one cycle at a time, up to maxGateAttempts - 1 extra.
+      let reviewBound = run.config.maxReviewCycles;
+      let extraGateCycles = 0;
+      for (let cycle = 1; cycle <= reviewBound; cycle++) {
         if (signal.aborted) throw new Error("Run canceled.");
 
         updateTask((ex) => {
@@ -4281,6 +4783,27 @@ export class AdeDebateEngine {
             };
           }
         }
+        // Quality gates run only while the review (and conformance) still approves the task.
+        // A gate failure becomes CHANGES_REQUESTED so the normal fix turn gets another attempt.
+        let cycleGateOnly = false;
+        if (parsedReview.verdict === "APPROVED" && gateContext) {
+          const gateOutcome = await runTaskQualityGates(this.store, {
+            runId,
+            task,
+            executionCwd,
+            gateContext,
+            parentId: reviewPostId,
+            signal,
+          });
+          if (gateOutcome.issues.length > 0) {
+            parsedReview = {
+              verdict: "CHANGES_REQUESTED",
+              summary: `Quality gate failed: ${gateOutcome.issues.length} issue(s).`,
+              issues: gateOutcome.issues,
+            };
+            cycleGateOnly = true;
+          }
+        }
         updateTask((ex) => {
           ex.lastReviewVerdict = parsedReview.verdict;
           ex.lastReviewOutput = reviewText;
@@ -4296,7 +4819,19 @@ export class AdeDebateEngine {
           break;
         }
 
-        if (cycle < run.config.maxReviewCycles) {
+        if (parsedReview.verdict === "CHANGES_REQUESTED") {
+          const next = gateCycleBound({
+            cycle,
+            maxReviewCycles: run.config.maxReviewCycles,
+            extraGateCycles,
+            maxGateAttempts: gateContext?.maxGateAttempts ?? 2,
+            lastCycleGateOnly: cycleGateOnly,
+          });
+          extraGateCycles = next.extraGateCycles;
+          reviewBound = next.reviewBound;
+        }
+
+        if (cycle < reviewBound) {
           updateTask((ex) => {
             ex.status = "fixing";
           });

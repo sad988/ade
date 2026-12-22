@@ -109,9 +109,9 @@ export function forumRoleTone(role: ForumAuthorRole): ForumTone {
 }
 
 export function forumVerdictTone(verdict: ForumVerdict | undefined): ForumTone {
-  if (verdict === "CONSENSUS" || verdict === "PLAN_READY" || verdict === "APPROVED" || verdict === "PROVED") return "success";
+  if (verdict === "CONSENSUS" || verdict === "PLAN_READY" || verdict === "APPROVED" || verdict === "PROVED" || verdict === "GATE_PASSED" || verdict === "SPEC_READY") return "success";
   if (verdict === "CONCERNS" || verdict === "CHANGES_REQUESTED") return "warning";
-  if (verdict === "ERROR" || verdict === "PROOF_FAILED") return "danger";
+  if (verdict === "ERROR" || verdict === "PROOF_FAILED" || verdict === "GATE_FAILED" || verdict === "SPEC_FAILED") return "danger";
   return "neutral";
 }
 
@@ -128,6 +128,7 @@ const ROLE_LABEL: Record<ForumAuthorRole, string> = {
   executor: "Người thực thi",
   reviewer: "Người đánh giá",
   prover: "Người chứng minh",
+  formalizer: "Người hình thức hóa",
   verifier: "Người kiểm chứng",
   human: "Bạn",
   system: "Hệ thống",
@@ -146,6 +147,10 @@ const VERDICT_LABEL: Record<ForumVerdict, string> = {
   CHANGES_REQUESTED: "Yêu cầu sửa",
   PROVED: "Đã chứng minh",
   PROOF_FAILED: "Chứng minh thất bại",
+  SPEC_READY: "Đặc tả sẵn sàng",
+  SPEC_FAILED: "Đặc tả thất bại",
+  GATE_PASSED: "Cổng kiểm thử đạt",
+  GATE_FAILED: "Cổng kiểm thử thất bại",
   ERROR: "Lỗi",
 };
 

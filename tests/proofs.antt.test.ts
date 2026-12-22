@@ -55,6 +55,8 @@ const HEADLINE_THEOREMS = [
   "Gate.G10-cap-holds",
   "Gate.G10b-cap-lowers-only",
   "Gate.G11-rpc-default-source-is-capped",
+  "Gate.G12-green-with-gates",
+  "Gate.G13-failed-gate-needs-human-to-commit",
   "CommitType.C1-normalize-idempotent",
   "CommitType.C2-prefix-iff-normalizes",
   "CommitType.C3-prefix-stripped",

@@ -77,6 +77,46 @@ export const adeSettingsSchema = z.object({
   blockAutoApproveOnConflicts: z.boolean().default(true),
   /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
   dailyDigestHour: z.number().int().min(-1).max(23).default(18),
+  // Quality gates (ade-config v9): output-testing gates run inside the review loop.
+  // Every gate is off by default; with all of them off a run behaves exactly as before.
+  qualityGates: z
+    .object({
+      /** deslop-please: no new lint debt relative to the task's base. */
+      deslop: z
+        .object({
+          enabled: z.boolean().default(false),
+          binaryPath: z.string().default("deslop-please"),
+          /** deslop-please --lang value; "auto" reads every language found. */
+          lang: z
+            .enum(["auto", "rust", "typescript", "go", "python", "swift", "java", "kotlin", "cpp"])
+            .default("auto"),
+          ignoreLints: z.array(z.string()).default([]),
+          timeoutSeconds: z.number().int().min(5).max(3600).default(300),
+        })
+        .prefault({}),
+      /** End-to-end command run in each task's execution cwd after the review approves. */
+      e2e: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** argv (no shell); required when commandSource is "settings". */
+          command: z.array(z.string()).default([]),
+          /** "settings": always the configured command; "manifest": `<cwd>/.ade/e2e.json` may override. */
+          commandSource: z.enum(["settings", "manifest"]).default("settings"),
+          timeoutSeconds: z.number().int().min(5).max(3600).default(600),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
+  /** AnTT spec gate: a read-only formalizer writes Spec.antt statements before the plan gate. */
+  formalSpecGate: z.boolean().default(false),
+  /** Extra review-loop cycles granted to gate failures only (1–6). */
+  maxGateAttempts: z.number().int().min(1).max(6).default(2),
+  /** Setup agent (gate installer): absolute roots it may write under. Empty = setup unavailable. */
+  setupAllowedRoots: z.array(z.string()).default([]),
+  /** Minutes a needs-bypass setup permission may wait for a person before it is denied. */
+  setupPermissionTimeoutMinutes: z.number().int().min(1).max(120).default(15),
+  /** Apply a verified setup report without asking (still requires every check to pass). */
+  setupAutoApply: z.boolean().default(false),
 });
 
 export type AdeSettings = z.infer<typeof adeSettingsSchema>;
@@ -84,7 +124,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 8,
+  version: 9,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
@@ -93,6 +133,8 @@ export const adeSettings = defineSettings({
     if (fromVersion < 8 && (raw.deliveryMode === "pull_request" || raw.deliveryMode === "branch")) {
       raw.deliveryMode = "commit";
     }
+    // v9 adds quality gates, the AnTT spec gate and the setup agent; every gate defaults to off,
+    // so a migrated v8 configuration behaves exactly like v8.
     return adeSettingsSchema.parse(raw);
   },
 });
