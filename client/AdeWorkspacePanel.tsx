@@ -1,12 +1,26 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useSubscription, useWorkspace } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { adeEventsSub, type AdeRunSummary, listRunsRpc } from "../shared/contracts";
+import { ActionButton, EmptyState, ProgressBar, StatusDot, toneColors, type UiTone } from "./components/ui-primitives";
 import { NewRunForm } from "./components/NewRunForm";
 import { runStatusMeta, StatusBadge } from "./components/StatusBadge";
+import { relativeTime } from "./lib/queue-helpers";
+import { countRunsByLane, progressRatio, runLaneOf, RUN_LANE_LABELS, type RunLane } from "./lib/run-board-helpers";
+import { radius, rail, spacing } from "./lib/ui-tokens";
+
+/** Semantic tone per board lane, matching AdeScreen's run list. */
+const LANE_TONE: Record<RunLane, UiTone> = {
+  needs_action: "warning",
+  active: "accent",
+  done: "success",
+  stopped: "danger",
+};
+
+const STATS_LANES: readonly RunLane[] = ["needs_action", "active", "done"];
 
 export function AdeWorkspacePanel({
   workspaceId,
@@ -40,6 +54,8 @@ export function AdeWorkspacePanel({
     ? runs.filter((r) => r.targetNames.includes(wsName))
     : runs;
   const displayRuns = matchingRuns.length > 0 ? matchingRuns : runs;
+  const laneCounts = countRunsByLane(displayRuns);
+  const laneColor = (runLane: RunLane) => toneColors(theme, LANE_TONE[runLane]).fg;
 
   const smSize = theme.fontSize?.sm ?? 12;
   const baseSize = theme.fontSize?.base ?? 14;
@@ -102,54 +118,71 @@ export function AdeWorkspacePanel({
           </Text>
         </View>
 
-        <Pressable
-          accessibilityRole="button"
+        <ActionButton
+          label="Tranh luận mới"
+          icon="Plus"
+          variant="primary"
+          theme={theme}
           onPress={() => setShowCreate(true)}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            borderRadius: 8,
-            backgroundColor: theme.colors.accent,
-          }}
-        >
-          <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
-          <Text
-            style={{
-              color: theme.colors.accentForeground,
-              fontSize: smSize,
-              fontWeight: "700",
-            }}
-          >
-            Tranh luận mới
-          </Text>
-        </Pressable>
+        />
       </View>
+
+      {displayRuns.length > 0 ? (
+        <View style={{ flexDirection: "row", gap: spacing.sm }}>
+          {STATS_LANES.map((l) => {
+            const colors = toneColors(theme, LANE_TONE[l]);
+            return (
+              <View
+                key={l}
+                style={{
+                  flex: 1,
+                  alignItems: "center",
+                  gap: 2,
+                  paddingVertical: spacing.sm,
+                  paddingHorizontal: spacing.xs,
+                  borderRadius: radius.md,
+                  backgroundColor: theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <StatusDot color={colors.fg} size={7} />
+                  <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "800" }}>
+                    {laneCounts[l]}
+                  </Text>
+                </View>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700" }}>
+                  {RUN_LANE_LABELS[l]}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
 
       {displayRuns.length === 0 ? (
         <View
           style={{
-            padding: 16,
-            borderRadius: 10,
+            borderRadius: radius.lg,
             backgroundColor: theme.colors.surface1,
             borderWidth: 1,
             borderColor: theme.colors.border,
-            gap: 8,
+            overflow: "hidden",
           }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "600" }}>
-            Sẵn sàng tranh luận tự động giữa nhiều agent
-          </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            Bắt đầu một lượt chạy để đọc tài liệu từ workspace này và các thư mục kiến thức chung,
-            tranh luận kế hoạch với agent Đề xuất/Phản biện, rồi thực thi trong các worktree riêng biệt.
-          </Text>
+          <EmptyState
+            icon="Play"
+            title="Sẵn sàng tranh luận tự động giữa nhiều agent"
+            message="Bắt đầu một lượt chạy để đọc tài liệu từ workspace này và các thư mục kiến thức chung, tranh luận kế hoạch với agent Đề xuất/Phản biện, rồi thực thi trong các worktree riêng biệt."
+            theme={theme}
+          />
         </View>
       ) : (
         displayRuns.map((run) => {
           const meta = runStatusMeta(run.status);
+          const runLane = runLaneOf(run.status);
+          const rel = relativeTime(run.updatedAt);
           return (
             <Pressable
               key={run.id}
@@ -160,27 +193,67 @@ export function AdeWorkspacePanel({
                 }
               }}
               style={{
-                padding: 12,
-                borderRadius: 10,
+                flexDirection: "row",
+                borderRadius: radius.lg,
                 backgroundColor: theme.colors.surface1,
                 borderWidth: 1,
                 borderColor: run.hasPendingGate ? theme.colors.statusWarning : theme.colors.border,
-                gap: 6,
+                overflow: "hidden",
               }}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  Vòng {run.currentRound}/{run.maxRounds} · {run.completedTaskCount}/{run.taskCount} tác vụ
-                  {run.formalTotal ? ` · ∀ ${run.formalProved ?? 0}/${run.formalTotal}` : ""}
+              <View style={{ width: rail.width, backgroundColor: laneColor(runLane) }} />
+              <View style={{ flex: 1, padding: spacing.md, gap: spacing.xs }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    justifyContent: "space-between",
+                    gap: 6,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                      flex: 1,
+                    }}
+                  >
+                    <StatusBadge label={meta.label} tone={meta.tone} theme={theme} dot />
+                    {run.formalTotal ? (
+                      <StatusBadge
+                        label={`∀ ${run.formalProved ?? 0}/${run.formalTotal} đã chứng minh`}
+                        tone={(run.formalProved ?? 0) === run.formalTotal ? "success" : "warning"}
+                        theme={theme}
+                      />
+                    ) : null}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: smSize, flexShrink: 0 }}
+                  >
+                    Vòng {run.currentRound}/{run.maxRounds} · {run.completedTaskCount}/{run.taskCount} tác vụ
+                  </Text>
+                </View>
+                <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
+                  {run.title}
                 </Text>
+                <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                  {run.goal}
+                </Text>
+                {run.taskCount > 0 ? (
+                  <ProgressBar
+                    ratio={progressRatio(run.completedTaskCount, run.taskCount)}
+                    theme={theme}
+                    color={laneColor(runLane)}
+                    height={5}
+                  />
+                ) : null}
+                {rel ? (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>{rel}</Text>
+                ) : null}
               </View>
-              <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-                {run.title}
-              </Text>
-              <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                {run.goal}
-              </Text>
             </Pressable>
           );
         })

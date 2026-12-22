@@ -1,5 +1,7 @@
 import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
 import {
+  Icon,
   Loading,
   SettingsAction,
   SettingsCard,
@@ -12,10 +14,12 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { listProvidersRpc } from "../shared/contracts";
 import { type AdeSettings, adeSettings, adeSettingsSchema } from "../shared/settings";
+import { StatusBadge, type BadgeTone } from "./components/StatusBadge";
+import { spacing } from "./lib/ui-tokens";
 import {
   type DocLimitErrors,
   validateAllDocLimits,
@@ -59,6 +63,25 @@ const splitList = (text: string) =>
     .map((p) => p.trim())
     .filter(Boolean);
 
+const PERMISSION_MODE_BADGE: Record<
+  AdeSettings["agentPermissionMode"],
+  { label: string; tone: BadgeTone }
+> = {
+  autonomous: { label: "Tự chủ", tone: "accent" },
+  guarded: { label: "Có kiểm soát", tone: "warning" },
+  provider_default: { label: "Mặc định provider", tone: "neutral" },
+};
+
+const GATE_POLICY_BADGE: Record<
+  AdeSettings["intakeDefaultGatePolicy"],
+  { label: string; tone: BadgeTone }
+> = {
+  manual: { label: "Cổng: thủ công", tone: "warning" },
+  review_plan: { label: "Cổng: duyệt kế hoạch", tone: "accent" },
+  auto_if_green: { label: "Cổng: tự động nếu đạt", tone: "success" },
+  full_auto: { label: "Cổng: toàn tự động", tone: "success" },
+};
+
 const APPROVAL_TIMEOUT_OPTIONS = [
   { label: "Tắt (chờ vô thời hạn)", value: "0" },
   { label: "1 phút", value: "1" },
@@ -69,6 +92,51 @@ const APPROVAL_TIMEOUT_OPTIONS = [
   { label: "60 phút", value: "60" },
   { label: "120 phút", value: "120" },
 ];
+
+function OverviewRow({
+  icon,
+  label,
+  theme,
+  children,
+}: {
+  icon: string;
+  label: string;
+  theme: PluginTheme;
+  children: ReactNode;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: spacing.md,
+        paddingVertical: spacing.xs,
+      }}
+    >
+      <Icon name={icon} size={14} color={theme.colors.foregroundMuted} />
+      <Text
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: theme.fontSize?.sm ?? 12,
+          flex: 1,
+        }}
+      >
+        {label}
+      </Text>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          justifyContent: "flex-end",
+          gap: spacing.xs,
+          flexShrink: 1,
+        }}
+      >
+        {children}
+      </View>
+    </View>
+  );
+}
 
 export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const toast = useToast();
@@ -180,7 +248,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   if (settingsState.status === "error" || settingsState.status === "invalid") {
     return (
       <View style={{ padding: 16, gap: 10 }}>
-        <Text style={{ color: theme.colors.statusDanger ?? "#dc2626" }}>
+        <Text style={{ color: theme.colors.statusDanger }}>
           Lỗi cài đặt: {settingsState.error}
         </Text>
         <SettingsAction
@@ -275,9 +343,120 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     }
   };
 
+  const providerCount = providersQuery.data?.providers.length;
+  const memoryIntegrationCount =
+    (draft.hindsightEnabled ? 1 : 0) + (draft.graphifyEnabled ? 1 : 0);
+  const conformanceShort =
+    draft.conformanceMode === "property_tests"
+      ? "kiểm thử thuộc tính"
+      : draft.conformanceMode === "differential"
+        ? "kiểm thử vi sai"
+        : "đánh giá";
+
   return (
     <View style={{ gap: 20 }}>
-      <SettingsSection title="Tự chủ & cổng duyệt an toàn">
+      <SettingsSection title="Tổng quan cấu hình">
+        <SettingsCard>
+          <OverviewRow icon="ShieldCheck" label="Cổng duyệt an toàn" theme={theme}>
+            <StatusBadge
+              label={`Kế hoạch: ${draft.requirePlanApproval ? "bật" : "tắt"}`}
+              tone={draft.requirePlanApproval ? "accent" : "neutral"}
+              theme={theme}
+            />
+            <StatusBadge
+              label={`Kết quả: ${draft.requireFinalApproval ? "bật" : "tắt"}`}
+              tone={draft.requireFinalApproval ? "accent" : "neutral"}
+              theme={theme}
+            />
+          </OverviewRow>
+          <OverviewRow icon="Layers" label="Chế độ liên tục" theme={theme}>
+            <StatusBadge
+              label={`Tối đa ${draft.maxActiveRuns} chạy`}
+              tone="neutral"
+              theme={theme}
+            />
+            <StatusBadge
+              label={
+                draft.deliveryMode === "commit" ? "Commit tại máy" : "Để chưa commit"
+              }
+              tone={draft.deliveryMode === "commit" ? "accent" : "neutral"}
+              theme={theme}
+            />
+          </OverviewRow>
+          <OverviewRow icon="MessagesSquare" label="Tranh luận & đặc tả" theme={theme}>
+            <StatusBadge
+              label={`${draft.defaultMaxDebateRounds} vòng · ${draft.defaultMaxReviewCycles} đánh giá`}
+              tone="neutral"
+              theme={theme}
+            />
+            <StatusBadge
+              label={
+                draft.defaultScalingMode === "auto"
+                  ? `Tự động ≤${draft.defaultMaxAutoConcurrency}`
+                  : `Cố định ${draft.defaultMaxConcurrentTasks}`
+              }
+              tone="accent"
+              theme={theme}
+            />
+            <StatusBadge
+              label={draft.specMode === "embedded" ? "Đặc tả nhúng" : "Đặc tả tắt"}
+              tone={draft.specMode === "embedded" ? "accent" : "neutral"}
+              theme={theme}
+            />
+          </OverviewRow>
+          <OverviewRow icon="BadgeCheck" label="Kiểm chứng AnTT" theme={theme}>
+            <StatusBadge
+              label={
+                draft.verificationMode === "antt"
+                  ? `AnTT · ${conformanceShort}`
+                  : "Tắt"
+              }
+              tone={draft.verificationMode === "antt" ? "accent" : "neutral"}
+              theme={theme}
+            />
+          </OverviewRow>
+          <OverviewRow icon="Brain" label="Bộ nhớ & đồ thị" theme={theme}>
+            <StatusBadge
+              label={
+                draft.memoryEnabled
+                  ? `Bật · ${memoryIntegrationCount}/2 tích hợp`
+                  : "Tắt"
+              }
+              tone={draft.memoryEnabled ? "success" : "neutral"}
+              theme={theme}
+            />
+          </OverviewRow>
+          <OverviewRow icon="Bot" label="Nhà cung cấp" theme={theme}>
+            <StatusBadge
+              label={
+                providerCount === undefined
+                  ? "Đang tải…"
+                  : `${providerCount} nhà cung cấp`
+              }
+              tone={providerCount ? "accent" : "neutral"}
+              theme={theme}
+            />
+          </OverviewRow>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        title="Tự chủ & cổng duyệt an toàn"
+        trailing={
+          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+            <StatusBadge
+              label={PERMISSION_MODE_BADGE[draft.agentPermissionMode].label}
+              tone={PERMISSION_MODE_BADGE[draft.agentPermissionMode].tone}
+              theme={theme}
+            />
+            <StatusBadge
+              label={`${(draft.requirePlanApproval ? 1 : 0) + (draft.requireFinalApproval ? 1 : 0)}/2 cổng`}
+              tone={draft.requirePlanApproval && draft.requireFinalApproval ? "neutral" : "warning"}
+              theme={theme}
+            />
+          </View>
+        }
+      >
         <SettingsCard>
           <SettingsSwitch
             label="Duyệt kế hoạch trước khi thực thi"
@@ -393,7 +572,23 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Chế độ liên tục (Hàng đợi & tiếp nhận)">
+      <SettingsSection
+        title="Chế độ liên tục (Hàng đợi & tiếp nhận)"
+        trailing={
+          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+            <StatusBadge
+              label={`≤${draft.maxActiveRuns} chạy song song`}
+              tone="neutral"
+              theme={theme}
+            />
+            <StatusBadge
+              label={GATE_POLICY_BADGE[draft.intakeDefaultGatePolicy].label}
+              tone={GATE_POLICY_BADGE[draft.intakeDefaultGatePolicy].tone}
+              theme={theme}
+            />
+          </View>
+        }
+      >
         <SettingsCard>
           <SettingsSelect
             label="Số lượt chạy đồng thời"
@@ -523,7 +718,23 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Commit & tóm tắt">
+      <SettingsSection
+        title="Commit & tóm tắt"
+        trailing={
+          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+            <StatusBadge
+              label={draft.deliveryMode === "commit" ? "Commit tại máy" : "Nhánh ade/*"}
+              tone={draft.deliveryMode === "commit" ? "accent" : "neutral"}
+              theme={theme}
+            />
+            <StatusBadge
+              label={draft.dailyDigestHour >= 0 ? `Digest ${draft.dailyDigestHour}:00` : "Digest tắt"}
+              tone="neutral"
+              theme={theme}
+            />
+          </View>
+        }
+      >
         <SettingsCard>
           <SettingsSelect
             label="Lượt chạy đã hoàn tất"
@@ -567,7 +778,23 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Tranh luận, đặc tả & kiểm chứng">
+      <SettingsSection
+        title="Tranh luận, đặc tả & kiểm chứng"
+        trailing={
+          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+            <StatusBadge
+              label={`${draft.defaultMaxDebateRounds} vòng · ${draft.defaultMaxReviewCycles} đánh giá`}
+              tone="neutral"
+              theme={theme}
+            />
+            <StatusBadge
+              label={draft.specMode === "embedded" ? "Đặc tả nhúng" : "Đặc tả tắt"}
+              tone={draft.specMode === "embedded" ? "accent" : "neutral"}
+              theme={theme}
+            />
+          </View>
+        }
+      >
         <SettingsCard>
           <SettingsSelect
             label="Số vòng tranh luận tối đa mặc định"
@@ -656,7 +883,20 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Kiểm chứng hình thức (AnTT)">
+      <SettingsSection
+        title="Kiểm chứng hình thức (AnTT)"
+        trailing={
+          <StatusBadge
+            label={
+              draft.verificationMode === "antt"
+                ? `AnTT · ${conformanceShort}`
+                : "Tắt"
+            }
+            tone={draft.verificationMode === "antt" ? "accent" : "neutral"}
+            theme={theme}
+          />
+        }
+      >
         <SettingsCard>
           <SettingsSelect
             label="Kiểm chứng hình thức"
@@ -780,7 +1020,16 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Quét tài liệu">
+      <SettingsSection
+        title="Quét tài liệu"
+        trailing={
+          <StatusBadge
+            label={`${draft.docMaxFiles} tệp · ${Math.round(draft.docTotalMaxChars / 1000)}k ký tự`}
+            tone="neutral"
+            theme={theme}
+          />
+        }
+      >
         <SettingsCard>
           <SettingsInput
             key={`docMaxFiles-${inputScopeKey}`}
@@ -839,7 +1088,20 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Nhà cung cấp mặc định theo vai trò">
+      <SettingsSection
+        title="Nhà cung cấp mặc định theo vai trò"
+        trailing={
+          <StatusBadge
+            label={
+              providerCount === undefined
+                ? "Đang tải…"
+                : `${providerCount} nhà cung cấp`
+            }
+            tone={providerCount ? "accent" : "neutral"}
+            theme={theme}
+          />
+        }
+      >
         <SettingsCard>
           <SettingsSelect
             label="Người đề xuất (kiến trúc sư chính)"
@@ -906,7 +1168,20 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Bộ nhớ & đồ thị tri thức (hindsight + graphify)">
+      <SettingsSection
+        title="Bộ nhớ & đồ thị tri thức (hindsight + graphify)"
+        trailing={
+          <StatusBadge
+            label={
+              draft.memoryEnabled
+                ? `Bật · ${memoryIntegrationCount}/2 tích hợp`
+                : "Tắt"
+            }
+            tone={draft.memoryEnabled ? "success" : "neutral"}
+            theme={theme}
+          />
+        }
+      >
         <SettingsCard>
           <SettingsSwitch
             label="Bật tích hợp bộ nhớ"
@@ -997,7 +1272,16 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Đường dẫn tri thức chung">
+      <SettingsSection
+        title="Đường dẫn tri thức chung"
+        trailing={
+          <StatusBadge
+            label={`${draft.knowledgePaths.length} đường dẫn`}
+            tone={draft.knowledgePaths.length > 0 ? "accent" : "neutral"}
+            theme={theme}
+          />
+        }
+      >
         <SettingsCard>
           <SettingsInput
             key={`knowledgePaths-${inputScopeKey}`}
@@ -1025,7 +1309,12 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Đặt lại">
+      <SettingsSection
+        title="Đặt lại"
+        trailing={
+          <StatusBadge label="Mặc định" tone="neutral" theme={theme} />
+        }
+      >
         <SettingsCard>
           <SettingsAction
             label="Đặt lại cài đặt ADE"

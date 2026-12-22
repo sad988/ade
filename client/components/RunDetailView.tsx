@@ -21,19 +21,38 @@ import {
   firstExecutionTarget,
   isExecutionTarget,
   listRunsRpc,
+  type RunLogEntry,
   type WorkspaceTaskExecution,
+  type WorkspaceTaskPlan,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
 import { GATE_POLICY_OPTIONS } from "../lib/queue-helpers";
+import {
+  pipelineStagesForRun,
+  progressRatio,
+  type PipelineStage,
+  type PipelineStageStatus,
+} from "../lib/run-board-helpers";
+import { radius, rail, spacing } from "../lib/ui-tokens";
 import { FormalHeaderBadges, FormalPanel } from "./FormalPanel";
 import { ForumView } from "./ForumView";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
+import {
+  ActionButton,
+  FilterChip,
+  ProgressBar,
+  StatusDot,
+  toneColors,
+  type UiTone,
+} from "./ui-primitives";
 
 function formatTimestamp(iso: string): string {
   return `${iso.replace("T", " ").slice(0, 19)} UTC`;
 }
 
 type DetailTab = "forum" | "debate" | "execution" | "docs";
+type LogLevelFilter = "all" | "warn" | "error";
+type Theme = PluginSurfaceProps["theme"];
 
 const ROLE_LABELS: Record<DebateMessage["role"], string> = {
   proposer: "ĐỀ XUẤT",
@@ -88,6 +107,331 @@ function taskTone(status: WorkspaceTaskExecution["status"]) {
     return "accent" as const;
   }
   return "neutral" as const;
+}
+
+const PIPELINE_STAGE_STATUS_LABELS: Record<PipelineStageStatus, string> = {
+  done: "Xong",
+  active: "Đang chạy",
+  pending: "Chờ",
+  skipped: "Bỏ qua",
+  failed: "Lỗi",
+  canceled: "Đã hủy",
+};
+
+function pipelineStageTone(status: PipelineStageStatus): UiTone {
+  if (status === "done") return "success";
+  if (status === "active") return "accent";
+  if (status === "failed") return "danger";
+  return "neutral";
+}
+
+function PipelineStepper({ stages, theme }: { stages: PipelineStage[]; theme: Theme }) {
+  const smSize = theme.fontSize?.sm ?? 12;
+  const required = stages.filter((stage) => stage.status !== "skipped");
+  const doneCount = required.filter((stage) => stage.status === "done").length;
+
+  return (
+    <View
+      style={{
+        padding: spacing.md,
+        borderRadius: radius.lg,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        gap: spacing.sm,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "800" }}>Tiến trình</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+          {doneCount}/{required.length} giai đoạn
+        </Text>
+      </View>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={{ alignItems: "flex-start" }}
+      >
+        {stages.map((stage, index) => {
+          const tone = pipelineStageTone(stage.status);
+          const colors = toneColors(theme, tone);
+          const previous = index > 0 ? stages[index - 1] : undefined;
+          const connectorColor = previous
+            ? toneColors(theme, pipelineStageTone(previous.status)).border
+            : theme.colors.border;
+          const muted = stage.status === "pending" || stage.status === "skipped";
+          return (
+            <View key={stage.id} style={{ flexDirection: "row", alignItems: "flex-start" }}>
+              {index > 0 ? (
+                <View style={{ width: 18, height: 2, marginTop: 8, backgroundColor: connectorColor }} />
+              ) : null}
+              <View style={{ width: 116, gap: 4 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <StatusDot color={colors.fg} size={9} pulse={stage.status === "active"} />
+                  <Text
+                    numberOfLines={2}
+                    style={{
+                      flexShrink: 1,
+                      color: muted ? theme.colors.foregroundMuted : theme.colors.foreground,
+                      fontSize: smSize,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {stage.label}
+                  </Text>
+                </View>
+                <Text style={{ color: colors.fg, fontSize: smSize, fontWeight: "600" }} numberOfLines={2}>
+                  {PIPELINE_STAGE_STATUS_LABELS[stage.status]}
+                  {stage.meta ? ` · ${stage.meta}` : ""}
+                </Text>
+              </View>
+            </View>
+          );
+        })}
+      </ScrollView>
+    </View>
+  );
+}
+
+function PlanTaskRow({
+  task,
+  checked,
+  theme,
+  onToggle,
+}: {
+  task: WorkspaceTaskPlan;
+  checked: boolean;
+  theme: Theme;
+  onToggle: () => void;
+}) {
+  const smSize = theme.fontSize?.sm ?? 12;
+  const badges = [
+    task.kind === "formal" ? "Mô hình hình thức" : null,
+    task.useWorktree ? `worktree${task.branchName ? `: ${task.branchName}` : ""}` : "tại máy",
+    task.dependsOn.length > 0 ? `${task.dependsOn.length} phụ thuộc` : null,
+    task.parts && task.parts.length > 0 ? `${task.parts.length} phần` : null,
+  ].filter(Boolean) as string[];
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: checked }}
+      onPress={onToggle}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: spacing.sm,
+        padding: spacing.sm,
+        borderRadius: radius.md,
+        backgroundColor: theme.colors.surface0,
+        borderWidth: 1,
+        borderColor: checked ? theme.colors.accent : theme.colors.border,
+        borderLeftWidth: rail.width,
+        borderLeftColor: checked ? theme.colors.accent : theme.colors.border,
+        opacity: pressed ? 0.85 : 1,
+      })}
+    >
+      <Icon
+        name={checked ? "CheckCircle2" : "Circle"}
+        size={16}
+        color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <View style={{ flex: 1, gap: 3 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>{task.title}</Text>
+        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+          {task.targetCwd}
+        </Text>
+        {badges.length > 0 ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+            {badges.map((badge) => (
+              <StatusBadge key={badge} label={badge} tone="neutral" theme={theme} />
+            ))}
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+}
+
+function ExecutionCard({
+  ex,
+  theme,
+  hostId,
+  navigation,
+}: {
+  ex: WorkspaceTaskExecution;
+  theme: Theme;
+  hostId: string;
+  navigation: PluginSurfaceProps["navigation"];
+}) {
+  const smSize = theme.fontSize?.sm ?? 12;
+  const baseSize = theme.fontSize?.base ?? 14;
+  const codeSize = theme.fontSize?.code ?? 13;
+  const partsTotal = ex.partsTotal ?? 0;
+  const partsCompleted = ex.partsCompleted ?? 0;
+  const progress = partsTotal > 0 ? progressRatio(partsCompleted, partsTotal) : undefined;
+  const railColor = toneColors(theme, taskTone(ex.status)).fg;
+  const progressColor =
+    ex.status === "completed"
+      ? theme.colors.statusSuccess
+      : ex.status === "failed"
+        ? theme.colors.statusDanger
+        : ex.openIssues
+          ? theme.colors.statusWarning
+          : theme.colors.accent;
+
+  return (
+    <View
+      style={{
+        borderRadius: radius.lg,
+        overflow: "hidden",
+        flexDirection: "row",
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: ex.status === "failed" ? theme.colors.statusDanger : theme.colors.border,
+      }}
+    >
+      <View style={{ width: rail.width, backgroundColor: railColor }} />
+      <View style={{ flex: 1, padding: spacing.md, gap: spacing.sm }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <StatusBadge label={TASK_STATUS_LABELS[ex.status] ?? ex.status} tone={taskTone(ex.status)} theme={theme} />
+          {ex.partsTotal !== undefined && ex.partsTotal > 1 ? (
+            <StatusBadge
+              label={`Phần ${ex.partsCompleted ?? 0}/${ex.partsTotal}`}
+              tone="neutral"
+              theme={theme}
+            />
+          ) : null}
+          {ex.openIssues ? (
+            <StatusBadge label={`${ex.openIssues} vấn đề còn mở`} tone="warning" theme={theme} />
+          ) : null}
+          {ex.lastReviewVerdict ? (
+            <StatusBadge
+              label={`Đánh giá: ${ex.lastReviewVerdict}`}
+              tone={ex.lastReviewVerdict === "APPROVED" ? "success" : "warning"}
+              theme={theme}
+            />
+          ) : null}
+          <Text
+            numberOfLines={2}
+            style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}
+          >
+            {ex.title}
+          </Text>
+        </View>
+
+        {progress !== undefined ? (
+          <View style={{ gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Tiến độ phần</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
+                {partsCompleted}/{partsTotal}
+              </Text>
+            </View>
+            <ProgressBar ratio={progress} theme={theme} color={progressColor} height={6} />
+          </View>
+        ) : null}
+
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+          CWD: {ex.executionCwd ?? ex.targetCwd}
+          {ex.isWorktree && ex.branchName ? ` · Nhánh: ${ex.branchName}` : ""}
+        </Text>
+
+        {ex.executorProvider ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+            Người thực thi: {ex.executorProvider}
+            {ex.reviewerProvider ? ` · Người đánh giá: ${ex.reviewerProvider} (số chu kỳ: ${ex.reviewCycles})` : ""}
+          </Text>
+        ) : null}
+
+        {ex.error ? (
+          <Text style={{ color: theme.colors.statusDanger, fontSize: smSize }}>{ex.error}</Text>
+        ) : null}
+
+        {ex.diffStat ? (
+          <View
+            style={{
+              padding: spacing.sm,
+              borderRadius: radius.md,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              gap: 4,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Icon name="GitPullRequest" size={13} color={theme.colors.foregroundMuted} />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize, fontWeight: "700" }}>
+                  Thay đổi
+                </Text>
+              </View>
+              {ex.diffFiles?.length ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                  {ex.diffFiles.length} file
+                </Text>
+              ) : null}
+            </View>
+            <Text style={{ color: theme.colors.foreground, fontSize: codeSize, fontFamily: "monospace" }}>
+              {ex.diffStat}
+            </Text>
+          </View>
+        ) : null}
+
+        {ex.lastExecutorOutput ? (
+          <View
+            style={{
+              padding: spacing.sm,
+              borderRadius: radius.md,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Markdown>{ex.lastExecutorOutput}</Markdown>
+          </View>
+        ) : null}
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
+          {ex.executionWorkspaceId && navigation ? (
+            <ActionButton
+              label="Mở workspace"
+              icon="Folder"
+              variant="secondary"
+              compact
+              theme={theme}
+              onPress={() =>
+                navigation.openWorkspace({
+                  workspaceId: ex.executionWorkspaceId!,
+                  serverId: hostId,
+                })
+              }
+            />
+          ) : null}
+          {ex.executorAgentId && navigation ? (
+            <ActionButton
+              label="Mở người thực thi"
+              icon="Bot"
+              variant="secondary"
+              compact
+              theme={theme}
+              onPress={() => navigation.openAgent({ agentId: ex.executorAgentId!, serverId: hostId })}
+            />
+          ) : null}
+          {ex.reviewerAgentId && navigation ? (
+            <ActionButton
+              label="Mở người đánh giá"
+              icon="UserCheck"
+              variant="secondary"
+              compact
+              theme={theme}
+              onPress={() => navigation.openAgent({ agentId: ex.reviewerAgentId!, serverId: hostId })}
+            />
+          ) : null}
+        </View>
+      </View>
+    </View>
+  );
 }
 
 function CollapsibleCard({
@@ -228,62 +572,38 @@ function DebateMessageCard({
 
       <Text style={{ color: theme.colors.foreground, fontSize: baseSize }}>{msg.summary}</Text>
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
         {msg.fullText ? (
-          <Pressable
-            accessibilityRole="button"
+          <ActionButton
+            label={expanded ? "Ẩn toàn bộ tin nhắn" : "Đọc toàn bộ tin nhắn"}
+            icon={expanded ? "ChevronUp" : "ChevronDown"}
+            variant="secondary"
+            compact
+            theme={theme}
             onPress={() => setExpanded((v) => !v)}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: 6,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              {expanded ? "Ẩn toàn bộ tin nhắn" : "Đọc toàn bộ tin nhắn"}
-            </Text>
-          </Pressable>
+          />
         ) : null}
 
         {msg.agentId && typeof AgentChat === "function" ? (
-          <Pressable
-            accessibilityRole="button"
+          <ActionButton
+            label={showChat ? "Ẩn trò chuyện agent" : "Trò chuyện tại chỗ"}
+            icon="MessageSquare"
+            variant="secondary"
+            compact
+            theme={theme}
             onPress={() => setShowChat((v) => !v)}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: 6,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              {showChat ? "Ẩn trò chuyện agent" : "Trò chuyện tại chỗ"}
-            </Text>
-          </Pressable>
+          />
         ) : null}
 
         {msg.agentId && navigation ? (
-          <Pressable
-            accessibilityRole="button"
+          <ActionButton
+            label="Mở tab agent"
+            icon="ExternalLink"
+            variant="secondary"
+            compact
+            theme={theme}
             onPress={() => navigation.openAgent({ agentId: msg.agentId!, serverId: hostId })}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: 6,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.accent, fontSize: smSize, fontWeight: "600" }}>
-              Mở tab agent
-            </Text>
-          </Pressable>
+          />
         ) : null}
       </View>
 
@@ -342,6 +662,7 @@ export function RunDetailView({
   const [gateNote, setGateNote] = useState("");
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
+  const [logLevelFilter, setLogLevelFilter] = useState<LogLevelFilter>("all");
 
   const listRuns = useRpc(listRunsRpc);
   const approveRun = useRpc(approveRunRpc);
@@ -432,7 +753,6 @@ export function RunDetailView({
   const smSize = theme.fontSize?.sm ?? 12;
   const baseSize = theme.fontSize?.base ?? 14;
   const lgSize = theme.fontSize?.lg ?? 16;
-  const codeSize = theme.fontSize?.code ?? 13;
 
   const isRunning =
     run.status === "queued" ||
@@ -443,6 +763,12 @@ export function RunDetailView({
   const hasWorktrees = run.executions.some((e) => e.isWorktree && e.executionWorkspaceId);
   const primaryTargetId = run.primaryWorkspaceId ?? firstExecutionTarget(run.targets)?.workspaceId;
   const sourceResolution = resolveSourceRunLink(run.sourceRunId, runsQuery.data?.runs);
+  const pipelineStages = pipelineStagesForRun(run);
+  const warningColors = toneColors(theme, "warning");
+  const visibleLogs: RunLogEntry[] =
+    logLevelFilter === "all" ? run.logs : run.logs.filter((entry) => entry.level === logLevelFilter);
+  const warnLogCount = run.logs.filter((entry) => entry.level === "warn").length;
+  const errorLogCount = run.logs.filter((entry) => entry.level === "error").length;
 
   const toggleTaskSelected = (taskId: string) => {
     setSelectedTaskIds((prev) =>
@@ -459,18 +785,14 @@ export function RunDetailView({
       <View style={{ gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           {onBack ? (
-            <Pressable
-              accessibilityRole="button"
+            <ActionButton
+              label="Lượt chạy"
+              icon="ChevronLeft"
+              variant="secondary"
+              compact
+              theme={theme}
               onPress={onBack}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                backgroundColor: theme.colors.surface2,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>← Lượt chạy</Text>
-            </Pressable>
+            />
           ) : null}
           <StatusBadge label={statusMeta.label} tone={statusMeta.tone} theme={theme} />
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
@@ -625,96 +947,50 @@ export function RunDetailView({
           </View>
         </CollapsibleCard>
 
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
           {isTerminal && onEditRun ? (
-            <Pressable
-              accessibilityRole="button"
+            <ActionButton
+              label="Sửa lượt chạy"
+              icon="Pencil"
+              variant="secondary"
+              compact
+              theme={theme}
               onPress={() => onEditRun(run)}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.accent,
-              }}
-            >
-              <Icon name="Pencil" size={14} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.accent, fontSize: smSize, fontWeight: "600" }}>
-                Sửa lượt chạy
-              </Text>
-            </Pressable>
+            />
           ) : null}
 
           {isRunning ? (
-            <Pressable
-              accessibilityRole="button"
+            <ActionButton
+              label={cancelMutation.isPending ? "Đang hủy…" : "Hủy lượt chạy"}
+              icon="XCircle"
+              variant="danger"
+              compact
+              theme={theme}
               disabled={cancelMutation.isPending}
               onPress={() => cancelMutation.mutate()}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Icon name="XCircle" size={14} color={theme.colors.statusDanger} />
-              <Text style={{ color: theme.colors.statusDanger, fontSize: smSize, fontWeight: "600" }}>
-                Hủy lượt chạy
-              </Text>
-            </Pressable>
+            />
           ) : (
-            <Pressable
-              accessibilityRole="button"
+            <ActionButton
+              label={deleteMutation.isPending ? "Đang xóa…" : "Xóa"}
+              icon="Trash2"
+              variant="secondary"
+              compact
+              theme={theme}
               disabled={deleteMutation.isPending}
               onPress={() => deleteMutation.mutate()}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Icon name="Trash2" size={14} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Xóa</Text>
-            </Pressable>
+            />
           )}
 
           {hasWorktrees && !isRunning ? (
-            <Pressable
-              accessibilityRole="button"
+            <ActionButton
+              label={cleanupMutation.isPending ? "Đang lưu trữ…" : "Lưu trữ worktree ADE"}
+              icon="GitBranch"
+              variant="secondary"
+              compact
+              theme={theme}
               disabled={cleanupMutation.isPending}
               onPress={() => cleanupMutation.mutate()}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Icon name="GitBranch" size={14} color={theme.colors.foreground} />
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                {cleanupMutation.isPending ? "Đang lưu trữ…" : "Lưu trữ worktree ADE"}
-              </Text>
-            </Pressable>
+            />
           ) : null}
         </View>
       </View>
@@ -734,6 +1010,8 @@ export function RunDetailView({
           </Text>
         </View>
       ) : null}
+
+      <PipelineStepper stages={pipelineStages} theme={theme} />
 
       {/* Target Workspaces & Roles */}
       <CollapsibleCard
@@ -876,18 +1154,37 @@ export function RunDetailView({
       {run.pendingGate ? (
         <View
           style={{
-            padding: 14,
-            borderRadius: 10,
-            backgroundColor: theme.colors.surface1,
-            borderWidth: 2,
-            borderColor: theme.colors.statusWarning,
-            gap: 10,
+            padding: spacing.lg,
+            borderRadius: radius.lg,
+            backgroundColor: warningColors.bg,
+            borderWidth: 1,
+            borderColor: warningColors.border,
+            borderLeftWidth: rail.width,
+            borderLeftColor: theme.colors.statusWarning,
+            gap: spacing.md,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Icon name="AlertCircle" size={18} color={theme.colors.statusWarning} />
-              <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: spacing.sm }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, flexShrink: 1 }}>
+              <View
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: radius.md,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: warningColors.border,
+                }}
+              >
+                <Icon
+                  name={run.pendingGate.kind === "plan" ? "ListChecks" : "ShieldCheck"}
+                  size={18}
+                  color={theme.colors.statusWarning}
+                />
+              </View>
+              <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "800", flexShrink: 1 }}>
                 {run.pendingGate.kind === "plan"
                   ? "Cổng duyệt 1: Duyệt kế hoạch đã thống nhất trước khi thực thi"
                   : "Cổng duyệt 2: Duyệt kết quả trước khi hoàn thành"}
@@ -906,44 +1203,19 @@ export function RunDetailView({
           </Text>
 
           {run.pendingGate.kind === "plan" && run.tasksPlan.length > 0 ? (
-            <View style={{ gap: 6 }}>
+            <View style={{ gap: spacing.xs }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
                 Chọn tác vụ để thực thi ({selectedTaskIds.length}/{run.tasksPlan.length}):
               </Text>
-              {run.tasksPlan.map((task) => {
-                const checked = selectedTaskIds.includes(task.id);
-                return (
-                  <Pressable
-                    key={task.id}
-                    accessibilityRole="button"
-                    onPress={() => toggleTaskSelected(task.id)}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                      padding: 8,
-                      borderRadius: 6,
-                      backgroundColor: theme.colors.surface0,
-                      borderWidth: 1,
-                      borderColor: checked ? theme.colors.accent : theme.colors.border,
-                    }}
-                  >
-                    <Icon
-                      name={checked ? "CheckCircle2" : "Circle"}
-                      size={15}
-                      color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
-                    />
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-                        {task.title}
-                      </Text>
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                        {task.targetCwd} {task.useWorktree ? `(worktree: ${task.branchName})` : "(tại máy)"}
-                      </Text>
-                    </View>
-                  </Pressable>
-                );
-              })}
+              {run.tasksPlan.map((task) => (
+                <PlanTaskRow
+                  key={task.id}
+                  task={task}
+                  checked={selectedTaskIds.includes(task.id)}
+                  theme={theme}
+                  onToggle={() => toggleTaskSelected(task.id)}
+                />
+              ))}
             </View>
           ) : null}
 
@@ -957,107 +1229,89 @@ export function RunDetailView({
               color: theme.colors.foreground,
               borderWidth: 1,
               borderColor: theme.colors.border,
-              borderRadius: 8,
-              paddingHorizontal: 10,
-              paddingVertical: 8,
+              borderRadius: radius.md,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
               fontSize: smSize,
             }}
           />
 
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Pressable
-              accessibilityRole="button"
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
+            <ActionButton
+              label={run.pendingGate.kind === "plan" ? "Duyệt và thực thi" : "Duyệt và hoàn thành"}
+              icon="Check"
+              variant="primary"
+              compact
+              theme={theme}
               disabled={approveMutation.isPending}
               onPress={() => approveMutation.mutate("approve")}
-              style={{
-                paddingHorizontal: 14,
-                paddingVertical: 8,
-                borderRadius: 8,
-                backgroundColor: theme.colors.accent,
-              }}
-            >
-              <Text style={{ color: theme.colors.accentForeground, fontSize: smSize, fontWeight: "700" }}>
-                {run.pendingGate.kind === "plan" ? "Duyệt và thực thi" : "Duyệt và hoàn thành"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
+            />
+            <ActionButton
+              label="Yêu cầu sửa"
+              icon="RotateCcw"
+              variant="secondary"
+              compact
+              theme={theme}
               disabled={approveMutation.isPending}
               onPress={() => approveMutation.mutate("revise")}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-                Yêu cầu sửa
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
+            />
+            <ActionButton
+              label="Hủy"
+              icon="XCircle"
+              variant="danger"
+              compact
+              theme={theme}
               disabled={approveMutation.isPending}
               onPress={() => approveMutation.mutate("cancel")}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text style={{ color: theme.colors.statusDanger, fontSize: smSize, fontWeight: "600" }}>
-                Hủy
-              </Text>
-            </Pressable>
+            />
           </View>
         </View>
       ) : null}
 
       {/* Section Tabs */}
-      <View style={{ flexDirection: "row", gap: 8 }}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ flexGrow: 0 }}
+        contentContainerStyle={{ gap: spacing.sm, paddingRight: spacing.md }}
+      >
         {(
           [
-            { id: "forum", label: `Diễn đàn (${run.forum?.posts.length ?? 0})` },
-            { id: "debate", label: `Tranh luận (${run.debateMessages.length})` },
-            { id: "execution", label: `Thực thi (${run.executions.length || run.tasksPlan.length})` },
-            { id: "docs", label: `Tài liệu (${run.docs.length}) & nhật ký` },
+            { id: "forum", label: `Diễn đàn (${run.forum?.posts.length ?? 0})`, icon: "MessagesSquare" },
+            { id: "debate", label: `Tranh luận (${run.debateMessages.length})`, icon: "Lightbulb" },
+            { id: "execution", label: `Thực thi (${run.executions.length || run.tasksPlan.length})`, icon: "Hammer" },
+            { id: "docs", label: `Tài liệu (${run.docs.length}) & nhật ký`, icon: "FileText" },
           ] as const
         ).map((tab) => {
           const active = activeTab === tab.id;
+          const fg = active ? theme.colors.accentForeground : theme.colors.foreground;
           return (
             <Pressable
               key={tab.id}
               accessibilityRole="button"
+              accessibilityState={{ selected: active }}
               onPress={() => setActiveTab(tab.id)}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 7,
-                borderRadius: 8,
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: spacing.xs,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm - 1,
+                borderRadius: radius.pill,
                 backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
                 borderWidth: 1,
                 borderColor: active ? theme.colors.accent : theme.colors.border,
-              }}
+                opacity: pressed ? 0.8 : 1,
+              })}
             >
-              <Text
-                style={{
-                  color: active ? theme.colors.accentForeground : theme.colors.foreground,
-                  fontSize: smSize,
-                  fontWeight: "600",
-                }}
-              >
+              <Icon name={tab.icon} size={14} color={fg} />
+              <Text style={{ color: fg, fontSize: smSize, fontWeight: active ? "700" : "600" }}>
                 {tab.label}
               </Text>
             </Pressable>
           );
         })}
-      </View>
+      </ScrollView>
 
       {/* Forum Tab */}
       {activeTab === "forum" ? (
@@ -1093,19 +1347,19 @@ export function RunDetailView({
 
       {/* Execution Tab */}
       {activeTab === "execution" ? (
-        <View style={{ gap: 10 }}>
+        <View style={{ gap: spacing.md }}>
           {run.agreedPlanSummary ? (
             <View
               style={{
-                padding: 12,
-                borderRadius: 10,
+                padding: spacing.md,
+                borderRadius: radius.lg,
                 backgroundColor: theme.colors.surface1,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
-                gap: 6,
+                gap: spacing.xs,
               }}
             >
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "800" }}>
                 Kế hoạch thực thi đã thống nhất
               </Text>
               <Text style={{ color: theme.colors.foreground, fontSize: baseSize }}>
@@ -1116,183 +1370,45 @@ export function RunDetailView({
 
           {run.executions.length > 0 ? (
             run.executions.map((ex) => (
-              <View
+              <ExecutionCard
                 key={ex.taskId}
-                style={{
-                  padding: 12,
-                  borderRadius: 10,
-                  backgroundColor: theme.colors.surface1,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  gap: 8,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  <StatusBadge label={TASK_STATUS_LABELS[ex.status] ?? ex.status} tone={taskTone(ex.status)} theme={theme} />
-                  {ex.partsTotal !== undefined && ex.partsTotal > 1 ? (
-                    <StatusBadge
-                      label={`Phần ${ex.partsCompleted ?? 0}/${ex.partsTotal}`}
-                      tone="neutral"
-                      theme={theme}
-                    />
-                  ) : null}
-                  {ex.openIssues ? (
-                    <StatusBadge label={`${ex.openIssues} vấn đề còn mở`} tone="warning" theme={theme} />
-                  ) : null}
-                  {ex.lastReviewVerdict ? (
-                    <StatusBadge
-                      label={`Đánh giá: ${ex.lastReviewVerdict}`}
-                      tone={ex.lastReviewVerdict === "APPROVED" ? "success" : "warning"}
-                      theme={theme}
-                    />
-                  ) : null}
-                  <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-                    {ex.title}
-                  </Text>
-                </View>
-
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  CWD: {ex.executionCwd ?? ex.targetCwd}
-                  {ex.isWorktree && ex.branchName ? ` · Nhánh: ${ex.branchName}` : ""}
-                </Text>
-
-                {ex.executorProvider ? (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                    Người thực thi: {ex.executorProvider}
-                    {ex.reviewerProvider ? ` · Người đánh giá: ${ex.reviewerProvider} (số chu kỳ: ${ex.reviewCycles})` : ""}
-                  </Text>
-                ) : null}
-
-                {ex.error ? (
-                  <Text style={{ color: theme.colors.statusDanger, fontSize: smSize }}>{ex.error}</Text>
-                ) : null}
-
-                {ex.diffStat ? (
-                  <View
-                    style={{
-                      padding: 8,
-                      borderRadius: 6,
-                      backgroundColor: theme.colors.surface0,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: theme.colors.foreground,
-                        fontSize: codeSize,
-                      }}
-                    >
-                      {ex.diffStat}
-                    </Text>
-                  </View>
-                ) : null}
-
-                {ex.lastExecutorOutput ? (
-                  <View
-                    style={{
-                      padding: 8,
-                      borderRadius: 6,
-                      backgroundColor: theme.colors.surface0,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                    }}
-                  >
-                    <Markdown>{ex.lastExecutorOutput}</Markdown>
-                  </View>
-                ) : null}
-
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                  {ex.executionWorkspaceId && navigation ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() =>
-                        navigation.openWorkspace({
-                          workspaceId: ex.executionWorkspaceId!,
-                          serverId: host.id,
-                        })
-                      }
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: 6,
-                        backgroundColor: theme.colors.surface2,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                      }}
-                    >
-                      <Text style={{ color: theme.colors.accent, fontSize: smSize, fontWeight: "600" }}>
-                        Mở workspace
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {ex.executorAgentId && navigation ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() =>
-                        navigation.openAgent({ agentId: ex.executorAgentId!, serverId: host.id })
-                      }
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: 6,
-                        backgroundColor: theme.colors.surface2,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                      }}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                        Mở người thực thi
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {ex.reviewerAgentId && navigation ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() =>
-                        navigation.openAgent({ agentId: ex.reviewerAgentId!, serverId: host.id })
-                      }
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: 6,
-                        backgroundColor: theme.colors.surface2,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                      }}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                        Mở người đánh giá
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </View>
+                ex={ex}
+                theme={theme}
+                hostId={host.id}
+                navigation={navigation}
+              />
             ))
-          ) : (
+          ) : run.tasksPlan.length > 0 ? (
             run.tasksPlan.map((task) => (
               <View
                 key={task.id}
                 style={{
-                  padding: 12,
-                  borderRadius: 10,
+                  borderRadius: radius.lg,
+                  overflow: "hidden",
+                  flexDirection: "row",
                   backgroundColor: theme.colors.surface1,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
-                  gap: 4,
                 }}
               >
-                <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-                  {task.title}
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  {task.targetCwd} {task.useWorktree ? `(worktree: ${task.branchName})` : ""}
-                </Text>
-                <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                  {task.description}
-                </Text>
+                <View style={{ width: rail.width, backgroundColor: theme.colors.foregroundMuted }} />
+                <View style={{ flex: 1, padding: spacing.md, gap: spacing.xs }}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
+                    {task.title}
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                    {task.targetCwd} {task.useWorktree ? `(worktree: ${task.branchName})` : "(tại máy)"}
+                  </Text>
+                  <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
+                    {task.description}
+                  </Text>
+                </View>
               </View>
             ))
+          ) : (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>
+              Chưa có tác vụ nào được lên kế hoạch.
+            </Text>
           )}
         </View>
       ) : null}
@@ -1369,36 +1485,85 @@ export function RunDetailView({
             </View>
           ) : null}
 
-          <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-              Nhật ký hoạt động ({run.logs.length})
-            </Text>
+          <View style={{ gap: spacing.xs }}>
             <View
               style={{
-                padding: 10,
-                borderRadius: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: spacing.xs,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "800" }}>
+                Nhật ký hoạt động ({visibleLogs.length}/{run.logs.length})
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
+                <FilterChip
+                  label="Tất cả"
+                  count={run.logs.length}
+                  active={logLevelFilter === "all"}
+                  onPress={() => setLogLevelFilter("all")}
+                  theme={theme}
+                />
+                <FilterChip
+                  label="Cảnh báo"
+                  count={warnLogCount}
+                  active={logLevelFilter === "warn"}
+                  onPress={() => setLogLevelFilter("warn")}
+                  theme={theme}
+                  tone="warning"
+                />
+                <FilterChip
+                  label="Lỗi"
+                  count={errorLogCount}
+                  active={logLevelFilter === "error"}
+                  onPress={() => setLogLevelFilter("error")}
+                  theme={theme}
+                  tone="danger"
+                />
+              </View>
+            </View>
+            <View
+              style={{
+                padding: spacing.sm,
+                borderRadius: radius.md,
                 backgroundColor: theme.colors.surface1,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
-                gap: 4,
+                gap: spacing.xs,
               }}
             >
-              {run.logs.map((entry) => (
-                <Text
-                  key={entry.id}
-                  style={{
-                    color:
-                      entry.level === "error"
-                        ? theme.colors.statusDanger
-                        : entry.level === "warn"
-                          ? theme.colors.statusWarning
-                          : theme.colors.foregroundMuted,
-                    fontSize: smSize,
-                  }}
-                >
-                  [{entry.timestamp.slice(11, 19)}] {entry.message}
+              {visibleLogs.length === 0 ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+                  {run.logs.length === 0
+                    ? "Chưa có nhật ký hoạt động."
+                    : "Không có nhật ký ở mức này."}
                 </Text>
-              ))}
+              ) : (
+                visibleLogs.map((entry) => {
+                  const levelColor =
+                    entry.level === "error"
+                      ? theme.colors.statusDanger
+                      : entry.level === "warn"
+                        ? theme.colors.statusWarning
+                        : theme.colors.foregroundMuted;
+                  return (
+                    <View
+                      key={entry.id}
+                      style={{ flexDirection: "row", alignItems: "flex-start", gap: spacing.xs }}
+                    >
+                      <StatusDot color={levelColor} size={7} />
+                      <Text style={{ flex: 1, color: levelColor, fontSize: smSize }}>
+                        <Text style={{ fontFamily: "monospace", fontWeight: "700" }}>
+                          [{entry.timestamp.slice(11, 19)}]
+                        </Text>{" "}
+                        {entry.message}
+                      </Text>
+                    </View>
+                  );
+                })
+              )}
             </View>
           </View>
         </View>

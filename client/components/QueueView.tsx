@@ -26,7 +26,17 @@ import {
   submitJobRpc,
 } from "../../shared/contracts";
 import { COMMIT_TYPE_OPTIONS, GATE_POLICY_OPTIONS, importRequestFromText, queueSections, relativeTime } from "../lib/queue-helpers";
+import { progressRatio } from "../lib/run-board-helpers";
+import { radius, rail, spacing } from "../lib/ui-tokens";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
+import {
+  ActionButton,
+  EmptyState,
+  FilterChip,
+  ProgressBar,
+  toneColors,
+  type UiTone,
+} from "./ui-primitives";
 
 type Theme = PluginHostProps["theme"];
 
@@ -66,12 +76,12 @@ export function QueueCard({
       accessibilityRole="button"
       onPress={onPress}
       style={{
-        padding: 10,
-        borderRadius: 8,
+        padding: spacing.md,
+        borderRadius: radius.md,
         backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
         borderWidth: 1,
         borderColor: selected ? theme.colors.accent : paused ? theme.colors.statusWarning : theme.colors.border,
-        gap: 5,
+        gap: spacing.xs,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -79,6 +89,7 @@ export function QueueCard({
           label={!queue ? "Hàng đợi…" : paused ? "Hàng đợi đã dừng" : "Hàng đợi đang chạy"}
           tone={!queue ? "neutral" : paused ? "warning" : "success"}
           theme={theme}
+          dot={!paused}
         />
         {queue ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
@@ -89,58 +100,6 @@ export function QueueCard({
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
         {waitingCount} đang chờ · {queue?.gateRunIds.length ?? 0} ở cổng duyệt · chạm để thêm công việc
       </Text>
-    </Pressable>
-  );
-}
-
-function SmallButton({
-  label,
-  icon,
-  a11yLabel,
-  onPress,
-  theme,
-  primary,
-  disabled,
-}: {
-  label?: string;
-  icon?: string;
-  a11yLabel?: string;
-  onPress: () => void;
-  theme: Theme;
-  primary?: boolean;
-  disabled?: boolean;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={a11yLabel ?? label ?? icon}
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 4,
-        paddingHorizontal: label ? 10 : 6,
-        paddingVertical: 5,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: primary ? theme.colors.accent : theme.colors.border,
-        backgroundColor: primary ? theme.colors.accent : theme.colors.surface2,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      {icon ? <Icon name={icon as never} size={13} color={primary ? theme.colors.accentForeground : theme.colors.foreground} /> : null}
-      {label ? (
-        <Text
-          style={{
-            color: primary ? theme.colors.accentForeground : theme.colors.foreground,
-            fontSize: theme.fontSize?.sm ?? 12,
-            fontWeight: "700",
-          }}
-        >
-          {label}
-        </Text>
-      ) : null}
     </Pressable>
   );
 }
@@ -156,58 +115,73 @@ function ChoiceChips<T extends string | null>({
   onChange: (value: T) => void;
   theme: Theme;
 }) {
-  const smSize = theme.fontSize?.sm ?? 12;
   return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-      {options.map((o) => {
-        const on = o.value === value;
-        return (
-          <Pressable
-            key={o.value ?? "auto"}
-            accessibilityRole="button"
-            accessibilityState={{ selected: on }}
-            onPress={() => onChange(o.value)}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: on ? theme.colors.accent : theme.colors.border,
-            }}
-          >
-            <Text style={{ color: on ? theme.colors.accent : theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-              {o.label}
-            </Text>
-          </Pressable>
-        );
-      })}
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
+      {options.map((o) => (
+        <FilterChip
+          key={o.value ?? "auto"}
+          label={o.label}
+          active={o.value === value}
+          onPress={() => onChange(o.value)}
+          theme={theme}
+        />
+      ))}
     </View>
   );
 }
 
-function Panel({ title, theme, children }: { title?: string; theme: Theme; children: React.ReactNode }) {
+function Panel({
+  title,
+  count,
+  tone = "neutral",
+  theme,
+  children,
+}: {
+  title?: string;
+  /** Compact count badge shown next to the section title. */
+  count?: number;
+  tone?: UiTone;
+  theme: Theme;
+  children: React.ReactNode;
+}) {
+  const colors = toneColors(theme, tone);
   return (
     <View
       style={{
         backgroundColor: theme.colors.surface1,
         borderWidth: 1,
         borderColor: theme.colors.border,
-        borderRadius: 10,
-        padding: 14,
-        gap: 10,
+        borderRadius: radius.lg,
+        padding: spacing.lg,
+        gap: spacing.md,
       }}
     >
       {title ? (
-        <Text
-          style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: theme.fontSize?.sm ?? 12,
-            fontWeight: "700",
-            textTransform: "uppercase",
-          }}
-        >
-          {title}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.xs }}>
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: theme.fontSize?.sm ?? 12,
+              fontWeight: "700",
+              textTransform: "uppercase",
+            }}
+          >
+            {title}
+          </Text>
+          {count !== undefined ? (
+            <View
+              style={{
+                paddingHorizontal: spacing.xs,
+                borderRadius: radius.pill,
+                backgroundColor: colors.bg,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <Text style={{ color: colors.fg, fontSize: 10, fontWeight: "700" }}>{count}</Text>
+            </View>
+          ) : null}
+        </View>
       ) : null}
       {children}
     </View>
@@ -233,9 +207,9 @@ function ProjectOption({
       accessibilityRole="button"
       onPress={() => onSelect(snap.id, snap.name)}
       style={{
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-        borderRadius: 8,
+        paddingHorizontal: spacing.md,
+        paddingVertical: spacing.xs + 1,
+        borderRadius: radius.md,
         borderWidth: 1,
         borderColor: on ? theme.colors.accent : theme.colors.border,
         backgroundColor: on ? theme.colors.surface2 : theme.colors.surface0,
@@ -244,6 +218,45 @@ function ProjectOption({
       <Text style={{ color: on ? theme.colors.accent : theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" }}>
         {snap.name}
       </Text>
+    </Pressable>
+  );
+}
+
+/** Compact icon-only button for dense trailing clusters (priority stepper, row cancel).
+ *  Kept tighter than ActionButton so 400px layouts retain room for run text. */
+function IconActionButton({
+  icon,
+  a11yLabel,
+  onPress,
+  theme,
+  disabled,
+}: {
+  icon: string;
+  a11yLabel: string;
+  onPress: () => void;
+  theme: Theme;
+  disabled?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={a11yLabel}
+      accessibilityState={{ disabled: Boolean(disabled) }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        alignItems: "center",
+        justifyContent: "center",
+        width: 26,
+        height: 26,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface2,
+        opacity: disabled ? 0.45 : pressed ? 0.75 : 1,
+      })}
+    >
+      <Icon name={icon} size={13} color={theme.colors.foreground} />
     </Pressable>
   );
 }
@@ -259,9 +272,21 @@ function PriorityStepper({
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <SmallButton icon="Minus" a11yLabel="Giảm độ ưu tiên" theme={theme} disabled={value <= RUN_PRIORITY_MIN} onPress={() => onChange(Math.max(RUN_PRIORITY_MIN, value - 1))} />
+      <IconActionButton
+        icon="Minus"
+        a11yLabel="Giảm độ ưu tiên"
+        theme={theme}
+        disabled={value <= RUN_PRIORITY_MIN}
+        onPress={() => onChange(Math.max(RUN_PRIORITY_MIN, value - 1))}
+      />
       <Text style={{ color: theme.colors.foreground, fontWeight: "700", minWidth: 26, textAlign: "center" }}>P{value}</Text>
-      <SmallButton icon="Plus" a11yLabel="Tăng độ ưu tiên" theme={theme} disabled={value >= RUN_PRIORITY_MAX} onPress={() => onChange(Math.min(RUN_PRIORITY_MAX, value + 1))} />
+      <IconActionButton
+        icon="Plus"
+        a11yLabel="Tăng độ ưu tiên"
+        theme={theme}
+        disabled={value >= RUN_PRIORITY_MAX}
+        onPress={() => onChange(Math.min(RUN_PRIORITY_MAX, value + 1))}
+      />
     </View>
   );
 }
@@ -273,6 +298,8 @@ function JobRow({
   theme,
   trailing,
   onOpen,
+  railColor,
+  progress,
 }: {
   run: AdeRunSummary;
   leading: React.ReactNode;
@@ -280,30 +307,38 @@ function JobRow({
   theme: Theme;
   trailing?: React.ReactNode;
   onOpen: () => void;
+  /** Semantic left rail color (3px), matching the run's queue section. */
+  railColor?: string;
+  /** Task progress 0–1; renders a slim bar under the detail line. */
+  progress?: number;
 }) {
   return (
     <View
       style={{
         flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        padding: 9,
-        borderRadius: 8,
+        borderRadius: radius.md,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface0,
+        overflow: "hidden",
       }}
     >
-      {leading}
-      <Pressable accessibilityRole="button" onPress={onOpen} style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>
-          {run.title}
-        </Text>
-        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
-          {detail}
-        </Text>
-      </Pressable>
-      {trailing}
+      {railColor ? <View style={{ width: rail.width, backgroundColor: railColor }} /> : null}
+      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 10, padding: 9 }}>
+        {leading}
+        <Pressable accessibilityRole="button" onPress={onOpen} style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>
+            {run.title}
+          </Text>
+          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {detail}
+          </Text>
+          {progress !== undefined ? (
+            <ProgressBar ratio={progress} theme={theme} color={railColor} height={4} />
+          ) : null}
+        </Pressable>
+        {trailing}
+      </View>
     </View>
   );
 }
@@ -463,14 +498,24 @@ export function QueueView({
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 18, gap: 14 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: (theme.fontSize?.base ?? 14) + 4, fontWeight: "700" }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: theme.colors.foreground,
+            fontSize: (theme.fontSize?.base ?? 14) + 4,
+            fontWeight: "700",
+            flex: 1,
+            flexShrink: 1,
+          }}
+        >
           Hàng đợi công việc
         </Text>
         {queue ? (
-          <SmallButton
+          <ActionButton
             label={queue.paused ? "Tiếp tục hàng đợi" : "Tạm dừng hàng đợi"}
             icon={queue.paused ? "Play" : "Pause"}
             theme={theme}
+            compact
             disabled={pauseMutation.isPending}
             onPress={() => pauseMutation.mutate(!queue.paused)}
           />
@@ -559,11 +604,12 @@ export function QueueView({
                     if (t && !t.builtIn) deleteTemplateMutation.mutate(t.id);
                   }}
                   style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: 8,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.xs + 1,
+                    borderRadius: radius.md,
                     borderWidth: 1,
                     borderColor: on ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: on ? theme.colors.surface2 : theme.colors.surface1,
                   }}
                 >
                   <Text style={{ color: on ? theme.colors.accent : theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
@@ -596,9 +642,10 @@ export function QueueView({
                 paddingVertical: 6,
               }}
             />
-            <SmallButton
+            <ActionButton
               label="Lưu mẫu"
               theme={theme}
+              compact
               disabled={!templateName.trim() || saveTemplateMutation.isPending}
               onPress={() => saveTemplateMutation.mutate()}
             />
@@ -624,36 +671,19 @@ export function QueueView({
         </View>
         <View style={{ gap: 6 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chế độ duyệt</Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {GATE_POLICY_OPTIONS.map((o) => {
-              const on = o.value === gatePolicy;
-              return (
-                <Pressable
-                  key={o.value}
-                  accessibilityRole="button"
-                  onPress={() => setGatePolicy(o.value)}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: on ? theme.colors.accent : theme.colors.border,
-                  }}
-                >
-                  <Text style={{ color: on ? theme.colors.accent : theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-                    {o.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+          <ChoiceChips
+            options={GATE_POLICY_OPTIONS}
+            value={gatePolicy}
+            onChange={setGatePolicy}
+            theme={theme}
+          />
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>{policyHint}</Text>
         </View>
         <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-          <SmallButton
+          <ActionButton
             label={submitMutation.isPending ? "Đang thêm…" : "Thêm vào hàng đợi"}
             icon="ListPlus"
-            primary
+            variant="primary"
             theme={theme}
             disabled={!canSubmit}
             onPress={() => submitMutation.mutate()}
@@ -702,10 +732,10 @@ export function QueueView({
           />
         </View>
         <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-          <SmallButton
+          <ActionButton
             label={importMutation.isPending ? "Đang nhập…" : "Nhập"}
             icon="FileUp"
-            primary
+            variant="primary"
             theme={theme}
             disabled={!importText.trim() || importMutation.isPending}
             onPress={() => importMutation.mutate()}
@@ -713,9 +743,9 @@ export function QueueView({
         </View>
       </Panel>
 
-      <Panel title="Đang chạy" theme={theme}>
+      <Panel title="Đang chạy" count={sections.working.length} tone="accent" theme={theme}>
         {sections.working.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Không có lượt chạy nào đang chạy.</Text>
+          <EmptyState icon="Play" title="Không có lượt chạy nào đang chạy." theme={theme} />
         ) : (
           sections.working.map((run) => {
             const meta = runStatusMeta(run.status);
@@ -725,6 +755,8 @@ export function QueueView({
                 run={run}
                 theme={theme}
                 onOpen={() => onOpenRun(run.id)}
+                railColor={theme.colors.accent}
+                progress={run.taskCount > 0 ? progressRatio(run.completedTaskCount, run.taskCount) : undefined}
                 leading={<StatusBadge label={meta.label} tone={meta.tone} theme={theme} />}
                 detail={`${run.targetNames.join(", ")} · bắt đầu ${relativeTime(run.startedAt ?? run.createdAt)} · ${run.completedTaskCount}/${run.taskCount} tác vụ${run.resumeCount ? ` · đã tiếp tục ${run.resumeCount} lần` : ""}`}
               />
@@ -733,9 +765,9 @@ export function QueueView({
         )}
       </Panel>
 
-      <Panel title="Đang chờ suất chạy" theme={theme}>
+      <Panel title="Đang chờ suất chạy" count={sections.waiting.length} theme={theme}>
         {sections.waiting.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Không có gì đang chờ.</Text>
+          <EmptyState icon="Clock" title="Không có gì đang chờ." theme={theme} />
         ) : (
           sections.waiting.map((run, index) => {
             const p = run.priority ?? RUN_PRIORITY_DEFAULT;
@@ -745,6 +777,7 @@ export function QueueView({
                 run={run}
                 theme={theme}
                 onOpen={() => onOpenRun(run.id)}
+                railColor={theme.colors.foregroundMuted}
                 leading={<StatusBadge label={`#${index + 1}`} theme={theme} />}
                 detail={`${run.targetNames.join(", ")} · từ ${run.intakeSource ?? "ui"} · vào hàng đợi ${relativeTime(run.queuedAt ?? run.createdAt)}`}
                 trailing={
@@ -754,7 +787,12 @@ export function QueueView({
                       theme={theme}
                       onChange={(next) => priorityMutation.mutate({ runId: run.id, priority: next })}
                     />
-                    <SmallButton icon="X" a11yLabel="Hủy công việc" theme={theme} onPress={() => cancelMutation.mutate(run.id)} />
+                    <IconActionButton
+                      icon="X"
+                      a11yLabel="Hủy công việc"
+                      theme={theme}
+                      onPress={() => cancelMutation.mutate(run.id)}
+                    />
                   </View>
                 }
               />
@@ -763,9 +801,9 @@ export function QueueView({
         )}
       </Panel>
 
-      <Panel title="Chờ bạn" theme={theme}>
+      <Panel title="Chờ bạn" count={sections.gates.length} tone="warning" theme={theme}>
         {sections.gates.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Không có mục nào chờ duyệt.</Text>
+          <EmptyState icon="ShieldCheck" title="Không có mục nào chờ duyệt." theme={theme} />
         ) : (
           sections.gates.map((run) => (
             <JobRow
@@ -773,11 +811,12 @@ export function QueueView({
               run={run}
               theme={theme}
               onOpen={() => onOpenRun(run.id)}
+              railColor={theme.colors.statusWarning}
               leading={
                 <StatusBadge label={run.status === "awaiting_plan_approval" ? "Kế hoạch" : "Kết quả"} tone="warning" theme={theme} />
               }
               detail={`${run.targetNames.join(", ")} · ${run.taskCount} tác vụ${run.gatePolicy ? ` · ${GATE_POLICY_OPTIONS.find((o) => o.value === run.gatePolicy)?.label ?? run.gatePolicy}` : ""}`}
-              trailing={<SmallButton label="Xem xét" primary theme={theme} onPress={() => onOpenRun(run.id)} />}
+              trailing={<ActionButton label="Xem xét" variant="primary" compact theme={theme} onPress={() => onOpenRun(run.id)} />}
             />
           ))
         )}
