@@ -62,7 +62,7 @@ const FP_INPUT = [
 
 describe("formal: settings and contracts", () => {
   it("migrates v4 settings to v5 with verification off by default", () => {
-    expect(adeSettings.version).toBe(5);
+    expect(adeSettings.version).toBeGreaterThanOrEqual(5);
     const v4 = { defaultMaxDebateRounds: 4, specMode: "embedded", defaultScalingMode: "fixed" };
     const migrated = adeSettingsSchema.parse(adeSettings.migrate!(v4 as never, 4));
     expect(migrated.defaultMaxDebateRounds).toBe(4);

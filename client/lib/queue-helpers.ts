@@ -1,0 +1,65 @@
+import type { AdeRunSummary, GatePolicy, QueueState } from "../../shared/contracts";
+
+export const GATE_POLICY_OPTIONS: { value: GatePolicy; label: string; hint: string }[] = [
+  { value: "manual", label: "Manual", hint: "You approve both the plan and the result. No timeouts." },
+  {
+    value: "review_plan",
+    label: "Review plan",
+    hint: "You approve the plan; the result is auto-approved when every review passes, otherwise it waits for you.",
+  },
+  {
+    value: "auto_if_green",
+    label: "Auto if green",
+    hint: "No plan approval; the result is auto-approved when every review passes, otherwise it waits for you.",
+  },
+  { value: "full_auto", label: "Full auto", hint: "No gates at all. Use for low-risk chores." },
+];
+
+const WORKING = new Set(["reading_docs", "debating", "executing"]);
+const GATES = new Set(["awaiting_plan_approval", "awaiting_final_approval"]);
+
+/**
+ * Split unfinished runs into queue sections. Waiting runs follow the scheduler's order when the
+ * queue state is known (it is the source of truth), otherwise priority then queue time.
+ */
+export function queueSections(
+  runs: readonly AdeRunSummary[],
+  queue: QueueState | null,
+): { working: AdeRunSummary[]; waiting: AdeRunSummary[]; gates: AdeRunSummary[] } {
+  const working: AdeRunSummary[] = [];
+  const waiting: AdeRunSummary[] = [];
+  const gates: AdeRunSummary[] = [];
+  for (const run of runs) {
+    if (WORKING.has(run.status)) working.push(run);
+    // A gate status without a pending gate: decided, now waiting for a slot.
+    else if (GATES.has(run.status)) (run.hasPendingGate ? gates : waiting).push(run);
+    else if (run.status === "queued") waiting.push(run);
+  }
+  const order = new Map((queue?.waitingRunIds ?? []).map((id, i) => [id, i]));
+  waiting.sort((a, b) => {
+    const ia = order.get(a.id);
+    const ib = order.get(b.id);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    const pa = a.priority ?? 5;
+    const pb = b.priority ?? 5;
+    if (pa !== pb) return pb - pa;
+    return (a.queuedAt ?? a.createdAt).localeCompare(b.queuedAt ?? b.createdAt);
+  });
+  working.sort((a, b) => (a.startedAt ?? a.createdAt).localeCompare(b.startedAt ?? b.createdAt));
+  return { working, waiting, gates };
+}
+
+/** "just now", "5m ago", "3h ago", "2d ago". */
+export function relativeTime(iso: string, nowMs = Date.now()): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "";
+  const s = Math.max(0, Math.round((nowMs - t) / 1000));
+  if (s < 45) return "just now";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 36) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}

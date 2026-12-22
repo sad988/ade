@@ -13,6 +13,7 @@ import {
   listWorkspaceProfilesRpc,
 } from "../shared/contracts";
 import { NewRunForm } from "./components/NewRunForm";
+import { QueueCard, QueueView, useQueueState } from "./components/QueueView";
 import { RunDetailView } from "./components/RunDetailView";
 import { runStatusMeta, StatusBadge } from "./components/StatusBadge";
 
@@ -26,18 +27,24 @@ export function AdeScreen(props: PluginScreenProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(params.runId ?? null);
   const [composing, setComposing] = useState<boolean>(params.compose === "1");
   const [editingRun, setEditingRun] = useState<AdeRun | null>(null);
+  const [showQueue, setShowQueue] = useState<boolean>(params.view === "queue");
   const isFormActive = composing || editingRun !== null;
+  const queue = useQueueState(host.id);
 
   useEffect(() => {
     if (params.runId) {
       setSelectedRunId(params.runId);
       setComposing(false);
       setEditingRun(null);
+      setShowQueue(false);
     } else if (params.compose === "1") {
       setComposing(true);
       setEditingRun(null);
+      setShowQueue(false);
+    } else if (params.view === "queue") {
+      setShowQueue(true);
     }
-  }, [params.runId, params.compose]);
+  }, [params.runId, params.compose, params.view]);
 
   const runsQuery = useQuery({
     queryKey: ["ade", "runs", host.id],
@@ -47,7 +54,7 @@ export function AdeScreen(props: PluginScreenProps) {
   const detailQuery = useQuery({
     queryKey: ["ade", "run", host.id, selectedRunId],
     queryFn: () => getRun({ runId: selectedRunId! }),
-    enabled: Boolean(selectedRunId) && !isFormActive,
+    enabled: Boolean(selectedRunId) && !isFormActive && !showQueue,
   });
 
   const profilesQuery = useQuery({
@@ -73,10 +80,19 @@ export function AdeScreen(props: PluginScreenProps) {
   const baseSize = theme.fontSize?.base ?? 14;
 
   useEffect(() => {
-    if (!isFormActive && !selectedRunId && runs.length > 0 && !layout.compact) {
+    if (!isFormActive && !showQueue && !selectedRunId && runs.length > 0 && !layout.compact) {
       setSelectedRunId(runs[0]!.id);
     }
-  }, [isFormActive, selectedRunId, runs, layout.compact]);
+  }, [isFormActive, showQueue, selectedRunId, runs, layout.compact]);
+
+  const queuedCount = runs.filter((r) => r.status === "queued").length;
+  const waitingPosition = new Map((queue?.waitingRunIds ?? []).map((id, i) => [id, i + 1]));
+  const openRun = (runId: string) => {
+    setEditingRun(null);
+    setComposing(false);
+    setShowQueue(false);
+    setSelectedRunId(runId);
+  };
 
   const renderSidebar = () => (
     <View
@@ -106,6 +122,7 @@ export function AdeScreen(props: PluginScreenProps) {
           accessibilityRole="button"
           onPress={() => {
             setEditingRun(null);
+            setShowQueue(false);
             setComposing(true);
             setSelectedRunId(null);
           }}
@@ -133,6 +150,18 @@ export function AdeScreen(props: PluginScreenProps) {
       </View>
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 8 }}>
+        <QueueCard
+          queue={queue}
+          waitingCount={queuedCount}
+          selected={showQueue && !isFormActive}
+          theme={theme}
+          onPress={() => {
+            setEditingRun(null);
+            setComposing(false);
+            setSelectedRunId(null);
+            setShowQueue(true);
+          }}
+        />
         {runsQuery.isLoading ? <Loading /> : null}
         {!runsQuery.isLoading && runs.length === 0 ? (
           <View style={{ padding: 16, gap: 8 }}>
@@ -144,17 +173,14 @@ export function AdeScreen(props: PluginScreenProps) {
         ) : null}
 
         {runs.map((item) => {
-          const isSelected = !isFormActive && selectedRunId === item.id;
+          const isSelected = !isFormActive && !showQueue && selectedRunId === item.id;
           const meta = runStatusMeta(item.status);
+          const position = item.status === "queued" ? waitingPosition.get(item.id) : undefined;
           return (
             <Pressable
               key={item.id}
               accessibilityRole="button"
-              onPress={() => {
-                setEditingRun(null);
-                setComposing(false);
-                setSelectedRunId(item.id);
-              }}
+              onPress={() => openRun(item.id)}
               style={{
                 padding: 10,
                 borderRadius: 8,
@@ -166,7 +192,10 @@ export function AdeScreen(props: PluginScreenProps) {
             >
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-                  <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
+                  <StatusBadge label={position ? `${meta.label} #${position}` : meta.label} tone={meta.tone} theme={theme} />
+                  {item.intakeSource ? (
+                    <StatusBadge label={`P${item.priority ?? 5} · ${item.intakeSource.replace("_", " ")}`} theme={theme} />
+                  ) : null}
                   {/* On the status row so the narrow list column never truncates it. */}
                   {item.formalTotal ? (
                     <StatusBadge
@@ -246,6 +275,9 @@ export function AdeScreen(props: PluginScreenProps) {
   );
 
   const renderDetail = () => {
+    if (showQueue && !isFormActive) {
+      return <QueueView theme={theme} host={host} runs={runs} queue={queue} onOpenRun={openRun} />;
+    }
     if (isFormActive || (runs.length === 0 && !selectedRunId)) {
       return (
         <NewRunForm
@@ -347,6 +379,21 @@ export function AdeScreen(props: PluginScreenProps) {
   };
 
   if (layout.compact) {
+    if (showQueue && !isFormActive) {
+      return (
+        <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setShowQueue(false)}
+            style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 12 }}
+          >
+            <Icon name="ChevronLeft" size={16} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>Runs</Text>
+          </Pressable>
+          {renderDetail()}
+        </View>
+      );
+    }
     if (isFormActive || selectedRunId) {
       return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>{renderDetail()}</View>;
     }

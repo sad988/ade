@@ -7,7 +7,17 @@ import {
   type PluginSettings,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { type AdeRun, FORMAL_TASK_ID, isExecutionTarget } from "../shared/contracts";
+import type { PaseoApi } from "@getpaseo/client";
+import {
+  type AdeRun,
+  FORMAL_TASK_ID,
+  GatePolicySchema,
+  isExecutionTarget,
+  type QueueState,
+  RUN_PRIORITY_MAX,
+  RUN_PRIORITY_MIN,
+  type SubmitJobInput,
+} from "../shared/contracts";
 import type { adeSettingsSchema } from "../shared/settings";
 import { isWithinRoot, readDocSafe, resolveUserPath } from "./docs-reader";
 import { anttConfigFromSettings, runAnttForAgent } from "./formal";
@@ -78,6 +88,21 @@ const PATH_INPUT_KEYS = new Set([
   "paths",
   "files",
 ]);
+
+/**
+ * ADE agents run without a person watching. A plan-mode exit (e.g. Claude's ExitPlanMode) or a
+ * question to the user would wait forever, so ADE declines it with an instruction to continue.
+ * Returns the deny message, or null when the request is not one of those.
+ */
+export function unattendedPermissionReply(request: Pick<PermissionRequest, "kind" | "name">): string | null {
+  if (request.kind === "plan" || request.name === "ExitPlanMode") {
+    return "ADE runs this agent unattended and read-only (plan mode). Do not leave plan mode: write your complete answer, including the full plan, as your normal reply text.";
+  }
+  if (request.kind === "question" || request.name === "AskUserQuestion") {
+    return "No human is available during this ADE run. Pick the most reasonable option, state the assumption in your reply, and continue.";
+  }
+  return null;
+}
 
 export function extractShellCommands(request: PermissionRequest): string[] {
   const commands: string[] = [];
@@ -271,14 +296,132 @@ export function formalWriteViolation(
   return null;
 }
 
+/** Continuous Mode intake reachable from agent tools (wired by index.server.ts). */
+export interface AdeIntakeBridge {
+  /** A Paseo connection became available (hooks run even with no app connected). */
+  onPaseo(paseo: PaseoApi): void;
+  submitJob(
+    input: SubmitJobInput & { source: "agent_tool" },
+    paseo: PaseoApi,
+  ): Promise<{ run: AdeRun; deduplicated: boolean }>;
+  queueState(): QueueState | null;
+}
+
+/** One-line status of a run for agent tool output. */
+export function describeRunForAgent(run: AdeRun, queue: QueueState | null): string {
+  const position = queue?.waitingRunIds.indexOf(run.id) ?? -1;
+  const lines = [
+    `Run ${run.id} — "${run.title}"`,
+    `Status: ${run.status}${position >= 0 ? ` (position ${position + 1} in queue)` : ""}${run.pendingGate ? ` — waiting for ${run.pendingGate.kind} approval in the ADE screen` : ""}`,
+  ];
+  if (run.intake) lines.push(`Priority ${run.intake.priority}, gate policy ${run.intake.gatePolicy ?? "run config"}`);
+  if (run.executions.length > 0) {
+    lines.push("Tasks:");
+    for (const ex of run.executions) {
+      lines.push(
+        `- ${ex.title}: ${ex.status}${ex.lastReviewVerdict ? ` (review ${ex.lastReviewVerdict})` : ""}${ex.branchName ? ` — branch ${ex.branchName}` : ""}${ex.executionCwd ? ` — ${ex.executionCwd}` : ""}`,
+      );
+    }
+  } else if (run.tasksPlan.length > 0) {
+    lines.push(`Planned tasks: ${run.tasksPlan.map((t) => t.title).join("; ")}`);
+  }
+  const targets = run.targets.filter(isExecutionTarget).filter((t) => !t.workspaceId.startsWith("proj:"));
+  if (targets.length > 0) lines.push(`Workspaces: ${targets.map((t) => `${t.name} (${t.cwd})`).join(", ")}`);
+  if (run.error) lines.push(`Error: ${run.error}`);
+  return lines.join("\n");
+}
+
 export function registerAdeHooks(
   server: PluginServerContext,
   deps: {
     store: AdeRunStore;
     settings: PluginSettings<typeof adeSettingsSchema>;
+    intake?: AdeIntakeBridge;
   },
 ): () => void {
-  const { store, settings } = deps;
+  const { store, settings, intake } = deps;
+
+  const adeSubmitJobTool = defineAgentTool({
+    name: "ade_submit_job",
+    title: "Queue an ADE job",
+    description:
+      "Hand a piece of work to ADE (Autonomous Debate). ADE queues it and later runs its own full flow in a new worktree: read docs, debate a plan, wait for plan approval (depending on the gate policy), execute with review, and report. Use when the user asks to give/queue/delegate work to ADE. Returns the run id; check progress with ade_job_status.",
+    input: z.object({
+      goal: z.string().min(1).max(20_000).describe("What ADE should achieve, with all context the user gave."),
+      title: z.string().max(120).optional().describe("Short title for the job."),
+      projectPath: z
+        .string()
+        .optional()
+        .describe("A path inside the Paseo project to work on. Default: this agent's working directory."),
+      priority: z
+        .number()
+        .int()
+        .min(RUN_PRIORITY_MIN)
+        .max(RUN_PRIORITY_MAX)
+        .optional()
+        .describe("0–9, higher starts sooner. Default 5."),
+      gatePolicy: GatePolicySchema.optional().describe(
+        "manual (human approves plan and result), review_plan (human approves plan; result auto-approved when all reviews pass), auto_if_green (no plan approval; result auto-approved when green), full_auto (no gates). Default: ADE setting.",
+      ),
+      referenceUrls: z.array(z.string().url()).max(10).optional().describe("HTTP(S) references ADE should read."),
+      template: z
+        .string()
+        .max(80)
+        .optional()
+        .describe('Job template name or id, e.g. "Quick fix", "Feature", "Chore", "Formal proof", or a project template.'),
+    }),
+    async execute(input, { agent, paseo }) {
+      if (!intake) return { text: "ADE intake is not available in this plugin build.", isError: true };
+      try {
+        const { run, deduplicated } = await intake.submitJob(
+          {
+            goal: input.goal,
+            ...(input.title ? { title: input.title } : {}),
+            projectPath: input.projectPath ?? agent.cwd,
+            ...(input.priority !== undefined ? { priority: input.priority } : {}),
+            ...(input.gatePolicy ? { gatePolicy: input.gatePolicy } : {}),
+            ...(input.template ? { template: input.template } : {}),
+            knowledgePaths: [],
+            referenceUrls: input.referenceUrls ?? [],
+            submittedBy: `agent ${agent.title ?? agent.id}`,
+            source: "agent_tool",
+          },
+          paseo,
+        );
+        return {
+          text: `${deduplicated ? "An identical job is already queued.\n" : "Queued for ADE.\n"}${describeRunForAgent(run, intake.queueState())}`,
+        };
+      } catch (error) {
+        return { text: `ADE could not queue the job: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+      }
+    },
+  });
+
+  const adeJobStatusTool = defineAgentTool({
+    name: "ade_job_status",
+    title: "ADE job status",
+    description:
+      "Status of an ADE job (by run id), or of the ADE queue when no run id is given: running, waiting, and gate-paused jobs.",
+    input: z.object({
+      runId: z.string().optional().describe("Run id returned by ade_submit_job."),
+    }),
+    async execute({ runId }, { paseo }) {
+      intake?.onPaseo(paseo);
+      const queue = intake?.queueState() ?? null;
+      if (runId) {
+        const run = store.get(runId);
+        return { text: run ? describeRunForAgent(run, queue) : `No ADE run ${runId}.` };
+      }
+      const unfinished = store.listUnfinished();
+      if (unfinished.length === 0) return { text: "The ADE queue is empty: no unfinished runs." };
+      const header = queue
+        ? `Queue ${queue.paused ? `PAUSED (${queue.pausedReason ?? "by user"})` : "running"}: ${queue.activeRunIds.length}/${queue.maxActiveRuns} working, ${queue.waitingRunIds.length} waiting, ${queue.gateRunIds.length} at approval gates.`
+        : "ADE engine not started yet.";
+      return {
+        text: [header, ...unfinished.map((r) => `- ${r.id} "${r.title}": ${r.status}${r.intake ? ` (priority ${r.intake.priority})` : ""}`)].join("\n"),
+      };
+    },
+  });
 
   const adeReadDocTool = defineAgentTool({
     name: "ade_read_doc",
@@ -367,9 +510,21 @@ export function registerAdeHooks(
     }
   };
 
-  const stopOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+  const stopOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (request.purpose === "history") return;
-    if (request.labels["ade/tools"] !== "true") return;
+    intake?.onPaseo(context.paseo);
+    if (request.labels["ade/tools"] !== "true") {
+      // Any other interactive agent can hand work to ADE (Continuous Mode intake).
+      if (!intake) return;
+      const state = await settings.read();
+      const scope = state.status === "ready" ? state.values.submitToolScope : "all_agents";
+      if (scope === "off" || !request.capabilities.tools) return;
+      const intakeTools = [adeSubmitJobTool, adeJobStatusTool].filter(
+        (t) => !request.capabilities.disabledTools.includes(t.name) && !request.tools.some((x) => x.name === t.name),
+      );
+      if (intakeTools.length === 0) return;
+      return { ...request, tools: [...request.tools, ...intakeTools] };
+    }
 
     const role = request.labels["ade/role"] ?? "worker";
     const runId = request.labels["ade/run"] ?? "unknown";
@@ -416,6 +571,7 @@ export function registerAdeHooks(
   const stopPermissionHook = server.addHook(
     "agent.permission.before",
     async (event, context) => {
+      intake?.onPaseo(context.paseo);
       const run = store.findRunByAgentId(event.agent.id);
       if (!run) return;
 
@@ -464,13 +620,29 @@ export function registerAdeHooks(
         }
       }
 
-      // 3. Scoped auto-approval only applies to kind === "tool"
-      if (event.request.kind !== "tool") return;
-
       const permissionMode =
         run.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
       const autoApproveEnabled = s ? s.autoApprovePermissions !== false : true;
       if (permissionMode === "provider_default" || !autoApproveEnabled) return;
+
+      // 3. Unattended runs: nobody answers a plan-exit or a question, so the turn would stall
+      // forever. Deny with an instruction to carry on (read-only roles stay in plan mode).
+      const unattendedReply = unattendedPermissionReply(event.request);
+      if (unattendedReply) {
+        await context.paseo.agents.ref(event.agent.id).respondToPermission({
+          requestId: event.request.id,
+          response: { behavior: "deny", message: unattendedReply },
+        });
+        store.appendLog(
+          run.id,
+          "info",
+          `Answered ${event.request.name || event.request.kind} for ${event.agent.title ?? event.agent.id}: no human in the loop, continue in text.`,
+        );
+        return;
+      }
+
+      // 4. Scoped auto-approval only applies to kind === "tool"
+      if (event.request.kind !== "tool") return;
 
       const taskExecutionCwds = run.executions
         .filter(
@@ -520,8 +692,25 @@ export function registerAdeHooks(
     },
   );
 
+  // Hooks run even with no app connected: use them to start the engine (and resume interrupted
+  // runs) after a daemon restart without waiting for someone to open the ADE screen.
+  const bootstrapHooks = intake
+    ? [
+        server.addHook("agent.create.after", async (_event, context) => {
+          intake.onPaseo(context.paseo);
+        }),
+        server.addHook("agent.turn.after", async (_event, context) => {
+          intake.onPaseo(context.paseo);
+        }),
+        server.addHook("workspace.create.after", async (_event, context) => {
+          intake.onPaseo(context.paseo);
+        }),
+      ]
+    : [];
+
   return () => {
     stopOpenHook();
     stopPermissionHook();
+    for (const stop of bootstrapHooks) stop();
   };
 }

@@ -673,14 +673,21 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
     });
 
     // Should NOT auto-approve non-tool kinds
-    for (const kind of ["plan", "question", "mode", "other"] as const) {
+    for (const kind of ["mode", "other"] as const) {
       await harness.firePermission("agt_exec_1", "/tmp/repo-a", {
         id: `non_tool_${kind}`,
-        name: "ExitPlanMode",
+        name: "SwitchMode",
         kind,
         input: { path: "/tmp/repo-a/plan.md" },
       });
     }
+    // Plan exits and questions would stall an unattended run: declined (never allowed) so it continues.
+    for (const [kind, name] of [["plan", "ExitPlanMode"], ["question", "AskUserQuestion"], ["other", "ExitPlanMode"]] as const) {
+      await harness.firePermission("agt_exec_1", "/tmp/repo-a", { id: `unattended_${kind}_${name}`, name, kind, input: {} });
+    }
+    expect(harness.responses).toHaveLength(3);
+    expect(harness.responses.every((r) => (r as { response: { behavior: string } }).response.behavior === "deny")).toBe(true);
+    harness.responses.length = 0;
 
     // Should NOT auto-approve out-of-root writes or writes to docs_only target
     await harness.firePermission("agt_exec_1", "/tmp/repo-a", {

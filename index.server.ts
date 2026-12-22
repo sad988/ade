@@ -9,13 +9,20 @@ import {
   createRunRpc,
   deleteRunRpc,
   forumPostRpc,
+  deleteJobTemplateRpc,
+  getQueueRpc,
   getRunRpc,
+  listJobTemplatesRpc,
+  saveJobTemplateRpc,
   listProjectPrefsRpc,
   listProvidersRpc,
   listRunsRpc,
   listWorkspaceProfilesRpc,
   saveProjectPrefsRpc,
   scanDocsRpc,
+  setQueuePausedRpc,
+  setRunPriorityRpc,
+  submitJobRpc,
   updateRunRpc,
 } from "./shared/contracts";
 import { adeSettings } from "./shared/settings";
@@ -23,6 +30,7 @@ import { AdeDebateEngine } from "./server/debate-engine";
 import { mergeUniqueStrings, scanDocumentation } from "./server/docs-reader";
 import { anttCacheDirForRun } from "./server/formal";
 import { registerAdeHooks } from "./server/hooks";
+import { JobTemplateStore } from "./server/job-templates";
 import { ProjectPrefsStore } from "./server/project-prefs";
 import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
 import { AdeRunStore } from "./server/store";
@@ -33,16 +41,24 @@ export default function contribute(server: PluginServerContext) {
   const store = new AdeRunStore();
   const workspaceProfiles = new WorkspaceProfileStore();
   const projectPrefs = new ProjectPrefsStore();
+  const jobTemplates = new JobTemplateStore();
   let engine: AdeDebateEngine | null = null;
 
   const initPromise = Promise.all([
     store.init(),
     workspaceProfiles.init(),
     projectPrefs.init(),
+    jobTemplates.init(),
   ]).catch((err) => {
     console.error("[ADE] Store init error:", err);
   });
 
+  let stopped = false;
+
+  /**
+   * The engine needs a Paseo connection, which plugins get from RPC and hook contexts. The first
+   * one creates it; start() then resumes runs interrupted by a restart and starts the queue.
+   */
   const ensureEngine = (paseo: PaseoApi): AdeDebateEngine => {
     if (!engine) {
       engine = new AdeDebateEngine({
@@ -52,12 +68,30 @@ export default function contribute(server: PluginServerContext) {
         notifications: server.notifications,
         workspaceProfiles,
         projectPrefs,
+        jobTemplates,
       });
+      const created = engine;
+      void initPromise
+        .then(() => (stopped ? undefined : created.start()))
+        .catch((err) => console.error("[ADE] Engine start error:", err));
     }
     return engine;
   };
 
-  const stopHooks = registerAdeHooks(server, { store, settings });
+  const stopHooks = registerAdeHooks(server, {
+    store,
+    settings,
+    intake: {
+      onPaseo: (paseo) => {
+        if (!stopped) ensureEngine(paseo);
+      },
+      submitJob: async (input, paseo) => {
+        await initPromise;
+        return ensureEngine(paseo).submitJob(input);
+      },
+      queueState: () => engine?.getQueueState() ?? null,
+    },
+  });
 
   server.handle(listProvidersRpc, async (_input, { paseo }) => {
     const providers = await discoverAvailableProviders(paseo);
@@ -102,14 +136,52 @@ export default function contribute(server: PluginServerContext) {
     return { profiles: workspaceProfiles.list() };
   });
 
-  server.handle(listRunsRpc, async () => {
+  server.handle(listRunsRpc, async (_input, { paseo }) => {
     await initPromise;
+    ensureEngine(paseo);
     return { runs: store.listSummaries() };
   });
 
-  server.handle(getRunRpc, async ({ runId }) => {
+  server.handle(getRunRpc, async ({ runId }, { paseo }) => {
     await initPromise;
-    return { run: store.get(runId) };
+    ensureEngine(paseo);
+    // Runs past the live-history limit are read from the archive folder (lineage links).
+    return { run: store.get(runId) ?? (await store.getArchived(runId)) };
+  });
+
+  server.handle(getQueueRpc, async (_input, { paseo }) => {
+    await initPromise;
+    return { queue: ensureEngine(paseo).getQueueState() };
+  });
+
+  server.handle(setQueuePausedRpc, async ({ paused, reason }, { paseo }) => {
+    await initPromise;
+    return { queue: ensureEngine(paseo).setQueuePaused(paused, reason) };
+  });
+
+  server.handle(setRunPriorityRpc, async ({ runId, priority }, { paseo }) => {
+    await initPromise;
+    return { run: ensureEngine(paseo).setRunPriority(runId, priority) };
+  });
+
+  server.handle(listJobTemplatesRpc, async ({ projectId }) => {
+    await initPromise;
+    return { templates: jobTemplates.list(projectId) };
+  });
+
+  server.handle(saveJobTemplateRpc, async (input) => {
+    await initPromise;
+    return { template: jobTemplates.save(input) };
+  });
+
+  server.handle(deleteJobTemplateRpc, async ({ id }) => {
+    await initPromise;
+    return { deleted: jobTemplates.delete(id) };
+  });
+
+  server.handle(submitJobRpc, async (input, { paseo }) => {
+    await initPromise;
+    return ensureEngine(paseo).submitJob(input);
   });
 
   server.handle(createRunRpc, async (input, { paseo }) => {
@@ -161,6 +233,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(adeEventsSub, async (input, { push, signal }) => {
     await initPromise;
     if (signal.aborted) return () => {};
+    if (!input.runId && engine) {
+      await push({ type: "queue_updated", queue: engine.getQueueState() });
+    }
 
     if (input.runId) {
       const current = store.get(input.runId);
@@ -176,6 +251,7 @@ export default function contribute(server: PluginServerContext) {
       if (input.runId && event.type === "run_updated" && event.run.id !== input.runId) {
         return;
       }
+      if (input.runId && event.type === "queue_updated") return;
       void push(event).catch(() => {});
     });
 
@@ -185,11 +261,13 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    stopped = true;
     stopHooks();
     engine?.dispose();
     engine = null;
     await store.flush();
     await workspaceProfiles.flush();
     await projectPrefs.flush();
+    await jobTemplates.flush();
   };
 }

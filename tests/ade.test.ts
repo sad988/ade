@@ -205,14 +205,19 @@ Here is the proposal.
       await store1.init();
       store1.upsert(makeRun("run_active", "debating"));
       store1.upsert(makeRun("run_gate", "awaiting_plan_approval"));
-      await new Promise((r) => setTimeout(r, 80));
+      await store1.flush();
 
       expect(store1.findRunByAgentId("agt_proposer_1")?.id).toBe("run_active");
 
+      // Continuous Mode: a restart no longer fails active runs; they keep their phase and are
+      // marked interrupted so the engine can resume them.
       const store2 = new AdeRunStore(storePath);
       await store2.init();
-      expect(store2.get("run_active")?.status).toBe("failed");
+      expect(store2.get("run_active")?.status).toBe("debating");
+      expect(store2.get("run_active")?.interruptedAt).toBeTypeOf("string");
       expect(store2.get("run_gate")?.status).toBe("awaiting_plan_approval");
+      expect(store2.get("run_gate")?.interruptedAt).toBeTypeOf("string");
+      expect(store2.listUnfinished().map((r) => r.id).sort()).toEqual(["run_active", "run_gate"]);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

@@ -46,6 +46,43 @@ export const adeSettingsSchema = z.object({
   conformanceMode: z.enum(["review", "property_tests", "differential"]).default("property_tests"),
   conformanceTimeoutSeconds: z.number().int().min(10).max(1800).default(300),
   finalKernelRecheck: z.boolean().default(true),
+  // Continuous Mode (ade-config v6): run queue, intake, unattended operation.
+  /** Runs working at the same time (docs/debate/execution). Runs waiting at a gate hold no slot. */
+  maxActiveRuns: z.number().int().min(1).max(8).default(2),
+  /** Pause the queue after this many runs fail in a row (0 = never). */
+  pauseQueueAfterFailures: z.number().int().min(0).max(20).default(3),
+  /** Resume interrupted runs at most this many times before marking them failed. */
+  maxResumeAttempts: z.number().int().min(0).max(10).default(3),
+  /** Gate policy for jobs submitted through the queue (agent tool, inbox folder, quick add). */
+  intakeDefaultGatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).default("review_plan"),
+  /** Attach the ade_submit_job tool: to every interactive agent, only to ADE agents, or nowhere. */
+  submitToolScope: z.enum(["all_agents", "off"]).default("all_agents"),
+  /** Watch <project>/.ade/inbox/*.md for jobs. */
+  inboxFolderEnabled: z.boolean().default(true),
+  /** Extra project roots to watch besides projects already used with ADE. */
+  inboxProjectRoots: z.array(z.string()).default([]),
+  inboxPollSeconds: z.number().int().min(10).max(3600).default(30),
+  /** Archive ADE worktrees of finished runs after this many days (0 = keep until archived manually). */
+  autoArchiveWorktreesDays: z.number().int().min(0).max(365).default(0),
+  // Continuous Mode, delivery & external intake (ade-config v7).
+  /**
+   * What ADE does with a completed run's ADE worktrees: leave the branch (default), commit the
+   * changes on the ADE branch, or commit + push + open a pull request with the gh CLI.
+   */
+  deliveryMode: z.enum(["branch", "commit", "pull_request"]).default("branch"),
+  /** Do not auto-approve a green final gate when another ADE run changed the same files. */
+  blockAutoApproveOnConflicts: z.boolean().default(true),
+  /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
+  dailyDigestHour: z.number().int().min(-1).max(23).default(18),
+  /** Queue open GitHub issues with this label (gh CLI, per git project); empty = off. */
+  githubIssueLabel: z.string().default(""),
+  /** Linear API key for Linear intake; empty = off. */
+  linearApiKey: z.string().default(""),
+  /** Queue Linear issues with this label. */
+  linearLabel: z.string().default("ade"),
+  /** Map Linear team keys to project paths: "ENG=/path/to/repo". */
+  linearTeamProjects: z.array(z.string()).default([]),
+  externalPollSeconds: z.number().int().min(60).max(86400).default(300),
 });
 
 export type AdeSettings = z.infer<typeof adeSettingsSchema>;
@@ -53,7 +90,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 5,
+  version: 7,
   schema: adeSettingsSchema,
   migrate: (values) => adeSettingsSchema.parse(values ?? {}),
 });

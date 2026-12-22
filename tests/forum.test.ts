@@ -28,7 +28,15 @@ async function makeTmpDir(): Promise<string> {
   tmpDirs.push(dir);
   return dir;
 }
+const trackedStores: AdeRunStore[] = [];
+function trackStore(store: AdeRunStore): AdeRunStore {
+  trackedStores.push(store);
+  return store;
+}
+
 afterEach(async () => {
+  // Debounced store writes would re-create the folders after they are removed.
+  await Promise.all(trackedStores.splice(0).map((st) => st.flush().catch(() => undefined)));
   await Promise.all(tmpDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -210,7 +218,7 @@ describe("forum data model (REQ-1)", () => {
     delete legacy.forum;
     await writeFile(file, JSON.stringify([legacy]), "utf8");
 
-    const store = new AdeRunStore(file);
+    const store = trackStore(new AdeRunStore(file));
     await store.init();
     expect(store.get("run_forum")?.forum.posts).toEqual([]);
 
@@ -222,12 +230,14 @@ describe("forum data model (REQ-1)", () => {
     expect(store.takeUnconsumedHumanPosts("run_forum", "thread-x")).toEqual([]);
     await store.flush();
 
-    const reloaded = new AdeRunStore(file);
+    const reloaded = trackStore(new AdeRunStore(file));
     await reloaded.init();
     const post = reloaded.get("run_forum")!.forum.posts[0]!;
     expect(post.body).toBe("hi");
     expect(post.consumedAt).toBeTypeOf("string");
-    expect(JSON.parse(await readFile(file, "utf8"))[0].forum.threads[0].id).toBe("thread-x");
+    // The legacy single file was migrated into one file per run.
+    expect(JSON.parse(await readFile(reloaded.runFilePath("run_forum"), "utf8")).forum.threads[0].id).toBe("thread-x");
+    await expect(readFile(`${file}.migrated`, "utf8")).resolves.toContain("run_forum");
   });
 
   it("migrates settings v3 to v4 with scaling defaults", () => {
@@ -283,7 +293,7 @@ describe("task parts (REQ-3)", () => {
 describe("pipelined per-part review (REQ-4)", () => {
   it("reviews part k while the executor works on part k+1, bounds lag, and injects feedback", async () => {
     const dir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(dir, "runs.json"));
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
     await store.init();
     store.upsert(
       makeRun(dir, {
@@ -355,7 +365,7 @@ describe("pipelined per-part review (REQ-4)", () => {
 
   it("creates no reviewer at all when maxReviewCycles is 0", async () => {
     const dir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(dir, "runs.json"));
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
     await store.init();
     const base = makeRun(dir);
     store.upsert(
@@ -395,7 +405,7 @@ describe("pipelined per-part review (REQ-4)", () => {
 describe("auto-scaling worker pool (REQ-5)", () => {
   async function measure(config: Partial<AdeRun["config"]>) {
     const dir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(dir, "runs.json"));
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
     await store.init();
     const base = makeRun(dir);
     store.upsert(
@@ -444,7 +454,7 @@ describe("auto-scaling worker pool (REQ-5)", () => {
 describe("forum debate and human replies (REQ-2, REQ-7)", () => {
   it("posts debate turns with reply links and injects human replies into the next proposer turn", async () => {
     const dir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(dir, "runs.json"));
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
     await store.init();
     const proposerPrompts: string[] = [];
     let criticTurns = 0;
@@ -505,7 +515,7 @@ describe("forum debate and human replies (REQ-2, REQ-7)", () => {
 
   it("rejects replies on terminal runs and unknown threads", async () => {
     const dir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(dir, "runs.json"));
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
     await store.init();
     const engine = new AdeDebateEngine({
       paseo: makeFakePaseo(dir, async () => "ok") as never,

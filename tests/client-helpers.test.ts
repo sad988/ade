@@ -272,3 +272,63 @@ describe("ADE client helpers", () => {
     });
   });
 });
+
+import { GATE_POLICY_OPTIONS, queueSections, relativeTime } from "../client/lib/queue-helpers";
+import type { AdeRunSummary } from "../shared/contracts";
+
+describe("queue helpers (Continuous Mode)", () => {
+  const summary = (id: string, status: AdeRunSummary["status"], extra: Partial<AdeRunSummary> = {}): AdeRunSummary => ({
+    id,
+    title: id,
+    goal: id,
+    status,
+    createdAt: "2026-12-20T00:00:00.000Z",
+    updatedAt: "2026-12-20T00:00:00.000Z",
+    targetCount: 1,
+    targetNames: ["p/w"],
+    currentRound: 0,
+    maxRounds: 3,
+    consensusReached: false,
+    taskCount: 0,
+    completedTaskCount: 0,
+    hasPendingGate: false,
+    ...extra,
+  });
+
+  it("splits runs into working / waiting / gates and follows the scheduler order", () => {
+    const runs = [
+      summary("a", "queued", { priority: 2, queuedAt: "2026-12-20T00:00:01.000Z" }),
+      summary("b", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
+      summary("c", "executing", { startedAt: "2026-12-20T00:01:00.000Z" }),
+      summary("d", "awaiting_plan_approval", { hasPendingGate: true }),
+      summary("e", "completed"),
+      // Approved at the gate, now waiting for a slot.
+      summary("f", "awaiting_final_approval", { hasPendingGate: false, priority: 1 }),
+    ];
+    const fallback = queueSections(runs, null);
+    expect(fallback.waiting.map((r) => r.id)).toEqual(["b", "a", "f"]);
+    expect(fallback.working.map((r) => r.id)).toEqual(["c"]);
+    expect(fallback.gates.map((r) => r.id)).toEqual(["d"]);
+
+    const ordered = queueSections(runs, {
+      paused: false,
+      consecutiveFailures: 0,
+      maxActiveRuns: 1,
+      activeRunIds: ["c"],
+      waitingRunIds: ["f", "a", "b"],
+      gateRunIds: ["d"],
+      engineReady: true,
+    });
+    expect(ordered.waiting.map((r) => r.id)).toEqual(["f", "a", "b"]);
+  });
+
+  it("formats relative times and lists every gate policy", () => {
+    const now = Date.parse("2026-12-20T12:00:00.000Z");
+    expect(relativeTime("2026-12-20T11:59:50.000Z", now)).toBe("just now");
+    expect(relativeTime("2026-12-20T11:55:00.000Z", now)).toBe("5m ago");
+    expect(relativeTime("2026-12-20T09:00:00.000Z", now)).toBe("3h ago");
+    expect(relativeTime("2026-12-17T12:00:00.000Z", now)).toBe("3d ago");
+    expect(relativeTime("nope", now)).toBe("");
+    expect(GATE_POLICY_OPTIONS.map((o) => o.value)).toEqual(["manual", "review_plan", "auto_if_green", "full_auto"]);
+  });
+});

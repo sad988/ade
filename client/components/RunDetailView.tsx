@@ -516,6 +516,53 @@ export function RunDetailView({
           </View>
         ) : null}
 
+        {run.intake || run.resumeCount || run.interruptedAt || run.delivery?.length ? (
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Icon name="Inbox" size={14} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize, flexShrink: 1 }}>
+              {[
+                run.intake
+                  ? `Queued from ${run.intake.source.replace("_", " ")}${run.intake.submittedBy ? ` by ${run.intake.submittedBy}` : ""} (${formatTimestamp(run.intake.queuedAt)})`
+                  : null,
+                run.intake ? `priority ${run.intake.priority}` : null,
+                run.intake?.gatePolicy ? `gate policy ${run.intake.gatePolicy}` : null,
+                run.startedAt ? `started ${formatTimestamp(run.startedAt)}` : run.status === "queued" ? "waiting for a slot" : null,
+                run.resumeCount ? `resumed ${run.resumeCount}× after restart` : null,
+                run.interruptedAt ? "interrupted — resuming" : null,
+                run.intake?.inboxFile ? `inbox file ${run.intake.inboxFile}` : null,
+                run.intake?.externalUrl ? `from ${run.intake.externalUrl}` : null,
+                run.intake?.templateId ? `template ${run.intake.templateId}` : null,
+                ...(run.delivery ?? []).map((d) =>
+                  d.prUrl
+                    ? `PR ${d.prUrl}`
+                    : d.error
+                      ? `delivery error (${d.branch ?? d.cwd}): ${d.error}`
+                      : d.commit
+                        ? `committed ${d.branch ?? ""} ${d.commit}${d.skipped ? ` (${d.skipped})` : ""}`
+                        : d.skipped
+                          ? `delivery skipped: ${d.skipped}`
+                          : null,
+                ),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+          </View>
+        ) : null}
+
         <Text style={{ color: theme.colors.foreground, fontSize: lgSize, fontWeight: "700" }}>
           {run.title}
         </Text>

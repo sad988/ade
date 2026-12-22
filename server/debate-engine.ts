@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { PaseoAgentHandle, PaseoAgentRunResult, PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
 import type { PluginNotifications, PluginSettings } from "@getpaseo/plugin/server";
@@ -7,6 +8,12 @@ import {
   type ApprovalGate,
   type DebateMessage,
   firstExecutionTarget,
+  type GatePolicy,
+  type IntakeSource,
+  type QueueState,
+  RUN_PRIORITY_DEFAULT,
+  type RunIntake,
+  type SubmitJobInput,
   isExecutionTarget,
   type ProjectTargetInput,
   type RunConfig,
@@ -85,13 +92,115 @@ import {
 } from "./memory";
 import { resolveRoleLaunches, type ResolvedRoleLaunch } from "./provider-selector";
 import type { ProjectPrefsStore } from "./project-prefs";
-import type { AdeRunStore } from "./store";
+import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJob, writeInboxResult } from "./inbox";
+import {
+  buildDigest,
+  defaultExec,
+  deliverRun,
+  type ExecFn,
+  findFileConflicts,
+  formatConflicts,
+  localDateKey,
+} from "./continuous-extras";
+import { type ExternalJob, type FetchFn, fetchGithubIssues, fetchLinearIssues, parseTeamProjects } from "./external-intake";
+import { type JobTemplateStore, mergeTemplateConfig } from "./job-templates";
+import { gatePolicyConfig, RunScheduler } from "./scheduler";
+import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import type { WorkspaceProfileStore } from "./workspace-profiles";
 
 const execFileAsync = promisify(execFile);
 const AGENT_TURN_TIMEOUT_MS = 10 * 60_000;
 const MAX_TURN_ATTEMPTS = 3;
 const TURN_RETRY_DELAY_MS = 2_000;
+const PROVIDER_RESOLVE_ATTEMPTS = 4;
+const PROVIDER_RESOLVE_DELAY_MS = 15_000;
+
+/** Run `fn`, retrying failures with linear backoff (abort-aware). */
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  opts: { attempts: number; delayMs: number; signal: AbortSignal; onRetry?: (attempt: number, message: string) => void },
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (opts.signal.aborted || attempt >= opts.attempts) throw error;
+      opts.onRetry?.(attempt, error instanceof Error ? error.message : String(error));
+      await sleepWithAbort(opts.delayMs * attempt, opts.signal);
+    }
+  }
+}
+
+/** Where a run's lifecycle (re)starts. */
+export type ResumePoint = "start" | "plan_gate" | "execute" | "final_gate";
+
+type GateDecisionInput = {
+  decision: "approve" | "revise" | "cancel";
+  note?: string;
+  selectedTaskIds?: string[];
+};
+
+/** Thrown inside a lifecycle when the plugin is stopping: the run is left as-is to be resumed later. */
+class EngineShutdownError extends Error {
+  constructor() {
+    super("ADE engine stopped; the run will resume when the plugin starts again.");
+  }
+}
+
+/** Phase to resume an unfinished run from, based on its persisted state. */
+export function resumePointFor(run: AdeRun): ResumePoint {
+  if (run.decidedGate?.kind === "plan" && run.tasksPlan.length > 0) return "plan_gate";
+  if (run.decidedGate?.kind === "final" && run.executions.length > 0) return "final_gate";
+  switch (run.status) {
+    case "awaiting_plan_approval":
+      return run.tasksPlan.length > 0 ? "plan_gate" : "start";
+    case "executing":
+      return run.executions.length > 0 || run.tasksPlan.length > 0 ? "execute" : "start";
+    case "awaiting_final_approval":
+      return run.executions.length > 0 ? "final_gate" : "start";
+    default:
+      return "start";
+  }
+}
+
+/**
+ * "Green" for unattended final approval: every task completed, every code task's last review
+ * APPROVED (when reviews are on), and every formal property proved.
+ */
+/** Short, branch-safe suffix of a run id ("ade-mxxna0pw-60gv6" → "60gv6"). */
+export function runShortId(runId: string): string {
+  const tail = runId.split("-").filter(Boolean).pop() ?? runId;
+  return (tail.length >= 4 ? tail : runId.replace(/[^a-zA-Z0-9]/g, "")).slice(-6);
+}
+
+export function isRunGreen(run: AdeRun): boolean {
+  if (run.executions.length === 0) return false;
+  const reviewsOn = run.config.maxReviewCycles > 0;
+  for (const ex of run.executions) {
+    if (ex.status !== "completed") return false;
+    const planned = run.tasksPlan.find((t) => t.id === ex.taskId);
+    const isFormal = planned?.kind === "formal" || ex.taskId === FORMAL_TASK_ID;
+    if (reviewsOn && !isFormal && ex.lastReviewVerdict !== "APPROVED") return false;
+  }
+  if (run.formal && run.formal.properties.some((p) => p.status !== "proved")) return false;
+  return true;
+}
+
+type SettingsValues = (typeof adeSettingsSchema)["_output"];
+async function readSettingsValues(settings: PluginSettings<typeof adeSettingsSchema>): Promise<SettingsValues | null> {
+  const state = await settings.read();
+  return state.status === "ready" ? state.values : null;
+}
+
+/** Debate state rebuilt from stored messages (resuming at the plan gate after a restart). */
+function debateStateFromHistory(run: AdeRun): { latestProposalText: string; latestCriticFeedback: string } {
+  const last = (role: DebateMessage["role"]) =>
+    [...run.debateMessages].reverse().find((m) => m.role === role && m.status === "completed" && m.fullText.trim());
+  return {
+    latestProposalText: last("proposer")?.fullText ?? "",
+    latestCriticFeedback: last("critic")?.fullText ?? "",
+  };
+}
 
 interface PendingApproval {
   resolve: (input: {
@@ -219,6 +328,11 @@ function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>): RunCon
         ? { agentPermissionMode: base.agentPermissionMode }
         : {}),
     ...(mergedMemory !== undefined ? { memory: mergedMemory } : {}),
+    ...(overrides.finalAutoApproveIfGreen !== undefined
+      ? { finalAutoApproveIfGreen: overrides.finalAutoApproveIfGreen }
+      : base.finalAutoApproveIfGreen !== undefined
+        ? { finalAutoApproveIfGreen: base.finalAutoApproveIfGreen }
+        : {}),
     ...(overrides.verification !== undefined
       ? { verification: { ...(base.verification ?? {}), ...overrides.verification } }
       : base.verification !== undefined
@@ -400,6 +514,31 @@ export class AdeDebateEngine {
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly resolveTimeoutMs: (minutes: number) => number;
+  private readonly scheduler: RunScheduler;
+  /** Runs currently paused at an approval gate (no scheduler slot). */
+  private readonly gateRunIds = new Set<string>();
+  /** Gate decisions that arrived before the (resumed) lifecycle reached its gate. */
+  private readonly earlyDecisions = new Map<
+    string,
+    GateDecisionInput & { gateKind: "plan" | "final"; gateRequestedAt: string }
+  >();
+  private readonly intervals: ReturnType<typeof setInterval>[] = [];
+  private settingsUnsub: (() => void) | null = null;
+  private started = false;
+  private ready = false;
+  private disposing = false;
+  private maxResumeAttempts = 3;
+  private pauseQueueAfterFailures = 3;
+  private inboxPolling = false;
+  private externalPolling = false;
+  private lastExternalPollMs = 0;
+  private readonly externalErrorsLogged = new Set<string>();
+  private readonly jobTemplates: JobTemplateStore | null;
+  private readonly exec: ExecFn;
+  private readonly fetchFn: FetchFn;
+  private lastWorktreeSweepMs = 0;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollWake: (() => void) | null = null;
 
   constructor(deps: {
     paseo: PaseoApi;
@@ -409,6 +548,13 @@ export class AdeDebateEngine {
     workspaceProfiles?: WorkspaceProfileStore | null;
     projectPrefs?: ProjectPrefsStore | null;
     resolveTimeoutMs?: (minutes: number) => number;
+    /** Initial scheduler limit before settings are read (start()). */
+    maxActiveRuns?: number;
+    jobTemplates?: JobTemplateStore | null;
+    /** Command runner for delivery and gh (tests inject a fake). */
+    exec?: ExecFn;
+    /** HTTP client for Linear intake (tests inject a fake). */
+    fetch?: FetchFn;
   }) {
     this.paseo = deps.paseo;
     this.store = deps.store;
@@ -417,9 +563,57 @@ export class AdeDebateEngine {
     this.workspaceProfiles = deps.workspaceProfiles ?? null;
     this.projectPrefs = deps.projectPrefs ?? null;
     this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
+    this.jobTemplates = deps.jobTemplates ?? null;
+    this.exec = deps.exec ?? defaultExec;
+    this.fetchFn = deps.fetch ?? ((url, init) => fetch(url, init) as unknown as ReturnType<FetchFn>);
+    const meta = this.store.getQueueMeta();
+    this.scheduler = new RunScheduler({
+      limit: deps.maxActiveRuns ?? 2,
+      paused: meta.paused,
+      onChange: () => this.publishQueue(),
+    });
+  }
+
+  /**
+   * Continuous Mode bootstrap: read queue settings, resume runs interrupted by a restart, and start
+   * the background sweeps (inbox folders, worktree retention). Idempotent.
+   */
+  async start(): Promise<void> {
+    if (this.started || this.disposing) return;
+    this.started = true;
+    await this.applySettings();
+    // The plugin may have stopped while settings were read: a disposed engine must not resume
+    // runs (the next plugin instance does), or two lifecycles would drive the same run.
+    if (this.disposing) return;
+    // The engine can be constructed before the store finished loading; re-read the paused flag.
+    this.scheduler.setPaused(this.store.getQueueMeta().paused);
+    this.settingsUnsub = this.settings.subscribe(() => {
+      void this.applySettings();
+    });
+    this.recoverUnfinishedRuns();
+    this.ready = true;
+    this.publishQueue();
+
+    // Maintenance tick: worktree retention (hourly), daily digest, external intake (GitHub/Linear).
+    this.intervals.push(
+      setInterval(() => {
+        void this.maintenanceTick().catch((err) => console.error("[ADE] Maintenance error:", err));
+      }, 60_000),
+    );
+    void this.pollInboxLoop();
   }
 
   dispose(): void {
+    // Stopping the plugin must not cancel work: runs stay in their phase and resume on next start.
+    this.disposing = true;
+    for (const timer of this.intervals) clearInterval(timer);
+    this.intervals.length = 0;
+    if (this.pollTimer !== null) clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    this.pollWake?.();
+    this.pollWake = null;
+    this.settingsUnsub?.();
+    this.settingsUnsub = null;
     for (const controller of this.activeAbortControllers.values()) {
       controller.abort();
     }
@@ -429,6 +623,608 @@ export class AdeDebateEngine {
       pending.resolve({ decision: "cancel", note: "Plugin stopped." });
     }
     this.pendingApprovals.clear();
+  }
+
+  private async applySettings(): Promise<void> {
+    const state = await this.settings.read();
+    if (state.status !== "ready") return;
+    const v = state.values;
+    this.maxResumeAttempts = v.maxResumeAttempts ?? 3;
+    this.pauseQueueAfterFailures = v.pauseQueueAfterFailures ?? 3;
+    this.scheduler.setLimit(v.maxActiveRuns ?? 2);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Continuous Mode: queue state, recovery, intake
+  // ---------------------------------------------------------------------------
+
+  getQueueState(): QueueState {
+    const snap = this.scheduler.snapshot();
+    const meta = this.store.getQueueMeta();
+    return {
+      paused: snap.paused,
+      ...(meta.pausedReason ? { pausedReason: meta.pausedReason } : {}),
+      ...(meta.pausedAt ? { pausedAt: meta.pausedAt } : {}),
+      consecutiveFailures: meta.consecutiveFailures,
+      maxActiveRuns: snap.limit,
+      activeRunIds: snap.activeRunIds,
+      waitingRunIds: snap.waitingRunIds,
+      gateRunIds: Array.from(this.gateRunIds),
+      engineReady: this.ready,
+    };
+  }
+
+  private publishQueue(): void {
+    this.store.publish({ type: "queue_updated", queue: this.getQueueState() });
+  }
+
+  setQueuePaused(paused: boolean, reason?: string): QueueState {
+    this.store.setQueueMeta(
+      paused
+        ? { paused: true, pausedReason: reason?.trim() || "Paused by user.", pausedAt: new Date().toISOString() }
+        : { paused: false, consecutiveFailures: 0 },
+    );
+    this.scheduler.setPaused(paused);
+    this.publishQueue();
+    return this.getQueueState();
+  }
+
+  setRunPriority(runId: string, priority: number): AdeRun {
+    const updated = this.store.mutate(runId, (run) => {
+      if (TERMINAL_RUN_STATUSES.has(run.status)) {
+        throw new Error(`Run ${runId} is ${run.status}; priority only applies to unfinished runs.`);
+      }
+      run.intake = {
+        ...(run.intake ?? { source: "ui" as const, queuedAt: run.createdAt }),
+        priority,
+      };
+    });
+    if (!updated) throw new Error(`Run not found: ${runId}`);
+    this.scheduler.reprioritize(runId, priority);
+    return updated;
+  }
+
+  /** Resume every unfinished run that no lifecycle in this process is driving. */
+  recoverUnfinishedRuns(): string[] {
+    const resumed: string[] = [];
+    // Free slots go to whoever asks first, so resume in scheduler order: runs that had already
+    // started, then higher priority, then oldest queued.
+    const order = (r: AdeRun) => ({
+      started: r.startedAt ? 0 : 1,
+      priority: -(r.intake?.priority ?? RUN_PRIORITY_DEFAULT),
+      queuedAt: Date.parse(r.intake?.queuedAt ?? r.createdAt) || 0,
+    });
+    const unfinished = this.store.listUnfinished().sort((a, b) => {
+      const x = order(a);
+      const y = order(b);
+      return x.started - y.started || x.priority - y.priority || x.queuedAt - y.queuedAt;
+    });
+    for (const run of unfinished) {
+      if (this.activeAbortControllers.has(run.id)) continue;
+      if (this.resumeRun(run.id)) resumed.push(run.id);
+    }
+    return resumed;
+  }
+
+  /** Start a lifecycle for an unfinished run from the phase its persisted state allows. */
+  resumeRun(runId: string): boolean {
+    if (this.disposing) return false;
+    const run = this.store.get(runId);
+    if (!run || TERMINAL_RUN_STATUSES.has(run.status) || this.activeAbortControllers.has(runId)) {
+      return false;
+    }
+    const point = resumePointFor(run);
+    const wasWorking =
+      run.status === "reading_docs" || run.status === "debating" || run.status === "executing";
+    const attempts = (run.resumeCount ?? 0) + (wasWorking && run.interruptedAt ? 1 : 0);
+    if (wasWorking && run.interruptedAt && attempts > this.maxResumeAttempts) {
+      this.store.mutate(runId, (r) => {
+        r.status = "failed";
+        r.error = `Interrupted by restarts ${attempts} times (limit ${this.maxResumeAttempts}); not resumed again.`;
+        r.pendingGate = null;
+        delete r.interruptedAt;
+      });
+      this.recordOutcome("failed");
+      return false;
+    }
+
+    const now = new Date().toISOString();
+    this.store.mutate(runId, (r) => {
+      for (const m of r.debateMessages) {
+        if (m.status === "running") {
+          m.status = "failed";
+          m.summary = "Interrupted by restart.";
+        }
+      }
+      for (const post of r.forum.posts) {
+        if (post.status === "running") {
+          post.status = "failed";
+          post.verdict = "ERROR";
+          post.summary = "Interrupted by restart.";
+          post.finishedAt = now;
+        }
+      }
+      if (point === "start" && r.status !== "queued") {
+        // Restart the plan phase cleanly (debate turns are cheap compared with execution).
+        r.currentRound = 0;
+        r.consensusReached = false;
+        r.tasksPlan = [];
+        r.agreedPlanSummary = "";
+        r.formal = null;
+        r.pendingGate = null;
+        delete r.decidedGate;
+      }
+      if (point === "execute") {
+        delete r.decidedGate;
+        // An interrupted final-gate revision applies to every task, including ones the first
+        // pass completed; otherwise only unfinished tasks run again.
+        const revising = r.activeRevision?.kind === "final";
+        for (const ex of r.executions) {
+          if (revising ? ex.status !== "skipped" : ex.status !== "completed" && ex.status !== "skipped") {
+            ex.status = "pending";
+            ex.updatedAt = now;
+          }
+        }
+      }
+      if (point === "start" && r.activeRevision?.kind === "plan") {
+        // The restarted debate gets the interrupted plan-revision request as a human forum reply
+        // (injected once into the next proposer turn).
+        r.forum.posts.push({
+          id: makeId("post"),
+          threadId: DEBATE_THREAD_ID,
+          authorRole: "human",
+          agentId: null,
+          kind: "reply",
+          status: "completed",
+          summary: summarizeForForum(r.activeRevision.note),
+          body: `Plan revision requested before the restart: ${r.activeRevision.note}`,
+          createdAt: now,
+          finishedAt: now,
+        });
+        delete r.activeRevision;
+      }
+      if (wasWorking && r.interruptedAt) r.resumeCount = attempts;
+      if (r.interruptedAt) {
+        r.logs.push({
+          id: makeId("log"),
+          timestamp: now,
+          level: "info",
+          message: `Resuming after restart at phase "${point}"${wasWorking ? ` (attempt ${attempts}/${this.maxResumeAttempts})` : ""}.`,
+        });
+      }
+    });
+
+    const controller = new AbortController();
+    this.activeAbortControllers.set(runId, controller);
+    void this.executeRunLifecycle(runId, controller.signal, point);
+    return true;
+  }
+
+  /** Circuit breaker: count consecutive failures and pause the queue at the configured threshold. */
+  private recordOutcome(status: AdeRun["status"]): void {
+    if (this.disposing) return;
+    const meta = this.store.getQueueMeta();
+    if (status === "completed") {
+      if (meta.consecutiveFailures !== 0) this.store.setQueueMeta({ consecutiveFailures: 0 });
+      this.publishQueue();
+      return;
+    }
+    if (status !== "failed") return;
+    const failures = meta.consecutiveFailures + 1;
+    const threshold = this.pauseQueueAfterFailures;
+    if (threshold > 0 && failures >= threshold && !meta.paused) {
+      const reason = `${failures} runs failed in a row; queue paused automatically. Check provider status, then resume the queue.`;
+      this.store.setQueueMeta({
+        consecutiveFailures: failures,
+        paused: true,
+        pausedReason: reason,
+        pausedAt: new Date().toISOString(),
+      });
+      this.scheduler.setPaused(true);
+      void this.notifications
+        .send({ title: "ADE queue paused", body: reason, key: "ade-queue-paused" })
+        .catch(() => {});
+    } else {
+      this.store.setQueueMeta({ consecutiveFailures: failures });
+    }
+    this.publishQueue();
+  }
+
+  /** Called when a lifecycle ends (any outcome): report back to inbox files and notify failures. */
+  private async onRunFinished(runId: string): Promise<void> {
+    let run = this.store.get(runId);
+    if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return;
+    if (run.status === "completed" && !run.delivery) {
+      await this.deliver(runId);
+      run = this.store.get(runId) ?? run;
+    }
+    if (!run.intake) return;
+    if (run.status === "failed") {
+      void this.notifications
+        .send({
+          title: "ADE job failed",
+          body: `${run.title}: ${(run.error ?? "see run log").slice(0, 160)}`,
+          key: `ade-failed-${runId}`,
+        })
+        .catch(() => {});
+    }
+    if (run.intake.inboxFile) {
+      await writeInboxResult(run.intake.inboxFile, {
+        runId: run.id,
+        title: run.title,
+        status: run.status,
+        ...(run.error ? { error: run.error } : {}),
+        finishedAt: run.updatedAt,
+        tasks: run.executions.map((e) => ({
+          id: e.taskId,
+          title: e.title,
+          status: e.status,
+          ...(e.branchName ? { branch: e.branchName } : {}),
+          ...(e.executionCwd ? { cwd: e.executionCwd } : {}),
+          ...(e.lastReviewVerdict ? { review: e.lastReviewVerdict } : {}),
+        })),
+        ...(run.delivery ? { delivery: run.delivery } : {}),
+        workspaces: run.targets.filter(isExecutionTarget).map((t) => ({ name: t.name, cwd: t.cwd })),
+      }).catch((err) => console.error("[ADE] Could not write inbox result:", err));
+    }
+  }
+
+  /** deliveryMode commit / pull_request: commit (push, open PR) in the run's ADE worktrees. */
+  async deliver(runId: string): Promise<void> {
+    const values = await readSettingsValues(this.settings);
+    const mode = values?.deliveryMode ?? "branch";
+    if (mode === "branch") return;
+    const run = this.store.get(runId);
+    if (!run || run.status !== "completed") return;
+    const entries = await deliverRun(run, mode, this.exec);
+    this.store.mutate(runId, (r) => {
+      r.delivery = entries;
+    });
+    const errors = entries.filter((e) => e.error);
+    const prs = entries.filter((e) => e.prUrl).map((e) => e.prUrl!);
+    const commits = entries.filter((e) => e.commit && !e.skipped);
+    this.store.appendLog(
+      runId,
+      errors.length > 0 ? "warn" : "info",
+      entries.length === 0
+        ? `Delivery (${mode}): no ADE worktree to deliver.`
+        : `Delivery (${mode}): ${entries
+            .map((e) => `${e.branch ?? e.cwd}: ${e.error ? `error — ${e.error}` : e.skipped ? e.skipped : `${e.commit ?? ""}${e.pushed ? " pushed" : ""}${e.prUrl ? ` ${e.prUrl}` : ""}`}`)
+            .join("; ")}`,
+    );
+    if (prs.length > 0 || errors.length > 0 || commits.length > 0) {
+      void this.notifications
+        .send({
+          title: errors.length > 0 ? "ADE delivery had errors" : prs.length > 0 ? "ADE opened pull request(s)" : "ADE committed results",
+          body: `${run.title}: ${prs.length > 0 ? prs.join(" ") : errors.length > 0 ? errors[0]!.error! : commits.map((c) => `${c.branch} ${c.commit}`).join(", ")}`.slice(0, 300),
+          key: `ade-delivery-${runId}`,
+        })
+        .catch(() => {});
+    }
+  }
+
+  /** Poll inbox folders until the engine stops. */
+  private async pollInboxLoop(): Promise<void> {
+    while (!this.disposing) {
+      const values = await readSettingsValues(this.settings).catch(() => null);
+      if (values?.inboxFolderEnabled !== false) {
+        await this.pollInboxOnce().catch((err) => console.error("[ADE] Inbox poll error:", err));
+      }
+      const seconds = values?.inboxPollSeconds ?? 30;
+      await new Promise<void>((resolve) => {
+        this.pollTimer = setTimeout(() => {
+          this.pollTimer = null;
+          this.pollWake = null;
+          resolve();
+        }, seconds * 1000);
+        this.pollWake = resolve;
+      });
+    }
+  }
+
+  /** Pick up every ready file in `<project>/.ade/inbox/` of each Paseo project (and extra roots). */
+  async pollInboxOnce(): Promise<{ queued: string[]; failed: string[] }> {
+    const queued: string[] = [];
+    const failed: string[] = [];
+    if (this.inboxPolling) return { queued, failed };
+    this.inboxPolling = true;
+    try {
+      const values = await readSettingsValues(this.settings);
+      const roots = new Set<string>(values?.inboxProjectRoots.map((r) => resolveUserPath(r)) ?? []);
+      for (const pref of this.projectPrefs?.list() ?? []) roots.add(pref.rootPath);
+      try {
+        const res = await this.paseo.projects.list();
+        for (const p of res.projects) roots.add(p.projectRootPath);
+      } catch {
+        // Paseo unavailable: poll the roots we know.
+      }
+      const entries = await listInboxFiles(Array.from(roots));
+      for (const entry of entries) {
+        if (this.disposing) break;
+        let job;
+        let queuedRun: AdeRun;
+        let deduplicated: boolean;
+        // Where the file will live once picked up; recorded on the run before the move so a
+        // fast-failing run still finds it for its result file.
+        const dest = inboxDestination(entry.file, "processed");
+        try {
+          job = await readInboxJob(entry);
+          ({ run: queuedRun, deduplicated } = await this.submitJob({
+            ...(job.title ? { title: job.title } : {}),
+            goal: job.goal,
+            projectPath: job.projectPath,
+            ...(job.priority !== undefined ? { priority: job.priority } : {}),
+            ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
+            ...(job.template ? { template: job.template } : {}),
+            knowledgePaths: [],
+            referenceUrls: job.referenceUrls,
+            submittedBy: job.submittedBy ?? "inbox folder",
+            dedupeKey: job.dedupeKey,
+            source: "inbox_folder",
+            inboxFile: dest,
+          }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          failed.push(entry.file);
+          await moveInboxFileTo(entry.file, inboxDestination(entry.file, "failed"), `not queued: ${message}`).catch(() => {});
+          void this.notifications
+            .send({ title: "ADE inbox file rejected", body: `${entry.file}: ${message}`.slice(0, 200), key: `ade-inbox-${entry.file}` })
+            .catch(() => {});
+          continue;
+        }
+        // The job must be on disk before its file leaves the inbox (a crash in between would lose it).
+        await this.store.flush();
+        queued.push(queuedRun.id);
+        try {
+          await moveInboxFileTo(entry.file, dest, `queued as run ${queuedRun.id}${deduplicated ? " (duplicate)" : ""}`);
+        } catch (error) {
+          // Queued, but the file stayed in the inbox: the next poll dedupes it while the run is unfinished.
+          this.store.appendLog(
+            queuedRun.id,
+            "warn",
+            `Queued from ${entry.file} but could not move the file to processed/: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    } finally {
+      this.inboxPolling = false;
+    }
+    return { queued, failed };
+  }
+
+  /** Retention: archive ADE-created worktrees of runs finished more than N days ago. */
+  async sweepWorktrees(nowMs = Date.now()): Promise<string[]> {
+    const values = await readSettingsValues(this.settings);
+    const days = values?.autoArchiveWorktreesDays ?? 0;
+    if (days <= 0) return [];
+    const cutoff = nowMs - days * 24 * 60 * 60_000;
+    const swept: string[] = [];
+    for (const summary of this.store.listSummaries()) {
+      if (!TERMINAL_RUN_STATUSES.has(summary.status) || Date.parse(summary.updatedAt) > cutoff) continue;
+      const run = this.store.get(summary.id);
+      if (!run || run.worktreesArchivedAt) continue;
+      const res = await this.cleanupWorktrees(run.id, false, { includeCreatedWorkspaces: true }).catch((err) => ({
+        archivedWorkspaceIds: [] as string[],
+        errors: [err instanceof Error ? err.message : String(err)],
+      }));
+      if (res.errors.length === 0) {
+        this.store.mutate(run.id, (r) => {
+          r.worktreesArchivedAt = new Date(nowMs).toISOString();
+        });
+        swept.push(run.id);
+      }
+    }
+    return swept;
+  }
+
+  /** Periodic background work; each part decides whether it is due. */
+  async maintenanceTick(nowMs = Date.now()): Promise<void> {
+    if (this.disposing) return;
+    if (nowMs - this.lastWorktreeSweepMs >= 60 * 60_000) {
+      this.lastWorktreeSweepMs = nowMs;
+      await this.sweepWorktrees(nowMs).catch((err) => console.error("[ADE] Worktree sweep error:", err));
+    }
+    await this.maybeSendDigest(nowMs).catch((err) => console.error("[ADE] Digest error:", err));
+    const values = await readSettingsValues(this.settings);
+    const every = (values?.externalPollSeconds ?? 300) * 1000;
+    if (nowMs - this.lastExternalPollMs >= every) {
+      this.lastExternalPollMs = nowMs;
+      await this.pollExternalOnce().catch((err) => console.error("[ADE] External intake error:", err));
+    }
+  }
+
+  /** Send the daily digest once per local day, at or after `dailyDigestHour`. */
+  async maybeSendDigest(nowMs = Date.now()): Promise<boolean> {
+    const values = await readSettingsValues(this.settings);
+    const hour = values?.dailyDigestHour ?? 18;
+    if (hour < 0) return false;
+    const now = new Date(nowMs);
+    const today = localDateKey(now);
+    if (now.getHours() < hour || this.store.getQueueMeta().lastDigestDate === today) return false;
+    this.store.setQueueMeta({ lastDigestDate: today });
+    const runs = this.store.listSummaries().map((sum) => this.store.get(sum.id)).filter((r): r is AdeRun => Boolean(r));
+    const digest = buildDigest(runs, nowMs);
+    if (!digest) return false;
+    const q = this.getQueueState();
+    await this.notifications.send({
+      title: digest.title,
+      body: `${digest.body}${q.paused ? " Queue is PAUSED." : ""}`.slice(0, 400),
+      key: `ade-digest-${today}`,
+    });
+    return true;
+  }
+
+  /** Queue labeled GitHub issues (gh CLI) and Linear issues (API key) that were not queued yet. */
+  async pollExternalOnce(): Promise<{ queued: string[] }> {
+    const queued: string[] = [];
+    if (this.externalPolling || this.disposing) return { queued };
+    this.externalPolling = true;
+    try {
+      const values = await readSettingsValues(this.settings);
+      if (!values) return { queued };
+      const jobs: ExternalJob[] = [];
+      const logOnce = (key: string, message: string) => {
+        if (this.externalErrorsLogged.has(key)) return;
+        this.externalErrorsLogged.add(key);
+        console.warn(`[ADE] External intake: ${message}`);
+      };
+      if (values.githubIssueLabel.trim()) {
+        let roots: string[] = [];
+        try {
+          const res = await this.paseo.projects.list();
+          roots = res.projects.filter((p) => p.projectKind === "git").map((p) => p.projectRootPath);
+        } catch {
+          roots = [];
+        }
+        jobs.push(
+          ...(await fetchGithubIssues({
+            roots,
+            label: values.githubIssueLabel.trim(),
+            exec: this.exec,
+            onError: (root, message) => logOnce(`gh:${root}`, `gh issue list failed in ${root}: ${message}`),
+          })),
+        );
+      }
+      if (values.linearApiKey.trim()) {
+        jobs.push(
+          ...(await fetchLinearIssues({
+            apiKey: values.linearApiKey.trim(),
+            label: values.linearLabel.trim() || "ade",
+            teamProjects: parseTeamProjects(values.linearTeamProjects),
+            fetch: this.fetchFn,
+            onError: (message) => logOnce(`linear:${message}`, message),
+          })),
+        );
+      }
+      const seen = new Set(this.store.getQueueMeta().externalSeen ?? []);
+      for (const job of jobs) {
+        if (seen.has(job.key) || this.disposing) continue;
+        try {
+          const { run } = await this.submitJob({
+            title: job.title,
+            goal: job.goal,
+            projectPath: job.projectPath,
+            ...(job.priority !== undefined ? { priority: job.priority } : {}),
+            ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
+            knowledgePaths: [],
+            referenceUrls: [],
+            submittedBy: job.submittedBy ?? job.source,
+            dedupeKey: job.key,
+            source: job.source,
+            externalUrl: job.url,
+          });
+          queued.push(run.id);
+        } catch (error) {
+          logOnce(`submit:${job.key}`, `${job.key} not queued: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        // Seen either way: a job that cannot be queued is not retried every poll.
+        seen.add(job.key);
+        this.store.setQueueMeta({ externalSeen: Array.from(seen).slice(-1000) });
+      }
+    } finally {
+      this.externalPolling = false;
+    }
+    return { queued };
+  }
+
+  /**
+   * Accept a job into the queue: resolve its Paseo project, apply the gate policy, and create a
+   * queued run. The run's worktree workspace is created when it gets a scheduler slot.
+   */
+  async submitJob(input: SubmitJobInput & { source: IntakeSource; inboxFile?: string; externalUrl?: string }): Promise<{
+    run: AdeRun;
+    deduplicated: boolean;
+  }> {
+    const goal = input.goal.trim();
+    if (!goal) throw new Error("Job goal must not be empty.");
+    if (input.dedupeKey) {
+      const existing = this.store
+        .listUnfinished()
+        .find((r) => r.intake?.dedupeKey === input.dedupeKey);
+      if (existing) return { run: existing, deduplicated: true };
+    }
+
+    const project = await this.resolveProject({
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.projectPath ? { projectPath: input.projectPath } : {}),
+    });
+
+    const settingsState = await this.settings.read();
+    const s = settingsState.status === "ready" ? settingsState.values : null;
+    const template = input.template ? (this.jobTemplates?.resolve(input.template, project.projectId) ?? null) : null;
+    if (input.template && !template) {
+      throw new Error(`Job template "${input.template}" not found for project ${project.projectName}.`);
+    }
+    const gatePolicy: GatePolicy =
+      input.gatePolicy ?? template?.gatePolicy ?? s?.intakeDefaultGatePolicy ?? "review_plan";
+    const saved = this.projectPrefs?.get(project.projectId) ?? null;
+
+    const intake: RunIntake = {
+      source: input.source,
+      ...(input.submittedBy ? { submittedBy: input.submittedBy } : {}),
+      priority: input.priority ?? template?.priority ?? RUN_PRIORITY_DEFAULT,
+      gatePolicy,
+      ...(template ? { templateId: template.id, templateName: template.name } : {}),
+      ...(input.externalUrl ? { externalUrl: input.externalUrl } : {}),
+      queuedAt: new Date().toISOString(),
+      ...(input.inboxFile ? { inboxFile: input.inboxFile } : {}),
+      ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+    };
+
+    const fullGoal = template?.instructions.trim()
+      ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
+      : goal;
+    const run = await this.startRun({
+      ...(input.title ? { title: input.title } : {}),
+      goal: fullGoal,
+      targets: [],
+      projectTargets: [{ ...project, targetRole: "full" }],
+      primaryProjectId: project.projectId,
+      knowledgePaths: mergeUniqueStrings(saved?.knowledgePaths ?? [], template?.knowledgePaths ?? [], input.knowledgePaths),
+      referenceUrls: mergeUniqueStrings(saved?.referenceUrls ?? [], template?.referenceUrls ?? [], input.referenceUrls),
+      ...(input.specSeed ? { specSeed: input.specSeed } : {}),
+      configOverrides: {
+        ...gatePolicyConfig(gatePolicy),
+        ...mergeTemplateConfig(template?.configOverrides ?? {}, input.configOverrides),
+      },
+      intake,
+      deferWorkspaces: true,
+    });
+    return { run, deduplicated: false };
+  }
+
+  /** Find the Paseo project by id, or the one whose root contains the given path (deepest root wins). */
+  private async resolveProject(input: { projectId?: string; projectPath?: string }): Promise<ProjectTargetInput> {
+    if (!input.projectId && !input.projectPath) {
+      throw new Error("A job needs projectId or projectPath.");
+    }
+    const res = await this.paseo.projects.list();
+    const projects = res.projects;
+    let match: (typeof projects)[number] | undefined;
+    if (input.projectId) {
+      match = projects.find((p) => p.projectId === input.projectId);
+    } else if (input.projectPath) {
+      const target = path.resolve(resolveUserPath(input.projectPath));
+      match = projects
+        .filter((p) => {
+          const root = path.resolve(p.projectRootPath);
+          return target === root || target.startsWith(`${root}${path.sep}`);
+        })
+        .sort((a, b) => b.projectRootPath.length - a.projectRootPath.length)[0];
+    }
+    if (!match) {
+      throw new Error(
+        input.projectId
+          ? `Paseo project ${input.projectId} not found.`
+          : `No Paseo project contains ${input.projectPath}. Add the project in Paseo first.`,
+      );
+    }
+    return {
+      projectId: match.projectId,
+      projectName: match.projectCustomName || match.projectDisplayName,
+      rootPath: match.projectRootPath,
+      isGit: match.projectKind === "git",
+    };
   }
 
   async startRun(input: {
@@ -443,7 +1239,11 @@ export class AdeDebateEngine {
     sourceRunId?: string;
     specSeed?: SpecSeed;
     configOverrides?: Partial<RunConfig>;
+    intake?: RunIntake;
+    /** Queue jobs: create the project worktree workspaces only when the run gets a slot. */
+    deferWorkspaces?: boolean;
   }): Promise<AdeRun> {
+    if (this.disposing) throw new Error("ADE is stopping; try again in a moment.");
     const now = new Date().toISOString();
     const runId = makeId("ade");
     const trimmedGoal = input.goal.trim();
@@ -461,6 +1261,8 @@ export class AdeDebateEngine {
 
     let resolvedTargets: WorkspaceTargetInput[] = input.targets;
     let resolvedPrimaryWorkspaceId = input.primaryWorkspaceId;
+    let deferredProjects: AdeRun["deferredProjects"] | undefined;
+    let createdWorkspaceIds: string[] | undefined;
 
     if (input.targets.length === 0 && input.projectTargets && input.projectTargets.length > 0) {
       const firstFullProject = firstExecutionTarget(input.projectTargets);
@@ -489,85 +1291,33 @@ export class AdeDebateEngine {
         });
       }
 
-      const createdTargets: WorkspaceTargetInput[] = [];
-      let mappedPrimaryWsId: string | undefined;
-
-      for (const pt of input.projectTargets) {
-        if (!isExecutionTarget(pt)) {
-          createdTargets.push({
-            workspaceId: `proj:${pt.projectId}`,
-            cwd: pt.rootPath,
-            name: pt.projectName,
-            projectName: pt.projectName,
-            isGit: pt.isGit,
-            targetRole: "docs_only",
-          });
-          continue;
-        }
-
-        const wsTitle = `[ADE] ${derivedTitle.slice(0, 42)}`;
-        const branchName = `ade/${runId.slice(-6)}-${sanitizeBranchSlug(pt.projectName)}`;
-        let ws: PaseoWorkspaceHandle | null = null;
-        if (pt.isGit) {
-          try {
-            ws = await this.paseo.workspaces.create({
-              title: wsTitle,
-              source: {
-                kind: "worktree",
-                projectId: pt.projectId,
-                cwd: pt.rootPath,
-                action: "branch-off",
-                branchName,
-              },
-            });
-            bootstrapLogs.push({
-              id: makeId("log"),
-              timestamp: new Date().toISOString(),
-              level: "info",
-              message: `Created new worktree workspace "${ws.name ?? ws.id}" (branch: ${branchName}) for project "${pt.projectName}".`,
-            });
-          } catch (err) {
-            bootstrapLogs.push({
-              id: makeId("log"),
-              timestamp: new Date().toISOString(),
-              level: "warn",
-              message: `Worktree workspace creation failed for "${pt.projectName}" (${err instanceof Error ? err.message : String(err)}); falling back to directory workspace.`,
-            });
-          }
-        }
-        if (!ws) {
-          ws = await this.paseo.workspaces.create({
-            title: wsTitle,
-            source: {
-              kind: "directory",
-              path: pt.rootPath,
-              projectId: pt.projectId,
-            },
-          });
-          bootstrapLogs.push({
-            id: makeId("log"),
-            timestamp: new Date().toISOString(),
-            level: "info",
-            message: `Created new workspace "${ws.name ?? ws.id}" for project "${pt.projectName}".`,
-          });
-        }
-
-        const target: WorkspaceTargetInput = {
-          workspaceId: ws.id,
-          cwd: ws.directory ?? pt.rootPath,
-          name: ws.name ?? `${pt.projectName} (${runId.slice(-6)})`,
+      if (input.deferWorkspaces) {
+        // Placeholders until the run gets a slot (materializeDeferredTargets): a queued job does not
+        // hold a worktree, and its branch starts from the base as it is when work begins.
+        resolvedTargets = input.projectTargets.map((pt) => ({
+          workspaceId: `proj:${pt.projectId}`,
+          cwd: pt.rootPath,
+          name: pt.projectName,
           projectName: pt.projectName,
           isGit: pt.isGit,
-          targetRole: "full",
-        };
-        createdTargets.push(target);
-        if (pt.projectId === primaryProject.projectId) {
-          mappedPrimaryWsId = ws.id;
-        }
+          targetRole: isExecutionTarget(pt) ? "full" : "docs_only",
+        }));
+        resolvedPrimaryWorkspaceId = `proj:${primaryProject.projectId}`;
+        deferredProjects = { projectTargets: input.projectTargets, primaryProjectId: primaryProject.projectId };
+      } else {
+        const materialized = await this.materializeProjectTargets(
+          runId,
+          derivedTitle,
+          input.projectTargets,
+          primaryProject.projectId,
+        );
+        bootstrapLogs.push(...materialized.logs);
+        createdWorkspaceIds = materialized.targets
+          .filter((t) => isExecutionTarget(t) && !t.workspaceId.startsWith("proj:"))
+          .map((t) => t.workspaceId);
+        resolvedTargets = materialized.targets;
+        resolvedPrimaryWorkspaceId = materialized.primaryWorkspaceId;
       }
-
-      resolvedTargets = createdTargets;
-      resolvedPrimaryWorkspaceId = mappedPrimaryWsId;
     }
 
     const validated = validateRunInputs({
@@ -659,13 +1409,18 @@ export class AdeDebateEngine {
       gateHistory: [],
       forum: { threads: [], posts: [] },
       formal: null,
+      ...(input.intake ? { intake: input.intake } : {}),
+      ...(deferredProjects ? { deferredProjects } : {}),
+      ...(createdWorkspaceIds && createdWorkspaceIds.length > 0 ? { createdWorkspaceIds } : {}),
       logs: [
         ...bootstrapLogs,
         {
           id: makeId("log"),
           timestamp: now,
           level: "info",
-          message: `Created run "${derivedTitle}" targeting ${resolvedTargets.length} workspace(s).`,
+          message: input.intake
+            ? `Queued job "${derivedTitle}" from ${input.intake.source}${input.intake.submittedBy ? ` (${input.intake.submittedBy})` : ""} with priority ${input.intake.priority} and gate policy ${input.intake.gatePolicy ?? "run config"}${input.intake.templateName ? `, template "${input.intake.templateName}"` : ""}.`
+            : `Created run "${derivedTitle}" targeting ${resolvedTargets.length} workspace(s).`,
         },
       ],
     };
@@ -676,6 +1431,106 @@ export class AdeDebateEngine {
 
     void this.executeRunLifecycle(runId, controller.signal);
     return saved;
+  }
+
+  /** Create one Paseo workspace per execution project (worktree on git, else directory). */
+  private async materializeProjectTargets(
+    runId: string,
+    derivedTitle: string,
+    projectTargets: ProjectTargetInput[],
+    primaryProjectId: string,
+  ): Promise<{ targets: WorkspaceTargetInput[]; primaryWorkspaceId?: string; logs: AdeRun["logs"] }> {
+    const logs: AdeRun["logs"] = [];
+    const createdTargets: WorkspaceTargetInput[] = [];
+    let mappedPrimaryWsId: string | undefined;
+    const log = (level: "info" | "warn", message: string) =>
+      logs.push({ id: makeId("log"), timestamp: new Date().toISOString(), level, message });
+
+    for (const pt of projectTargets) {
+      if (!isExecutionTarget(pt)) {
+        createdTargets.push({
+          workspaceId: `proj:${pt.projectId}`,
+          cwd: pt.rootPath,
+          name: pt.projectName,
+          projectName: pt.projectName,
+          isGit: pt.isGit,
+          targetRole: "docs_only",
+        });
+        continue;
+      }
+
+      const wsTitle = `[ADE] ${derivedTitle.slice(0, 42)}`;
+      const branchName = `ade/${runShortId(runId)}-${sanitizeBranchSlug(pt.projectName)}`;
+      let ws: PaseoWorkspaceHandle | null = null;
+      if (pt.isGit) {
+        try {
+          ws = await this.paseo.workspaces.create({
+            title: wsTitle,
+            source: {
+              kind: "worktree",
+              projectId: pt.projectId,
+              cwd: pt.rootPath,
+              action: "branch-off",
+              branchName,
+            },
+          });
+          log("info", `Created new worktree workspace "${ws.name ?? ws.id}" (branch: ${branchName}) for project "${pt.projectName}".`);
+        } catch (err) {
+          log(
+            "warn",
+            `Worktree workspace creation failed for "${pt.projectName}" (${err instanceof Error ? err.message : String(err)}); falling back to directory workspace.`,
+          );
+        }
+      }
+      if (!ws) {
+        ws = await this.paseo.workspaces.create({
+          title: wsTitle,
+          source: {
+            kind: "directory",
+            path: pt.rootPath,
+            projectId: pt.projectId,
+          },
+        });
+        log("info", `Created new workspace "${ws.name ?? ws.id}" for project "${pt.projectName}".`);
+      }
+
+      createdTargets.push({
+        workspaceId: ws.id,
+        cwd: ws.directory ?? pt.rootPath,
+        name: ws.name ?? `${pt.projectName} (${runShortId(runId)})`,
+        projectName: pt.projectName,
+        isGit: pt.isGit,
+        targetRole: "full",
+      });
+      if (pt.projectId === primaryProjectId) {
+        mappedPrimaryWsId = ws.id;
+      }
+    }
+    return { targets: createdTargets, ...(mappedPrimaryWsId ? { primaryWorkspaceId: mappedPrimaryWsId } : {}), logs };
+  }
+
+  /** Queue jobs: replace placeholder project targets with real workspaces once the run has a slot. */
+  private async materializeDeferredTargets(runId: string): Promise<void> {
+    const run = this.store.get(runId);
+    if (!run?.deferredProjects) return;
+    const { projectTargets, primaryProjectId } = run.deferredProjects;
+    const materialized = await this.materializeProjectTargets(runId, run.title, projectTargets, primaryProjectId);
+    const validated = validateRunInputs({
+      goal: run.goal,
+      targets: materialized.targets,
+      ...(materialized.primaryWorkspaceId ? { primaryWorkspaceId: materialized.primaryWorkspaceId } : {}),
+    });
+    this.store.mutate(runId, (r) => {
+      r.targets = materialized.targets;
+      r.createdWorkspaceIds = materialized.targets
+        .filter((t) => isExecutionTarget(t) && !t.workspaceId.startsWith("proj:"))
+        .map((t) => t.workspaceId);
+      if (validated.primaryWorkspaceId) r.primaryWorkspaceId = validated.primaryWorkspaceId;
+      else delete r.primaryWorkspaceId;
+      r.debateWorkspaceId = validated.debateWorkspaceId;
+      delete r.deferredProjects;
+      r.logs.push(...materialized.logs);
+    });
   }
 
   async updateRun(input: {
@@ -773,7 +1628,23 @@ export class AdeDebateEngine {
 
     const pending = this.pendingApprovals.get(input.runId);
     if (!pending) {
-      throw new Error(`Run ${input.runId} is not waiting for approval.`);
+      // After a restart the gate is persisted but its lifecycle may still be on its way back to
+      // it (or not resumed yet): keep the decision and hand it to the gate when it re-opens.
+      const atGate =
+        run.pendingGate !== null &&
+        (run.status === "awaiting_plan_approval" || run.status === "awaiting_final_approval");
+      if (!atGate) {
+        throw new Error(`Run ${input.runId} is not waiting for approval.`);
+      }
+      this.earlyDecisions.set(input.runId, {
+        gateKind: run.pendingGate!.kind,
+        gateRequestedAt: run.pendingGate!.requestedAt,
+        decision: input.decision,
+        ...(input.note !== undefined ? { note: input.note } : {}),
+        ...(input.selectedTaskIds !== undefined ? { selectedTaskIds: input.selectedTaskIds } : {}),
+      });
+      if (!this.activeAbortControllers.has(input.runId)) this.resumeRun(input.runId);
+      return this.store.get(input.runId) ?? run;
     }
 
     pending.cleanup();
@@ -858,6 +1729,8 @@ export class AdeDebateEngine {
   cancelRun(runId: string): AdeRun | null {
     const controller = this.activeAbortControllers.get(runId);
     controller?.abort();
+    this.earlyDecisions.delete(runId);
+    this.scheduler.forget(runId);
     const pending = this.pendingApprovals.get(runId);
     if (pending) {
       pending.cleanup();
@@ -875,6 +1748,7 @@ export class AdeDebateEngine {
   async cleanupWorktrees(
     runId: string,
     force = false,
+    options: { includeCreatedWorkspaces?: boolean } = {},
   ): Promise<{ archivedWorkspaceIds: string[]; errors: string[] }> {
     const run = this.store.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
@@ -886,7 +1760,8 @@ export class AdeDebateEngine {
       new Set(
         run.executions
           .filter((ex) => ex.isWorktree && ex.executionWorkspaceId)
-          .map((ex) => ex.executionWorkspaceId!),
+          .map((ex) => ex.executionWorkspaceId!)
+          .concat(options.includeCreatedWorkspaces ? (run.createdWorkspaceIds ?? []) : []),
       ),
     );
 
@@ -925,38 +1800,110 @@ export class AdeDebateEngine {
     return { archivedWorkspaceIds, errors };
   }
 
-  private waitForGate(
+  /**
+   * Pause at an approval gate. The run gives its scheduler slot back while it waits and asks for
+   * one again (ahead of fresh runs) after an approve/revise decision. `resumeGate` re-opens a gate
+   * persisted before a restart, keeping its original deadline.
+   */
+  private async waitForGate(
     runId: string,
     kind: "plan" | "final",
     summary: string,
     signal: AbortSignal,
-  ): Promise<{
-    decision: "approve" | "revise" | "cancel";
-    note?: string;
-    selectedTaskIds?: string[];
-  }> {
-    const existingRun = this.store.get(runId);
-    const timeoutMinutes = existingRun?.config.approvalTimeoutMinutes ?? 5;
-    const timeoutAction =
-      kind === "plan"
-        ? (existingRun?.config.onPlanTimeout ?? "auto_approve")
-        : (existingRun?.config.onFinalTimeout ?? "auto_approve");
-    const timeoutMs =
-      timeoutMinutes > 0 && timeoutAction !== "keep_waiting"
-        ? this.resolveTimeoutMs(timeoutMinutes)
-        : 0;
+    resumeGate?: ApprovalGate | null,
+  ): Promise<GateDecisionInput> {
+    this.scheduler.release(runId);
+    let result: GateDecisionInput;
+    const persisted = this.store.get(runId)?.decidedGate;
+    if (persisted && persisted.kind === kind) {
+      // Decided before a restart (the run was waiting for a slot): act on it, do not re-ask.
+      result = {
+        decision: persisted.decision,
+        ...(persisted.note !== undefined ? { note: persisted.note } : {}),
+        ...(persisted.selectedTaskIds ? { selectedTaskIds: persisted.selectedTaskIds } : {}),
+      };
+      this.store.appendLog(runId, "info", `Applying the ${kind} gate decision "${persisted.decision}" recorded before the restart.`);
+    } else {
+      this.gateRunIds.add(runId);
+      this.publishQueue();
+      try {
+        result = await this.awaitGateDecision(runId, kind, summary, signal, resumeGate ?? null);
+      } finally {
+        this.gateRunIds.delete(runId);
+        this.publishQueue();
+      }
+    }
+    if (this.disposing) throw new EngineShutdownError();
+    // Approving the result only marks the run completed: no slot needed.
+    if (result.decision !== "cancel" && !(kind === "final" && result.decision === "approve")) {
+      const run = this.store.get(runId);
+      const snap = this.scheduler.snapshot();
+      if (snap.activeRunIds.length >= snap.limit) {
+        this.store.appendLog(
+          runId,
+          "info",
+          `Gate decision "${result.decision}" recorded; waiting for a free slot (${snap.activeRunIds.length}/${snap.limit} runs working).`,
+        );
+      }
+      await this.scheduler.acquire(
+        runId,
+        {
+          kind: "resume",
+          priority: run?.intake?.priority ?? RUN_PRIORITY_DEFAULT,
+          queuedAt: run?.intake?.queuedAt ?? run?.createdAt ?? new Date().toISOString(),
+        },
+        signal,
+      );
+    }
+    this.store.mutate(runId, (r) => {
+      delete r.decidedGate;
+    });
+    return result;
+  }
 
+  private awaitGateDecision(
+    runId: string,
+    kind: "plan" | "final",
+    summary: string,
+    signal: AbortSignal,
+    resumeGate: ApprovalGate | null,
+  ): Promise<GateDecisionInput> {
+    const existingRun = this.store.get(runId);
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
-    const expiresAt = timeoutMs > 0 ? new Date(nowMs + timeoutMs).toISOString() : undefined;
 
-    const gate: ApprovalGate = {
-      kind,
-      requestedAt: now,
-      ...(expiresAt ? { expiresAt, timeoutAction } : {}),
-      summary,
-    };
+    let gate: ApprovalGate;
+    let timeoutMs: number;
+    let timeoutMinutes: number;
+    let timeoutAction: NonNullable<ApprovalGate["timeoutAction"]>;
+    if (resumeGate && resumeGate.kind === kind) {
+      gate = resumeGate;
+      timeoutAction = resumeGate.timeoutAction ?? "keep_waiting";
+      timeoutMinutes = existingRun?.config.approvalTimeoutMinutes ?? 0;
+      const expires = resumeGate.expiresAt ? Date.parse(resumeGate.expiresAt) : NaN;
+      // A deadline that passed while ADE was down fires right away (after a short grace period).
+      timeoutMs =
+        Number.isFinite(expires) && timeoutAction !== "keep_waiting" ? Math.max(1_000, expires - nowMs) : 0;
+    } else {
+      timeoutMinutes = existingRun?.config.approvalTimeoutMinutes ?? 5;
+      timeoutAction =
+        kind === "plan"
+          ? (existingRun?.config.onPlanTimeout ?? "auto_approve")
+          : (existingRun?.config.onFinalTimeout ?? "auto_approve");
+      timeoutMs =
+        timeoutMinutes > 0 && timeoutAction !== "keep_waiting"
+          ? this.resolveTimeoutMs(timeoutMinutes)
+          : 0;
+      const expiresAt = timeoutMs > 0 ? new Date(nowMs + timeoutMs).toISOString() : undefined;
+      gate = {
+        kind,
+        requestedAt: now,
+        ...(expiresAt ? { expiresAt, timeoutAction } : {}),
+        summary,
+      };
+    }
 
+    const isResume = gate === resumeGate;
     this.store.mutate(runId, (run) => {
       run.status = kind === "plan" ? "awaiting_plan_approval" : "awaiting_final_approval";
       run.pendingGate = gate;
@@ -964,21 +1911,24 @@ export class AdeDebateEngine {
         id: makeId("log"),
         timestamp: now,
         level: "info",
-        message:
-          kind === "plan"
+        message: isResume
+          ? `Re-opened ${kind} approval gate after restart${timeoutMs > 0 ? ` (deadline ${gate.expiresAt})` : ""}.`
+          : kind === "plan"
             ? `Paused at Semi-auto Gate 1: awaiting plan approval${timeoutMs > 0 ? ` (${timeoutMinutes}m timeout -> ${timeoutAction})` : ""}.`
             : `Paused at Semi-auto Gate 2: awaiting final approval${timeoutMs > 0 ? ` (${timeoutMinutes}m timeout -> ${timeoutAction})` : ""}.`,
       });
     });
 
     const run = this.store.get(runId);
-    void this.notifications
-      .send({
-        title: kind === "plan" ? "ADE Plan Ready for Approval" : "ADE Execution Ready for Review",
-        body: `${run?.title ?? runId}: ${summary.slice(0, 120)}${timeoutMs > 0 ? ` (auto-${timeoutAction === "auto_approve" ? "proceeds" : "cancels"} in ${timeoutMinutes}m)` : ""}`,
-        key: `ade-gate-${runId}-${kind}`,
-      })
-      .catch((err) => console.error("[ADE] Notification error:", err));
+    if (!isResume) {
+      void this.notifications
+        .send({
+          title: kind === "plan" ? "ADE Plan Ready for Approval" : "ADE Execution Ready for Review",
+          body: `${run?.title ?? runId}: ${summary.slice(0, 120)}${timeoutMs > 0 ? ` (auto-${timeoutAction === "auto_approve" ? "proceeds" : "cancels"} in ${timeoutMinutes}m)` : ""}`,
+          key: `ade-gate-${runId}-${kind}`,
+        })
+        .catch((err) => console.error("[ADE] Notification error:", err));
+    }
 
     return new Promise((resolve) => {
       let settled = false;
@@ -992,18 +1942,16 @@ export class AdeDebateEngine {
         signal.removeEventListener("abort", onAbort);
       };
 
-      const finish = (
-        result: {
-          decision: "approve" | "revise" | "cancel";
-          note?: string;
-          selectedTaskIds?: string[];
-        },
-        recordedDecision: ApprovalGate["decision"],
-      ) => {
+      const finish = (result: GateDecisionInput, recordedDecision: ApprovalGate["decision"]) => {
         if (settled) return;
         settled = true;
         cleanup();
         this.pendingApprovals.delete(runId);
+        if (this.disposing) {
+          // Keep the gate persisted: it is re-opened when the plugin starts again.
+          resolve(result);
+          return;
+        }
         this.store.mutate(runId, (r) => {
           if (r.pendingGate) {
             r.gateHistory.push({
@@ -1013,6 +1961,14 @@ export class AdeDebateEngine {
               note: result.note,
             });
             r.pendingGate = null;
+          }
+          if (result.decision === "approve" || result.decision === "revise") {
+            r.decidedGate = {
+              kind,
+              decision: result.decision,
+              ...(result.note !== undefined ? { note: result.note } : {}),
+              ...(result.selectedTaskIds ? { selectedTaskIds: result.selectedTaskIds } : {}),
+            };
           }
         });
         resolve(result);
@@ -1047,7 +2003,7 @@ export class AdeDebateEngine {
         }, timeoutMs);
       }
 
-      this.pendingApprovals.set(runId, {
+      const pending: PendingApproval = {
         cleanup,
         resolve: (result) => {
           const mapped: ApprovalGate["decision"] =
@@ -1058,111 +2014,108 @@ export class AdeDebateEngine {
                 : "canceled";
           finish(result, mapped);
         },
-      });
+      };
+      this.pendingApprovals.set(runId, pending);
+
+      // A decision that arrived while the resumed lifecycle was still on its way to this gate.
+      // Only for the same gate it was made on; a gate re-opened from scratch must be seen first.
+      const early = this.earlyDecisions.get(runId);
+      if (early) {
+        this.earlyDecisions.delete(runId);
+        if (early.gateKind === kind && early.gateRequestedAt === gate.requestedAt) {
+          const { gateKind: _k, gateRequestedAt: _r, ...decision } = early;
+          pending.resolve(decision);
+        } else {
+          this.store.appendLog(runId, "warn", "A gate decision sent during the restart was for a gate that no longer exists; please decide again.");
+        }
+      }
     });
   }
 
-  private async executeRunLifecycle(runId: string, signal: AbortSignal): Promise<void> {
+  private async executeRunLifecycle(
+    runId: string,
+    signal: AbortSignal,
+    resumeFrom: ResumePoint = "start",
+  ): Promise<void> {
     try {
+      const queued = this.store.get(runId);
+      if (!queued) return;
+
+      // 0. Scheduler slot. Gates hold no slot, so a run resumed at a gate starts without one.
+      if (resumeFrom === "start" || resumeFrom === "execute") {
+        const kind = queued.startedAt ? "resume" : "fresh";
+        const snap = this.scheduler.snapshot();
+        // Runs from the New Run form are started by the user directly: a paused queue holds
+        // back queued jobs only. Both still respect the slot limit.
+        const bypassPause = !queued.intake;
+        if (snap.activeRunIds.length >= snap.limit || (snap.paused && kind === "fresh" && !bypassPause)) {
+          this.store.appendLog(
+            runId,
+            "info",
+            snap.paused && kind === "fresh" && !bypassPause
+              ? `Queue is paused${this.store.getQueueMeta().pausedReason ? ` (${this.store.getQueueMeta().pausedReason})` : ""}; waiting for it to resume.`
+              : `Waiting for a free slot: ${snap.activeRunIds.length}/${snap.limit} runs working (raise "Runs working at the same time" in settings to run more).`,
+          );
+        }
+        await this.scheduler.acquire(
+          runId,
+          {
+            kind,
+            priority: queued.intake?.priority ?? RUN_PRIORITY_DEFAULT,
+            queuedAt: queued.intake?.queuedAt ?? queued.createdAt,
+            ...(bypassPause ? { bypassPause: true } : {}),
+          },
+          signal,
+        );
+      }
+      if (signal.aborted) throw new Error("Run canceled.");
+      this.store.mutate(runId, (r) => {
+        if (!r.startedAt) r.startedAt = new Date().toISOString();
+        delete r.interruptedAt;
+      });
+      await this.materializeDeferredTargets(runId);
+
       const initialRun = this.store.get(runId);
       if (!initialRun) return;
 
-      // 1. Read Documentation
-      this.store.mutate(runId, (r) => {
-        r.status = "reading_docs";
-      });
-      this.store.appendLog(runId, "info", "Scanning workspace docs, knowledge paths, and URLs...");
-
       const settingsState = await this.settings.read();
       const s = settingsState.status === "ready" ? settingsState.values : null;
-
-      const effectiveKnowledgePaths = mergeUniqueStrings(
-        s?.knowledgePaths ?? [],
-        initialRun.knowledgePaths,
-      );
-
-      const scanResult = await scanDocumentation({
-        targets: initialRun.targets,
-        primaryWorkspaceId: initialRun.primaryWorkspaceId,
-        knowledgePaths: effectiveKnowledgePaths,
-        referenceUrls: initialRun.referenceUrls,
-        maxFiles: initialRun.config.docMaxFiles ?? s?.docMaxFiles ?? 25,
-        maxCharsPerFile: initialRun.config.docMaxCharsPerFile ?? s?.docMaxCharsPerFile ?? 12000,
-        totalMaxChars: initialRun.config.docTotalMaxChars ?? s?.docTotalMaxChars ?? 60000,
-        signal,
-      });
-
       const effectiveSpecMode = initialRun.config.specMode ?? s?.specMode ?? "embedded";
-      const specSection =
-        effectiveSpecMode === "embedded" && initialRun.spec?.markdown.trim()
-          ? `## Specification (${initialRun.spec.title})\n\n${capSpecMarkdown(initialRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
-          : "";
-      const initialBrief = [scanResult.contextBrief, specSection].filter(Boolean).join("\n\n");
-
-      this.store.mutate(runId, (r) => {
-        r.docs = scanResult.docs;
-        r.docsContextSummary = initialBrief;
-      });
-      this.store.appendLog(
-        runId,
-        "info",
-        `Loaded ${scanResult.docs.length} documentation source(s) (${scanResult.totalChars} chars).`,
-      );
-
-      if (signal.aborted) throw new Error("Run canceled.");
-
       // Resolve memory integration (hindsight + graphify)
       const memoryCfg = resolveMemoryConfig(s, initialRun.config.memory);
 
-      // Persist per-workspace profiles (instruction files, graphify graph, endpoint reachability)
-      if (this.workspaceProfiles) {
-        for (const target of initialRun.targets) {
-          void this.workspaceProfiles
-            .recordRun(
-              target,
-              memoryCfg.enabled
-                ? { hindsightUrl: memoryCfg.hindsightUrl, graphifyUrl: memoryCfg.graphifyUrl }
-                : null,
-              runId,
-            )
-            .catch(() => {});
-        }
-      }
-
-      // Recall relevant long-term memories into the debate context
-      if (memoryCfg.enabled && memoryCfg.hindsightEnabled) {
-        const recallQuery = [
-          initialRun.goal,
-          ...initialRun.targets.map((t) => `${t.projectName}/${t.name}`),
-        ].join("\n");
-        const memorySection = await recallMemory(memoryCfg, recallQuery, { signal });
-        if (memorySection) {
-          this.store.mutate(runId, (r) => {
-            r.docsContextSummary = `${r.docsContextSummary}\n\n${memorySection}`.trim();
-          });
-          this.store.appendLog(runId, "info", "Recalled hindsight memories into debate context.");
-        } else {
-          this.store.appendLog(
-            runId,
-            "warn",
-            "Hindsight recall unavailable or returned nothing; continuing without memory context.",
-          );
-        }
+      if (resumeFrom === "start") {
+        await this.prepareRunContext(runId, initialRun, s, memoryCfg, effectiveSpecMode, signal);
       }
 
       // Resolve providers & models
       const permissionMode =
         initialRun.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
-      const launches = await resolveRoleLaunches(
-        this.paseo,
+      // Providers can still be starting right after a daemon restart: retry with backoff.
+      const launches = await withRetry(
+        () =>
+          resolveRoleLaunches(
+            this.paseo,
+            {
+              proposer: initialRun.config.proposerProvider,
+              critic: initialRun.config.criticProvider,
+              synthesizer: initialRun.config.synthesizerProvider,
+              executor: initialRun.config.executorProvider,
+              reviewer: initialRun.config.reviewerProvider,
+            },
+            { permissionMode },
+          ),
         {
-          proposer: initialRun.config.proposerProvider,
-          critic: initialRun.config.criticProvider,
-          synthesizer: initialRun.config.synthesizerProvider,
-          executor: initialRun.config.executorProvider,
-          reviewer: initialRun.config.reviewerProvider,
+          attempts: PROVIDER_RESOLVE_ATTEMPTS,
+          delayMs: PROVIDER_RESOLVE_DELAY_MS,
+          signal,
+          onRetry: (attempt, message) =>
+            this.store.appendLog(
+              runId,
+              "warn",
+              `Providers not ready (${message}); retrying ${attempt}/${PROVIDER_RESOLVE_ATTEMPTS - 1}...`,
+            ),
         },
-        { permissionMode },
       );
       this.store.appendLog(
         runId,
@@ -1171,97 +2124,128 @@ export class AdeDebateEngine {
       );
 
       // 2. Debate Loop (supports human revision loop at Gate 1!)
-      let debateLoopActive = true;
-      let humanFeedbackNote: string | undefined;
-      let debateState: {
-        proposerAgent?: PaseoAgentHandle;
-        criticAgent?: PaseoAgentHandle;
-        latestProposalText: string;
-        latestCriticFeedback: string;
-      } = {
-        latestProposalText: "",
-        latestCriticFeedback: "",
-      };
+      if (resumeFrom === "start" || resumeFrom === "plan_gate") {
+        let skipDebate = resumeFrom === "plan_gate";
+        let humanFeedbackNote: string | undefined;
+        const debateState: {
+          proposerAgent?: PaseoAgentHandle;
+          criticAgent?: PaseoAgentHandle;
+          latestProposalText: string;
+          latestCriticFeedback: string;
+        } = skipDebate
+          ? debateStateFromHistory(initialRun)
+          : { latestProposalText: "", latestCriticFeedback: "" };
 
-      while (debateLoopActive) {
-        await this.runDebateLoop(
-          runId,
-          launches,
-          memoryCfg,
-          debateState,
-          humanFeedbackNote,
-          signal,
-          effectiveSpecMode,
-        );
-        if (signal.aborted) throw new Error("Run canceled.");
+        for (;;) {
+          let resumeGate: ApprovalGate | null = null;
+          if (skipDebate) {
+            resumeGate = this.store.get(runId)?.pendingGate ?? null;
+            skipDebate = false;
+          } else {
+            await this.runDebateLoop(
+              runId,
+              launches,
+              memoryCfg,
+              debateState,
+              humanFeedbackNote,
+              signal,
+              effectiveSpecMode,
+            );
+            this.store.mutate(runId, (r) => {
+              delete r.activeRevision;
+            });
+          }
+          if (signal.aborted) throw new Error("Run canceled.");
 
-        const currentRun = this.store.get(runId);
-        if (!currentRun) return;
+          const currentRun = this.store.get(runId);
+          if (!currentRun) return;
 
-        if (!currentRun.config.requirePlanApproval) {
-          this.recordFormalApproval(runId, "no plan gate configured — locked automatically");
-          debateLoopActive = false;
+          if (!currentRun.config.requirePlanApproval) {
+            this.recordFormalApproval(runId, "no plan gate configured — locked automatically");
+            break;
+          }
+
+          const planBaseSummary =
+            currentRun.agreedPlanSummary || `Plan with ${currentRun.tasksPlan.length} task(s) ready.`;
+          const planWithSpec =
+            effectiveSpecMode !== "off" && currentRun.spec?.markdown.trim()
+              ? `${planBaseSummary}\n\n## Specification: ${currentRun.spec.title}\n${capSpecMarkdown(currentRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
+              : planBaseSummary;
+          const formalGateSection = this.formalPlanGateSection(currentRun);
+          const planGateSummary = formalGateSection ? `${planWithSpec}\n\n${formalGateSection}` : planWithSpec;
+
+          const gateDecision = await this.waitForGate(
+            runId,
+            "plan",
+            resumeGate?.summary ?? planGateSummary,
+            signal,
+            resumeGate,
+          );
+
+          if (gateDecision.decision === "cancel") {
+            this.store.mutate(runId, (r) => {
+              r.status = "canceled";
+            });
+            return;
+          }
+
+          if (gateDecision.decision === "revise") {
+            humanFeedbackNote = gateDecision.note || "Please revise the plan based on user review.";
+            const note = humanFeedbackNote;
+            this.store.mutate(runId, (r) => {
+              r.activeRevision = { kind: "plan", note };
+            });
+            this.store.appendLog(runId, "info", `User requested plan revision: ${humanFeedbackNote}`);
+            continue;
+          }
+
+          // Approved! Filter selected tasks if specified
+          if (gateDecision.selectedTaskIds && gateDecision.selectedTaskIds.length > 0) {
+            const selected = new Set(gateDecision.selectedTaskIds);
+            this.store.mutate(runId, (r) => {
+              r.tasksPlan = r.tasksPlan.filter((t) => selected.has(t.id));
+            });
+          }
+          this.recordFormalApproval(
+            runId,
+            gateDecision.note?.startsWith("Auto-approved") ? "auto-approved at plan gate timeout" : "approved at plan gate",
+          );
           break;
         }
-
-        const planBaseSummary =
-          currentRun.agreedPlanSummary || `Plan with ${currentRun.tasksPlan.length} task(s) ready.`;
-        const planWithSpec =
-          effectiveSpecMode !== "off" && currentRun.spec?.markdown.trim()
-            ? `${planBaseSummary}\n\n## Specification: ${currentRun.spec.title}\n${capSpecMarkdown(currentRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
-            : planBaseSummary;
-        const formalGateSection = this.formalPlanGateSection(currentRun);
-        const planGateSummary = formalGateSection ? `${planWithSpec}\n\n${formalGateSection}` : planWithSpec;
-
-        const gateDecision = await this.waitForGate(
-          runId,
-          "plan",
-          planGateSummary,
-          signal,
-        );
-
-        if (gateDecision.decision === "cancel") {
-          this.store.mutate(runId, (r) => {
-            r.status = "canceled";
-          });
-          return;
-        }
-
-        if (gateDecision.decision === "revise") {
-          humanFeedbackNote = gateDecision.note || "Please revise the plan based on user review.";
-          this.store.appendLog(runId, "info", `User requested plan revision: ${humanFeedbackNote}`);
-          continue;
-        }
-
-        // Approved! Filter selected tasks if specified
-        if (gateDecision.selectedTaskIds && gateDecision.selectedTaskIds.length > 0) {
-          const selected = new Set(gateDecision.selectedTaskIds);
-          this.store.mutate(runId, (r) => {
-            r.tasksPlan = r.tasksPlan.filter((t) => selected.has(t.id));
-          });
-        }
-        this.recordFormalApproval(
-          runId,
-          gateDecision.note?.startsWith("Auto-approved") ? "auto-approved at plan gate timeout" : "approved at plan gate",
-        );
-        debateLoopActive = false;
       }
 
       // 3. Execution + Review Loop across workspaces
-      let executionActive = true;
-      let finalRevisionNote: string | undefined;
+      let finalRevisionNote: string | undefined =
+        resumeFrom === "execute" && initialRun.activeRevision?.kind === "final"
+          ? initialRun.activeRevision.note
+          : undefined;
+      let skipExecution = resumeFrom === "final_gate";
+      let resumeExecution = resumeFrom === "execute";
 
-      while (executionActive) {
-        await this.runWorkspaceExecutions(runId, launches, memoryCfg, finalRevisionNote, signal);
-        if (signal.aborted) throw new Error("Run canceled.");
+      for (;;) {
+        let resumeGate: ApprovalGate | null = null;
+        let formalSummary = "";
+        if (skipExecution) {
+          resumeGate = this.store.get(runId)?.pendingGate ?? null;
+          skipExecution = false;
+        } else {
+          await this.runWorkspaceExecutions(runId, launches, memoryCfg, finalRevisionNote, signal, {
+            resume: resumeExecution,
+          });
+          resumeExecution = false;
+          this.store.mutate(runId, (r) => {
+            delete r.activeRevision;
+          });
+          if (signal.aborted) throw new Error("Run canceled.");
+          formalSummary = await this.runFinalFormalCheck(runId, signal);
+          if (signal.aborted) throw new Error("Run canceled.");
+        }
 
         const postExecRun = this.store.get(runId);
         if (!postExecRun) return;
 
         const failedCount = postExecRun.executions.filter((e) => e.status === "failed").length;
         const completedCount = postExecRun.executions.filter((e) => e.status === "completed").length;
-        const formalSummary = await this.runFinalFormalCheck(runId, signal);
-        if (signal.aborted) throw new Error("Run canceled.");
 
         if (!postExecRun.config.requireFinalApproval) {
           this.store.mutate(runId, (r) => {
@@ -1270,16 +2254,60 @@ export class AdeDebateEngine {
           if (postExecRun.executions.some((e) => e.status === "completed")) {
             await this.maybeRetainMemory(runId, memoryCfg);
           }
-          executionActive = false;
           break;
         }
 
-        const finalGate = await this.waitForGate(
-          runId,
-          "final",
-          `${completedCount}/${postExecRun.executions.length} task(s) completed${failedCount > 0 ? `, ${failedCount} failed` : ""}. Review diffs before finalizing.${formalSummary ? `\n\n${formalSummary}` : ""}`,
-          signal,
-        );
+        // Other ADE runs that changed the same files of this project (merge order matters).
+        const conflicts = resumeGate
+          ? []
+          : findFileConflicts(
+              postExecRun,
+              this.store.listSummaries().map((sum) => this.store.get(sum.id)).filter((r): r is AdeRun => Boolean(r)),
+            );
+        const conflictSection = formatConflicts(conflicts);
+        if (conflicts.length > 0) {
+          this.store.appendLog(runId, "warn", `Possible file conflicts with ${conflicts.length} other ADE run(s): ${conflicts.map((c) => c.runId).join(", ")}.`);
+          this.ensureBaseThreads(runId);
+          this.store.addForumPost(runId, {
+            threadId: GENERAL_THREAD_ID,
+            authorRole: "system",
+            agentId: null,
+            kind: "status",
+            summary: `Possible conflicts with ${conflicts.length} other ADE run(s)`,
+            body: conflictSection,
+          });
+        }
+        const finalSummary =
+          resumeGate?.summary ??
+          `${completedCount}/${postExecRun.executions.length} task(s) completed${failedCount > 0 ? `, ${failedCount} failed` : ""}. Review diffs before finalizing.${formalSummary ? `\n\n${formalSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
+        const blockOnConflicts = conflicts.length > 0 && (s?.blockAutoApproveOnConflicts ?? true);
+
+        if (!resumeGate && postExecRun.config.finalAutoApproveIfGreen && isRunGreen(postExecRun) && !blockOnConflicts) {
+          const now = new Date().toISOString();
+          this.store.mutate(runId, (r) => {
+            r.gateHistory.push({
+              kind: "final",
+              requestedAt: now,
+              summary: finalSummary,
+              resolvedAt: now,
+              decision: "auto_approved",
+              note: "Auto-approved: every task completed with an approved review (gate policy).",
+            });
+            r.status = "completed";
+          });
+          this.store.appendLog(runId, "info", "Final gate auto-approved: all tasks green. Run completed.");
+          void this.notifications
+            .send({
+              title: "ADE job completed",
+              body: `${postExecRun.title}: ${completedCount} task(s) completed and approved by review.`,
+              key: `ade-done-${runId}`,
+            })
+            .catch(() => {});
+          await this.maybeRetainMemory(runId, memoryCfg);
+          break;
+        }
+
+        const finalGate = await this.waitForGate(runId, "final", finalSummary, signal, resumeGate);
 
         if (finalGate.decision === "cancel") {
           this.store.mutate(runId, (r) => {
@@ -1290,6 +2318,10 @@ export class AdeDebateEngine {
 
         if (finalGate.decision === "revise") {
           finalRevisionNote = finalGate.note || "Please address the user's final review notes.";
+          const note = finalRevisionNote;
+          this.store.mutate(runId, (r) => {
+            r.activeRevision = { kind: "final", note };
+          });
           this.store.appendLog(runId, "info", `User requested execution revision: ${finalRevisionNote}`);
           continue;
         }
@@ -1299,9 +2331,13 @@ export class AdeDebateEngine {
         });
         this.store.appendLog(runId, "info", "Run approved and completed.");
         await this.maybeRetainMemory(runId, memoryCfg);
-        executionActive = false;
+        break;
       }
     } catch (error) {
+      if (this.disposing || error instanceof EngineShutdownError) {
+        // Plugin stopping: leave the run in its phase; the next start resumes it.
+        return;
+      }
       if (signal.aborted) {
         this.store.mutate(runId, (r) => {
           if (r.status !== "canceled") r.status = "canceled";
@@ -1317,6 +2353,101 @@ export class AdeDebateEngine {
       this.store.appendLog(runId, "error", `Run failed: ${message}`);
     } finally {
       this.activeAbortControllers.delete(runId);
+      this.earlyDecisions.delete(runId);
+      this.gateRunIds.delete(runId);
+      if (!this.disposing) {
+        // Before the slot is released: a tripped circuit breaker must stop the next run starting.
+        const finalStatus = this.store.get(runId)?.status;
+        if (finalStatus) this.recordOutcome(finalStatus);
+        void this.onRunFinished(runId);
+      }
+      this.scheduler.forget(runId);
+    }
+  }
+
+  /** Phase 1 of a fresh run: documentation scan, workspace profiles, and memory recall. */
+  private async prepareRunContext(
+    runId: string,
+    initialRun: AdeRun,
+    s: Awaited<ReturnType<typeof readSettingsValues>>,
+    memoryCfg: ResolvedMemoryConfig,
+    effectiveSpecMode: "embedded" | "off",
+    signal: AbortSignal,
+  ): Promise<void> {
+    // 1. Read Documentation
+    this.store.mutate(runId, (r) => {
+      r.status = "reading_docs";
+    });
+    this.store.appendLog(runId, "info", "Scanning workspace docs, knowledge paths, and URLs...");
+
+    const effectiveKnowledgePaths = mergeUniqueStrings(
+      s?.knowledgePaths ?? [],
+      initialRun.knowledgePaths,
+    );
+
+    const scanResult = await scanDocumentation({
+      targets: initialRun.targets,
+      primaryWorkspaceId: initialRun.primaryWorkspaceId,
+      knowledgePaths: effectiveKnowledgePaths,
+      referenceUrls: initialRun.referenceUrls,
+      maxFiles: initialRun.config.docMaxFiles ?? s?.docMaxFiles ?? 25,
+      maxCharsPerFile: initialRun.config.docMaxCharsPerFile ?? s?.docMaxCharsPerFile ?? 12000,
+      totalMaxChars: initialRun.config.docTotalMaxChars ?? s?.docTotalMaxChars ?? 60000,
+      signal,
+    });
+
+    const specSection =
+      effectiveSpecMode === "embedded" && initialRun.spec?.markdown.trim()
+        ? `## Specification (${initialRun.spec.title})\n\n${capSpecMarkdown(initialRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
+        : "";
+    const initialBrief = [scanResult.contextBrief, specSection].filter(Boolean).join("\n\n");
+
+    this.store.mutate(runId, (r) => {
+      r.docs = scanResult.docs;
+      r.docsContextSummary = initialBrief;
+    });
+    this.store.appendLog(
+      runId,
+      "info",
+      `Loaded ${scanResult.docs.length} documentation source(s) (${scanResult.totalChars} chars).`,
+    );
+
+    if (signal.aborted) throw new Error("Run canceled.");
+
+    // Persist per-workspace profiles (instruction files, graphify graph, endpoint reachability)
+    if (this.workspaceProfiles) {
+      for (const target of initialRun.targets) {
+        void this.workspaceProfiles
+          .recordRun(
+            target,
+            memoryCfg.enabled
+              ? { hindsightUrl: memoryCfg.hindsightUrl, graphifyUrl: memoryCfg.graphifyUrl }
+              : null,
+            runId,
+          )
+          .catch(() => {});
+      }
+    }
+
+    // Recall relevant long-term memories into the debate context
+    if (memoryCfg.enabled && memoryCfg.hindsightEnabled) {
+      const recallQuery = [
+        initialRun.goal,
+        ...initialRun.targets.map((t) => `${t.projectName}/${t.name}`),
+      ].join("\n");
+      const memorySection = await recallMemory(memoryCfg, recallQuery, { signal });
+      if (memorySection) {
+        this.store.mutate(runId, (r) => {
+          r.docsContextSummary = `${r.docsContextSummary}\n\n${memorySection}`.trim();
+        });
+        this.store.appendLog(runId, "info", "Recalled hindsight memories into debate context.");
+      } else {
+        this.store.appendLog(
+          runId,
+          "warn",
+          "Hindsight recall unavailable or returned nothing; continuing without memory context.",
+        );
+      }
     }
   }
 
@@ -1589,6 +2720,8 @@ export class AdeDebateEngine {
     memory: ResolvedMemoryConfig;
     completedOutputs: Map<string, string>;
     revisionNote?: string;
+    /** Set when the task re-runs after a restart interrupted it. */
+    resumeNote?: string;
     signal: AbortSignal;
   }): Promise<void> {
     const { runId, task, launches, memory, completedOutputs, revisionNote, signal } = input;
@@ -2036,6 +3169,7 @@ export class AdeDebateEngine {
       this.store.appendLog(runId, "info", `Starting Debate Round ${round}...`);
 
       // Proposer turn
+      const proposerIsFresh = !state.proposerAgent;
       if (!state.proposerAgent) {
         const extras = this.memoryAgentExtras(runId, "proposer", memory);
         state.proposerAgent = await debateWs.agents.create({
@@ -2086,9 +3220,14 @@ export class AdeDebateEngine {
               specMode: effectiveSpecMode,
               formal: formalOn,
             });
-      const proposerPrompt = debateReplies
-        ? `${baseProposerPrompt}\n\n${debateReplies}`
-        : baseProposerPrompt;
+      // A new proposer agent revising an earlier proposal (resumed after a restart) has not seen it.
+      const resumedContext =
+        proposerIsFresh && state.latestProposalText
+          ? `## Context (session resumed after a restart)\n### Goal\n${run.goal}\n\n### Documentation brief\n${run.docsContextSummary.slice(0, 12_000)}\n\n### Your previous proposal\n${state.latestProposalText}\n\n`
+          : "";
+      const proposerPrompt = `${resumedContext}${
+        debateReplies ? `${baseProposerPrompt}\n\n${debateReplies}` : baseProposerPrompt
+      }`;
 
       const proposerAgent = state.proposerAgent;
       const proposalPostId = makeId("post");
@@ -2398,13 +3537,15 @@ export class AdeDebateEngine {
     memory: ResolvedMemoryConfig,
     revisionNote: string | undefined,
     signal: AbortSignal,
+    options: { resume?: boolean } = {},
   ): Promise<void> {
     const run = this.store.get(runId);
     if (!run) return;
+    const resume = options.resume === true && run.executions.length > 0;
 
     this.store.mutate(runId, (r) => {
       r.status = "executing";
-      if (r.executions.length === 0 || !revisionNote) {
+      if (!resume && (r.executions.length === 0 || !revisionNote)) {
         r.executions = r.tasksPlan.map((task) => ({
           taskId: task.id,
           title: task.title,
@@ -2439,6 +3580,23 @@ export class AdeDebateEngine {
 
     const completedOutputs = new Map<string, string>();
     const pendingTaskIds = new Set(tasks.map((t) => t.id));
+    // Resuming after a restart: finished tasks stay finished; the rest run again in their workspace.
+    const resumeNote = resume
+      ? "ADE was restarted while this task was running. The workspace may already contain partial changes from the interrupted attempt: inspect `git status` / `git diff` first, keep work that is correct, and finish the task."
+      : undefined;
+    if (resume) {
+      for (const ex of this.store.get(runId)?.executions ?? []) {
+        if (ex.status === "completed" || ex.status === "skipped") {
+          pendingTaskIds.delete(ex.taskId);
+          if (ex.lastExecutorOutput) completedOutputs.set(ex.taskId, ex.lastExecutorOutput);
+        }
+      }
+      this.store.appendLog(
+        runId,
+        "info",
+        `Resuming execution: ${tasks.length - pendingTaskIds.size} task(s) already finished, ${pendingTaskIds.size} to run.`,
+      );
+    }
     const inFlightPromises = new Map<string, Promise<void>>();
 
     while (pendingTaskIds.size > 0 || inFlightPromises.size > 0) {
@@ -2490,6 +3648,7 @@ export class AdeDebateEngine {
           memory,
           completedOutputs,
           revisionNote,
+          ...(resumeNote ? { resumeNote } : {}),
           signal,
         }).finally(() => {
           inFlightPromises.delete(task.id);
@@ -2510,9 +3669,11 @@ export class AdeDebateEngine {
     memory: ResolvedMemoryConfig;
     completedOutputs: Map<string, string>;
     revisionNote?: string;
+    /** Set when the task re-runs after a restart interrupted it. */
+    resumeNote?: string;
     signal: AbortSignal;
   }): Promise<void> {
-    const { runId, task, launches, memory, completedOutputs, revisionNote, signal } = input;
+    const { runId, task, launches, memory, completedOutputs, revisionNote, resumeNote, signal } = input;
     const run = this.store.get(runId);
     if (!run) return;
 
@@ -2561,7 +3722,7 @@ export class AdeDebateEngine {
         updateTask((ex) => {
           ex.status = "creating_worktree";
         });
-        const branchName = task.branchName ?? `ade/${runId.slice(-6)}-${task.id}`;
+        const branchName = task.branchName ?? `ade/${runShortId(runId)}-${task.id}`;
         try {
           execWorkspace = await this.paseo.workspaces.create({
             title: `[ADE] ${task.title.slice(0, 40)}`,
@@ -2688,7 +3849,7 @@ export class AdeDebateEngine {
             contextBrief: run.docsContextSummary,
             dependencyOutputs,
             spec: activeSpec,
-          });
+          }) + (resumeNote ? `\n\n## Resumed After A Restart\n${resumeNote}` : "");
       const basePrompt = formalExecSection ? `${corePrompt}\n\n${formalExecSection}` : corePrompt;
 
       // Revisions run as a single part; otherwise execute the planned parts in order.

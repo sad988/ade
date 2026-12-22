@@ -82,6 +82,9 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
 
   const [draft, setDraft] = useState<AdeSettings | null>(null);
   const [knowledgeDraft, setKnowledgeDraft] = useState("");
+  const [inboxRootsDraft, setInboxRootsDraft] = useState("");
+  const inboxRootsInputRef = useRef<SettingsInputHandle>(null);
+  const [externalDraft, setExternalDraft] = useState({ githubIssueLabel: "", linearApiKey: "", linearLabel: "ade", linearTeamProjects: "" });
   const [hindsightUrlDraft, setHindsightUrlDraft] = useState("");
   const [graphifyUrlDraft, setGraphifyUrlDraft] = useState("");
   const [docMaxFilesDraft, setDocMaxFilesDraft] = useState("25");
@@ -118,6 +121,19 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     if (!prev || prev.knowledgePaths.join(", ") !== nextKnowledge) {
       setKnowledgeDraft(nextKnowledge);
       knowledgeInputRef.current?.replaceText(nextKnowledge);
+    }
+
+    setExternalDraft({
+      githubIssueLabel: readyValues.githubIssueLabel,
+      linearApiKey: readyValues.linearApiKey,
+      linearLabel: readyValues.linearLabel,
+      linearTeamProjects: readyValues.linearTeamProjects.join(", "),
+    });
+
+    const nextInboxRoots = readyValues.inboxProjectRoots.join(", ");
+    if (!prev || prev.inboxProjectRoots.join(", ") !== nextInboxRoots) {
+      setInboxRootsDraft(nextInboxRoots);
+      inboxRootsInputRef.current?.replaceText(nextInboxRoots);
     }
 
     if (!prev || prev.hindsightUrl !== readyValues.hindsightUrl) {
@@ -243,6 +259,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
 
       const nextKnowledge = defaults.knowledgePaths.join(", ");
       setKnowledgeDraft(nextKnowledge);
+      setInboxRootsDraft("");
+      inboxRootsInputRef.current?.replaceText("");
       setHindsightUrlDraft(defaults.hindsightUrl);
       setGraphifyUrlDraft(defaults.graphifyUrl);
       setDocMaxFilesDraft(String(defaults.docMaxFiles));
@@ -376,6 +394,226 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             value={draft.autoGuardPermissions}
             onValueChange={(autoGuardPermissions) => {
               const next = { ...draft, autoGuardPermissions };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Continuous Mode (Queue & Intake)">
+        <SettingsCard>
+          <SettingsSelect
+            label="Runs working at the same time"
+            hint="Other runs wait in the queue. Runs paused at an approval gate do not use a slot."
+            value={String(draft.maxActiveRuns)}
+            options={["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => ({ label: n, value: n }))}
+            onValueChange={(v) => {
+              const next = { ...draft, maxActiveRuns: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Gate policy for queued jobs"
+            hint="Used by Quick add, the ade_submit_job agent tool and inbox files that do not set one."
+            value={draft.intakeDefaultGatePolicy}
+            options={[
+              { label: "Manual (approve plan and result)", value: "manual" },
+              { label: "Review plan (result auto-approved when green)", value: "review_plan" },
+              { label: "Auto if green (no plan gate)", value: "auto_if_green" },
+              { label: "Full auto (no gates)", value: "full_auto" },
+            ]}
+            onValueChange={(v) => {
+              const next = { ...draft, intakeDefaultGatePolicy: v as AdeSettings["intakeDefaultGatePolicy"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Pause queue after consecutive failures"
+            hint="Circuit breaker: stop starting new jobs when this many runs fail in a row (provider outage, bad config)."
+            value={String(draft.pauseQueueAfterFailures)}
+            options={["0", "2", "3", "5", "10"].map((n) => ({ label: n === "0" ? "Never" : `${n} failures`, value: n }))}
+            onValueChange={(v) => {
+              const next = { ...draft, pauseQueueAfterFailures: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Resume interrupted runs"
+            hint="After a daemon/plugin restart, runs continue from their phase. Give up after this many restarts of the same run."
+            value={String(draft.maxResumeAttempts)}
+            options={["0", "1", "3", "5", "10"].map((n) => ({ label: n === "0" ? "Never resume (fail)" : `Up to ${n}×`, value: n }))}
+            onValueChange={(v) => {
+              const next = { ...draft, maxResumeAttempts: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSwitch
+            label="ade_submit_job tool for every agent"
+            hint="Lets any Paseo agent queue work for ADE (and check it with ade_job_status). ADE's own agents never get it."
+            value={draft.submitToolScope === "all_agents"}
+            onValueChange={(on) => {
+              const next = { ...draft, submitToolScope: (on ? "all_agents" : "off") as AdeSettings["submitToolScope"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSwitch
+            label="Watch project inbox folders"
+            hint="Queue Markdown files dropped into <project>/.ade/inbox/ of every Paseo project (add .ade/ to .gitignore)."
+            value={draft.inboxFolderEnabled}
+            onValueChange={(inboxFolderEnabled) => {
+              const next = { ...draft, inboxFolderEnabled };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Inbox poll interval"
+            value={String(draft.inboxPollSeconds)}
+            options={["10", "30", "60", "300", "900"].map((n) => ({ label: Number(n) < 60 ? `${n} seconds` : `${Number(n) / 60} minute(s)`, value: n }))}
+            onValueChange={(v) => {
+              const next = { ...draft, inboxPollSeconds: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsInput
+            key={`inboxRoots-${inputScopeKey}`}
+            ref={inboxRootsInputRef}
+            label="Extra inbox roots"
+            hint="Comma-separated folders to watch besides Paseo projects (jobs must still resolve to a Paseo project)."
+            initialValue={inboxRootsDraft}
+            onChangeText={setInboxRootsDraft}
+            placeholder="/path/to/project"
+          />
+          <SettingsAction
+            label="Save inbox roots"
+            actionLabel={settingsState.saving ? "Saving..." : "Save roots"}
+            disabled={settingsState.saving}
+            onPress={() => {
+              const next = { ...draft, inboxProjectRoots: splitList(inboxRootsDraft) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Archive finished runs' worktrees after"
+            hint="Hourly sweep of ADE-created worktrees of finished runs. Archiving can drop uncommitted changes: enable only if results are committed or merged by then. Failed archives are retried next sweep."
+            value={String(draft.autoArchiveWorktreesDays)}
+            options={["0", "3", "7", "14", "30"].map((n) => ({ label: n === "0" ? "Never (archive manually)" : `${n} days`, value: n }))}
+            onValueChange={(v) => {
+              const next = { ...draft, autoArchiveWorktreesDays: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Delivery, Digest & External Intake">
+        <SettingsCard>
+          <SettingsSelect
+            label="Deliver completed runs"
+            hint="Applies only to ADE-created worktrees on ade/* branches. Commit / push run on the server outside Paseo permission prompts; pull requests use your gh login."
+            value={draft.deliveryMode}
+            options={[
+              { label: "Leave changes on the ADE branch (default)", value: "branch" },
+              { label: "Commit on the ADE branch", value: "commit" },
+              { label: "Commit, push and open a pull request (gh)", value: "pull_request" },
+            ]}
+            onValueChange={(v) => {
+              const next = { ...draft, deliveryMode: v as AdeSettings["deliveryMode"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSwitch
+            label="Hold auto-approval on file conflicts"
+            hint="A green final gate still waits for you when another ADE run on the project changed the same files."
+            value={draft.blockAutoApproveOnConflicts}
+            onValueChange={(blockAutoApproveOnConflicts) => {
+              const next = { ...draft, blockAutoApproveOnConflicts };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label="Daily digest"
+            hint="One notification per day: completed, failed, working, queued and waiting runs."
+            value={String(draft.dailyDigestHour)}
+            options={[{ label: "Off", value: "-1" }, ...["8", "12", "17", "18", "20"].map((h) => ({ label: `At ${h}:00`, value: h }))].concat(
+              ["-1", "8", "12", "17", "18", "20"].includes(String(draft.dailyDigestHour))
+                ? []
+                : [{ label: `At ${draft.dailyDigestHour}:00`, value: String(draft.dailyDigestHour) }],
+            )}
+            onValueChange={(v) => {
+              const next = { ...draft, dailyDigestHour: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsInput
+            key={`gh-${inputScopeKey}`}
+            label="GitHub issue label"
+            hint="Queue open issues with this label in every git project (gh CLI, read-only). Empty = off."
+            initialValue={externalDraft.githubIssueLabel}
+            onChangeText={(githubIssueLabel) => setExternalDraft((d) => ({ ...d, githubIssueLabel }))}
+            placeholder="ade"
+          />
+          <SettingsInput
+            key={`linKey-${inputScopeKey}`}
+            label="Linear API key"
+            hint="Personal API key for read-only Linear intake. Empty = off. Stored in Paseo plugin settings on this host."
+            initialValue={externalDraft.linearApiKey}
+            onChangeText={(linearApiKey) => setExternalDraft((d) => ({ ...d, linearApiKey }))}
+            placeholder="lin_api_…"
+          />
+          <SettingsInput
+            key={`linLabel-${inputScopeKey}`}
+            label="Linear label"
+            initialValue={externalDraft.linearLabel}
+            onChangeText={(linearLabel) => setExternalDraft((d) => ({ ...d, linearLabel }))}
+            placeholder="ade"
+          />
+          <SettingsInput
+            key={`linTeams-${inputScopeKey}`}
+            label="Linear teams → projects"
+            hint="Comma-separated TEAMKEY=/path/to/project entries."
+            initialValue={externalDraft.linearTeamProjects}
+            onChangeText={(linearTeamProjects) => setExternalDraft((d) => ({ ...d, linearTeamProjects }))}
+            placeholder="ENG=/home/me/repo"
+          />
+          <SettingsSelect
+            label="External poll interval"
+            value={String(draft.externalPollSeconds)}
+            options={["60", "300", "900", "3600"].map((n) => ({ label: `${Number(n) / 60} minute(s)`, value: n })).concat(
+              ["60", "300", "900", "3600"].includes(String(draft.externalPollSeconds))
+                ? []
+                : [{ label: `${draft.externalPollSeconds} seconds`, value: String(draft.externalPollSeconds) }],
+            )}
+            onValueChange={(v) => {
+              const next = { ...draft, externalPollSeconds: Number(v) };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsAction
+            label="Save external intake"
+            actionLabel={settingsState.saving ? "Saving..." : "Save"}
+            disabled={settingsState.saving}
+            onPress={() => {
+              const next = {
+                ...draft,
+                githubIssueLabel: externalDraft.githubIssueLabel.trim(),
+                linearApiKey: externalDraft.linearApiKey.trim(),
+                linearLabel: externalDraft.linearLabel.trim() || "ade",
+                linearTeamProjects: splitList(externalDraft.linearTeamProjects),
+              };
               setDraft(next);
               void saveAll(next);
             }}

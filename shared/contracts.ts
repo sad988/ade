@@ -249,6 +249,43 @@ export const MemoryRunConfigSchema = z.object({
 });
 export type MemoryRunConfig = z.infer<typeof MemoryRunConfigSchema>;
 
+/**
+ * Gate policy presets for queued jobs (Continuous Mode):
+ * - manual: both gates wait for a human, no timeout.
+ * - review_plan: plan gate waits for a human; final gate auto-approves only when every task is green.
+ * - auto_if_green: no plan gate; final gate auto-approves only when every task is green.
+ * - full_auto: no gates.
+ */
+export const GatePolicySchema = z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]);
+export type GatePolicy = z.infer<typeof GatePolicySchema>;
+
+export const IntakeSourceSchema = z.enum(["ui", "agent_tool", "inbox_folder", "rpc", "github", "linear"]);
+export type IntakeSource = z.infer<typeof IntakeSourceSchema>;
+
+export const RUN_PRIORITY_MIN = 0;
+export const RUN_PRIORITY_MAX = 9;
+export const RUN_PRIORITY_DEFAULT = 5;
+
+/** How a run entered the queue. Absent on runs created before Continuous Mode. */
+export const RunIntakeSchema = z.object({
+  source: IntakeSourceSchema,
+  submittedBy: z.string().optional(),
+  /** 0–9, higher starts sooner. */
+  priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).default(RUN_PRIORITY_DEFAULT),
+  gatePolicy: GatePolicySchema.optional(),
+  queuedAt: z.string(),
+  /** Inbox file the job came from (inbox_folder source). */
+  inboxFile: z.string().optional(),
+  /** Submissions with the same key are not queued twice while a run with that key is active. */
+  dedupeKey: z.string().optional(),
+  /** Job template applied at submission (id). */
+  templateId: z.string().optional(),
+  templateName: z.string().optional(),
+  /** Link to the external item (GitHub issue / Linear issue URL). */
+  externalUrl: z.string().optional(),
+});
+export type RunIntake = z.infer<typeof RunIntakeSchema>;
+
 export const RunConfigSchema = z.object({
   maxDebateRounds: z.number().int().min(1).max(6),
   maxReviewCycles: z.number().int().min(0).max(4),
@@ -272,6 +309,8 @@ export const RunConfigSchema = z.object({
   specMode: SpecModeSchema.optional(),
   agentPermissionMode: AgentPermissionModeSchema.optional(),
   memory: MemoryRunConfigSchema.optional(),
+  /** Final gate auto-approves when every task completed with an APPROVED review (otherwise waits, no timeout). */
+  finalAutoApproveIfGreen: z.boolean().optional(),
   verification: z
     .object({
       mode: VerificationModeSchema,
@@ -312,6 +351,53 @@ export const AdeRunSchema = z.object({
   forum: ForumStateSchema.default({ threads: [], posts: [] }),
   /** Formal verification state (AnTT model proofs); null when verification is off. */
   formal: FormalStateSchema.nullable().optional(),
+  /** Continuous Mode: where the job came from and its queue priority. */
+  intake: RunIntakeSchema.optional(),
+  /** Queue jobs: projects whose worktree workspaces are created when the run gets a slot. */
+  deferredProjects: z
+    .object({
+      projectTargets: z.array(ProjectTargetInputSchema),
+      primaryProjectId: z.string(),
+    })
+    .optional(),
+  /** Workspaces ADE created for this run's projects (archived by the retention sweep). */
+  createdWorkspaceIds: z.array(z.string()).optional(),
+  /** Set once the retention sweep archived this run's ADE worktrees. */
+  worktreesArchivedAt: z.string().optional(),
+  /** When the run got a scheduler slot (left "queued"). */
+  startedAt: z.string().optional(),
+  /** Set when a daemon/plugin restart interrupted the run; cleared once it resumes. */
+  interruptedAt: z.string().optional(),
+  /**
+   * A gate decision (approve/revise) recorded but not yet acted on (e.g. waiting for a slot).
+   * Re-applied on resume instead of re-opening the gate.
+   */
+  decidedGate: z
+    .object({
+      kind: z.enum(["plan", "final"]),
+      decision: z.enum(["approve", "revise"]),
+      note: z.string().optional(),
+      selectedTaskIds: z.array(z.string()).optional(),
+    })
+    .optional(),
+  /** A revision pass in progress (plan debate or execution); re-applied if a restart interrupts it. */
+  activeRevision: z.object({ kind: z.enum(["plan", "final"]), note: z.string() }).optional(),
+  /** Delivery of the result (deliveryMode commit / pull_request), one entry per ADE worktree. */
+  delivery: z
+    .array(
+      z.object({
+        cwd: z.string(),
+        branch: z.string().optional(),
+        commit: z.string().optional(),
+        pushed: z.boolean().optional(),
+        prUrl: z.string().optional(),
+        skipped: z.string().optional(),
+        error: z.string().optional(),
+      }),
+    )
+    .optional(),
+  /** How many times the run was resumed after a restart. */
+  resumeCount: z.number().int().nonnegative().optional(),
   error: z.string().optional(),
 });
 export type AdeRun = z.infer<typeof AdeRunSchema>;
@@ -336,6 +422,12 @@ export const AdeRunSummarySchema = z.object({
   inputsUpdatedAt: z.string().optional(),
   formalProved: z.number().int().nonnegative().optional(),
   formalTotal: z.number().int().nonnegative().optional(),
+  priority: z.number().int().optional(),
+  intakeSource: IntakeSourceSchema.optional(),
+  gatePolicy: GatePolicySchema.optional(),
+  queuedAt: z.string().optional(),
+  startedAt: z.string().optional(),
+  resumeCount: z.number().int().nonnegative().optional(),
   error: z.string().optional(),
 });
 export type AdeRunSummary = z.infer<typeof AdeRunSummarySchema>;
@@ -536,7 +628,114 @@ export const forumPostRpc = defineRpc({
   }),
 });
 
+export const QueueStateSchema = z.object({
+  paused: z.boolean(),
+  pausedReason: z.string().optional(),
+  pausedAt: z.string().optional(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  maxActiveRuns: z.number().int().positive(),
+  /** Runs holding a scheduler slot (working: docs, debate, execution). */
+  activeRunIds: z.array(z.string()),
+  /** Runs waiting for a slot, in start order. */
+  waitingRunIds: z.array(z.string()),
+  /** Runs paused at an approval gate (they hold no slot). */
+  gateRunIds: z.array(z.string()),
+  /** False until the engine has a Paseo connection and has recovered interrupted runs. */
+  engineReady: z.boolean(),
+});
+export type QueueState = z.infer<typeof QueueStateSchema>;
+
+export const getQueueRpc = defineRpc({
+  name: "ade.queue.get",
+  input: z.object({}),
+  output: z.object({ queue: QueueStateSchema }),
+});
+
+export const setQueuePausedRpc = defineRpc({
+  name: "ade.queue.set_paused",
+  input: z.object({ paused: z.boolean(), reason: z.string().max(200).optional() }),
+  output: z.object({ queue: QueueStateSchema }),
+});
+
+export const setRunPriorityRpc = defineRpc({
+  name: "ade.queue.set_priority",
+  input: z.object({
+    runId: z.string(),
+    priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX),
+  }),
+  output: z.object({ run: AdeRunSchema }),
+});
+
+/** Reusable job presets (per project or for all projects). */
+export const JobTemplateSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1).max(60),
+  description: z.string().max(300).default(""),
+  /** null/absent: offered for every project. */
+  projectId: z.string().nullable().optional(),
+  priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).optional(),
+  gatePolicy: GatePolicySchema.optional(),
+  /** Prepended to the job goal as standing instructions. */
+  instructions: z.string().max(4000).default(""),
+  knowledgePaths: z.array(z.string()).default([]),
+  referenceUrls: z.array(z.string()).default([]),
+  configOverrides: RunConfigSchema.partial().default({}),
+  builtIn: z.boolean().optional(),
+});
+export type JobTemplate = z.infer<typeof JobTemplateSchema>;
+
+export const listJobTemplatesRpc = defineRpc({
+  name: "ade.templates.list",
+  input: z.object({ projectId: z.string().optional() }),
+  output: z.object({ templates: z.array(JobTemplateSchema) }),
+});
+
+export const saveJobTemplateRpc = defineRpc({
+  name: "ade.templates.save",
+  input: JobTemplateSchema.omit({ id: true, builtIn: true }).extend({ id: z.string().optional() }),
+  output: z.object({ template: JobTemplateSchema }),
+});
+
+export const deleteJobTemplateRpc = defineRpc({
+  name: "ade.templates.delete",
+  input: z.object({ id: z.string() }),
+  output: z.object({ deleted: z.boolean() }),
+});
+
+export const SubmitJobInputSchema = z.object({
+  /** Job template id or name (see ade.templates.list). */
+  template: z.string().max(80).optional(),
+  title: z.string().max(120).optional(),
+  goal: z.string().trim().min(1).max(20_000),
+  /** Paseo project id; or give projectPath (project root or any path inside it). */
+  projectId: z.string().optional(),
+  projectPath: z.string().optional(),
+  priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).optional(),
+  gatePolicy: GatePolicySchema.optional(),
+  specSeed: SpecSeedSchema.optional(),
+  knowledgePaths: z.array(z.string()).default([]),
+  referenceUrls: z.array(z.string()).default([]),
+  submittedBy: z.string().max(120).optional(),
+  dedupeKey: z.string().max(200).optional(),
+  configOverrides: RunConfigSchema.partial().optional(),
+});
+export type SubmitJobInput = z.infer<typeof SubmitJobInputSchema>;
+
+export const submitJobRpc = defineRpc({
+  name: "ade.jobs.submit",
+  input: SubmitJobInputSchema.extend({ source: IntakeSourceSchema.default("ui") }),
+  output: z.object({
+    run: AdeRunSchema,
+    /** True when an active run with the same dedupeKey already existed and was returned instead. */
+    deduplicated: z.boolean(),
+  }),
+});
+
 export const AdeEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("queue_updated"),
+    queue: QueueStateSchema,
+  }),
   z.object({
     type: z.literal("runs_updated"),
     runs: z.array(AdeRunSummarySchema),
