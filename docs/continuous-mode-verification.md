@@ -28,11 +28,11 @@ Automated tests (`tests/continuous.test.ts`) cover the scheduler, resume points,
 | 16 | Template | Quick add with template "Quick fix" | Run log/intake line shows the template; 1 debate round; gate policy auto_if_green | PASS: "Quick fix" → intake `templateId` builtin-quick-fix, 1 debate round, auto_if_green; the queued log line now also names the template |
 | 17 | Conflict hold | Two `auto_if_green` jobs on the same project editing the same file | The second final gate waits and lists the first run under "Possible conflicts" | PASS: J3 and V9 (auto_if_green, math.js) final gates held, listing J2/J3 under "Possible conflicts". Found and fixed: the first letter of file names was cut ("ath.js") |
 | 18 | Delivery commit | `deliveryMode` = commit; complete a job | The ADE branch has a new commit "ADE: <title>"; run details show "committed" | PASS: commits "ADE: J2 subtract" etc. on the ADE branches; run details show branch + commit. Found and fixed: a worktree without changes on a branch with no upstream was reported as delivered (and would be pushed in PR mode); branch names had a stray dash (`ade/-60gv6-…`) |
-| 19 | Delivery PR | `deliveryMode` = pull_request on a scratch GitHub repo | Branch pushed; PR URL in run details and notification | PENDING |
-| 20 | GitHub intake | `githubIssueLabel` = ade; label an issue `ade` + `ade:p8` | Within `externalPollSeconds` a queued run "#n title" with priority 8; not queued again on later polls | PENDING |
-| 21 | Linear intake | API key + `ENG=/path`; label an ENG issue `ade` | Queued run "ENG-n title" in the mapped project | PENDING |
+| 19 | Delivery PR | `deliveryMode` = pull_request on a scratch GitHub repo | Branch pushed; PR URL in run details and notification | SKIPPED (user decision 12-22: no writes to GitHub/Linear for now) |
+| 20 | GitHub intake | `githubIssueLabel` = ade; label an issue `ade` + `ade:p8` | Within `externalPollSeconds` a queued run "#n title" with priority 8; not queued again on later polls | SKIPPED (user decision 12-22: no writes to GitHub/Linear for now) |
+| 21 | Linear intake | API key + `ENG=/path`; label an ENG issue `ade` | Queued run "ENG-n title" in the mapped project | SKIPPED (user decision 12-22: no writes to GitHub/Linear for now) |
 | 22 | Daily digest | Set the digest hour to the current hour | One "ADE daily digest" notification today, none on the next tick | PASS: digest hour = current hour → one ADE notification on the next tick, `lastDigestDate` recorded, none on the following ~15 ticks |
-| 15 | UI, compact layout | Open the Queue view on a phone-width window | Back button returns to the run list; panels readable; no horizontal overflow | PENDING |
+| 15 | UI, compact layout | Open the Queue view on a phone-width window | Back button returns to the run list; panels readable; no horizontal overflow | PASS (12-22, checked by the user in the Paseo app) |
 
 ## Isolated daemon smoke check — 2026-12-22
 
@@ -63,4 +63,4 @@ Bugs found by the live run (all fixed, with tests):
 4. Delivery reported a worktree with no changes as delivered when its branch had no upstream (in PR mode it would push an empty branch). It now counts commits no other branch has.
 5. ADE branch names had a stray dash (`ade/-60gv6-…`).
 
-Still PENDING (need you): 15 needs the Paseo app pointed at a test daemon; 19 and 20 write to GitHub (a scratch repo, push + PR, issue labels); 21 needs a Linear API key. Main daemon, 12-22: plugin reloaded with this build; the real `ade-runs.json` (9 completed runs) migrated to `ade-runs/` (9 files, `ade-runs.json.migrated` kept, plus a manual copy `ade-runs.json.bak-before-continuous`); plugin log "Plugin ready"; `ade.queue.get` engineReady, `ade.runs.list` 9 runs, settings `ready`, 4 templates.
+Item 15 was checked by the user in the Paseo app (PASS). Items 19–21 write to GitHub/Linear and were skipped by the user's decision; run them against a scratch repo / Linear key when wanted. Main daemon, 12-22: plugin reloaded with this build; the real `ade-runs.json` (9 completed runs) migrated to `ade-runs/` (9 files, `ade-runs.json.migrated` kept, plus a manual copy `ade-runs.json.bak-before-continuous`); plugin log "Plugin ready"; `ade.queue.get` engineReady, `ade.runs.list` 9 runs, settings `ready`, 4 templates.

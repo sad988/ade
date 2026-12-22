@@ -116,6 +116,8 @@ Queued jobs get their worktree workspace only when they get a slot. The branch t
 - **v6:** `maxActiveRuns` (1–8, 2), `pauseQueueAfterFailures` (0–20, 3), `maxResumeAttempts` (0–10, 3), `intakeDefaultGatePolicy` (`review_plan`), `submitToolScope` (`all_agents` / `off`), `inboxFolderEnabled` (on), `inboxProjectRoots`, `inboxPollSeconds` (10–3600, 30), `autoArchiveWorktreesDays` (0–365, 0 = off).
 - **v7:** `deliveryMode` (`branch` / `commit` / `pull_request`), `blockAutoApproveOnConflicts` (on), `dailyDigestHour` (-1–23, 18), `githubIssueLabel` (empty = off), `linearApiKey` (empty = off), `linearLabel` (`ade`), `linearTeamProjects`, `externalPollSeconds` (60–86400, 300).
 
+**Product defaults (confirmed by the owner, 2026-12-22):** 2 runs working at once; queued jobs use `review_plan`; results stay on the ADE branch (`deliveryMode` = `branch`); only local users of this machine submit jobs (no remote intake endpoint).
+
 ## Plan status
 
 | Plan item | Status |
