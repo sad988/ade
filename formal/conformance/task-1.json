@@ -1,0 +1,33 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/project-config.test.ts"
+  ],
+  "properties": {
+    "FP-1": {
+      "codeRefs": [
+        "server/config-resolver.ts#mergeProjectTemplateJobConfig",
+        "server/config-resolver.ts#projectPrefsToRunConfig",
+        "server/debate-engine.ts#prepareJob",
+        "proofs/src/Gate.antt#jobConfigProj"
+      ],
+      "propertyTests": [
+        "tests/project-config.test.ts > formal conformance (formal/src/Lib.antt) > FP-1 G6-project-layer-cannot-override-gate-fields: gate fields equal policyCfg for every layer"
+      ]
+    },
+    "FP-2": {
+      "codeRefs": [
+        "server/config-resolver.ts#resolveRequestedGatePolicy",
+        "server/config-resolver.ts#resolveEffectiveGatePolicy",
+        "server/scheduler.ts#capGatePolicy",
+        "server/debate-engine.ts#prepareJob",
+        "proofs/src/Gate.antt#pickPolicy"
+      ],
+      "propertyTests": [
+        "tests/project-config.test.ts > formal conformance (formal/src/Lib.antt) > FP-2 G7-non-ui-project-policy-capped: non-UI intake never exceeds the cap"
+      ]
+    }
+  }
+}

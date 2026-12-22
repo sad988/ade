@@ -1,0 +1,20 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/memory-registry.test.ts"
+  ],
+  "properties": {
+    "FP-3": {
+      "codeRefs": [
+        "server/memory-registry.ts#ensureHindsightMemory",
+        "server/memory.ts#inspectHindsightBank",
+        "server/memory.ts#registerHindsightProject"
+      ],
+      "propertyTests": [
+        "tests/memory-registry.test.ts > formal conformance (formal/src/Lib.antt) > FP-3 hindsight-ensure-call-order-safe-nonblocking: update_bank iff allowBankInit && okEmpty; never delete/clear; always non-blocking"
+      ]
+    }
+  }
+}

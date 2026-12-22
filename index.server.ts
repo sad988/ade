@@ -7,9 +7,11 @@ import {
   cancelRunRpc,
   cleanupWorktreesRpc,
   createRunRpc,
+  deleteProjectPrefsRpc,
   deleteRunRpc,
   forumPostRpc,
   deleteJobTemplateRpc,
+  getProjectConfigRpc,
   getQueueRpc,
   getRunRpc,
   listJobTemplatesRpc,
@@ -18,6 +20,9 @@ import {
   listProvidersRpc,
   listRunsRpc,
   listWorkspaceProfilesRpc,
+  loopPingRpc,
+  projectMemoryEnsureRpc,
+  projectMemoryStatusRpc,
   saveProjectPrefsRpc,
   scanDocsRpc,
   setQueuePausedRpc,
@@ -32,6 +37,12 @@ import { mergeUniqueStrings, scanDocumentation } from "./server/docs-reader";
 import { anttCacheDirForRun } from "./server/formal";
 import { registerAdeHooks } from "./server/hooks";
 import { JobTemplateStore } from "./server/job-templates";
+import {
+  ensureProjectMemory,
+  memoryConfigEcho,
+  resolveProjectMemoryContext,
+} from "./server/memory-registry";
+import { ProjectMemoryStatusStore } from "./server/memory-status-store";
 import { ProjectPrefsStore } from "./server/project-prefs";
 import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
 import { AdeRunStore } from "./server/store";
@@ -42,6 +53,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new AdeRunStore();
   const workspaceProfiles = new WorkspaceProfileStore();
   const projectPrefs = new ProjectPrefsStore();
+  const projectMemoryStatus = new ProjectMemoryStatusStore();
   const jobTemplates = new JobTemplateStore();
   let engine: AdeDebateEngine | null = null;
 
@@ -49,6 +61,7 @@ export default function contribute(server: PluginServerContext) {
     store.init(),
     workspaceProfiles.init(),
     projectPrefs.init(),
+    projectMemoryStatus.init(),
     jobTemplates.init(),
   ]).catch((err) => {
     console.error("[ADE] Store init error:", err);
@@ -70,6 +83,7 @@ export default function contribute(server: PluginServerContext) {
         workspaceProfiles,
         projectPrefs,
         jobTemplates,
+        memoryStatus: projectMemoryStatus,
       });
       const created = engine;
       void initPromise
@@ -115,6 +129,47 @@ export default function contribute(server: PluginServerContext) {
     return { pref };
   });
 
+  server.handle(deleteProjectPrefsRpc, async ({ projectId }) => {
+    await initPromise;
+    return { deleted: projectPrefs.delete(projectId) };
+  });
+
+  server.handle(getProjectConfigRpc, async (input) => {
+    await initPromise;
+    const config = input.projectId
+      ? projectPrefs.get(input.projectId)
+      : projectPrefs.findByRootPath(input.rootPath!);
+    return { config };
+  });
+
+  const readAdeSettings = async () => {
+    const state = await settings.read();
+    return state.status === "ready" ? state.values : null;
+  };
+
+  server.handle(projectMemoryStatusRpc, async (input) => {
+    await initPromise;
+    const s = await readAdeSettings();
+    const ctx = resolveProjectMemoryContext(projectPrefs, s, input);
+    if ("error" in ctx) throw new Error(ctx.error);
+    return {
+      status: projectMemoryStatus.get(ctx.projectId),
+      memory: memoryConfigEcho(ctx.memory),
+    };
+  });
+
+  server.handle(projectMemoryEnsureRpc, async (input) => {
+    await initPromise;
+    const s = await readAdeSettings();
+    const result = await ensureProjectMemory(
+      { prefs: projectPrefs, statusStore: projectMemoryStatus },
+      s,
+      input,
+    );
+    if ("error" in result) throw new Error(result.error);
+    return result;
+  });
+
   server.handle(scanDocsRpc, async (input) => {
     const state = await settings.read();
     const s = state.status === "ready" ? state.values : null;
@@ -157,6 +212,13 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getQueueRpc, async (_input, { paseo }) => {
     await initPromise;
     return { queue: ensureEngine(paseo).getQueueState() };
+  });
+
+  // Lightweight liveness probe for the UI header and local scripts; bootstraps
+  // the engine like every other run RPC (the 24/7 wake uses ade_job_status).
+  server.handle(loopPingRpc, async (_input, { paseo }) => {
+    await initPromise;
+    return ensureEngine(paseo).loopPing();
   });
 
   server.handle(setQueuePausedRpc, async ({ paused, reason }, { paseo }) => {
@@ -278,6 +340,7 @@ export default function contribute(server: PluginServerContext) {
     await store.flush();
     await workspaceProfiles.flush();
     await projectPrefs.flush();
+    await projectMemoryStatus.flush();
     await jobTemplates.flush();
   };
 }

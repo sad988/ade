@@ -11,6 +11,10 @@ import {
   FormalStateSchema,
   VerificationModeSchema,
 } from "./formal";
+import {
+  ProjectPrefsSaveInputSchema,
+  ProjectPrefsSchema,
+} from "./project-config";
 
 export const DocSourceItemSchema = z.object({
   id: z.string(),
@@ -175,15 +179,32 @@ export const ProjectTargetInputSchema = z.object({
 });
 export type ProjectTargetInput = z.infer<typeof ProjectTargetInputSchema>;
 
-export const ProjectPrefsSchema = z.object({
-  projectId: z.string(),
-  projectName: z.string(),
-  rootPath: z.string(),
-  knowledgePaths: z.array(z.string()).default([]),
-  referenceUrls: z.array(z.string()).default([]),
-  updatedAt: z.string(),
-});
-export type ProjectPrefs = z.infer<typeof ProjectPrefsSchema>;
+// Per-project configuration lives in shared/project-config.ts (Phase 2: six
+// config groups, partial-update save). Re-exported here for existing callers.
+export {
+  ADE_ROLE_NAMES,
+  ProjectDebateConfigSchema,
+  ProjectDocScanConfigSchema,
+  ProjectExecutionConfigSchema,
+  ProjectMemoryConfigPatchSchema,
+  ProjectMemoryConfigSchema,
+  ProjectPrefsSaveInputSchema,
+  ProjectPrefsSchema,
+  ProjectRoleModelsSchema,
+  RoleProviderSelectionSchema,
+} from "./project-config";
+export type {
+  AdeRoleName,
+  ProjectDebateConfig,
+  ProjectDocScanConfig,
+  ProjectExecutionConfig,
+  ProjectMemoryConfig,
+  ProjectMemoryConfigPatch,
+  ProjectPrefs,
+  ProjectPrefsSaveInput,
+  ProjectRoleModels,
+  RoleProviderSelection,
+} from "./project-config";
 
 export const RoleSuggestionRoleSchema = z.enum([
   "proposer",
@@ -243,6 +264,10 @@ export const MemoryRunConfigSchema = z.object({
   enabled: z.boolean().optional(),
   hindsightEnabled: z.boolean().optional(),
   hindsightUrl: z.string().optional(),
+  /** Explicit opt-in per-project bank URL; replaces hindsightUrl when set. */
+  hindsightBankUrl: z.string().optional(),
+  /** Explicit opt-in: allow non-destructive update_bank on a confirmed-empty bank. */
+  hindsightAllowBankInit: z.boolean().optional(),
   graphifyEnabled: z.boolean().optional(),
   graphifyUrl: z.string().optional(),
   scope: z.enum(["all_roles", "debate_only", "execution_only"]).optional(),
@@ -522,15 +547,153 @@ export const listProjectPrefsRpc = defineRpc({
 
 export const saveProjectPrefsRpc = defineRpc({
   name: "ade.projects.prefs.save",
-  input: z.object({
-    projectId: z.string().min(1),
-    projectName: z.string().min(1),
-    rootPath: z.string().min(1),
-    knowledgePaths: z.array(z.string()).default([]),
-    referenceUrls: z.array(z.string()).default([]),
-  }),
+  // Partial update: omitted fields keep their saved values (ProjectPrefsStore.save
+  // merges), so callers that only send document paths never wipe the other groups.
+  input: ProjectPrefsSaveInputSchema,
   output: z.object({
     pref: ProjectPrefsSchema,
+  }),
+});
+
+export const deleteProjectPrefsRpc = defineRpc({
+  name: "ade.projects.prefs.delete",
+  input: z.object({
+    projectId: z.string().min(1),
+  }),
+  output: z.object({
+    deleted: z.boolean(),
+  }),
+});
+
+/**
+ * The stored per-project configuration (all six groups) for the ProjectConfigPanel.
+ * Look up by Paseo projectId, or by rootPath (project root or any path inside it).
+ */
+export const getProjectConfigRpc = defineRpc({
+  name: "ade.projects.config.get",
+  input: z
+    .object({
+      projectId: z.string().min(1).optional(),
+      rootPath: z.string().min(1).optional(),
+    })
+    .refine((v) => Boolean(v.projectId?.trim()) !== Boolean(v.rootPath?.trim()), {
+      message: "Give either projectId or rootPath.",
+    }),
+  output: z.object({
+    config: ProjectPrefsSchema.nullable(),
+  }),
+});
+
+// ---------------------------------------------------------------------------
+// Per-project memory status & ensure (Hindsight + Graphify)
+// ---------------------------------------------------------------------------
+
+export const HindsightBankCheckSchema = z.enum([
+  "okWithMission",
+  "okEmpty",
+  "error",
+  "unknownShape",
+]);
+export type HindsightBankCheck = z.infer<typeof HindsightBankCheckSchema>;
+
+export const GraphifyMemoryStatusSchema = z.enum(["ready", "missing", "unavailable"]);
+export type GraphifyMemoryStatus = z.infer<typeof GraphifyMemoryStatusSchema>;
+
+/** Runtime probe/init status persisted in ~/.paseo/ade-project-memory-status.json. */
+export const ProjectMemoryStatusSchema = z.object({
+  projectId: z.string(),
+  hindsight: z
+    .object({
+      bankUrl: z.string().optional(),
+      sharedBank: z.boolean().optional(),
+      bankCheck: HindsightBankCheckSchema.optional(),
+      init: z.enum(["none", "updated", "skipped", "failed"]).optional(),
+      checkedAt: z.string().optional(),
+      note: z.string().optional(),
+    })
+    .optional(),
+  graphify: z
+    .object({
+      status: GraphifyMemoryStatusSchema,
+      checkedAt: z.string().optional(),
+      hint: z.string().optional(),
+      graphPath: z.string().optional(),
+    })
+    .optional(),
+  updatedAt: z.string(),
+});
+export type ProjectMemoryStatus = z.infer<typeof ProjectMemoryStatusSchema>;
+
+/** Effective memory config echoed to the ProjectConfigPanel. */
+export const ProjectMemoryConfigEchoSchema = z.object({
+  enabled: z.boolean(),
+  hindsightEnabled: z.boolean(),
+  hindsightUrl: z.string(),
+  /** Effective bank endpoint: shared hindsightUrl unless hindsightBankUrl opted in. */
+  bankUrl: z.string(),
+  sharedBank: z.boolean(),
+  hindsightAllowBankInit: z.boolean(),
+  graphifyEnabled: z.boolean(),
+  graphifyUrl: z.string(),
+  scope: z.enum(["all_roles", "debate_only", "execution_only"]),
+});
+export type ProjectMemoryConfigEcho = z.infer<typeof ProjectMemoryConfigEchoSchema>;
+
+const projectMemoryLookupShape = {
+  projectId: z.string().min(1).optional(),
+  rootPath: z.string().min(1).optional(),
+};
+const projectMemoryLookupRefine = (v: { projectId?: string; rootPath?: string }) =>
+  Boolean(v.projectId?.trim()) || Boolean(v.rootPath?.trim());
+
+/** Last recorded memory probe/init status for a project (no live probing). */
+export const projectMemoryStatusRpc = defineRpc({
+  name: "ade.projects.memory.status",
+  input: z
+    .object(projectMemoryLookupShape)
+    .refine(projectMemoryLookupRefine, { message: "Give projectId or rootPath." }),
+  output: z.object({
+    status: ProjectMemoryStatusSchema.nullable(),
+    memory: ProjectMemoryConfigEchoSchema,
+  }),
+});
+
+/**
+ * "Kiểm tra bộ nhớ": probe Hindsight (get_bank → guarded update_bank) and
+ * Graphify for a project, persist the outcome, and return the fresh status.
+ * Never fails the caller: unreachable endpoints degrade to recorded statuses.
+ */
+export const projectMemoryEnsureRpc = defineRpc({
+  name: "ade.projects.memory.ensure",
+  input: z
+    .object({
+      ...projectMemoryLookupShape,
+      /** Extra workspace roots to probe for a local graphify graph. */
+      rootDirs: z.array(z.string()).optional(),
+    })
+    .refine(projectMemoryLookupRefine, { message: "Give projectId or rootPath." }),
+  output: z.object({
+    status: ProjectMemoryStatusSchema,
+    memory: ProjectMemoryConfigEchoSchema,
+    hindsight: z
+      .object({
+        bankUrl: z.string(),
+        sharedBank: z.boolean(),
+        bankCheck: HindsightBankCheckSchema.optional(),
+        updateBank: z.boolean(),
+        retain: z.boolean(),
+        deleteBank: z.literal(false),
+        clearMemories: z.literal(false),
+        ticketFailed: z.literal(false),
+        status: z.enum(["ready", "registered", "skipped", "unavailable"]),
+        detail: z.string().optional(),
+      })
+      .nullable(),
+    graphify: z.object({
+      status: GraphifyMemoryStatusSchema,
+      hint: z.string(),
+      graphPath: z.string().optional(),
+    }),
   }),
 });
 
@@ -594,6 +757,8 @@ export const updateRunRpc = defineRpc({
     runId: z.string(),
     title: z.string().optional(),
     goal: z.string().min(1).optional(),
+    /** Kanban TODO cards: change queue priority (0–9). Only honored on unstarted queued runs. */
+    priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).optional(),
     targets: z.array(WorkspaceTargetInputSchema).min(1).optional(),
     knowledgePaths: z.array(z.string()).optional(),
     referenceUrls: z.array(z.string()).optional(),
@@ -805,6 +970,30 @@ export const importJobsRpc = defineRpc({
   }),
 });
 
+/**
+ * Lightweight liveness probe for the UI header and local scripts: starts the
+ * engine (same bootstrap path as `ade.queue.get`) and reports the live queue /
+ * circuit-breaker state. The 24/7 restart wake goes through a Paseo scheduled
+ * agent calling `ade_job_status`, not this RPC.
+ */
+export const loopPingRpc = defineRpc({
+  name: "ade.loop.ping",
+  input: z.object({}),
+  output: z.object({
+    /** True once the engine finished bootstrap (settings read, interrupted runs resumed). */
+    engineStarted: z.boolean(),
+    paused: z.boolean(),
+    /** Consecutive failed runs since the last completed one (circuit breaker counter). */
+    failureStreak: z.number().int().nonnegative(),
+    /** Consecutive failures that auto-pause the queue (0 disables the breaker). */
+    pauseQueueAfterFailures: z.number().int().nonnegative(),
+    activeCount: z.number().int().nonnegative(),
+    limit: z.number().int().positive(),
+    waitingCount: z.number().int().nonnegative(),
+  }),
+});
+export type LoopPingResult = z.infer<typeof loopPingRpc.output>;
+
 export const AdeEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("queue_updated"),
@@ -823,6 +1012,7 @@ export type AdeEvent = z.infer<typeof AdeEventSchema>;
 
 export * from "./forum";
 export * from "./formal";
+export * from "./kanban";
 
 export const adeEventsSub = defineSubscription({
   name: "ade.events",
