@@ -60,14 +60,14 @@ const splitList = (text: string) =>
     .filter(Boolean);
 
 const APPROVAL_TIMEOUT_OPTIONS = [
-  { label: "Off (wait indefinitely)", value: "0" },
-  { label: "1 minute", value: "1" },
-  { label: "5 minutes (default)", value: "5" },
-  { label: "10 minutes", value: "10" },
-  { label: "15 minutes", value: "15" },
-  { label: "30 minutes", value: "30" },
-  { label: "60 minutes", value: "60" },
-  { label: "120 minutes", value: "120" },
+  { label: "Tắt (chờ vô thời hạn)", value: "0" },
+  { label: "1 phút", value: "1" },
+  { label: "5 phút (mặc định)", value: "5" },
+  { label: "10 phút", value: "10" },
+  { label: "15 phút", value: "15" },
+  { label: "30 phút", value: "30" },
+  { label: "60 phút", value: "60" },
+  { label: "120 phút", value: "120" },
 ];
 
 export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
@@ -181,11 +181,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     return (
       <View style={{ padding: 16, gap: 10 }}>
         <Text style={{ color: theme.colors.statusDanger ?? "#dc2626" }}>
-          Settings error: {settingsState.error}
+          Lỗi cài đặt: {settingsState.error}
         </Text>
         <SettingsAction
-          label="Reset settings"
-          actionLabel="Reset to defaults"
+          label="Đặt lại cài đặt"
+          actionLabel="Khôi phục mặc định"
           onPress={() => void settingsState.reset()}
         />
       </View>
@@ -193,7 +193,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   }
 
   const baseProviderOptions = [
-    { label: "Auto (Diverse Providers)", value: "auto" },
+    { label: "Tự động (đa dạng nhà cung cấp)", value: "auto" },
     ...(providersQuery.data?.providers.map((p) => ({
       label: p.label,
       value: p.id,
@@ -210,11 +210,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const timeoutValue = String(draft.approvalTimeoutMinutes);
   const timeoutOptions = APPROVAL_TIMEOUT_OPTIONS.some((o) => o.value === timeoutValue)
     ? APPROVAL_TIMEOUT_OPTIONS
-    : [...APPROVAL_TIMEOUT_OPTIONS, { label: `${draft.approvalTimeoutMinutes} minutes`, value: timeoutValue }];
+    : [...APPROVAL_TIMEOUT_OPTIONS, { label: `${draft.approvalTimeoutMinutes} phút`, value: timeoutValue }];
 
   const inputScopeKey = `${settingsState.revision}-${resetCounter}`;
 
-  const saveAll = async (next: AdeSettings, successMessage = "ADE settings saved") => {
+  const saveAll = async (next: AdeSettings, successMessage = "Đã lưu cài đặt ADE") => {
     const ok = await settingsState.save(next, settingsState.revision);
     if (ok) {
       toast.show(successMessage, { variant: "success" });
@@ -231,7 +231,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     });
     setDocErrors(result.errors);
     if (!result.valid) {
-      toast.error("Fix invalid documentation scan limits before saving.");
+      toast.error("Hãy sửa các giới hạn quét tài liệu không hợp lệ trước khi lưu.");
       return;
     }
     const next: AdeSettings = {
@@ -239,7 +239,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       ...result.values,
     };
     setDraft(next);
-    await saveAll(next, "Documentation scan limits saved");
+    await saveAll(next, "Đã lưu giới hạn quét tài liệu");
   };
 
   const handleReset = async () => {
@@ -269,7 +269,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       docMaxCharsPerFileInputRef.current?.replaceText(String(defaults.docMaxCharsPerFile));
       docTotalMaxCharsInputRef.current?.replaceText(String(defaults.docTotalMaxChars));
 
-      toast.show("ADE settings reset to defaults", { variant: "success" });
+      toast.show("Đã khôi phục cài đặt ADE về mặc định", { variant: "success" });
     } else if (settingsState.saveError) {
       toast.error(settingsState.saveError);
     }
@@ -277,11 +277,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
 
   return (
     <View style={{ gap: 20 }}>
-      <SettingsSection title="Autonomy & Safety Gates">
+      <SettingsSection title="Tự chủ & cổng duyệt an toàn">
         <SettingsCard>
           <SettingsSwitch
-            label="Approve plan before execution"
-            hint="Pause after Debate Loop consensus so you can inspect tasks before worktrees are edited."
+            label="Duyệt kế hoạch trước khi thực thi"
+            hint="Tạm dừng khi vòng tranh luận đạt đồng thuận để bạn kiểm tra các tác vụ trước khi worktree bị chỉnh sửa."
             value={draft.requirePlanApproval}
             onValueChange={(requirePlanApproval) => {
               const next = { ...draft, requirePlanApproval };
@@ -290,8 +290,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Final review gate before completion"
-            hint="Pause after execution and code review so you can inspect diffs before marking done."
+            label="Cổng duyệt cuối trước khi hoàn tất"
+            hint="Tạm dừng sau khi thực thi và đánh giá mã để bạn xem diff trước khi đánh dấu hoàn tất."
             value={draft.requireFinalApproval}
             onValueChange={(requireFinalApproval) => {
               const next = { ...draft, requireFinalApproval };
@@ -300,8 +300,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Semi-auto no-response timeout"
-            hint="If you do not respond at an approval gate within this time, ADE applies the timeout policy below."
+            label="Thời gian chờ phản hồi (bán tự động)"
+            hint="Nếu bạn không phản hồi tại cổng duyệt trong khoảng thời gian này, ADE sẽ áp dụng cách xử lý khi hết thời gian chờ bên dưới."
             value={timeoutValue}
             options={timeoutOptions}
             onValueChange={(val) => {
@@ -311,11 +311,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="When plan gate times out"
+            label="Khi cổng duyệt kế hoạch hết thời gian chờ"
             value={draft.onPlanTimeout}
             options={[
-              { label: "Auto-approve & start execution", value: "auto_approve" },
-              { label: "Cancel run", value: "cancel" },
+              { label: "Tự động duyệt & bắt đầu thực thi", value: "auto_approve" },
+              { label: "Hủy lượt chạy", value: "cancel" },
             ]}
             onValueChange={(val) => {
               const next = {
@@ -327,11 +327,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="When final gate times out"
+            label="Khi cổng duyệt cuối hết thời gian chờ"
             value={draft.onFinalTimeout}
             options={[
-              { label: "Auto-complete (keep worktrees untouched)", value: "auto_approve" },
-              { label: "Keep waiting indefinitely", value: "keep_waiting" },
+              { label: "Tự động hoàn tất (giữ nguyên worktree)", value: "auto_approve" },
+              { label: "Tiếp tục chờ vô thời hạn", value: "keep_waiting" },
             ]}
             onValueChange={(val) => {
               const next = {
@@ -343,8 +343,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Isolate git tasks in worktrees"
-            hint="Create a dedicated Paseo git worktree per task when targeting git repositories."
+            label="Cô lập tác vụ git trong worktree"
+            hint="Tạo một git worktree Paseo riêng cho mỗi tác vụ khi nhắm tới kho git."
             value={draft.autoCreateWorktree}
             onValueChange={(autoCreateWorktree) => {
               const next = { ...draft, autoCreateWorktree };
@@ -353,13 +353,13 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Agent permission mode"
-            hint="Autonomous prefers unattended executor modes and auto-approves only in-scope non-destructive tool requests while destructive commands stay guarded."
+            label="Chế độ quyền của agent"
+            hint="Tự chủ: ưu tiên chế độ chạy không cần giám sát cho người thực thi và chỉ tự động duyệt các yêu cầu công cụ trong phạm vi, không phá hủy; các lệnh phá hủy vẫn bị chặn."
             value={draft.agentPermissionMode}
             options={[
-              { label: "Autonomous (unattended + scoped auto-approve)", value: "autonomous" },
-              { label: "Guarded (manual approvals, block destructive)", value: "guarded" },
-              { label: "Provider default (keep provider defaults)", value: "provider_default" },
+              { label: "Tự chủ (không giám sát + tự động duyệt trong phạm vi)", value: "autonomous" },
+              { label: "Có kiểm soát (duyệt thủ công, chặn lệnh phá hủy)", value: "guarded" },
+              { label: "Mặc định nhà cung cấp (giữ thiết lập của nhà cung cấp)", value: "provider_default" },
             ]}
             onValueChange={(val) => {
               const next = {
@@ -371,8 +371,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Auto-approve safe tool permissions"
-            hint="When autonomous mode is active, auto-approve in-scope non-destructive kind='tool' requests; destructive patterns remain denied when guarded."
+            label="Tự động duyệt quyền công cụ an toàn"
+            hint="Khi bật chế độ tự chủ, tự động duyệt các yêu cầu kind='tool' trong phạm vi và không phá hủy; các mẫu lệnh phá hủy vẫn bị từ chối khi bật bảo vệ."
             value={draft.autoApprovePermissions}
             onValueChange={(autoApprovePermissions) => {
               const next = { ...draft, autoApprovePermissions };
@@ -381,8 +381,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Semi-auto destructive command guard"
-            hint="Automatically deny dangerous shell patterns (e.g. rm -rf /, git push --force) on ADE agents."
+            label="Chặn lệnh phá hủy (bán tự động)"
+            hint="Tự động từ chối các mẫu lệnh shell nguy hiểm (vd. rm -rf /, git push --force) trên các agent ADE."
             value={draft.autoGuardPermissions}
             onValueChange={(autoGuardPermissions) => {
               const next = { ...draft, autoGuardPermissions };
@@ -393,11 +393,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Continuous Mode (Queue & Intake)">
+      <SettingsSection title="Chế độ liên tục (Hàng đợi & tiếp nhận)">
         <SettingsCard>
           <SettingsSelect
-            label="Runs working at the same time"
-            hint="Other runs wait in the queue. Runs paused at an approval gate do not use a slot."
+            label="Số lượt chạy đồng thời"
+            hint="Các lượt chạy khác chờ trong hàng đợi. Lượt chạy đang dừng ở cổng duyệt không chiếm chỗ."
             value={String(draft.maxActiveRuns)}
             options={["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => ({ label: n, value: n }))}
             onValueChange={(v) => {
@@ -407,14 +407,14 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Gate policy for queued jobs"
-            hint="Used by Quick add, the ade_submit_job agent tool and inbox files that do not set one."
+            label="Chế độ duyệt cho công việc trong hàng đợi"
+            hint="Áp dụng cho Thêm nhanh, công cụ agent ade_submit_job và các tệp inbox không tự đặt chế độ duyệt."
             value={draft.intakeDefaultGatePolicy}
             options={[
-              { label: "Manual (approve plan and result)", value: "manual" },
-              { label: "Review plan (result auto-approved when green)", value: "review_plan" },
-              { label: "Auto if green (no plan gate)", value: "auto_if_green" },
-              { label: "Full auto (no gates)", value: "full_auto" },
+              { label: "Thủ công (duyệt kế hoạch và kết quả)", value: "manual" },
+              { label: "Duyệt kế hoạch (kết quả tự động duyệt khi đạt)", value: "review_plan" },
+              { label: "Tự động nếu đạt (không có cổng duyệt kế hoạch)", value: "auto_if_green" },
+              { label: "Tự động hoàn toàn (không có cổng duyệt)", value: "full_auto" },
             ]}
             onValueChange={(v) => {
               const next = { ...draft, intakeDefaultGatePolicy: v as AdeSettings["intakeDefaultGatePolicy"] };
@@ -423,10 +423,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Pause queue after consecutive failures"
-            hint="Circuit breaker: stop starting new jobs when this many runs fail in a row (provider outage, bad config)."
+            label="Tạm dừng hàng đợi sau nhiều lần thất bại liên tiếp"
+            hint="Ngắt mạch: ngừng khởi chạy công việc mới khi có chừng này lượt chạy thất bại liên tiếp (nhà cung cấp gặp sự cố, cấu hình sai)."
             value={String(draft.pauseQueueAfterFailures)}
-            options={["0", "2", "3", "5", "10"].map((n) => ({ label: n === "0" ? "Never" : `${n} failures`, value: n }))}
+            options={["0", "2", "3", "5", "10"].map((n) => ({ label: n === "0" ? "Không bao giờ" : `${n} lần thất bại`, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, pauseQueueAfterFailures: Number(v) };
               setDraft(next);
@@ -434,10 +434,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Resume interrupted runs"
-            hint="After a daemon/plugin restart, runs continue from their phase. Give up after this many restarts of the same run."
+            label="Tiếp tục lượt chạy bị gián đoạn"
+            hint="Sau khi daemon/plugin khởi động lại, lượt chạy tiếp tục từ giai đoạn đang dở. Bỏ qua sau chừng này lần khởi động lại của cùng một lượt chạy."
             value={String(draft.maxResumeAttempts)}
-            options={["0", "1", "3", "5", "10"].map((n) => ({ label: n === "0" ? "Never resume (fail)" : `Up to ${n}×`, value: n }))}
+            options={["0", "1", "3", "5", "10"].map((n) => ({ label: n === "0" ? "Không tiếp tục (đánh dấu thất bại)" : `Tối đa ${n} lần`, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, maxResumeAttempts: Number(v) };
               setDraft(next);
@@ -445,8 +445,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="ade_submit_job tool for every agent"
-            hint="Lets any Paseo agent queue work for ADE (and check it with ade_job_status). ADE's own agents never get it."
+            label="Công cụ ade_submit_job cho mọi agent"
+            hint="Cho phép mọi agent Paseo đưa công việc vào hàng đợi của ADE (và kiểm tra bằng ade_job_status). Các agent của chính ADE không bao giờ có công cụ này."
             value={draft.submitToolScope === "all_agents"}
             onValueChange={(on) => {
               const next = { ...draft, submitToolScope: (on ? "all_agents" : "off") as AdeSettings["submitToolScope"] };
@@ -455,8 +455,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Watch project inbox folders"
-            hint="Queue Markdown files dropped into <project>/.ade/inbox/ of every Paseo project (add .ade/ to .gitignore)."
+            label="Theo dõi thư mục inbox của dự án"
+            hint="Đưa vào hàng đợi các tệp Markdown được thả vào <project>/.ade/inbox/ của mọi dự án Paseo (thêm .ade/ vào .gitignore)."
             value={draft.inboxFolderEnabled}
             onValueChange={(inboxFolderEnabled) => {
               const next = { ...draft, inboxFolderEnabled };
@@ -465,9 +465,9 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Inbox poll interval"
+            label="Chu kỳ quét inbox"
             value={String(draft.inboxPollSeconds)}
-            options={["10", "30", "60", "300", "900"].map((n) => ({ label: Number(n) < 60 ? `${n} seconds` : `${Number(n) / 60} minute(s)`, value: n }))}
+            options={["10", "30", "60", "300", "900"].map((n) => ({ label: Number(n) < 60 ? `${n} giây` : `${Number(n) / 60} phút`, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, inboxPollSeconds: Number(v) };
               setDraft(next);
@@ -477,15 +477,15 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           <SettingsInput
             key={`inboxRoots-${inputScopeKey}`}
             ref={inboxRootsInputRef}
-            label="Extra inbox roots"
-            hint="Comma-separated folders to watch besides Paseo projects (jobs must still resolve to a Paseo project)."
+            label="Thư mục gốc inbox bổ sung"
+            hint="Các thư mục cần theo dõi ngoài dự án Paseo, phân tách bằng dấu phẩy (công việc vẫn phải thuộc về một dự án Paseo)."
             initialValue={inboxRootsDraft}
             onChangeText={setInboxRootsDraft}
             placeholder="/path/to/project"
           />
           <SettingsAction
-            label="Save inbox roots"
-            actionLabel={settingsState.saving ? "Saving..." : "Save roots"}
+            label="Lưu thư mục gốc inbox"
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu thư mục gốc"}
             disabled={settingsState.saving}
             onPress={() => {
               const next = { ...draft, inboxProjectRoots: splitList(inboxRootsDraft) };
@@ -494,10 +494,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Archive finished runs' worktrees after"
-            hint="Hourly sweep of ADE-created worktrees of finished runs. Archiving can drop uncommitted changes: enable only if results are committed or merged by then. Failed archives are retried next sweep."
+            label="Lưu trữ worktree của lượt chạy đã xong sau"
+            hint="Mỗi giờ quét các worktree do ADE tạo của lượt chạy đã xong. Lưu trữ có thể làm mất thay đổi chưa commit: chỉ bật nếu kết quả đã được commit hoặc merge trước thời điểm đó. Lần lưu trữ thất bại sẽ được thử lại ở lượt quét sau."
             value={String(draft.autoArchiveWorktreesDays)}
-            options={["0", "3", "7", "14", "30"].map((n) => ({ label: n === "0" ? "Never (archive manually)" : `${n} days`, value: n }))}
+            options={["0", "3", "7", "14", "30"].map((n) => ({ label: n === "0" ? "Không bao giờ (lưu trữ thủ công)" : `${n} ngày`, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, autoArchiveWorktreesDays: Number(v) };
               setDraft(next);
@@ -507,15 +507,15 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Commit & Digest">
+      <SettingsSection title="Commit & tóm tắt">
         <SettingsCard>
           <SettingsSelect
-            label="Completed runs"
-            hint='ADE-created worktrees on ade/* branches only. The commit is local, named in Conventional Commits style ("feat: …", "fix: …", "chore: …"; type from the job, its template, or guessed). ADE never pushes: pushing and merging are up to you.'
+            label="Lượt chạy đã hoàn tất"
+            hint='Chỉ áp dụng cho worktree do ADE tạo trên nhánh ade/*. Commit được tạo tại máy, đặt tên theo kiểu Conventional Commits ("feat: …", "fix: …", "chore: …"; loại lấy từ công việc, từ mẫu của nó, hoặc được đoán). ADE không bao giờ push: việc push và merge do bạn quyết định.'
             value={draft.deliveryMode}
             options={[
-              { label: "Commit locally on the ADE branch (default)", value: "commit" },
-              { label: "Leave changes uncommitted", value: "branch" },
+              { label: "Commit tại máy trên nhánh ADE (mặc định)", value: "commit" },
+              { label: "Để thay đổi chưa commit", value: "branch" },
             ]}
             onValueChange={(v) => {
               const next = { ...draft, deliveryMode: v as AdeSettings["deliveryMode"] };
@@ -524,8 +524,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Hold auto-approval on file conflicts"
-            hint="A green final gate still waits for you when another ADE run on the project changed the same files."
+            label="Hoãn tự động duyệt khi xung đột tệp"
+            hint="Cổng duyệt cuối dù đạt vẫn chờ bạn khi một lượt chạy ADE khác trong dự án đã thay đổi cùng các tệp."
             value={draft.blockAutoApproveOnConflicts}
             onValueChange={(blockAutoApproveOnConflicts) => {
               const next = { ...draft, blockAutoApproveOnConflicts };
@@ -534,13 +534,13 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Daily digest"
-            hint="One notification per day: completed, failed, working, queued and waiting runs."
+            label="Bản tóm tắt hằng ngày (digest)"
+            hint="Một thông báo mỗi ngày về các lượt chạy: hoàn tất, thất bại, đang chạy, đang chờ và chờ duyệt."
             value={String(draft.dailyDigestHour)}
-            options={[{ label: "Off", value: "-1" }, ...["8", "12", "17", "18", "20"].map((h) => ({ label: `At ${h}:00`, value: h }))].concat(
+            options={[{ label: "Tắt", value: "-1" }, ...["8", "12", "17", "18", "20"].map((h) => ({ label: `Lúc ${h}:00`, value: h }))].concat(
               ["-1", "8", "12", "17", "18", "20"].includes(String(draft.dailyDigestHour))
                 ? []
-                : [{ label: `At ${draft.dailyDigestHour}:00`, value: String(draft.dailyDigestHour) }],
+                : [{ label: `Lúc ${draft.dailyDigestHour}:00`, value: String(draft.dailyDigestHour) }],
             )}
             onValueChange={(v) => {
               const next = { ...draft, dailyDigestHour: Number(v) };
@@ -551,14 +551,14 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Debate, Spec & Verification">
+      <SettingsSection title="Tranh luận, đặc tả & kiểm chứng">
         <SettingsCard>
           <SettingsSelect
-            label="Default max debate rounds"
-            hint="Number of Proposer/Critic rounds before Synthesizer consolidates (1–6)."
+            label="Số vòng tranh luận tối đa mặc định"
+            hint="Số vòng giữa người đề xuất và người phản biện trước khi người tổng hợp hợp nhất kết quả (1–6)."
             value={String(draft.defaultMaxDebateRounds)}
             options={["1", "2", "3", "4", "5", "6"].map((n) => ({
-              label: `${n} round${n === "1" ? "" : "s"}`,
+              label: `${n} vòng`,
               value: n,
             }))}
             onValueChange={(v) => {
@@ -568,11 +568,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Default review cycles"
-            hint="Max Executor/Reviewer fix iterations per task (0–4)."
+            label="Số chu kỳ đánh giá mặc định"
+            hint="Số lần sửa tối đa giữa người thực thi và người đánh giá cho mỗi tác vụ (0–4)."
             value={String(draft.defaultMaxReviewCycles)}
             options={["0", "1", "2", "3", "4"].map((n) => ({
-              label: `${n} cycle${n === "1" ? "" : "s"}`,
+              label: `${n} chu kỳ`,
               value: n,
             }))}
             onValueChange={(v) => {
@@ -582,11 +582,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Default max concurrent tasks"
-            hint="Bounded worker pool concurrency during task execution (1–8)."
+            label="Số tác vụ đồng thời tối đa mặc định"
+            hint="Giới hạn số worker chạy song song khi thực thi tác vụ (1–8)."
             value={String(draft.defaultMaxConcurrentTasks)}
             options={["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => ({
-              label: `${n} task${n === "1" ? "" : "s"} in parallel`,
+              label: `${n} tác vụ song song`,
               value: n,
             }))}
             onValueChange={(v) => {
@@ -596,12 +596,12 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Default scaling mode"
-            hint="Auto grows the worker pool to every task that can run in parallel (bounded by the auto cap); Fixed uses max concurrent tasks."
+            label="Chế độ mở rộng mặc định"
+            hint="Tự động: mở rộng nhóm worker cho mọi tác vụ có thể chạy song song (trong giới hạn mức trần tự động); Cố định: dùng số tác vụ đồng thời tối đa."
             value={draft.defaultScalingMode}
             options={[
-              { label: "Auto-scale with parallel work", value: "auto" },
-              { label: "Fixed pool size", value: "fixed" },
+              { label: "Tự động mở rộng theo việc song song", value: "auto" },
+              { label: "Cố định kích thước nhóm", value: "fixed" },
             ]}
             onValueChange={(val) => {
               const next = { ...draft, defaultScalingMode: val as AdeSettings["defaultScalingMode"] };
@@ -610,11 +610,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Auto-scale cap"
-            hint="Upper bound on parallel tasks when scaling mode is Auto (1–16)."
+            label="Mức trần tự động mở rộng"
+            hint="Giới hạn trên số tác vụ song song khi chế độ mở rộng là Tự động (1–16)."
             value={String(draft.defaultMaxAutoConcurrency)}
             options={Array.from({ length: 16 }, (_, i) => String(i + 1)).map((n) => ({
-              label: `Up to ${n} task${n === "1" ? "" : "s"}`,
+              label: `Tối đa ${n} tác vụ`,
               value: n,
             }))}
             onValueChange={(v) => {
@@ -624,12 +624,12 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Spec-driven workflow mode"
-            hint="Embedded produces a structured SpecDocument from debate and enforces it across execution and review."
+            label="Chế độ quy trình theo đặc tả"
+            hint="Nhúng: tạo SpecDocument có cấu trúc từ tranh luận và áp dụng xuyên suốt quá trình thực thi và đánh giá."
             value={draft.specMode}
             options={[
-              { label: "Embedded (generate & enforce SpecDocument)", value: "embedded" },
-              { label: "Off (task plan only)", value: "off" },
+              { label: "Nhúng (tạo & áp dụng SpecDocument)", value: "embedded" },
+              { label: "Tắt (chỉ kế hoạch tác vụ)", value: "off" },
             ]}
             onValueChange={(val) => {
               const next = { ...draft, specMode: val as AdeSettings["specMode"] };
@@ -640,15 +640,15 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Formal Verification (AnTT)">
+      <SettingsSection title="Kiểm chứng hình thức (AnTT)">
         <SettingsCard>
           <SettingsSelect
-            label="Formal verification"
-            hint="AnTT proves the agreed properties about a small model of the design (not the code itself); code is tied to the model by review and tests. Needs the antt and antt-core binaries."
+            label="Kiểm chứng hình thức"
+            hint="AnTT chứng minh các thuộc tính đã thống nhất trên một mô hình nhỏ của thiết kế (không phải chính mã nguồn); mã được gắn với mô hình qua đánh giá và kiểm thử. Cần các tệp thực thi antt và antt-core."
             value={draft.verificationMode}
             options={[
-              { label: "Off", value: "off" },
-              { label: "AnTT model proofs", value: "antt" },
+              { label: "Tắt", value: "off" },
+              { label: "Chứng minh mô hình AnTT", value: "antt" },
             ]}
             onValueChange={(val) => {
               const next = { ...draft, verificationMode: val as AdeSettings["verificationMode"] };
@@ -657,13 +657,13 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Code conformance target"
-            hint="Review: LLM reviewer compares code with the model. Property tests: ADE runs the task's property tests. Differential: also compares code output with the model's normal forms (antt nf)."
+            label="Mức kiểm tra mã khớp mô hình"
+            hint="Chỉ đánh giá: người đánh giá LLM so sánh mã với mô hình. Kiểm thử thuộc tính: ADE chạy các kiểm thử thuộc tính của tác vụ. Kiểm thử vi sai: so sánh thêm đầu ra của mã với dạng chuẩn của mô hình (antt nf)."
             value={draft.conformanceMode}
             options={[
-              { label: "Review only", value: "review" },
-              { label: "Property tests (default)", value: "property_tests" },
-              { label: "Differential tests", value: "differential" },
+              { label: "Chỉ đánh giá", value: "review" },
+              { label: "Kiểm thử thuộc tính (mặc định)", value: "property_tests" },
+              { label: "Kiểm thử vi sai", value: "differential" },
             ]}
             onValueChange={(val) => {
               const next = { ...draft, conformanceMode: val as AdeSettings["conformanceMode"] };
@@ -672,10 +672,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Max proof attempts"
-            hint="Prover turns before the formal task fails (each attempt is checked by ADE's proof gate)."
+            label="Số lần thử chứng minh tối đa"
+            hint="Số lượt của agent chứng minh trước khi tác vụ hình thức thất bại (mỗi lần thử đều qua cổng kiểm tra chứng minh của ADE)."
             value={String(draft.maxProofAttempts)}
-            options={["1", "2", "3", "4", "5", "6"].map((n) => ({ label: `${n} attempt${n === "1" ? "" : "s"}`, value: n }))}
+            options={["1", "2", "3", "4", "5", "6"].map((n) => ({ label: `${n} lần thử`, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, maxProofAttempts: Number(v) };
               setDraft(next);
@@ -683,10 +683,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="AnTT check timeout"
+            label="Thời gian chờ kiểm tra AnTT"
             value={String(draft.anttCheckTimeoutSeconds)}
             options={Array.from(new Set(["60", "300", "600", "1200", "3600", String(draft.anttCheckTimeoutSeconds)])).map((n) => ({
-              label: `${Math.round(Number(n) / 60) || 1} min`,
+              label: `${Math.round(Number(n) / 60) || 1} phút`,
               value: n,
             }))}
             onValueChange={(v) => {
@@ -696,10 +696,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Conformance command timeout"
+            label="Thời gian chờ lệnh kiểm tra khớp mô hình"
             value={String(draft.conformanceTimeoutSeconds)}
             options={Array.from(new Set(["60", "300", "600", "1800", String(draft.conformanceTimeoutSeconds)])).map((n) => ({
-              label: `${Math.round(Number(n) / 60) || 1} min`,
+              label: `${Math.round(Number(n) / 60) || 1} phút`,
               value: n,
             }))}
             onValueChange={(v) => {
@@ -709,8 +709,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Recheck with the proved kernel at the final gate"
-            hint="Re-run the whole check into an empty cache and have antt-core (the proved kernel) recheck every theorem."
+            label="Kiểm tra lại bằng kernel đã chứng minh tại cổng duyệt cuối"
+            hint="Chạy lại toàn bộ bước kiểm tra với bộ nhớ đệm trống và để antt-core (kernel đã chứng minh) kiểm tra lại mọi định lý."
             value={draft.finalKernelRecheck}
             onValueChange={(finalKernelRecheck) => {
               const next = { ...draft, finalKernelRecheck };
@@ -720,13 +720,13 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           />
           {(
             [
-              ["anttBinaryPath", "antt binary", "Path to the antt executable (or a name on PATH).", "antt"],
-              ["anttCoreBinaryPath", "antt-core binary", "Path to antt-core (the proved-kernel rechecker).", "antt-core"],
-              ["anttLibPath", "AnTT standard library", "Folder ANTT/lib (copied with cp -rL); mounted as std and native.", "/path/to/antt/lib"],
-              ["anttSkillPath", "AnTT skill file", "Optional SKILL.md given to the prover as a reference (rattle/skills/antt/SKILL.md).", "/path/to/skills/antt/SKILL.md"],
-              ["formalDir", "Formal model folder", "Relative to the primary workspace (or absolute).", "formal"],
-              ["allowedAxioms", "Allowed axioms", "Comma-separated whole names, e.g. Prim.Axiom.lem. Empty = none.", ""],
-              ["allowedNativeExtensions", "Native extensions", "Comma-separated; omega and grind need nat.", "nat"],
+              ["anttBinaryPath", "Tệp thực thi antt", "Đường dẫn tới tệp thực thi antt (hoặc tên có trong PATH).", "antt"],
+              ["anttCoreBinaryPath", "Tệp thực thi antt-core", "Đường dẫn tới antt-core (trình kiểm tra lại bằng kernel đã chứng minh).", "antt-core"],
+              ["anttLibPath", "Thư viện chuẩn AnTT", "Thư mục ANTT/lib (sao chép bằng cp -rL); gắn thành std và native.", "/path/to/antt/lib"],
+              ["anttSkillPath", "Tệp skill AnTT", "SKILL.md tùy chọn, đưa cho agent chứng minh làm tài liệu tham khảo (rattle/skills/antt/SKILL.md).", "/path/to/skills/antt/SKILL.md"],
+              ["formalDir", "Thư mục mô hình hình thức", "Tương đối so với workspace chính (hoặc đường dẫn tuyệt đối).", "formal"],
+              ["allowedAxioms", "Tiên đề được phép", "Tên đầy đủ, phân tách bằng dấu phẩy, vd. Prim.Axiom.lem. Để trống = không có.", ""],
+              ["allowedNativeExtensions", "Phần mở rộng native", "Phân tách bằng dấu phẩy; omega và grind cần nat.", "nat"],
             ] as const
           ).map(([key, label, hint, placeholder]) => (
             <SettingsInput
@@ -742,8 +742,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             />
           ))}
           <SettingsAction
-            label="Save AnTT paths & lists"
-            actionLabel={settingsState.saving ? "Saving..." : "Save"}
+            label="Lưu đường dẫn & danh sách AnTT"
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu"}
             disabled={settingsState.saving || !formalText}
             onPress={() => {
               if (!formalText) return;
@@ -758,19 +758,19 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
                 allowedNativeExtensions: splitList(formalText.allowedNativeExtensions),
               };
               setDraft(next);
-              void saveAll(next, "AnTT settings saved");
+              void saveAll(next, "Đã lưu cài đặt AnTT");
             }}
           />
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Documentation Scan">
+      <SettingsSection title="Quét tài liệu">
         <SettingsCard>
           <SettingsInput
             key={`docMaxFiles-${inputScopeKey}`}
             ref={docMaxFilesInputRef}
-            label="Max files per scan"
-            hint="Integer between 5 and 100 (default 25)."
+            label="Số tệp tối đa mỗi lần quét"
+            hint="Số nguyên từ 5 đến 100 (mặc định 25)."
             error={docErrors.docMaxFiles ?? null}
             initialValue={docMaxFilesDraft}
             onChangeText={(text) => {
@@ -783,8 +783,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           <SettingsInput
             key={`docMaxCharsPerFile-${inputScopeKey}`}
             ref={docMaxCharsPerFileInputRef}
-            label="Max characters per file"
-            hint="Integer between 1000 and 40000 (default 12000)."
+            label="Số ký tự tối đa mỗi tệp"
+            hint="Số nguyên từ 1000 đến 40000 (mặc định 12000)."
             error={docErrors.docMaxCharsPerFile ?? null}
             initialValue={docMaxCharsPerFileDraft}
             onChangeText={(text) => {
@@ -800,8 +800,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           <SettingsInput
             key={`docTotalMaxChars-${inputScopeKey}`}
             ref={docTotalMaxCharsInputRef}
-            label="Total scan character budget"
-            hint="Integer between 5000 and 150000 (default 60000)."
+            label="Tổng số ký tự tối đa mỗi lần quét"
+            hint="Số nguyên từ 5000 đến 150000 (mặc định 60000)."
             error={docErrors.docTotalMaxChars ?? null}
             initialValue={docTotalMaxCharsDraft}
             onChangeText={(text) => {
@@ -815,18 +815,18 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             placeholder="60000"
           />
           <SettingsAction
-            label="Save documentation scan limits"
-            actionLabel={settingsState.saving ? "Saving..." : "Save limits"}
+            label="Lưu giới hạn quét tài liệu"
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu giới hạn"}
             disabled={settingsState.saving}
             onPress={() => void handleSaveDocLimits()}
           />
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Default Role Providers">
+      <SettingsSection title="Nhà cung cấp mặc định theo vai trò">
         <SettingsCard>
           <SettingsSelect
-            label="Proposer (Lead Architect)"
+            label="Người đề xuất (kiến trúc sư chính)"
             value={draft.proposerProvider}
             options={optionsWithCurrent(draft.proposerProvider)}
             onValueChange={(proposerProvider) => {
@@ -836,7 +836,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Critic (Challenger)"
+            label="Người phản biện (chất vấn)"
             value={draft.criticProvider}
             options={optionsWithCurrent(draft.criticProvider)}
             onValueChange={(criticProvider) => {
@@ -846,8 +846,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Synthesizer (Consolidator)"
-            hint="Used when Proposer and Critic finish all rounds without consensus."
+            label="Người tổng hợp (hợp nhất)"
+            hint="Dùng khi người đề xuất và người phản biện đi hết các vòng mà không đạt đồng thuận."
             value={draft.synthesizerProvider}
             options={optionsWithCurrent(draft.synthesizerProvider)}
             onValueChange={(synthesizerProvider) => {
@@ -857,7 +857,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Executor (Implementer)"
+            label="Người thực thi (triển khai)"
             value={draft.executorProvider}
             options={optionsWithCurrent(draft.executorProvider)}
             onValueChange={(executorProvider) => {
@@ -867,7 +867,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Reviewer (Verifier)"
+            label="Người đánh giá (kiểm chứng)"
             value={draft.reviewerProvider}
             options={optionsWithCurrent(draft.reviewerProvider)}
             onValueChange={(reviewerProvider) => {
@@ -877,24 +877,24 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsAction
-            label="Discovered providers"
+            label="Nhà cung cấp đã phát hiện"
             hint={
               providersQuery.isFetching
-                ? "Refreshing enabled providers from host daemon..."
-                : `${providersQuery.data?.providers.length ?? 0} provider/model option(s) available`
+                ? "Đang làm mới các nhà cung cấp đã bật từ daemon của máy chủ…"
+                : `Có ${providersQuery.data?.providers.length ?? 0} tùy chọn nhà cung cấp/mô hình`
             }
-            actionLabel={providersQuery.isFetching ? "Refreshing..." : "Refresh providers"}
+            actionLabel={providersQuery.isFetching ? "Đang làm mới…" : "Làm mới nhà cung cấp"}
             disabled={providersQuery.isFetching}
             onPress={() => void providersQuery.refetch()}
           />
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Memory & Knowledge Graph (hindsight + graphify)">
+      <SettingsSection title="Bộ nhớ & đồ thị tri thức (hindsight + graphify)">
         <SettingsCard>
           <SettingsSwitch
-            label="Enable memory integration"
-            hint="Attach hindsight (recall/retain) and graphify MCP servers to ADE agents and inject recalled memory into debate context."
+            label="Bật tích hợp bộ nhớ"
+            hint="Gắn máy chủ MCP hindsight (recall/retain) và graphify vào các agent ADE, đồng thời đưa bộ nhớ truy hồi được vào ngữ cảnh tranh luận."
             value={draft.memoryEnabled}
             onValueChange={(memoryEnabled) => {
               const next = { ...draft, memoryEnabled };
@@ -903,8 +903,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Hindsight memory (recall/retain)"
-            hint="Call hindsight recall before debate and retain run outcomes on completion."
+            label="Bộ nhớ Hindsight (recall/retain)"
+            hint="Gọi hindsight recall trước khi tranh luận và lưu (retain) kết quả lượt chạy khi hoàn tất."
             value={draft.hindsightEnabled}
             onValueChange={(hindsightEnabled) => {
               const next = { ...draft, hindsightEnabled };
@@ -916,14 +916,14 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             key={`hindsightUrl-${inputScopeKey}`}
             ref={hindsightUrlInputRef}
             label="Hindsight MCP URL"
-            hint="Streamable-HTTP MCP endpoint for hindsight memory."
+            hint="Endpoint MCP Streamable-HTTP cho bộ nhớ hindsight."
             initialValue={hindsightUrlDraft}
             onChangeText={setHindsightUrlDraft}
             placeholder="http://localhost:8888/mcp/memory/"
           />
           <SettingsAction
-            label="Save hindsight URL"
-            actionLabel={settingsState.saving ? "Saving..." : "Save URL"}
+            label="Lưu URL hindsight"
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu URL"}
             disabled={settingsState.saving}
             onPress={() => {
               const next = { ...draft, hindsightUrl: hindsightUrlDraft.trim() };
@@ -932,8 +932,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Graphify knowledge graph"
-            hint="Attach the graphify MCP server so agents can query the code/document graph."
+            label="Đồ thị tri thức Graphify"
+            hint="Gắn máy chủ MCP graphify để agent có thể truy vấn đồ thị mã/tài liệu."
             value={draft.graphifyEnabled}
             onValueChange={(graphifyEnabled) => {
               const next = { ...draft, graphifyEnabled };
@@ -945,14 +945,14 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             key={`graphifyUrl-${inputScopeKey}`}
             ref={graphifyUrlInputRef}
             label="Graphify MCP URL"
-            hint="SSE MCP endpoint for graphify."
+            hint="Endpoint MCP SSE cho graphify."
             initialValue={graphifyUrlDraft}
             onChangeText={setGraphifyUrlDraft}
             placeholder="http://localhost:8889/sse"
           />
           <SettingsAction
-            label="Save graphify URL"
-            actionLabel={settingsState.saving ? "Saving..." : "Save URL"}
+            label="Lưu URL graphify"
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu URL"}
             disabled={settingsState.saving}
             onPress={() => {
               const next = { ...draft, graphifyUrl: graphifyUrlDraft.trim() };
@@ -961,13 +961,13 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Memory scope"
-            hint="Which ADE roles receive the hindsight/graphify MCP servers."
+            label="Phạm vi bộ nhớ"
+            hint="Những vai trò ADE được gắn máy chủ MCP hindsight/graphify."
             value={draft.memoryScope}
             options={[
-              { label: "All roles (debate + execution)", value: "all_roles" },
-              { label: "Debate roles only (proposer/critic/synthesizer)", value: "debate_only" },
-              { label: "Execution roles only (executor/reviewer)", value: "execution_only" },
+              { label: "Mọi vai trò (tranh luận + thực thi)", value: "all_roles" },
+              { label: "Chỉ vai trò tranh luận (đề xuất/phản biện/tổng hợp)", value: "debate_only" },
+              { label: "Chỉ vai trò thực thi (người thực thi/người đánh giá)", value: "execution_only" },
             ]}
             onValueChange={(val) => {
               const next = {
@@ -981,20 +981,20 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Central Knowledge Paths">
+      <SettingsSection title="Đường dẫn tri thức chung">
         <SettingsCard>
           <SettingsInput
             key={`knowledgePaths-${inputScopeKey}`}
             ref={knowledgeInputRef}
-            label="Default knowledge directories"
-            hint="Comma-separated absolute paths (e.g. /Users/longnguyen/projects/memory)"
+            label="Thư mục tri thức mặc định"
+            hint="Các đường dẫn tuyệt đối, phân tách bằng dấu phẩy (vd. /Users/longnguyen/projects/memory)"
             initialValue={knowledgeDraft}
             onChangeText={setKnowledgeDraft}
             placeholder="/path/to/docs, /path/to/memory"
           />
           <SettingsAction
-            label="Save knowledge paths"
-            actionLabel={settingsState.saving ? "Saving..." : "Save paths"}
+            label="Lưu đường dẫn tri thức"
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu đường dẫn"}
             disabled={settingsState.saving}
             onPress={() => {
               const knowledgePaths = knowledgeDraft
@@ -1009,17 +1009,17 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Reset">
+      <SettingsSection title="Đặt lại">
         <SettingsCard>
           <SettingsAction
-            label="Reset ADE settings"
-            hint="Restore all settings above (gates, permissions, doc limits, providers, memory, knowledge paths) to defaults."
-            actionLabel={settingsState.saving ? "Resetting..." : "Reset to defaults"}
+            label="Đặt lại cài đặt ADE"
+            hint="Khôi phục mọi cài đặt ở trên (cổng duyệt, quyền, giới hạn tài liệu, nhà cung cấp, bộ nhớ, đường dẫn tri thức) về mặc định."
+            actionLabel={settingsState.saving ? "Đang đặt lại…" : "Khôi phục mặc định"}
             disabled={settingsState.saving}
             onPress={() => void handleReset()}
           />
           {settingsState.saveError ? (
-            <SettingsRow label="Save error" error={settingsState.saveError} />
+            <SettingsRow label="Lỗi khi lưu" error={settingsState.saveError} />
           ) : null}
         </SettingsCard>
       </SettingsSection>

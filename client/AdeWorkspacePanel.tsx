@@ -65,7 +65,7 @@ export function AdeWorkspacePanel({
             style={{ paddingVertical: 4, paddingHorizontal: 6 }}
           >
             <Text style={{ color: theme.colors.accent, fontSize: smSize, fontWeight: "600" }}>
-              ← Back to Workspace Runs
+              ← Quay lại lượt chạy của workspace
             </Text>
           </Pressable>
         </View>
@@ -95,7 +95,7 @@ export function AdeWorkspacePanel({
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <View style={{ flex: 1 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: lgSize, fontWeight: "700" }}>
-            ADE Debate Engine
+            ADE Tranh luận
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
             {wsName ?? workspaceId}
@@ -123,7 +123,7 @@ export function AdeWorkspacePanel({
               fontWeight: "700",
             }}
           >
-            New Debate
+            Tranh luận mới
           </Text>
         </Pressable>
       </View>
@@ -140,11 +140,11 @@ export function AdeWorkspacePanel({
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "600" }}>
-            Ready for Autonomous Multi-Agent Debate
+            Sẵn sàng tranh luận tự động giữa nhiều agent
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            Launch a run to read documentation from this workspace and central knowledge paths,
-            debate the plan with Proposer/Critic agents, and execute in isolated worktrees.
+            Bắt đầu một lượt chạy để đọc tài liệu từ workspace này và các thư mục kiến thức chung,
+            tranh luận kế hoạch với agent Đề xuất/Phản biện, rồi thực thi trong các worktree riêng biệt.
           </Text>
         </View>
       ) : (
@@ -171,7 +171,7 @@ export function AdeWorkspacePanel({
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                 <StatusBadge label={meta.label} tone={meta.tone} theme={theme} />
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  R{run.currentRound}/{run.maxRounds} · {run.completedTaskCount}/{run.taskCount} tasks
+                  Vòng {run.currentRound}/{run.maxRounds} · {run.completedTaskCount}/{run.taskCount} tác vụ
                   {run.formalTotal ? ` · ∀ ${run.formalProved ?? 0}/${run.formalTotal}` : ""}
                 </Text>
               </View>

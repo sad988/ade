@@ -1,18 +1,18 @@
 import type { AdeRunSummary, CommitType, GatePolicy, JobFileFormat, QueueState } from "../../shared/contracts";
 
 export const GATE_POLICY_OPTIONS: { value: GatePolicy; label: string; hint: string }[] = [
-  { value: "manual", label: "Manual", hint: "You approve both the plan and the result. No timeouts." },
+  { value: "manual", label: "Thủ công", hint: "Bạn duyệt cả kế hoạch lẫn kết quả. Không có giới hạn thời gian." },
   {
     value: "review_plan",
-    label: "Review plan",
-    hint: "You approve the plan; the result is auto-approved when every review passes, otherwise it waits for you.",
+    label: "Duyệt kế hoạch",
+    hint: "Bạn duyệt kế hoạch; kết quả được tự động duyệt khi mọi đánh giá đều đạt, nếu không sẽ chờ bạn.",
   },
   {
     value: "auto_if_green",
-    label: "Auto if green",
-    hint: "No plan approval; the result is auto-approved when every review passes, otherwise it waits for you.",
+    label: "Tự động nếu đạt",
+    hint: "Không cần duyệt kế hoạch; kết quả được tự động duyệt khi mọi đánh giá đều đạt, nếu không sẽ chờ bạn.",
   },
-  { value: "full_auto", label: "Full auto", hint: "No gates at all. Use for low-risk chores." },
+  { value: "full_auto", label: "Tự động hoàn toàn", hint: "Không có cổng duyệt nào. Dùng cho việc vặt ít rủi ro." },
 ];
 
 const WORKING = new Set(["reading_docs", "debating", "executing"]);
@@ -51,24 +51,24 @@ export function queueSections(
   return { working, waiting, gates };
 }
 
-/** "just now", "5m ago", "3h ago", "2d ago". */
+/** "vừa xong", "5 phút trước", "3 giờ trước", "2 ngày trước". */
 export function relativeTime(iso: string, nowMs = Date.now()): string {
   const t = Date.parse(iso);
   if (!Number.isFinite(t)) return "";
   const s = Math.max(0, Math.round((nowMs - t) / 1000));
-  if (s < 45) return "just now";
+  if (s < 45) return "vừa xong";
   const m = Math.round(s / 60);
-  if (m < 60) return `${m}m ago`;
+  if (m < 60) return `${m} phút trước`;
   const h = Math.round(m / 60);
-  if (h < 36) return `${h}h ago`;
-  return `${Math.round(h / 24)}d ago`;
+  if (h < 36) return `${h} giờ trước`;
+  return `${Math.round(h / 24)} ngày trước`;
 }
 
 /** Commit types offered in Quick add (null = Auto: from the template, else guessed from the text). */
 export const COMMIT_TYPE_OPTIONS: { value: CommitType | null; label: string }[] = [
-  { value: null, label: "Auto" },
+  { value: null, label: "Tự động" },
   { value: "feat", label: "feat" },
-  { value: "fix", label: "fix (bug)" },
+  { value: "fix", label: "fix (lỗi)" },
   { value: "chore", label: "chore" },
   { value: "docs", label: "docs" },
   { value: "refactor", label: "refactor" },

@@ -120,3 +120,45 @@ export function forumThreadTone(status: ForumThread["status"]): ForumTone {
   if (status === "blocked") return "danger";
   return "accent";
 }
+
+const ROLE_LABEL: Record<ForumAuthorRole, string> = {
+  proposer: "Người đề xuất",
+  critic: "Người phản biện",
+  synthesizer: "Người tổng hợp",
+  executor: "Người thực thi",
+  reviewer: "Người đánh giá",
+  prover: "Người chứng minh",
+  verifier: "Người kiểm chứng",
+  human: "Bạn",
+  system: "Hệ thống",
+};
+
+export function forumRoleLabel(role: ForumAuthorRole): string {
+  return ROLE_LABEL[role] ?? role;
+}
+
+const VERDICT_LABEL: Record<ForumVerdict, string> = {
+  PROPOSAL: "Đề xuất",
+  CONCERNS: "Có lo ngại",
+  CONSENSUS: "Đồng thuận",
+  PLAN_READY: "Kế hoạch sẵn sàng",
+  APPROVED: "Đã duyệt",
+  CHANGES_REQUESTED: "Yêu cầu sửa",
+  PROVED: "Đã chứng minh",
+  PROOF_FAILED: "Chứng minh thất bại",
+  ERROR: "Lỗi",
+};
+
+export function forumVerdictLabel(verdict: ForumVerdict): string {
+  return VERDICT_LABEL[verdict] ?? verdict;
+}
+
+const THREAD_STATUS_LABEL: Record<ForumThread["status"], string> = {
+  open: "Đang mở",
+  resolved: "Đã giải quyết",
+  blocked: "Bị chặn",
+};
+
+export function forumThreadStatusLabel(status: ForumThread["status"]): string {
+  return THREAD_STATUS_LABEL[status] ?? status;
+}

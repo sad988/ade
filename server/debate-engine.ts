@@ -820,7 +820,7 @@ export class AdeDebateEngine {
       });
       this.scheduler.setPaused(true);
       void this.notifications
-        .send({ title: "ADE queue paused", body: reason, key: "ade-queue-paused" })
+        .send({ title: "ADE: hàng đợi đã tạm dừng", body: reason, key: "ade-queue-paused" })
         .catch(() => {});
     } else {
       this.store.setQueueMeta({ consecutiveFailures: failures });
@@ -840,8 +840,8 @@ export class AdeDebateEngine {
     if (run.status === "failed") {
       void this.notifications
         .send({
-          title: "ADE job failed",
-          body: `${run.title}: ${(run.error ?? "see run log").slice(0, 160)}`,
+          title: "ADE: công việc thất bại",
+          body: `${run.title}: ${(run.error ?? "xem nhật ký lượt chạy").slice(0, 160)}`,
           key: `ade-failed-${runId}`,
         })
         .catch(() => {});
@@ -892,7 +892,7 @@ export class AdeDebateEngine {
     if (errors.length > 0 || commits.length > 0) {
       void this.notifications
         .send({
-          title: errors.length > 0 ? "ADE commit had errors" : "ADE committed results locally",
+          title: errors.length > 0 ? "ADE: commit gặp lỗi" : "ADE đã commit kết quả tại máy",
           body: `${run.title}: ${errors.length > 0 ? errors[0]!.error! : commits.map((c) => `${c.branch} ${c.commit}`).join(", ")}`.slice(0, 300),
           key: `ade-delivery-${runId}`,
         })
@@ -969,7 +969,7 @@ export class AdeDebateEngine {
           failed.push(entry.file);
           await moveInboxFileTo(entry.file, inboxDestination(entry.file, "failed"), `not queued: ${message}`).catch(() => {});
           void this.notifications
-            .send({ title: "ADE inbox file rejected", body: `${entry.file}: ${message}`.slice(0, 200), key: `ade-inbox-${entry.file}` })
+            .send({ title: "ADE: file inbox bị từ chối", body: `${entry.file}: ${message}`.slice(0, 200), key: `ade-inbox-${entry.file}` })
             .catch(() => {});
           continue;
         }
@@ -1049,7 +1049,7 @@ export class AdeDebateEngine {
     const q = this.getQueueState();
     await this.notifications.send({
       title: digest.title,
-      body: `${digest.body}${q.paused ? " Queue is PAUSED." : ""}`.slice(0, 400),
+      body: `${digest.body}${q.paused ? " Hàng đợi đang TẠM DỪNG." : ""}`.slice(0, 400),
       key: `ade-digest-${today}`,
     });
     return true;
@@ -1951,8 +1951,8 @@ export class AdeDebateEngine {
     if (!isResume) {
       void this.notifications
         .send({
-          title: kind === "plan" ? "ADE Plan Ready for Approval" : "ADE Execution Ready for Review",
-          body: `${run?.title ?? runId}: ${summary.slice(0, 120)}${timeoutMs > 0 ? ` (auto-${timeoutAction === "auto_approve" ? "proceeds" : "cancels"} in ${timeoutMinutes}m)` : ""}`,
+          title: kind === "plan" ? "ADE: kế hoạch chờ duyệt" : "ADE: kết quả chờ duyệt",
+          body: `${run?.title ?? runId}: ${summary.slice(0, 120)}${timeoutMs > 0 ? ` (tự ${timeoutAction === "auto_approve" ? "duyệt" : "hủy"} sau ${timeoutMinutes} phút)` : ""}`,
           key: `ade-gate-${runId}-${kind}`,
         })
         .catch((err) => console.error("[ADE] Notification error:", err));
@@ -2017,8 +2017,8 @@ export class AdeDebateEngine {
           void this.notifications
             .send({
               title: isAutoApprove
-                ? `ADE Auto-Approved (${timeoutMinutes}m timeout)`
-                : `ADE Timed Out (${timeoutMinutes}m)`,
+                ? `ADE tự duyệt (hết ${timeoutMinutes} phút chờ)`
+                : `ADE hết thời gian chờ (${timeoutMinutes} phút)`,
               body: `${run?.title ?? runId}: ${note}`,
               key: `ade-gate-timeout-${runId}-${kind}`,
             })
@@ -2301,13 +2301,13 @@ export class AdeDebateEngine {
             authorRole: "system",
             agentId: null,
             kind: "status",
-            summary: `Possible conflicts with ${conflicts.length} other ADE run(s)`,
+            summary: `Có thể xung đột với ${conflicts.length} lượt chạy ADE khác`,
             body: conflictSection,
           });
         }
         const finalSummary =
           resumeGate?.summary ??
-          `${completedCount}/${postExecRun.executions.length} task(s) completed${failedCount > 0 ? `, ${failedCount} failed` : ""}. Review diffs before finalizing.${formalSummary ? `\n\n${formalSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
+          `${completedCount}/${postExecRun.executions.length} tác vụ hoàn thành${failedCount > 0 ? `, ${failedCount} thất bại` : ""}. Xem lại diff trước khi chốt.${formalSummary ? `\n\n${formalSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
         const blockOnConflicts = conflicts.length > 0 && (s?.blockAutoApproveOnConflicts ?? true);
 
         if (!resumeGate && postExecRun.config.finalAutoApproveIfGreen && isRunGreen(postExecRun) && !blockOnConflicts) {
@@ -2326,8 +2326,8 @@ export class AdeDebateEngine {
           this.store.appendLog(runId, "info", "Final gate auto-approved: all tasks green. Run completed.");
           void this.notifications
             .send({
-              title: "ADE job completed",
-              body: `${postExecRun.title}: ${completedCount} task(s) completed and approved by review.`,
+              title: "ADE: công việc hoàn thành",
+              body: `${postExecRun.title}: ${completedCount} tác vụ đã hoàn thành và được đánh giá duyệt.`,
               key: `ade-done-${runId}`,
             })
             .catch(() => {});
@@ -3116,22 +3116,22 @@ export class AdeDebateEngine {
       this.postVerification(runId, {
         verdict: ok ? "PROVED" : "PROOF_FAILED",
         summary: ok
-          ? `Final check: proofs re-verified from an empty cache${useCore ? " and by the proved kernel (antt-core)" : ""}.`
-          : "Final check found problems with the formal proofs.",
+          ? `Kiểm tra cuối: chứng minh được kiểm lại từ cache trống${useCore ? " và bởi kernel đã chứng minh (antt-core)" : ""}.`
+          : "Kiểm tra cuối phát hiện vấn đề trong các chứng minh hình thức.",
         body: [table, "", this.formatVerificationBody(result.verification), approvalIssue].filter(Boolean).join("\n"),
       });
       summary = [
-        "## Formal Verification",
+        "## Kiểm chứng hình thức",
         ok
-          ? "Proofs re-checked from an empty cache" + (useCore ? " and by the proved kernel." : ".")
-          : `⚠ Final formal check failed${approvalIssue ? `: ${approvalIssue}` : ""}.`,
+          ? "Chứng minh đã được kiểm lại từ cache trống" + (useCore ? " và bởi kernel đã chứng minh." : ".")
+          : `⚠ Kiểm tra hình thức cuối thất bại${approvalIssue ? `: ${approvalIssue}` : ""}.`,
         table,
-        "Proofs are about the model. Code conformance shows how strongly the code is tied to it; read each theorem's printed statement in the run details before approving.",
+        "Chứng minh nói về mô hình. Độ khớp mã cho biết mã bám vào mô hình chặt đến đâu; hãy đọc mệnh đề in ra của từng định lý trong chi tiết lượt chạy trước khi duyệt.",
       ].join("\n\n"); // blank lines: a markdown table must not touch the paragraphs around it
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.store.appendLog(runId, "error", `Final formal check failed: ${msg}`);
-      summary = `## Formal Verification\n\n⚠ Final formal check could not run: ${msg}`;
+      summary = `## Kiểm chứng hình thức\n\n⚠ Không chạy được kiểm tra hình thức cuối: ${msg}`;
     }
     return summary;
   }

@@ -48,7 +48,7 @@ function ProjectTargetRoleControls({
             fontWeight: isFull ? "700" : "500",
           }}
         >
-          Full target (new workspace)
+          Mục tiêu đầy đủ (workspace mới)
         </Text>
       </Pressable>
 
@@ -71,7 +71,7 @@ function ProjectTargetRoleControls({
             fontWeight: !isFull ? "700" : "500",
           }}
         >
-          Docs only
+          Chỉ tài liệu
         </Text>
       </Pressable>
 
@@ -103,7 +103,7 @@ function ProjectTargetRoleControls({
               fontWeight: isPrimary ? "700" : "500",
             }}
           >
-            {isPrimary ? "Primary" : "Set Primary"}
+            {isPrimary ? "Chính" : "Đặt làm chính"}
           </Text>
         </Pressable>
       ) : null}
@@ -229,7 +229,7 @@ function ProjectCard({
                 }}
               >
                 <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                  Docs saved
+                  Đã lưu tài liệu
                 </Text>
               </View>
             ) : null}
@@ -360,11 +360,11 @@ export function ProjectPicker({
       >
         <View style={{ gap: 2 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-            Target Projects ({selectedProjects.length} selected · {fullCount} full · {docsOnlyCount}{" "}
-            docs-only) *
+            Dự án mục tiêu ({selectedProjects.length} đã chọn · {fullCount} đầy đủ · {docsOnlyCount}{" "}
+            chỉ tài liệu) *
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            Each run automatically creates a new workspace for every selected full target project.
+            Mỗi lượt chạy tự động tạo một workspace mới cho từng dự án mục tiêu đầy đủ đã chọn.
           </Text>
         </View>
 
@@ -381,7 +381,7 @@ export function ProjectPicker({
               borderColor: theme.colors.border,
             }}
           >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Clear</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Bỏ chọn</Text>
           </Pressable>
         ) : null}
       </View>
@@ -397,7 +397,7 @@ export function ProjectPicker({
           }}
         >
           <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "600" }}>
-            At least one selected project must be marked "Full target" to run debate and execution.
+            Cần ít nhất một dự án đã chọn được đặt là "Mục tiêu đầy đủ" để chạy tranh luận và thực thi.
           </Text>
         </View>
       ) : null}
@@ -406,7 +406,7 @@ export function ProjectPicker({
         <TextInput
           value={search}
           onChangeText={setSearch}
-          placeholder="Search project name or path..."
+          placeholder="Tìm theo tên hoặc đường dẫn dự án…"
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             backgroundColor: theme.colors.surface1,
@@ -424,7 +424,7 @@ export function ProjectPicker({
       <View style={{ gap: 6 }}>
         {projectRefs.length === 0 ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            No projects registered on this Paseo host yet.
+            Chưa có dự án nào trên máy chủ Paseo này.
           </Text>
         ) : (
           projectRefs.map((ref) => (

@@ -87,7 +87,7 @@ function AdeWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemPro
   return (
     <WorkspaceRowBadge
       icon="MessagesSquare"
-      label={needsApproval ? "ADE Approval" : `ADE (${active.length})`}
+      label={needsApproval ? "ADE cần duyệt" : `ADE (${active.length})`}
       tone={needsApproval ? "warning" : "info"}
     />
   );
@@ -96,19 +96,19 @@ function AdeWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemPro
 export default function contribute(client: PluginClientContext) {
   const stopScreen = client.addScreen({
     id: "ade-main",
-    title: "ADE Debate",
+    title: "ADE Tranh luận",
     Component: AdeScreen,
   });
 
   const stopSidebar = client.addSidebarHeaderItem({
     id: "ade-nav",
-    title: "ADE Debate",
+    title: "ADE Tranh luận",
     Component: AdeSidebarItem,
   });
 
   const stopPanel = client.addWorkspacePanel({
     id: "ade-workspace",
-    title: "ADE Debate",
+    title: "ADE Tranh luận",
     icon: "MessagesSquare",
     locations: ["workspace", "explorer"],
     Component: AdeWorkspacePanel,
@@ -116,23 +116,23 @@ export default function contribute(client: PluginClientContext) {
 
   const stopSettings = client.addSettingsScreen({
     id: "ade-settings",
-    title: "ADE Config",
+    title: "Cài đặt ADE",
     icon: "SlidersHorizontal",
     Component: AdeSettingsScreen,
   });
 
   const stopBadge = client.addWorkspaceRowBadgeItem({
     id: "ade-badge",
-    title: "ADE active runs",
+    title: "Lượt chạy ADE đang hoạt động",
     icon: "MessagesSquare",
     Component: AdeWorkspaceBadge,
   });
 
   const stopGlobalCmd = client.addCommandCenterItem({
     id: "ade-open-dashboard",
-    title: "Open ADE Autonomous Debate",
+    title: "Mở ADE Tranh luận tự động",
     icon: "MessagesSquare",
-    keywords: ["ade", "debate", "autonomous", "agents", "docs"],
+    keywords: ["ade", "debate", "autonomous", "agents", "docs", "tranh luận", "tự động"],
     context: "global",
     onSelect({ openScreen }) {
       openScreen({ screenId: "ade-main" });
@@ -141,9 +141,9 @@ export default function contribute(client: PluginClientContext) {
 
   const stopWsCmd = client.addCommandCenterItem({
     id: "ade-new-workspace-debate",
-    title: "Start ADE Debate for Workspace",
+    title: "Bắt đầu ADE Tranh luận cho workspace",
     icon: "MessagesSquare",
-    keywords: ["ade", "debate", "workspace"],
+    keywords: ["ade", "debate", "workspace", "tranh luận"],
     context: "workspace",
     onSelect({ workspace, openScreen }) {
       openScreen({

@@ -338,7 +338,7 @@ describe("engine queue", () => {
     await waitFor(() => engine.getQueueState().paused, 15000, "queue paused");
     expect(engine.getQueueState().pausedReason).toMatch(/2 runs failed in a row/);
     expect(store.get(runs[2]!.id)?.status).toBe("queued");
-    expect(notifications.sent.some((n) => n.title === "ADE queue paused")).toBe(true);
+    expect(notifications.sent.some((n) => n.title === "ADE: hàng đợi đã tạm dừng")).toBe(true);
 
     // A run started from the New Run form is not held back by a paused queue.
     const formRun = await engine.startRun({

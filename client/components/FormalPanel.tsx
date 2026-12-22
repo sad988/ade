@@ -63,9 +63,9 @@ function PropertyRow({
         <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>{prop.statement}</Text>
         {prop.requirementIds.length > 0 || prop.codeRefs.length > 0 ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            {prop.requirementIds.length > 0 ? `Traces ${prop.requirementIds.join(", ")}` : ""}
+            {prop.requirementIds.length > 0 ? `Truy vết ${prop.requirementIds.join(", ")}` : ""}
             {prop.requirementIds.length > 0 && prop.codeRefs.length > 0 ? " · " : ""}
-            {prop.codeRefs.length > 0 ? `Models ${prop.codeRefs.join(", ")}` : ""}
+            {prop.codeRefs.length > 0 ? `Mô hình hóa ${prop.codeRefs.join(", ")}` : ""}
           </Text>
         ) : null}
       </Pressable>
@@ -76,14 +76,14 @@ function PropertyRow({
           ) : null}
           {prop.signature ? (
             <>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Approved signature</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chữ ký đã duyệt</Text>
               <CodeBlock text={`${prop.theorem} : ${prop.signature}`} theme={theme} />
             </>
           ) : null}
           {prop.lockedType ? (
             <>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                Proved statement (locked {prop.lockedAt?.replace("T", " ").slice(0, 16) ?? ""})
+                Mệnh đề đã chứng minh (khóa lúc {prop.lockedAt?.replace("T", " ").slice(0, 16) ?? ""})
               </Text>
               <CodeBlock text={prop.lockedType} theme={theme} />
             </>
@@ -91,7 +91,7 @@ function PropertyRow({
           {prop.kernelOutput ? (
             <>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                antt-core (proved kernel): statement, what it rests on, axioms
+                antt-core (kernel đã được chứng minh): mệnh đề, những gì nó dựa vào, các tiên đề
               </Text>
               <CodeBlock text={prop.kernelOutput} theme={theme} />
             </>
@@ -99,14 +99,14 @@ function PropertyRow({
           {prop.standalonePrint ? (
             <>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                Core term as the kernel admitted it (end of `antt print --standalone`)
+                Term lõi như kernel đã chấp nhận (phần cuối của `antt print --standalone`)
               </Text>
               <CodeBlock text={prop.standalonePrint} theme={theme} />
             </>
           ) : null}
           {prop.conformanceEvidence.length > 0 ? (
             <>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Conformance evidence</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Bằng chứng về độ khớp mã</Text>
               {prop.conformanceEvidence.map((e) => (
                 <Text key={e} style={{ color: theme.colors.foreground, fontSize: smSize }}>
                   • {e}
@@ -128,7 +128,7 @@ export function FormalHeaderBadges({ formal, theme }: { formal: FormalState; the
       <StatusBadge label={o.label} tone={o.tone} theme={theme} />
       <StatusBadge label={`kernel ${o.kernelPassed}/${o.total}`} tone={o.kernelPassed === o.total ? "success" : "neutral"} theme={theme} />
       <StatusBadge
-        label={`code ${o.atTarget}/${o.total} at ${targetLevel(formal.conformanceMode).replace("_", " ")}`}
+        label={`mã ${o.atTarget}/${o.total} đạt ${targetLevel(formal.conformanceMode).replace("_", " ")}`}
         tone={o.atTarget === o.total ? "success" : "warning"}
         theme={theme}
       />
@@ -142,10 +142,10 @@ export function FormalPanel({ formal, theme, compact = false }: { formal: Formal
   return (
     <View style={{ gap: 10 }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-        Proved about a model at {formal.root} (library {formal.libraryName}). A proof does not by itself say the code is
-        correct: the conformance column shows how strongly the code is tied to the model. Allowed axioms:{" "}
-        {formal.allowedAxioms.join(", ") || "none"} · native extensions: {formal.nativeExtensions.join(", ") || "none"}
-        {formal.approvedAt ? ` · statements locked ${formal.approvedAt.replace("T", " ").slice(0, 16)}` : " · not yet approved"}.
+        Được chứng minh trên một mô hình tại {formal.root} (thư viện {formal.libraryName}). Bản thân chứng minh không khẳng
+        định mã là đúng: cột độ khớp cho thấy mã gắn với mô hình chặt đến mức nào. Tiên đề được phép:{" "}
+        {formal.allowedAxioms.join(", ") || "không có"} · phần mở rộng native: {formal.nativeExtensions.join(", ") || "không có"}
+        {formal.approvedAt ? ` · mệnh đề đã khóa lúc ${formal.approvedAt.replace("T", " ").slice(0, 16)}` : " · chưa được duyệt"}.
       </Text>
       {/* The six-column table does not fit a phone; the rows below carry the same facts per property. */}
       {formal.properties.length > 0 && !compact ? <Markdown>{formatTraceabilityTable(formal)}</Markdown> : null}
@@ -155,13 +155,13 @@ export function FormalPanel({ formal, theme, compact = false }: { formal: Formal
       {recent.length > 0 ? (
         <View style={{ gap: 4 }}>
           <Text style={{ color: theme.colors.foreground, fontWeight: "700", fontSize: smSize }}>
-            Proof gate runs ({formal.proofAttempts} prover attempt{formal.proofAttempts === 1 ? "" : "s"})
+            Lượt chạy cổng duyệt chứng minh ({formal.proofAttempts} lần thử chứng minh)
           </Text>
           {recent.map((c) => (
             <Text key={`${c.at}-${c.kind}`} style={{ color: c.ok ? theme.colors.statusSuccess : theme.colors.statusDanger, fontSize: smSize }}>
               {c.at.replace("T", " ").slice(5, 19)} · {c.kind}
-              {c.freshCache ? " (empty cache)" : ""} · {c.verdict ?? c.outcome} · {Math.round(c.durationMs / 100) / 10}s
-              {c.issues.length > 0 ? ` · ${c.issues.length} issue(s)` : ""}
+              {c.freshCache ? " (bộ nhớ đệm trống)" : ""} · {c.verdict ?? c.outcome} · {Math.round(c.durationMs / 100) / 10}s
+              {c.issues.length > 0 ? ` · ${c.issues.length} vấn đề` : ""}
             </Text>
           ))}
         </View>

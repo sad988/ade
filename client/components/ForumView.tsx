@@ -8,8 +8,11 @@ import { type AdeRun, forumPostRpc } from "../../shared/contracts";
 import type { ForumPost } from "../../shared/forum";
 import { isTerminalRunStatus } from "../lib/ade-helpers";
 import {
+  forumRoleLabel,
   forumRoleTone,
+  forumThreadStatusLabel,
   forumThreadTone,
+  forumVerdictLabel,
   forumVerdictTone,
   layoutThreadPosts,
   pickDefaultThreadId,
@@ -25,16 +28,16 @@ function formatTime(iso: string): string {
 }
 
 const KIND_LABEL: Record<ForumPost["kind"], string> = {
-  proposal: "Proposal",
-  critique: "Critique",
-  synthesis: "Synthesis",
-  progress: "Progress",
-  review: "Review",
-  fix: "Fix",
-  reply: "Reply",
-  status: "Status",
-  proof: "Proof",
-  verification: "Proof gate",
+  proposal: "Đề xuất",
+  critique: "Phản biện",
+  synthesis: "Tổng hợp",
+  progress: "Tiến độ",
+  review: "Đánh giá",
+  fix: "Sửa lỗi",
+  reply: "Trả lời",
+  status: "Trạng thái",
+  proof: "Chứng minh",
+  verification: "Cổng duyệt chứng minh",
 };
 
 function ThreadListItem({
@@ -68,21 +71,21 @@ function ThreadListItem({
         {thread.title}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-        <StatusBadge label={thread.status} tone={forumThreadTone(thread.status)} theme={theme} />
+        <StatusBadge label={forumThreadStatusLabel(thread.status)} tone={forumThreadTone(thread.status)} theme={theme} />
         {summary.partsTotal !== undefined ? (
           <StatusBadge
-            label={`Part ${summary.partsCompleted ?? 0}/${summary.partsTotal}`}
+            label={`Phần ${summary.partsCompleted ?? 0}/${summary.partsTotal}`}
             tone="neutral"
             theme={theme}
           />
         ) : null}
         {summary.openIssues > 0 ? (
-          <StatusBadge label={`${summary.openIssues} open issue(s)`} tone="warning" theme={theme} />
+          <StatusBadge label={`${summary.openIssues} vấn đề còn mở`} tone="warning" theme={theme} />
         ) : null}
-        {summary.runningCount > 0 ? <StatusBadge label="writing…" tone="accent" theme={theme} /> : null}
+        {summary.runningCount > 0 ? <StatusBadge label="đang soạn…" tone="accent" theme={theme} /> : null}
       </View>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-        {summary.postCount} post(s)
+        {summary.postCount} bài viết
         {summary.lastPost ? ` · ${formatTime(summary.lastPost.createdAt)}` : ""}
       </Text>
     </Pressable>
@@ -126,22 +129,22 @@ function PostCard({
       }}
     >
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-        <StatusBadge label={post.authorRole.toUpperCase()} tone={forumRoleTone(post.authorRole)} theme={theme} />
+        <StatusBadge label={forumRoleLabel(post.authorRole)} tone={forumRoleTone(post.authorRole)} theme={theme} />
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
           {KIND_LABEL[post.kind]}
           {post.partId ? ` · ${post.partId}` : ""}
         </Text>
         {post.verdict ? (
-          <StatusBadge label={post.verdict} tone={forumVerdictTone(post.verdict)} theme={theme} />
+          <StatusBadge label={forumVerdictLabel(post.verdict)} tone={forumVerdictTone(post.verdict)} theme={theme} />
         ) : null}
         {post.status === "running" ? <StatusBadge label="đang soạn…" tone="accent" theme={theme} /> : null}
-        {post.status === "failed" ? <StatusBadge label="failed" tone="danger" theme={theme} /> : null}
+        {post.status === "failed" ? <StatusBadge label="thất bại" tone="danger" theme={theme} /> : null}
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>{formatTime(post.createdAt)}</Text>
       </View>
 
       {parent ? (
         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          ↳ replying to {parent.authorRole}: {parent.summary}
+          ↳ trả lời {forumRoleLabel(parent.authorRole).toLowerCase()}: {parent.summary}
         </Text>
       ) : null}
 
@@ -176,7 +179,7 @@ function PostCard({
         ) : null}
         {post.agentId && onOpenAgent ? (
           <Pressable accessibilityRole="button" onPress={() => onOpenAgent(post.agentId!)}>
-            <Text style={{ color: theme.colors.accent, fontSize: smSize, fontWeight: "600" }}>Open agent</Text>
+            <Text style={{ color: theme.colors.accent, fontSize: smSize, fontWeight: "600" }}>Mở agent</Text>
           </Pressable>
         ) : null}
       </View>
@@ -231,7 +234,7 @@ export function ForumView({
     return (
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>
         {isTerminalRunStatus(run.status)
-          ? "Run này không có bài viết trên diễn đàn (có thể được tạo trước Forum Mode)."
+          ? "Lượt chạy này không có bài viết trên diễn đàn (có thể được tạo trước khi có chế độ diễn đàn)."
           : "Đang chờ các agent mở chủ đề đầu tiên…"}
       </Text>
     );
@@ -294,7 +297,7 @@ export function ForumView({
             {replyTo ? (
               <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
                 <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  Trả lời {replyTo.authorRole}: {replyTo.summary}
+                  Trả lời {forumRoleLabel(replyTo.authorRole).toLowerCase()}: {replyTo.summary}
                 </Text>
                 <Pressable accessibilityRole="button" onPress={() => setReplyTo(null)}>
                   <Text style={{ color: theme.colors.accent, fontSize: smSize }}>Bỏ</Text>

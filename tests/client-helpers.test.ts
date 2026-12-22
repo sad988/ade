@@ -324,10 +324,10 @@ describe("queue helpers (Continuous Mode)", () => {
 
   it("formats relative times and lists every gate policy", () => {
     const now = Date.parse("2026-12-20T12:00:00.000Z");
-    expect(relativeTime("2026-12-20T11:59:50.000Z", now)).toBe("just now");
-    expect(relativeTime("2026-12-20T11:55:00.000Z", now)).toBe("5m ago");
-    expect(relativeTime("2026-12-20T09:00:00.000Z", now)).toBe("3h ago");
-    expect(relativeTime("2026-12-17T12:00:00.000Z", now)).toBe("3d ago");
+    expect(relativeTime("2026-12-20T11:59:50.000Z", now)).toBe("vừa xong");
+    expect(relativeTime("2026-12-20T11:55:00.000Z", now)).toBe("5 phút trước");
+    expect(relativeTime("2026-12-20T09:00:00.000Z", now)).toBe("3 giờ trước");
+    expect(relativeTime("2026-12-17T12:00:00.000Z", now)).toBe("3 ngày trước");
     expect(relativeTime("nope", now)).toBe("");
     expect(GATE_POLICY_OPTIONS.map((o) => o.value)).toEqual(["manual", "review_plan", "auto_if_green", "full_auto"]);
   });
@@ -341,6 +341,6 @@ describe("import box", () => {
     expect(importRequestFromText("./todo.md", null)).toEqual({ path: "./todo.md" });
     expect(importRequestFromText("title,goal\nA,B", "csv")).toEqual({ content: "title,goal\nA,B", format: "csv" });
     expect(importRequestFromText("/not-a-job-file.txt", null)).toEqual({ content: "/not-a-job-file.txt" });
-    expect(COMMIT_TYPE_OPTIONS[0]).toEqual({ value: null, label: "Auto" });
+    expect(COMMIT_TYPE_OPTIONS[0]).toEqual({ value: null, label: "Tự động" });
   });
 });

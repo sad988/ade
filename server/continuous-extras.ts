@@ -78,11 +78,11 @@ export function findFileConflicts(run: AdeRun, others: readonly AdeRun[], nowMs 
 export function formatConflicts(conflicts: readonly FileConflict[]): string {
   if (conflicts.length === 0) return "";
   return [
-    "### ⚠ Possible conflicts with other ADE runs on this project",
+    "### ⚠ Có thể xung đột với lượt chạy ADE khác trên dự án này",
     ...conflicts.map(
-      (c) => `- ${c.title} (${c.runId}, ${c.status}): ${c.files.slice(0, 12).join(", ")}${c.files.length > 12 ? ` (+${c.files.length - 12} more)` : ""}`,
+      (c) => `- ${c.title} (${c.runId}, ${c.status}): ${c.files.slice(0, 12).join(", ")}${c.files.length > 12 ? ` (+${c.files.length - 12} file nữa)` : ""}`,
     ),
-    "Merge one branch first and rebase the other before merging.",
+    "Hãy merge một nhánh trước, rồi rebase nhánh kia trước khi merge.",
   ].join("\n");
 }
 
@@ -220,18 +220,18 @@ export function buildDigest(runs: readonly AdeRun[], nowMs = Date.now()): { titl
   const working = runs.filter((r) => r.status === "reading_docs" || r.status === "debating" || r.status === "executing");
   if (completed.length + failed.length + queued.length + gates.length + working.length === 0) return null;
   const parts = [
-    `${completed.length} completed`,
-    `${failed.length} failed`,
-    `${working.length} working`,
-    `${queued.length} queued`,
-    `${gates.length} waiting for you`,
+    `${completed.length} hoàn thành`,
+    `${failed.length} thất bại`,
+    `${working.length} đang chạy`,
+    `${queued.length} đang chờ`,
+    `${gates.length} chờ bạn duyệt`,
   ];
   const names = [
     ...gates.slice(0, 3).map((r) => `⏳ ${r.title}`),
     ...failed.slice(0, 3).map((r) => `✗ ${r.title}`),
   ];
   return {
-    title: "ADE daily digest",
-    body: `Last 24h: ${parts.join(", ")}.${names.length > 0 ? ` ${names.join(" · ")}` : ""}`.slice(0, 400),
+    title: "ADE: tóm tắt hằng ngày",
+    body: `24 giờ qua: ${parts.join(", ")}.${names.length > 0 ? ` ${names.join(" · ")}` : ""}`.slice(0, 400),
   };
 }

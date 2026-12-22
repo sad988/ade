@@ -61,5 +61,5 @@ export function formalOverview(formal: Pick<FormalState, "properties" | "conform
   const atTarget = formal.properties.filter((p) => CONFORMANCE_RANK[p.conformance] >= CONFORMANCE_RANK[target]).length;
   const broken = formal.properties.some((p) => p.status === "failed" || p.status === "missing" || p.status === "tampered");
   const tone: FormalTone = broken ? "danger" : proved === total && atTarget === total ? "success" : proved === total ? "warning" : "accent";
-  return { proved, total, kernelPassed, atTarget, label: `${proved}/${total} proved`, tone };
+  return { proved, total, kernelPassed, atTarget, label: `${proved}/${total} đã chứng minh`, tone };
 }

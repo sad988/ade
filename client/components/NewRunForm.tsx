@@ -53,9 +53,9 @@ export interface NewRunFormProps extends PluginHostProps {
 
 const TIMEOUT_STEPS = [0, 1, 5, 10, 15, 30, 60, 120];
 const PERMISSION_MODES: { value: AgentPermissionMode; label: string }[] = [
-  { value: "autonomous", label: "Autonomous" },
-  { value: "guarded", label: "Guarded" },
-  { value: "provider_default", label: "Provider Default" },
+  { value: "autonomous", label: "Tự chủ" },
+  { value: "guarded", label: "Có kiểm soát" },
+  { value: "provider_default", label: "Mặc định của nhà cung cấp" },
 ];
 
 interface InitialFormValues {
@@ -94,10 +94,18 @@ interface InitialFormValues {
 }
 
 const CONFORMANCE_MODES = [
-  { value: "review", label: "Review" },
-  { value: "property_tests", label: "Property tests" },
-  { value: "differential", label: "Differential" },
+  { value: "review", label: "Đánh giá" },
+  { value: "property_tests", label: "Kiểm thử thuộc tính" },
+  { value: "differential", label: "Kiểm thử vi sai" },
 ] as const;
+
+const ROLE_LABELS: Record<RoleSuggestion["role"], string> = {
+  proposer: "Người đề xuất",
+  critic: "Người phản biện",
+  synthesizer: "Người tổng hợp",
+  executor: "Người thực thi",
+  reviewer: "Người đánh giá",
+};
 
 function buildInitialFormValues(
   templateRun?: AdeRun | null,
@@ -657,7 +665,7 @@ export function NewRunForm({
   const savePrefsMutation = useMutation({
     mutationFn: () => {
       if (!activePrimaryProject) {
-        throw new Error("Select a project first to save document paths.");
+        throw new Error("Hãy chọn dự án trước khi lưu đường dẫn tài liệu.");
       }
       return saveProjectPrefs({
         projectId: activePrimaryProject.projectId,
@@ -669,7 +677,7 @@ export function NewRunForm({
     },
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["ade", "project-prefs", host.id] });
-      toast.show(`Saved document paths for "${res.pref.projectName}"`, { variant: "success" });
+      toast.show(`Đã lưu đường dẫn tài liệu cho "${res.pref.projectName}"`, { variant: "success" });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -680,7 +688,7 @@ export function NewRunForm({
     mutationFn: () => {
       if (!docValidation.valid) {
         setDocLimitErrors(docValidation.errors);
-        throw new Error("Fix invalid documentation scan limits before scanning.");
+        throw new Error("Hãy sửa giới hạn quét tài liệu không hợp lệ trước khi quét.");
       }
       return scanDocs({
         targets: scanTargets,
@@ -693,7 +701,7 @@ export function NewRunForm({
     },
     onSuccess: (res) => {
       setPreviewDocs(res);
-      toast.show(`Found ${res.docs.length} docs (${res.totalChars} chars)`, { variant: "info" });
+      toast.show(`Tìm thấy ${res.docs.length} tài liệu (${res.totalChars} ký tự)`, { variant: "info" });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -704,11 +712,11 @@ export function NewRunForm({
     mutationFn: async (action: "save" | "rerun" | "create") => {
       if (!docValidation.valid) {
         setDocLimitErrors(docValidation.errors);
-        throw new Error("Fix invalid documentation scan limits before submitting.");
+        throw new Error("Hãy sửa giới hạn quét tài liệu không hợp lệ trước khi gửi.");
       }
 
       if ((action === "save" || action === "rerun") && (!templateRun || !isTerminalRunStatus(templateRun.status))) {
-        throw new Error("Only completed, failed, or canceled runs can be edited or rerun.");
+        throw new Error("Chỉ có thể sửa hoặc chạy lại lượt chạy đã hoàn thành, thất bại hoặc đã hủy.");
       }
 
       setPendingAction(action);
@@ -789,10 +797,10 @@ export function NewRunForm({
       setPendingAction(null);
       void queryClient.invalidateQueries({ queryKey: ["ade", "project-prefs", host.id] });
       if (action === "save") {
-        toast.show(`Updated ADE run: ${run.title}`, { variant: "success" });
+        toast.show(`Đã cập nhật lượt chạy ADE: ${run.title}`, { variant: "success" });
         (onUpdated ?? onCreated)(run);
       } else {
-        toast.show(`Started ADE run: ${run.title}`, { variant: "success" });
+        toast.show(`Đã bắt đầu lượt chạy ADE: ${run.title}`, { variant: "success" });
         onCreated(run);
       }
     },
@@ -812,7 +820,7 @@ export function NewRunForm({
   };
   const applyAllSuggestions = () => {
     for (const s of roleSuggestions) applySuggestion(s);
-    toast.show("Applied suggested models for all roles", { variant: "success" });
+    toast.show("Đã áp dụng mô hình gợi ý cho mọi vai trò", { variant: "success" });
   };
   const currentValueForRole = (role: RoleSuggestion["role"]) => {
     if (role === "proposer") return proposerProvider;
@@ -823,7 +831,7 @@ export function NewRunForm({
   };
 
   const providerPickerOptions = [
-    { id: "auto", label: "Auto (Diverse Providers)" },
+    { id: "auto", label: "Tự động (đa dạng nhà cung cấp)" },
     ...(providersQuery.data?.providers.map((p) => ({ id: p.id, label: p.label })) ?? []),
   ];
 
@@ -835,7 +843,7 @@ export function NewRunForm({
   const smSize = theme.fontSize?.sm ?? 12;
   const lgSize = theme.fontSize?.lg ?? 16;
 
-  const heading = isTemplateMode ? "Edit / Rerun Debate Run" : "New Autonomous Debate Run";
+  const heading = isTemplateMode ? "Sửa / Chạy lại lượt tranh luận" : "Lượt tranh luận tự động mới";
   const hasTargetsSelected = isTemplateMode
     ? selectedProjects.length > 0 || selectedTargets.length > 0
     : selectedProjects.length > 0;
@@ -880,14 +888,14 @@ export function NewRunForm({
                 borderColor: theme.colors.border,
               }}
             >
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>Cancel</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>Hủy</Text>
             </Pressable>
           ) : null}
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
           {templateRun
-            ? `Editing template from "${templateRun.title}" (${templateRun.id}). Save changes patches stored inputs/spec without starting agents; Save & rerun starts a linked run.`
-            : "Agents read workspace & central docs, debate the plan across rounds, execute in isolated worktrees, and pause at semi-auto approval gates."}
+            ? `Đang sửa mẫu từ "${templateRun.title}" (${templateRun.id}). "Lưu thay đổi" cập nhật dữ liệu đầu vào/đặc tả đã lưu mà không khởi chạy agent; "Lưu & chạy lại" bắt đầu một lượt chạy liên kết.`
+            : "Các agent đọc tài liệu của workspace và tài liệu chung, tranh luận kế hoạch qua nhiều vòng, thực thi trong các worktree tách biệt và dừng lại ở các cổng duyệt bán tự động."}
         </Text>
       </View>
 
@@ -902,20 +910,20 @@ export function NewRunForm({
           }}
         >
           <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "600" }}>
-            Run "{templateRun.title}" is currently "{templateRun.status}". Only completed, failed,
-            or canceled runs can be edited.
+            Lượt chạy "{templateRun.title}" đang ở trạng thái "{templateRun.status}". Chỉ có thể sửa
+            lượt chạy đã hoàn thành, thất bại hoặc đã hủy.
           </Text>
         </View>
       ) : null}
 
       <View style={{ gap: 6 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-          Run Title (optional)
+          Tiêu đề lượt chạy (tùy chọn)
         </Text>
         <TextInput
           value={title}
           onChangeText={setTitle}
-          placeholder="e.g. Implement auth sync across memory & ade"
+          placeholder="VD: Triển khai đồng bộ xác thực giữa memory và ade"
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             backgroundColor: theme.colors.surface1,
@@ -932,14 +940,14 @@ export function NewRunForm({
 
       <View style={{ gap: 6 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-          Goal & Requirements *
+          Mục tiêu & yêu cầu *
         </Text>
         <TextInput
           value={goal}
           onChangeText={setGoal}
           multiline
           numberOfLines={4}
-          placeholder="Describe what the agents should analyze, debate, implement, and verify..."
+          placeholder="Mô tả những gì các agent cần phân tích, tranh luận, triển khai và kiểm chứng..."
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             minHeight: 96,
@@ -981,17 +989,17 @@ export function NewRunForm({
       >
         <View style={{ gap: 2 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-            Specification Seed / Spec Document (optional)
+            Đặc tả ban đầu / Tài liệu đặc tả (tùy chọn)
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            Provide an initial specification or edit the run spec. Leaving markdown empty keeps spec
-            unset (null).
+            Cung cấp đặc tả ban đầu hoặc sửa đặc tả của lượt chạy. Để trống nội dung Markdown thì
+            đặc tả sẽ không được đặt (null).
           </Text>
         </View>
         <TextInput
           value={specTitle}
           onChangeText={setSpecTitle}
-          placeholder="Spec title (optional)"
+          placeholder="Tiêu đề đặc tả (tùy chọn)"
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             backgroundColor: theme.colors.surface0,
@@ -1009,7 +1017,7 @@ export function NewRunForm({
           onChangeText={setSpecMarkdown}
           multiline
           numberOfLines={4}
-          placeholder="# Specification&#10;- Requirements, invariants, acceptance criteria..."
+          placeholder="# Đặc tả&#10;- Yêu cầu, bất biến, tiêu chí chấp nhận..."
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             minHeight: 84,
@@ -1038,13 +1046,13 @@ export function NewRunForm({
         >
           <View style={{ gap: 2 }}>
             <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-              Knowledge Base / Central Docs Paths
+              Cơ sở tri thức / Đường dẫn tài liệu chung
             </Text>
             {activePrimaryProject ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
                 {savedDocsProjectIds.has(activePrimaryProject.projectId)
-                  ? `Auto-saved for project "${activePrimaryProject.projectName}"`
-                  : `Will be saved for project "${activePrimaryProject.projectName}" when you start or save`}
+                  ? `Đã tự động lưu cho dự án "${activePrimaryProject.projectName}"`
+                  : `Sẽ được lưu cho dự án "${activePrimaryProject.projectName}" khi bạn bắt đầu hoặc lưu`}
               </Text>
             ) : null}
           </View>
@@ -1068,7 +1076,7 @@ export function NewRunForm({
             >
               <Icon name="Save" size={12} color={theme.colors.accent} />
               <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                {savePrefsMutation.isPending ? "Saving..." : "Save Docs for Project"}
+                {savePrefsMutation.isPending ? "Đang lưu..." : "Lưu tài liệu cho dự án"}
               </Text>
             </Pressable>
           ) : null}
@@ -1090,7 +1098,7 @@ export function NewRunForm({
           value={knowledgeText}
           onChangeText={setKnowledgeText}
           multiline
-          placeholder="/Users/.../memory (one path per line)"
+          placeholder="/Users/.../memory (mỗi dòng một đường dẫn)"
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             minHeight: 58,
@@ -1109,13 +1117,13 @@ export function NewRunForm({
 
       <View style={{ gap: 6 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-          Reference URLs (optional)
+          URL tham khảo (tùy chọn)
         </Text>
         <TextInput
           value={urlsText}
           onChangeText={setUrlsText}
           multiline
-          placeholder="https://... (one URL per line)"
+          placeholder="https://... (mỗi dòng một URL)"
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             minHeight: 54,
@@ -1143,23 +1151,23 @@ export function NewRunForm({
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-          Debate Loop, Execution & Semi-Auto Gates
+          Vòng tranh luận, thực thi & cổng duyệt bán tự động
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <TogglePill
-            label="Approve Plan Before Exec"
+            label="Duyệt kế hoạch trước khi thực thi"
             value={requirePlanApproval}
             onPress={() => setRequirePlanApproval((v) => !v)}
             theme={theme}
           />
           <TogglePill
-            label="Final Review Gate"
+            label="Cổng duyệt kết quả"
             value={requireFinalApproval}
             onPress={() => setRequireFinalApproval((v) => !v)}
             theme={theme}
           />
           <TogglePill
-            label="Git Worktree Isolation"
+            label="Tách biệt bằng git worktree"
             value={autoCreateWorktree}
             onPress={() => setAutoCreateWorktree((v) => !v)}
             theme={theme}
@@ -1180,7 +1188,7 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Debate Rounds: {maxRounds}
+              Số vòng tranh luận: {maxRounds}
             </Text>
           </Pressable>
           <Pressable
@@ -1196,7 +1204,7 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Review Cycles: {maxReviewCycles}
+              Số chu kỳ đánh giá: {maxReviewCycles}
             </Text>
           </Pressable>
           <Pressable
@@ -1212,7 +1220,7 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              {scalingMode === "auto" ? "Fixed pool (unused): " : "Concurrency: "}
+              {scalingMode === "auto" ? "Số luồng cố định (không dùng): " : "Số tác vụ song song: "}
               {maxConcurrentTasks}
             </Text>
           </Pressable>
@@ -1229,7 +1237,7 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Scaling: {scalingMode === "auto" ? "Auto" : "Fixed"}
+              Mở rộng: {scalingMode === "auto" ? "Tự động" : "Cố định"}
             </Text>
           </Pressable>
           {scalingMode === "auto" ? (
@@ -1246,7 +1254,7 @@ export function NewRunForm({
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                Auto cap: {maxAutoConcurrency}
+                Giới hạn tự động: {maxAutoConcurrency}
               </Text>
             </Pressable>
           ) : null}
@@ -1263,12 +1271,12 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Spec Mode: {specMode === "embedded" ? "Embedded" : "Off"}
+              Chế độ đặc tả: {specMode === "embedded" ? "Nhúng" : "Tắt"}
             </Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityHint="Prove agreed properties about a model of the design with AnTT"
+            accessibilityHint="Chứng minh các thuộc tính đã thống nhất trên mô hình của thiết kế bằng AnTT"
             onPress={() => setVerificationMode((m) => (m === "antt" ? "off" : "antt"))}
             style={{
               paddingHorizontal: 10,
@@ -1285,7 +1293,7 @@ export function NewRunForm({
                 fontSize: smSize,
               }}
             >
-              Formal Proofs: {verificationMode === "antt" ? "AnTT model" : "Off"}
+              Chứng minh hình thức: {verificationMode === "antt" ? "Mô hình AnTT" : "Tắt"}
             </Text>
           </Pressable>
           {verificationMode === "antt" ? (
@@ -1306,7 +1314,7 @@ export function NewRunForm({
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                Code Conformance: {CONFORMANCE_MODES.find((m) => m.value === conformanceMode)?.label}
+                Độ khớp mã: {CONFORMANCE_MODES.find((m) => m.value === conformanceMode)?.label}
               </Text>
             </Pressable>
           ) : null}
@@ -1327,7 +1335,7 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Permissions: {currentPermissionLabel}
+              Quyền: {currentPermissionLabel}
             </Text>
           </Pressable>
           <Pressable
@@ -1346,7 +1354,7 @@ export function NewRunForm({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              No-Reply Timeout: {approvalTimeoutMinutes === 0 ? "Off" : `${approvalTimeoutMinutes}m`}
+              Hết giờ chờ phản hồi: {approvalTimeoutMinutes === 0 ? "Tắt" : `${approvalTimeoutMinutes} phút`}
             </Text>
           </Pressable>
           {approvalTimeoutMinutes > 0 ? (
@@ -1366,7 +1374,7 @@ export function NewRunForm({
                 }}
               >
                 <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                  Plan Timeout: {onPlanTimeout === "auto_approve" ? "Auto-Execute" : "Cancel"}
+                  Hết giờ duyệt kế hoạch: {onPlanTimeout === "auto_approve" ? "Tự động thực thi" : "Hủy"}
                 </Text>
               </Pressable>
               <Pressable
@@ -1386,7 +1394,7 @@ export function NewRunForm({
                 }}
               >
                 <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                  Final Timeout: {onFinalTimeout === "auto_approve" ? "Auto-Complete" : "Keep Waiting"}
+                  Hết giờ duyệt kết quả: {onFinalTimeout === "auto_approve" ? "Tự động hoàn thành" : "Tiếp tục chờ"}
                 </Text>
               </Pressable>
             </>
@@ -1416,7 +1424,7 @@ export function NewRunForm({
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Icon name="Sparkles" size={14} color={theme.colors.accent} />
                 <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-                  Recommended Models (from local CLIs)
+                  Mô hình đề xuất (từ CLI cục bộ)
                 </Text>
               </View>
               <Pressable
@@ -1436,7 +1444,7 @@ export function NewRunForm({
                     fontWeight: "700",
                   }}
                 >
-                  Apply All Suggested
+                  Áp dụng tất cả gợi ý
                 </Text>
               </Pressable>
             </View>
@@ -1444,7 +1452,7 @@ export function NewRunForm({
             <View style={{ gap: 4 }}>
               {roleSuggestions.map((s) => {
                 const applied = currentValueForRole(s.role) === s.providerId;
-                const roleLabel = s.role.charAt(0).toUpperCase() + s.role.slice(1);
+                const roleLabel = ROLE_LABELS[s.role];
                 return (
                   <Pressable
                     key={s.role}
@@ -1479,7 +1487,7 @@ export function NewRunForm({
                         fontWeight: "600",
                       }}
                     >
-                      {applied ? "Applied" : "Use"}
+                      {applied ? "Đã áp dụng" : "Dùng"}
                     </Text>
                   </Pressable>
                 );
@@ -1490,35 +1498,35 @@ export function NewRunForm({
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <ProviderPicker
-            label="Proposer"
+            label="Người đề xuất"
             value={proposerProvider}
             options={providerPickerOptions}
             onChange={setProposerProvider}
             theme={theme}
           />
           <ProviderPicker
-            label="Critic"
+            label="Người phản biện"
             value={criticProvider}
             options={providerPickerOptions}
             onChange={setCriticProvider}
             theme={theme}
           />
           <ProviderPicker
-            label="Synthesizer"
+            label="Người tổng hợp"
             value={synthesizerProvider}
             options={providerPickerOptions}
             onChange={setSynthesizerProvider}
             theme={theme}
           />
           <ProviderPicker
-            label="Executor"
+            label="Người thực thi"
             value={executorProvider}
             options={providerPickerOptions}
             onChange={setExecutorProvider}
             theme={theme}
           />
           <ProviderPicker
-            label="Reviewer"
+            label="Người đánh giá"
             value={reviewerProvider}
             options={providerPickerOptions}
             onChange={setReviewerProvider}
@@ -1528,7 +1536,7 @@ export function NewRunForm({
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <TogglePill
-            label="Memory: hindsight + graphify"
+            label="Bộ nhớ: hindsight + graphify"
             value={memoryEnabledEffective}
             onPress={() => setMemoryOverride((prev) => !(prev ?? memoryEnabledEffective))}
             theme={theme}
@@ -1547,12 +1555,12 @@ export function NewRunForm({
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-          Documentation Scan Limits (Per-Run)
+          Giới hạn quét tài liệu (theo lượt chạy)
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
           <View style={{ flexGrow: 1, minWidth: 140, gap: 4 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Max Files (5–100)
+              Số tệp tối đa (5–100)
             </Text>
             <TextInput
               value={docMaxFilesText}
@@ -1588,7 +1596,7 @@ export function NewRunForm({
 
           <View style={{ flexGrow: 1, minWidth: 160, gap: 4 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Max Chars / File (1000–40000)
+              Ký tự tối đa / tệp (1000–40000)
             </Text>
             <TextInput
               value={docMaxCharsPerFileText}
@@ -1624,7 +1632,7 @@ export function NewRunForm({
 
           <View style={{ flexGrow: 1, minWidth: 160, gap: 4 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Total Max Chars (5000–150000)
+              Tổng ký tự tối đa (5000–150000)
             </Text>
             <TextInput
               value={docTotalMaxCharsText}
@@ -1672,7 +1680,7 @@ export function NewRunForm({
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-            Previewed Docs ({previewDocs.docs.length} sources · {previewDocs.totalChars} chars)
+            Tài liệu xem trước ({previewDocs.docs.length} nguồn · {previewDocs.totalChars} ký tự)
           </Text>
           {previewDocs.docs.slice(0, 10).map((d) => (
             <Text
@@ -1682,7 +1690,7 @@ export function NewRunForm({
                 fontSize: smSize,
               }}
             >
-              • [{d.sourceType}] {d.label} ({d.error ? d.error : `${d.sizeChars} chars`})
+              • [{d.sourceType}] {d.label} ({d.error ? d.error : `${d.sizeChars} ký tự`})
             </Text>
           ))}
         </View>
@@ -1711,7 +1719,7 @@ export function NewRunForm({
         >
           <Icon name="FileText" size={15} color={theme.colors.foreground} />
           <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "600" }}>
-            {scanMutation.isPending ? "Scanning Docs..." : "Preview Docs"}
+            {scanMutation.isPending ? "Đang quét tài liệu..." : "Xem trước tài liệu"}
           </Text>
         </Pressable>
 
@@ -1742,7 +1750,7 @@ export function NewRunForm({
                   fontWeight: "600",
                 }}
               >
-                {pendingAction === "save" ? "Saving..." : "Save changes"}
+                {pendingAction === "save" ? "Đang lưu..." : "Lưu thay đổi"}
               </Text>
             </Pressable>
 
@@ -1769,7 +1777,7 @@ export function NewRunForm({
                   fontWeight: "700",
                 }}
               >
-                {pendingAction === "rerun" ? "Starting rerun..." : "Save & rerun"}
+                {pendingAction === "rerun" ? "Đang chạy lại..." : "Lưu & chạy lại"}
               </Text>
             </Pressable>
           </>
@@ -1797,7 +1805,7 @@ export function NewRunForm({
                 fontWeight: "700",
               }}
             >
-              {pendingAction === "create" ? "Starting..." : "Start Debate Run"}
+              {pendingAction === "create" ? "Đang bắt đầu..." : "Bắt đầu lượt tranh luận"}
             </Text>
           </Pressable>
         )}

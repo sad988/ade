@@ -116,7 +116,7 @@ export function AdeScreen(props: PluginScreenProps) {
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-          Debate Runs ({runs.length})
+          Lượt chạy tranh luận ({runs.length})
         </Text>
         <Pressable
           accessibilityRole="button"
@@ -144,7 +144,7 @@ export function AdeScreen(props: PluginScreenProps) {
               fontWeight: "700",
             }}
           >
-            New Run
+            Lượt chạy mới
           </Text>
         </Pressable>
       </View>
@@ -166,8 +166,8 @@ export function AdeScreen(props: PluginScreenProps) {
         {!runsQuery.isLoading && runs.length === 0 ? (
           <View style={{ padding: 16, gap: 8 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              No autonomous debate runs yet. Create one to let agents read your docs, debate an
-              execution plan, and work across workspaces.
+              Chưa có lượt chạy tranh luận tự động nào. Hãy tạo một lượt chạy để các agent đọc tài liệu
+              của bạn, tranh luận về kế hoạch thực thi và làm việc trên nhiều workspace.
             </Text>
           </View>
         ) : null}
@@ -199,14 +199,14 @@ export function AdeScreen(props: PluginScreenProps) {
                   {/* On the status row so the narrow list column never truncates it. */}
                   {item.formalTotal ? (
                     <StatusBadge
-                      label={`∀ ${item.formalProved ?? 0}/${item.formalTotal} proved`}
+                      label={`∀ ${item.formalProved ?? 0}/${item.formalTotal} đã chứng minh`}
                       tone={(item.formalProved ?? 0) === item.formalTotal ? "success" : "warning"}
                       theme={theme}
                     />
                   ) : null}
                 </View>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  R{item.currentRound}/{item.maxRounds}
+                  Vòng {item.currentRound}/{item.maxRounds}
                 </Text>
               </View>
               <Text
@@ -216,7 +216,7 @@ export function AdeScreen(props: PluginScreenProps) {
                 {item.title}
               </Text>
               <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} tasks
+                {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} tác vụ
               </Text>
             </Pressable>
           );
@@ -232,7 +232,7 @@ export function AdeScreen(props: PluginScreenProps) {
                 textTransform: "uppercase",
               }}
             >
-              Workspace Profiles
+              Hồ sơ workspace
             </Text>
             {profilesQuery.data!.profiles.slice(0, 8).map((p) => (
               <View
@@ -258,13 +258,13 @@ export function AdeScreen(props: PluginScreenProps) {
                   style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}
                 >
                   {p.instructionFiles.length > 0
-                    ? `Rules: ${p.instructionFiles.slice(0, 2).join(", ")}${p.instructionFiles.length > 2 ? "…" : ""}`
-                    : "No agent instruction files"}
+                    ? `Quy tắc: ${p.instructionFiles.slice(0, 2).join(", ")}${p.instructionFiles.length > 2 ? "…" : ""}`
+                    : "Không có file hướng dẫn cho agent"}
                   {p.hasGraphifyGraph ? " · graphify ✓" : ""}
                 </Text>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                  memory: hindsight {p.memoryEndpoints.hindsight ? "✓" : "✗"} · graphify{" "}
-                  {p.memoryEndpoints.graphify ? "✓" : "✗"} · runs {p.runCount}
+                  bộ nhớ: hindsight {p.memoryEndpoints.hindsight ? "✓" : "✗"} · graphify{" "}
+                  {p.memoryEndpoints.graphify ? "✓" : "✗"} · lượt chạy {p.runCount}
                 </Text>
               </View>
             ))}
@@ -338,8 +338,8 @@ export function AdeScreen(props: PluginScreenProps) {
         >
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>
             {selectedRunId
-              ? `Run "${selectedRunId}" is no longer available (it may have been deleted or evicted from history).`
-              : "Select a run or start a new Autonomous Debate Run."}
+              ? `Lượt chạy "${selectedRunId}" không còn tồn tại (có thể đã bị xóa hoặc bị loại khỏi lịch sử).`
+              : "Chọn một lượt chạy hoặc bắt đầu lượt chạy tranh luận tự động mới."}
           </Text>
         </View>
       );
@@ -388,7 +388,7 @@ export function AdeScreen(props: PluginScreenProps) {
             style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 12 }}
           >
             <Icon name="ChevronLeft" size={16} color={theme.colors.foreground} />
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>Runs</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>Lượt chạy</Text>
           </Pressable>
           {renderDetail()}
         </View>

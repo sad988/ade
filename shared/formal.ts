@@ -204,10 +204,10 @@ export function traceabilityRows(state: Pick<FormalState, "properties">): Tracea
 }
 
 const CONFORMANCE_LABEL: Record<ConformanceLevel, string> = {
-  none: "none (model only)",
-  reviewed: "reviewed by LLM",
-  property_tested: "property tests pass",
-  differential_tested: "differential tests pass",
+  none: "chưa có (chỉ mô hình)",
+  reviewed: "LLM đã đánh giá",
+  property_tested: "đạt kiểm thử thuộc tính",
+  differential_tested: "đạt kiểm thử vi sai",
 };
 
 export function conformanceLabel(level: ConformanceLevel): string {
@@ -219,7 +219,7 @@ export function formatTraceabilityTable(state: Pick<FormalState, "properties">):
   const rows = traceabilityRows(state);
   if (rows.length === 0) return "";
   const lines = [
-    "| Requirement | Property | Theorem | Proof | Kernel recheck | Code conformance |",
+    "| Yêu cầu | Thuộc tính | Định lý | Chứng minh | Kernel kiểm lại | Độ khớp mã |",
     "|---|---|---|---|---|---|",
     ...rows.map(
       (r) =>

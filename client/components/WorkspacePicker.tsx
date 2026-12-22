@@ -23,20 +23,20 @@ interface WorkspaceCardSelectedSnapshot extends WorkspaceCardSnapshot {
 }
 
 const REPO_FILTERS: { id: WorkspaceRepoFilter; label: string }[] = [
-  { id: "all", label: "All" },
+  { id: "all", label: "Tất cả" },
   { id: "git", label: "Git" },
-  { id: "non_git", label: "Non-Git" },
+  { id: "non_git", label: "Không phải Git" },
   { id: "worktree", label: "Worktree" },
 ];
 
 const STATUS_FILTERS: { id: WorkspaceStatusFilter; label: string }[] = [
-  { id: "all", label: "Any Status" },
-  { id: "running", label: "Running" },
-  { id: "waiting", label: "Waiting" },
-  { id: "needs_input", label: "Needs Input" },
-  { id: "attention", label: "Attention" },
-  { id: "done", label: "Done" },
-  { id: "failed", label: "Failed" },
+  { id: "all", label: "Mọi trạng thái" },
+  { id: "running", label: "Đang chạy" },
+  { id: "waiting", label: "Đang chờ" },
+  { id: "needs_input", label: "Cần nhập liệu" },
+  { id: "attention", label: "Cần chú ý" },
+  { id: "done", label: "Hoàn thành" },
+  { id: "failed", label: "Thất bại" },
 ];
 
 function statusColor(status: string, theme: PluginHostProps["theme"]): string {
@@ -59,17 +59,17 @@ function statusColor(status: string, theme: PluginHostProps["theme"]): string {
 function statusLabel(status: string): string {
   switch (status) {
     case "needs_input":
-      return "Needs Input";
+      return "Cần nhập liệu";
     case "running":
-      return "Running";
+      return "Đang chạy";
     case "waiting":
-      return "Waiting";
+      return "Đang chờ";
     case "attention":
-      return "Attention";
+      return "Cần chú ý";
     case "failed":
-      return "Failed";
+      return "Thất bại";
     case "done":
-      return "Done";
+      return "Hoàn thành";
     default:
       return status;
   }
@@ -162,7 +162,7 @@ function TargetRoleControls({
             fontWeight: isFull ? "700" : "500",
           }}
         >
-          Full target
+          Mục tiêu đầy đủ
         </Text>
       </Pressable>
 
@@ -185,7 +185,7 @@ function TargetRoleControls({
             fontWeight: !isFull ? "700" : "500",
           }}
         >
-          Docs only
+          Chỉ tài liệu
         </Text>
       </Pressable>
 
@@ -217,7 +217,7 @@ function TargetRoleControls({
               fontWeight: isPrimary ? "700" : "500",
             }}
           >
-            {isPrimary ? "Primary" : "Set Primary"}
+            {isPrimary ? "Chính" : "Đặt làm chính"}
           </Text>
         </Pressable>
       ) : null}
@@ -419,7 +419,7 @@ function WorkspaceCard({
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                branch: {snap.branch}
+                nhánh: {snap.branch}
               </Text>
             </View>
           ) : null}
@@ -548,7 +548,7 @@ function ProjectGroupSection({
             </Text>
           </View>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {visibleIds.size} workspace{visibleIds.size === 1 ? "" : "s"}
+            {visibleIds.size} workspace
           </Text>
         </View>
       ) : null}
@@ -709,8 +709,8 @@ export function WorkspacePicker({
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-          Target Workspaces ({selectedTargets.length} selected · {fullCount} full · {docsOnlyCount}{" "}
-          docs-only) *
+          Workspace mục tiêu ({selectedTargets.length} đã chọn · {fullCount} đầy đủ · {docsOnlyCount}{" "}
+          chỉ tài liệu) *
         </Text>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -727,7 +727,7 @@ export function WorkspacePicker({
             }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-              Select all visible
+              Chọn tất cả đang hiển thị
             </Text>
           </Pressable>
           {selectedTargets.length > 0 ? (
@@ -744,7 +744,7 @@ export function WorkspacePicker({
               }}
             >
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                Clear
+                Bỏ chọn
               </Text>
             </Pressable>
           ) : null}
@@ -762,7 +762,7 @@ export function WorkspacePicker({
           }}
         >
           <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "600" }}>
-            At least one selected workspace must be marked "Full target" to run debate and execution.
+            Cần đánh dấu ít nhất một workspace đã chọn là "Mục tiêu đầy đủ" để chạy tranh luận và thực thi.
           </Text>
         </View>
       ) : null}
@@ -782,7 +782,7 @@ export function WorkspacePicker({
           <TextInput
             value={search}
             onChangeText={setSearch}
-            placeholder="Search workspace, project, branch, path, or label..."
+            placeholder="Tìm workspace, dự án, nhánh, đường dẫn hoặc nhãn…"
             placeholderTextColor={theme.colors.foregroundMuted}
             style={{
               flex: 1,
@@ -815,7 +815,7 @@ export function WorkspacePicker({
               }}
             >
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                Reset
+                Đặt lại
               </Text>
             </Pressable>
           ) : null}
@@ -832,7 +832,7 @@ export function WorkspacePicker({
             />
           ))}
           <FilterChip
-            label="Pinned"
+            label="Đã ghim"
             icon="Pin"
             active={pinnedOnly}
             onPress={() => setPinnedOnly((v) => !v)}
@@ -866,7 +866,7 @@ export function WorkspacePicker({
           }}
         >
           <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "700" }}>
-            Unavailable Selected Targets ({unavailableTargets.length})
+            Mục tiêu đã chọn không khả dụng ({unavailableTargets.length})
           </Text>
           {unavailableTargets.map((target) => {
             const role: WorkspaceTargetRole = target.targetRole ?? "full";
@@ -893,7 +893,7 @@ export function WorkspacePicker({
                 >
                   <View style={{ flex: 1 }}>
                     <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-                      {target.projectName} / {target.name} (unavailable)
+                      {target.projectName} / {target.name} (không khả dụng)
                     </Text>
                     <Text
                       numberOfLines={1}
@@ -915,7 +915,7 @@ export function WorkspacePicker({
                     }}
                   >
                     <Text style={{ color: theme.colors.statusDanger, fontSize: smSize, fontWeight: "600" }}>
-                      Remove
+                      Gỡ
                     </Text>
                   </Pressable>
                 </View>
@@ -945,7 +945,7 @@ export function WorkspacePicker({
           }}
         >
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            No active workspaces found on host {host.label}.
+            Không tìm thấy workspace đang hoạt động trên máy chủ {host.label}.
           </Text>
         </View>
       ) : (

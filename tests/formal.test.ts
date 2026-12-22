@@ -205,7 +205,7 @@ describe("formal: settings and contracts", () => {
     const down = applyConformance(up, { "FP-1": { level: "reviewed", evidence: [] } });
     expect(down.properties[0]?.conformance).toBe("property_tested");
     const table = formatTraceabilityTable(down);
-    expect(table).toContain("| REQ-1 | FP-1 | `model.Pipeline.lag-bound` | proved | not_run | property tests pass |");
+    expect(table).toContain("| REQ-1 | FP-1 | `model.Pipeline.lag-bound` | proved | not_run | đạt kiểm thử thuộc tính |");
   });
 
   it("guards the locked model against writes by non-prover agents", () => {

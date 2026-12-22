@@ -216,7 +216,7 @@ describe("digest", () => {
       ],
       now,
     );
-    expect(d?.body).toContain("1 completed, 1 failed, 0 working, 1 queued, 1 waiting for you");
+    expect(d?.body).toContain("1 hoàn thành, 1 thất bại, 0 đang chạy, 1 đang chờ, 1 chờ bạn duyệt");
     expect(d?.body).toContain("⏳ Needs you");
     expect(d?.body).toContain("✗ Broken");
   });
@@ -362,9 +362,9 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const { run: r } = await engine.submitJob({ goal: "Touch readme", projectPath: projectRoot, gatePolicy: "auto_if_green", knowledgePaths: [], referenceUrls: [], source: "rpc" });
     const held = await waitFor(() => (store.get(r.id)?.pendingGate ? store.get(r.id) : null), 6000);
     expect(held.status).toBe("awaiting_final_approval");
-    expect(held.pendingGate?.summary).toContain("Possible conflicts with other ADE runs");
+    expect(held.pendingGate?.summary).toContain("Có thể xung đột với lượt chạy ADE khác");
     expect(held.pendingGate?.summary).toContain("README.md");
-    expect(held.forum.posts.some((p) => p.summary.includes("Possible conflicts"))).toBe(true);
+    expect(held.forum.posts.some((p) => p.summary.includes("Có thể xung đột"))).toBe(true);
     engine.cancelRun(r.id);
   });
 
@@ -376,7 +376,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     expect(await engine.maybeSendDigest(morning)).toBe(false);
     expect(await engine.maybeSendDigest(later)).toBe(true);
     expect(await engine.maybeSendDigest(later + 3600_000)).toBe(false);
-    expect(sent.filter((n) => n.title === "ADE daily digest")).toHaveLength(1);
+    expect(sent.filter((n) => n.title === "ADE: tóm tắt hằng ngày")).toHaveLength(1);
     engine.cancelRun("q1");
   });
 

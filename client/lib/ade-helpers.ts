@@ -58,9 +58,9 @@ export interface DocLimitDrafts {
 export type DocLimitErrors = Partial<Record<DocLimitField, string>>;
 
 const DOC_LIMIT_LABELS: Record<DocLimitField, { label: string; min: number; max: number }> = {
-  docMaxFiles: { label: "Max files", min: 5, max: 100 },
-  docMaxCharsPerFile: { label: "Max chars per file", min: 1000, max: 40000 },
-  docTotalMaxChars: { label: "Total max chars", min: 5000, max: 150000 },
+  docMaxFiles: { label: "Số file tối đa", min: 5, max: 100 },
+  docMaxCharsPerFile: { label: "Số ký tự tối đa mỗi file", min: 1000, max: 40000 },
+  docTotalMaxChars: { label: "Tổng số ký tự tối đa", min: 5000, max: 150000 },
 };
 
 /** Validates a numeric doc-limit text input against the shared Zod schema bounds. */
@@ -73,7 +73,7 @@ export function validateDocLimitField(
   if (!trimmed || !/^\d+$/.test(trimmed)) {
     return {
       valid: false,
-      error: `${meta.label} must be a whole number between ${meta.min} and ${meta.max}.`,
+      error: `${meta.label} phải là số nguyên từ ${meta.min} đến ${meta.max}.`,
     };
   }
   const num = Number(trimmed);
@@ -81,7 +81,7 @@ export function validateDocLimitField(
   if (!parsed.success) {
     return {
       valid: false,
-      error: `${meta.label} must be an integer between ${meta.min} and ${meta.max}.`,
+      error: `${meta.label} phải là số nguyên từ ${meta.min} đến ${meta.max}.`,
     };
   }
   return { valid: true, value: parsed.data };

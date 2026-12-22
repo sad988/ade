@@ -76,18 +76,18 @@ export function QueueCard({
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
         <StatusBadge
-          label={!queue ? "Queue…" : paused ? "Queue paused" : "Queue running"}
+          label={!queue ? "Hàng đợi…" : paused ? "Hàng đợi đã dừng" : "Hàng đợi đang chạy"}
           tone={!queue ? "neutral" : paused ? "warning" : "success"}
           theme={theme}
         />
         {queue ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            {queue.activeRunIds.length}/{queue.maxActiveRuns} working
+            {queue.activeRunIds.length}/{queue.maxActiveRuns} đang chạy
           </Text>
         ) : null}
       </View>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-        {waitingCount} waiting · {queue?.gateRunIds.length ?? 0} at gates · tap to add work
+        {waitingCount} đang chờ · {queue?.gateRunIds.length ?? 0} ở cổng duyệt · chạm để thêm công việc
       </Text>
     </Pressable>
   );
@@ -96,6 +96,7 @@ export function QueueCard({
 function SmallButton({
   label,
   icon,
+  a11yLabel,
   onPress,
   theme,
   primary,
@@ -103,6 +104,7 @@ function SmallButton({
 }: {
   label?: string;
   icon?: string;
+  a11yLabel?: string;
   onPress: () => void;
   theme: Theme;
   primary?: boolean;
@@ -111,7 +113,7 @@ function SmallButton({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label ?? icon}
+      accessibilityLabel={a11yLabel ?? label ?? icon}
       disabled={disabled}
       onPress={onPress}
       style={{
@@ -257,9 +259,9 @@ function PriorityStepper({
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <SmallButton icon="Minus" theme={theme} disabled={value <= RUN_PRIORITY_MIN} onPress={() => onChange(Math.max(RUN_PRIORITY_MIN, value - 1))} />
+      <SmallButton icon="Minus" a11yLabel="Giảm độ ưu tiên" theme={theme} disabled={value <= RUN_PRIORITY_MIN} onPress={() => onChange(Math.max(RUN_PRIORITY_MIN, value - 1))} />
       <Text style={{ color: theme.colors.foreground, fontWeight: "700", minWidth: 26, textAlign: "center" }}>P{value}</Text>
-      <SmallButton icon="Plus" theme={theme} disabled={value >= RUN_PRIORITY_MAX} onPress={() => onChange(Math.min(RUN_PRIORITY_MAX, value + 1))} />
+      <SmallButton icon="Plus" a11yLabel="Tăng độ ưu tiên" theme={theme} disabled={value >= RUN_PRIORITY_MAX} onPress={() => onChange(Math.min(RUN_PRIORITY_MAX, value + 1))} />
     </View>
   );
 }
@@ -381,7 +383,7 @@ export function QueueView({
       }),
     onSuccess: ({ run }) => {
       setGoal("");
-      toast.show(`Queued "${run.title}"${projectName ? ` for ${projectName}` : ""}`, { variant: "success" });
+      toast.show(`Đã thêm "${run.title}" vào hàng đợi${projectName ? ` cho ${projectName}` : ""}`, { variant: "success" });
       refreshQueue();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
@@ -390,13 +392,13 @@ export function QueueView({
   const importMutation = useMutation({
     mutationFn: () => {
       const request = importRequestFromText(importText, importFormat);
-      if (!request) throw new Error("Paste a job list or a file path first.");
+      if (!request) throw new Error("Hãy dán danh sách công việc hoặc đường dẫn file trước.");
       return importJobs({ ...request, ...(projectId ? { projectId } : {}) });
     },
     onSuccess: ({ runs, deduplicated }) => {
       setImportText("");
       toast.show(
-        `Imported ${runs.length - deduplicated} job(s)${deduplicated ? `, ${deduplicated} already queued` : ""}`,
+        `Đã nhập ${runs.length - deduplicated} công việc${deduplicated ? `, ${deduplicated} đã có trong hàng đợi` : ""}`,
         { variant: "success" },
       );
       refreshQueue();
@@ -420,7 +422,7 @@ export function QueueView({
     onSuccess: ({ template }) => {
       setTemplateName("");
       setTemplateId(template.id);
-      toast.show(`Saved template "${template.name}"`, { variant: "success" });
+      toast.show(`Đã lưu mẫu "${template.name}"`, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["ade", "templates", host.id] });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
@@ -451,7 +453,7 @@ export function QueueView({
 
   const cancelMutation = useMutation({
     mutationFn: (runId: string) => cancelRun({ runId }),
-    onSuccess: () => toast.show("Job canceled", { variant: "info" }),
+    onSuccess: () => toast.show("Đã hủy công việc", { variant: "info" }),
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
 
@@ -462,11 +464,11 @@ export function QueueView({
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 18, gap: 14 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: (theme.fontSize?.base ?? 14) + 4, fontWeight: "700" }}>
-          Work Queue
+          Hàng đợi công việc
         </Text>
         {queue ? (
           <SmallButton
-            label={queue.paused ? "Resume queue" : "Pause queue"}
+            label={queue.paused ? "Tiếp tục hàng đợi" : "Tạm dừng hàng đợi"}
             icon={queue.paused ? "Play" : "Pause"}
             theme={theme}
             disabled={pauseMutation.isPending}
@@ -478,21 +480,21 @@ export function QueueView({
       {queue?.paused ? (
         <View style={{ borderWidth: 1, borderColor: theme.colors.statusWarning, borderRadius: 8, padding: 10 }}>
           <Text style={{ color: theme.colors.statusWarning, fontSize: smSize }}>
-            Queue paused{queue.pausedReason ? `: ${queue.pausedReason}` : "."} Runs already working continue; new jobs wait.
+            Hàng đợi đã tạm dừng{queue.pausedReason ? `: ${queue.pausedReason}` : "."} Các lượt chạy đang chạy vẫn tiếp tục; công việc mới sẽ chờ.
           </Text>
         </View>
       ) : null}
       {queue && !queue.engineReady ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Starting the ADE engine and resuming interrupted runs…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Đang khởi động ADE và tiếp tục các lượt chạy bị gián đoạn…</Text>
       ) : null}
 
       <Panel theme={theme}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 22 }}>
           {[
-            [`${queue?.activeRunIds.length ?? 0}/${queue?.maxActiveRuns ?? "–"}`, "working"],
-            [String(sections.waiting.length), "waiting"],
-            [String(sections.gates.length), "waiting for you"],
-            [String(queue?.consecutiveFailures ?? 0), "failures in a row"],
+            [`${queue?.activeRunIds.length ?? 0}/${queue?.maxActiveRuns ?? "–"}`, "đang chạy"],
+            [String(sections.waiting.length), "đang chờ"],
+            [String(sections.gates.length), "chờ bạn"],
+            [String(queue?.consecutiveFailures ?? 0), "lỗi liên tiếp"],
           ].map(([value, label]) => (
             <View key={label}>
               <Text style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>{value}</Text>
@@ -502,13 +504,13 @@ export function QueueView({
         </View>
       </Panel>
 
-      <Panel title="Quick add job" theme={theme}>
+      <Panel title="Thêm nhanh công việc" theme={theme}>
         <TextInput
           value={goal}
           onChangeText={setGoal}
           multiline
           numberOfLines={4}
-          placeholder="Describe the work for ADE…"
+          placeholder="Mô tả công việc cho ADE…"
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             backgroundColor: theme.colors.surface0,
@@ -523,10 +525,10 @@ export function QueueView({
           }}
         />
         <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Project</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Dự án</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {projectRefs.length === 0 ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>No projects registered on this host.</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chưa có dự án nào trên máy chủ này.</Text>
             ) : (
               projectRefs.map((ref) => (
                 <ProjectOption
@@ -544,7 +546,7 @@ export function QueueView({
           </View>
         </View>
         <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Template</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Mẫu</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {[null, ...templates].map((t) => {
               const on = (t?.id ?? null) === templateId;
@@ -565,7 +567,7 @@ export function QueueView({
                   }}
                 >
                   <Text style={{ color: on ? theme.colors.accent : theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-                    {t ? t.name : "None"}
+                    {t ? t.name : "Không"}
                   </Text>
                 </Pressable>
               );
@@ -574,14 +576,14 @@ export function QueueView({
           {templateId ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
               {templates.find((t) => t.id === templateId)?.description ?? ""}
-              {templates.find((t) => t.id === templateId)?.builtIn ? "" : " (long-press to delete)"}
+              {templates.find((t) => t.id === templateId)?.builtIn ? "" : " (nhấn giữ để xóa)"}
             </Text>
           ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <TextInput
               value={templateName}
               onChangeText={setTemplateName}
-              placeholder="Save current choices as template…"
+              placeholder="Lưu lựa chọn hiện tại thành mẫu…"
               placeholderTextColor={theme.colors.foregroundMuted}
               style={{
                 flex: 1,
@@ -595,7 +597,7 @@ export function QueueView({
               }}
             />
             <SmallButton
-              label="Save template"
+              label="Lưu mẫu"
               theme={theme}
               disabled={!templateName.trim() || saveTemplateMutation.isPending}
               onPress={() => saveTemplateMutation.mutate()}
@@ -603,11 +605,11 @@ export function QueueView({
           </View>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Priority</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Độ ưu tiên</Text>
           <PriorityStepper value={priority} onChange={setPriorityValue} theme={theme} />
         </View>
         <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Commit type</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Loại commit</Text>
           <ChoiceChips
             options={COMMIT_TYPE_OPTIONS}
             value={commitType}
@@ -616,12 +618,12 @@ export function QueueView({
           />
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
             {commitType
-              ? `ADE commits the result locally as "${commitType}: …". Pushing is up to you.`
-              : "Auto: from the template, else guessed from the text (fix for bugs, docs, chore, … otherwise feat). Committed locally, never pushed."}
+              ? `ADE commit kết quả tại máy với dạng "${commitType}: …". Việc push do bạn quyết định.`
+              : "Tự động: lấy theo mẫu, nếu không thì đoán từ nội dung (fix cho lỗi, docs, chore, … còn lại là feat). Commit tại máy, không bao giờ push."}
           </Text>
         </View>
         <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Gate policy</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chế độ duyệt</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {GATE_POLICY_OPTIONS.map((o) => {
               const on = o.value === gatePolicy;
@@ -649,7 +651,7 @@ export function QueueView({
         </View>
         <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
           <SmallButton
-            label={submitMutation.isPending ? "Queuing…" : "Queue job"}
+            label={submitMutation.isPending ? "Đang thêm…" : "Thêm vào hàng đợi"}
             icon="ListPlus"
             primary
             theme={theme}
@@ -659,17 +661,18 @@ export function QueueView({
         </View>
       </Panel>
 
-      <Panel title="Import job file" theme={theme}>
+      <Panel title="Nhập file công việc" theme={theme}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          Paste a job list (JSON, CSV or Markdown) or the path of such a file on this host. Rows without their own project go
-          to the project selected above. Every row is checked first; if one is invalid nothing is queued.
+          Dán danh sách công việc (JSON, CSV hoặc Markdown) hoặc đường dẫn tới file như vậy trên máy chủ này. Dòng nào không
+          ghi dự án riêng sẽ thuộc dự án đã chọn ở trên. Mọi dòng được kiểm tra trước; chỉ cần một dòng không hợp lệ thì
+          không công việc nào được thêm vào hàng đợi.
         </Text>
         <TextInput
           value={importText}
           onChangeText={setImportText}
           multiline
           numberOfLines={5}
-          placeholder={'/home/me/backlog.csv\n— or —\ntitle,type,priority,goal\nLogin crash,bug,8,"Login crashes on empty password"'}
+          placeholder={'/home/me/backlog.csv\n— hoặc —\ntitle,type,priority,goal\nLỗi đăng nhập,bug,8,"Đăng nhập bị crash khi mật khẩu trống"'}
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             backgroundColor: theme.colors.surface0,
@@ -685,10 +688,10 @@ export function QueueView({
           }}
         />
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Format</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Định dạng</Text>
           <ChoiceChips
             options={[
-              { value: null, label: "Auto" },
+              { value: null, label: "Tự động" },
               { value: "json", label: "JSON" },
               { value: "csv", label: "CSV" },
               { value: "md", label: "Markdown" },
@@ -700,7 +703,7 @@ export function QueueView({
         </View>
         <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
           <SmallButton
-            label={importMutation.isPending ? "Importing…" : "Import"}
+            label={importMutation.isPending ? "Đang nhập…" : "Nhập"}
             icon="FileUp"
             primary
             theme={theme}
@@ -710,9 +713,9 @@ export function QueueView({
         </View>
       </Panel>
 
-      <Panel title="Working now" theme={theme}>
+      <Panel title="Đang chạy" theme={theme}>
         {sections.working.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>No run is working.</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Không có lượt chạy nào đang chạy.</Text>
         ) : (
           sections.working.map((run) => {
             const meta = runStatusMeta(run.status);
@@ -723,16 +726,16 @@ export function QueueView({
                 theme={theme}
                 onOpen={() => onOpenRun(run.id)}
                 leading={<StatusBadge label={meta.label} tone={meta.tone} theme={theme} />}
-                detail={`${run.targetNames.join(", ")} · started ${relativeTime(run.startedAt ?? run.createdAt)} · ${run.completedTaskCount}/${run.taskCount} tasks${run.resumeCount ? ` · resumed ${run.resumeCount}×` : ""}`}
+                detail={`${run.targetNames.join(", ")} · bắt đầu ${relativeTime(run.startedAt ?? run.createdAt)} · ${run.completedTaskCount}/${run.taskCount} tác vụ${run.resumeCount ? ` · đã tiếp tục ${run.resumeCount} lần` : ""}`}
               />
             );
           })
         )}
       </Panel>
 
-      <Panel title="Waiting for a slot" theme={theme}>
+      <Panel title="Đang chờ suất chạy" theme={theme}>
         {sections.waiting.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Nothing waiting.</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Không có gì đang chờ.</Text>
         ) : (
           sections.waiting.map((run, index) => {
             const p = run.priority ?? RUN_PRIORITY_DEFAULT;
@@ -743,7 +746,7 @@ export function QueueView({
                 theme={theme}
                 onOpen={() => onOpenRun(run.id)}
                 leading={<StatusBadge label={`#${index + 1}`} theme={theme} />}
-                detail={`${run.targetNames.join(", ")} · from ${run.intakeSource ?? "ui"} · queued ${relativeTime(run.queuedAt ?? run.createdAt)}`}
+                detail={`${run.targetNames.join(", ")} · từ ${run.intakeSource ?? "ui"} · vào hàng đợi ${relativeTime(run.queuedAt ?? run.createdAt)}`}
                 trailing={
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <PriorityStepper
@@ -751,7 +754,7 @@ export function QueueView({
                       theme={theme}
                       onChange={(next) => priorityMutation.mutate({ runId: run.id, priority: next })}
                     />
-                    <SmallButton icon="X" theme={theme} onPress={() => cancelMutation.mutate(run.id)} />
+                    <SmallButton icon="X" a11yLabel="Hủy công việc" theme={theme} onPress={() => cancelMutation.mutate(run.id)} />
                   </View>
                 }
               />
@@ -760,9 +763,9 @@ export function QueueView({
         )}
       </Panel>
 
-      <Panel title="Waiting for you" theme={theme}>
+      <Panel title="Chờ bạn" theme={theme}>
         {sections.gates.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>No approvals pending.</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Không có mục nào chờ duyệt.</Text>
         ) : (
           sections.gates.map((run) => (
             <JobRow
@@ -771,28 +774,29 @@ export function QueueView({
               theme={theme}
               onOpen={() => onOpenRun(run.id)}
               leading={
-                <StatusBadge label={run.status === "awaiting_plan_approval" ? "Plan" : "Result"} tone="warning" theme={theme} />
+                <StatusBadge label={run.status === "awaiting_plan_approval" ? "Kế hoạch" : "Kết quả"} tone="warning" theme={theme} />
               }
-              detail={`${run.targetNames.join(", ")} · ${run.taskCount} task(s)${run.gatePolicy ? ` · ${run.gatePolicy}` : ""}`}
-              trailing={<SmallButton label="Review" primary theme={theme} onPress={() => onOpenRun(run.id)} />}
+              detail={`${run.targetNames.join(", ")} · ${run.taskCount} tác vụ${run.gatePolicy ? ` · ${GATE_POLICY_OPTIONS.find((o) => o.value === run.gatePolicy)?.label ?? run.gatePolicy}` : ""}`}
+              trailing={<SmallButton label="Xem xét" primary theme={theme} onPress={() => onOpenRun(run.id)} />}
             />
           ))
         )}
       </Panel>
 
-      <Panel title="Other ways to add work" theme={theme}>
+      <Panel title="Cách khác để thêm công việc" theme={theme}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          • Ask any Paseo agent to “give this to ADE”. It uses the ade_submit_job tool (project = the agent’s
-          folder) and can check progress with ade_job_status.
+          • Nhờ bất kỳ agent Paseo nào “giao việc này cho ADE”. Agent dùng công cụ ade_submit_job (dự án = thư mục
+          của agent) và có thể theo dõi tiến độ bằng ade_job_status.
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          • Drop a job file (.json, .csv or .md) into {"<project>"}/.ade/inbox/ — fields: title, goal (or description),
-          type (feat, fix/bug, chore, docs, …), priority (0–9), gate (manual | review_plan | auto_if_green | full_auto),
-          template, project (sub-path), by, urls, id. Markdown: frontmatter = one job, or one “## ” section per job.
-          Processed files move to .ade/inbox/processed/ with a .result.json listing each job’s run.
+          • Thả file công việc (.json, .csv hoặc .md) vào {"<project>"}/.ade/inbox/ — các trường: title, goal (hoặc
+          description), type (feat, fix/bug, chore, docs, …), priority (0–9), gate (manual | review_plan | auto_if_green |
+          full_auto), template, project (đường dẫn con), by, urls, id. Markdown: frontmatter = một công việc, hoặc mỗi mục
+          “## ” là một công việc. File đã xử lý được chuyển vào .ade/inbox/processed/ kèm .result.json liệt kê lượt chạy
+          của từng công việc.
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          • Or ask a Paseo agent to “import this file into ADE” (ade_import_jobs tool).
+          • Hoặc nhờ một agent Paseo “nhập file này vào ADE” (công cụ ade_import_jobs).
         </Text>
       </Panel>
     </ScrollView>
