@@ -30,6 +30,7 @@ Optional (`verificationMode: antt`, off by default; per run via the **Formal Pro
 - **Conformance**: code tasks get the locked statements and write `<cwd>/<formalDir>/conformance/<taskId>.json`. After reviewer approval ADE raises each property to `reviewed`, `property_tested` (runs `testCommand`) or `differential_tested` (compares implementation output with `antt nf` of the prover's cases) per `conformanceMode`; shortfalls become fix turns.
 - **Final gate**: recheck into an empty cache, `antt-core --show` (proved kernel) per theorem, `antt print --standalone`, and a traceability table Requirement → Property → Theorem → Proof → Kernel → Conformance in the gate summary and the run's **Formal verification** card.
 - **Guards**: only the prover edits the model folder; nobody edits `antt-project.json`; per-run AnTT caches are never shared and are deleted with the run.
+- **ADE's own model** (`proofs/`): ADE's scheduler, gate policy, circuit breaker and commit types are modeled and proved in AnTT (slot bound, waiting order, a tight wait bound, gate fields owned by the policy, the cap for non-UI jobs, green ⇒ reviewed). `npm test` re-checks the proofs, re-checks the headline theorems with `antt-core`, and compares the model with the real `RunScheduler` on random traces whenever AnTT is available. See `proofs/README.md`.
 
 ## Forum Mode
 

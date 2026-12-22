@@ -1,0 +1,164 @@
+/**
+ * TypeScript side of the AnTT model in `proofs/`: each test exercises, on the real code, a theorem
+ * of the model (named in the test title) or a counterexample the model found in an earlier
+ * version. Runs without AnTT; `proofs.antt.test.ts` checks the model itself.
+ */
+import { describe, expect, it } from "vitest";
+import { commitSubject, splitCommitPrefix } from "../server/continuous-extras";
+import { isRunGreen } from "../server/debate-engine";
+import { mergeTemplateConfig } from "../server/job-templates";
+import { AGING_PASSES, capGatePolicy, gatePolicyConfig, type GatePolicyName, RESUME_BOOST, RunScheduler, withoutGateFields } from "../server/scheduler";
+import { CommitTypeSchema, normalizeCommitType } from "../shared/contracts";
+
+const req = (kind: "fresh" | "resume", priority: number, q: number, bypassPause = false) => ({
+  kind,
+  priority,
+  queuedAt: new Date(Date.UTC(2026, 0, 1) + q * 1000).toISOString(),
+  ...(bypassPause ? { bypassPause } : {}),
+});
+
+/** Bound of L3 for a waiter with base score `base`, before the waiters still ahead of it. */
+const agedAfter = (base: number) => AGING_PASSES * (2 * RESUME_BOOST - base);
+
+/** Runs `step` until run `w` holds a slot; returns how many runs started meanwhile (w included). */
+function startsUntil(s: RunScheduler, w: string, step: (i: number) => void, max = 10_000): number {
+  let starts = 0;
+  for (let i = 0; i < max; i++) {
+    const before = new Set(s.snapshot().activeRunIds);
+    step(i);
+    starts += s.snapshot().activeRunIds.filter((x) => !before.has(x)).length;
+    if (s.isActive(w)) return starts;
+  }
+  return -1;
+}
+
+describe("scheduler (proofs/src/Scheduler.antt)", () => {
+  it("S1d (by design): lowering the limit drains, it evicts nobody", () => {
+    const s = new RunScheduler({ limit: 2 });
+    void s.acquire("1", req("fresh", 5, 0));
+    void s.acquire("2", req("fresh", 5, 1));
+    s.setLimit(1);
+    expect(s.snapshot()).toMatchObject({ limit: 1, activeRunIds: ["1", "2"] });
+  });
+
+  it("S2: a paused queue starts only bypassPause and resume waiters", () => {
+    for (const [r, expected] of [
+      [req("fresh", 5, 0, true), true],
+      [req("resume", 5, 0), true],
+      [req("fresh", 9, 0), false],
+    ] as const) {
+      const s = new RunScheduler({ limit: 1, paused: true });
+      void s.acquire("x", r).catch(() => {});
+      expect(s.isActive("x")).toBe(expected);
+    }
+  });
+
+  it("I1/I2: a second acquire of a waiting run adds no waiter (round 1 counterexample S4b)", () => {
+    const s = new RunScheduler({ limit: 1 });
+    void s.acquire("1", req("fresh", 5, 0));
+    const p1 = s.acquire("2", req("fresh", 5, 1));
+    expect(s.acquire("2", req("resume", 9, 1))).toBe(p1);
+    expect(s.snapshot().waitingRunIds).toEqual(["2"]);
+    s.release("1");
+    expect(s.isActive("2")).toBe(true);
+    s.release("2"); // waits at a gate
+    expect(s.isActive("2")).toBe(false);
+    expect(s.snapshot().waitingRunIds).toEqual([]);
+  });
+
+  it("L4: a fresh priority-9 job is no longer starved by two resumed runs cycling through gates (round 1 S6)", () => {
+    const s = new RunScheduler({ limit: 1 });
+    void s.acquire("1", req("resume", 0, 5));
+    void s.acquire("0", req("fresh", 9, 0));
+    void s.acquire("2", req("resume", 0, 5));
+    let k = 0;
+    const n = startsUntil(s, "0", () => {
+      const r = k++ % 2 === 0 ? "1" : "2";
+      s.release(r);
+      if (!s.isActive("0")) void s.acquire(r, req("resume", 0, 5));
+    });
+    expect(n).toBeGreaterThan(0);
+    expect(n).toBeLessThanOrEqual(agedAfter(9) + 2);
+  });
+
+  it("L4: a priority-4 job overtakes a stream of priority-5 newcomers (round 1 S6')", () => {
+    const s = new RunScheduler({ limit: 1 });
+    void s.acquire("h0", req("fresh", 5, 0));
+    void s.acquire("low", req("fresh", 4, 0));
+    const n = startsUntil(s, "low", (i) => {
+      void s.acquire(`h${i + 1}`, req("fresh", 5, i + 1));
+      s.release(`h${i}`);
+    });
+    expect(n).toBeGreaterThan(0);
+    expect(n).toBeLessThanOrEqual(agedAfter(4) + 2);
+  });
+
+  it("L3 is tight: fresh priority 0 against a stream of earlier-queued resumed priority-9 runs", () => {
+    const s = new RunScheduler({ limit: 1 });
+    void s.acquire("h0", req("resume", 9, 0));
+    void s.acquire("w", req("fresh", 0, 1));
+    const n = startsUntil(s, "w", (i) => {
+      void s.acquire(`h${i + 1}`, req("resume", 9, 0));
+      s.release(`h${i}`);
+    });
+    // base 0: aged after 40 passes; one other waiter is left then, so the bound is 40 + 2 − 1.
+    expect(n).toBeGreaterThanOrEqual(agedAfter(0));
+    expect(n).toBeLessThanOrEqual(agedAfter(0) + 1);
+  });
+});
+
+describe("gate policy (proofs/src/Gate.antt)", () => {
+  const P: GatePolicyName[] = ["manual", "review_plan", "auto_if_green", "full_auto"];
+
+  it("G10b: capGatePolicy never raises a policy and keeps one within the cap", () => {
+    for (const p of P) {
+      for (const c of P) {
+        expect(capGatePolicy(p, c)).toBe(P.indexOf(p) <= P.indexOf(c) ? p : c);
+      }
+    }
+  });
+
+  it("G6: the gate fields of a job always equal its policy's, whatever template and job override", () => {
+    const evil = {
+      requirePlanApproval: false,
+      requireFinalApproval: false,
+      approvalTimeoutMinutes: 5,
+      onPlanTimeout: "auto_approve",
+      onFinalTimeout: "auto_approve",
+      finalAutoApproveIfGreen: true,
+      maxDebateRounds: 1,
+    };
+    for (const p of P) {
+      // the expression prepareJob uses (server/debate-engine.ts)
+      const cfg = { ...withoutGateFields(mergeTemplateConfig(evil as never, { requireFinalApproval: true } as never)), ...gatePolicyConfig(p) };
+      expect(cfg).toEqual({ maxDebateRounds: 1, ...gatePolicyConfig(p) });
+    }
+  });
+
+  it("G7/G8: green needs an approved review for every code task, even with reviews off; formal tasks need none", () => {
+    const base = { executions: [{ taskId: "t1", status: "completed" }], tasksPlan: [{ id: "t1", kind: "code" }], formal: null };
+    expect(isRunGreen({ ...base, config: { maxReviewCycles: 0 } } as never)).toBe(false);
+    expect(isRunGreen({ ...base, config: { maxReviewCycles: 2 } } as never)).toBe(false);
+    expect(
+      isRunGreen({ ...base, executions: [{ taskId: "t1", status: "completed", lastReviewVerdict: "APPROVED" }], config: { maxReviewCycles: 0 } } as never),
+    ).toBe(true);
+    expect(isRunGreen({ executions: [{ taskId: "f", status: "completed" }], tasksPlan: [{ id: "f", kind: "formal" }], formal: null, config: {} } as never)).toBe(true);
+    expect(isRunGreen({ executions: [], tasksPlan: [], formal: null, config: {} } as never)).toBe(false);
+  });
+});
+
+describe("commit types (proofs/src/CommitType.antt)", () => {
+  it("C4: every alias is stripped as a title prefix and normalizes (round 1 counterexample)", () => {
+    const run = (title: string) => ({ id: "ade-x-abcde", title, goal: title, intake: undefined }) as never;
+    const aliases: Record<string, string> = { bug: "fix", bugs: "fix", bugfix: "fix", hotfix: "fix", feature: "feat", features: "feat", doc: "docs", tests: "test" };
+    for (const [alias, type] of Object.entries(aliases)) {
+      expect(normalizeCommitType(alias)).toBe(type);
+      expect(CommitTypeSchema.parse(alias)).toBe(type);
+      for (const title of [`${alias}: do it`, `${alias.toUpperCase()}(core)!: do it`]) {
+        expect(splitCommitPrefix(title)).toEqual({ type, rest: "do it" });
+        expect(commitSubject(run(title))).toBe(`${type}: do it`);
+      }
+    }
+    expect(splitCommitPrefix("fixture: x").type).toBeNull(); // a type word followed by letters is no prefix
+  });
+});

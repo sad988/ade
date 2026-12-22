@@ -16,7 +16,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:proofs": "vitest run tests/proofs.antt.test.ts tests/proofs-model.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.5",

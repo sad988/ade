@@ -1,0 +1,69 @@
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- Circuit breaker, recordOutcome (debate-engine.ts:804-831) and setQueuePaused (661-670).
+-- ============================================================================
+pub record Q : Type 0 where
+  fails : ℕ
+  qpaused : Bool
+
+pub data Ev : Type 0 where
+  evCompleted : Ev
+  evFailed : Ev
+  evCanceled : Ev
+  -- setQueuePaused(true) / setQueuePaused(false) (the latter resets consecutiveFailures)
+  evUserPause : Ev
+  evUserResume : Ev
+
+-- th = settings.pauseQueueAfterFailures (0 disables the breaker)
+pub record' : ℕ → Q → Ev → Q
+record' th q evCompleted = record { fails = 0; qpaused = q.qpaused }
+record' th q evFailed =
+  cond (ltb 0 th && leb th (suc q.fails) && not q.qpaused)
+    (record { fails = suc q.fails; qpaused = true })
+    (record { fails = suc q.fails; qpaused = q.qpaused })
+record' th q evCanceled = q
+record' th q evUserPause = record { fails = q.fails; qpaused = true }
+record' th q evUserResume = record { fails = 0; qpaused = false }
+
+pub runQ : ℕ → Q → List Ev → Q
+runQ th q [] = q
+runQ th q (e ∷ es) = runQ th (record' th q e) es
+
+abbrev pub BInv : ℕ → Q → Type 0
+BInv th q = q.qpaused ≡ false → q.fails < th
+
+pub breaker-step : (th : ℕ) (q : Q) (e : Ev) → 0 < th → BInv th q → BInv th (record' th q e)
+unfolding record'
+breaker-step th q evCompleted h i = λ p. omega
+breaker-step th q evFailed h i = grind_qf
+breaker-step th q evCanceled h i = i
+breaker-step th q evUserPause h i = grind_qf
+breaker-step th q evUserResume h i = λ p. omega
+
+-- B1. With a threshold th > 0, the queue is never left running (unpaused) after th consecutive
+-- failures: unpaused ⇒ consecutiveFailures < th, for every sequence of outcomes and user actions.
+pub B1-breaker-trips : (th : ℕ) (es : List Ev) → 0 < th → BInv th (runQ th (record { fails = 0; qpaused = false }) es)
+unfolding runQ
+B1-breaker-trips th es h = go (record { fails = 0; qpaused = false }) es (λ p. h)
+  where
+    go : (q : Q) (es2 : List Ev) → BInv th q → BInv th (runQ th q es2)
+    go q [] i = i
+    go q (e ∷ rest) i = go (record' th q e) rest (breaker-step th q e h i)
+
+-- B1b. Three failed runs in a row trip the breaker at threshold 3. (Gate.G9b: a run without a
+-- final gate whose tasks did not all complete is now such a failed run; before, a partial failure
+-- ended "completed" and reset the count.)
+pub q0 : Q
+q0 = record { fails = 0; qpaused = false }
+
+pub tripped : Q → Bool
+tripped q = q.qpaused
+
+pub B1b-three-failures-trip : tripped (runQ 3 q0 (evFailed ∷ evFailed ∷ evFailed ∷ [])) ≡ true
+unfolding runQ record' q0 tripped
+B1b-three-failures-trip = refl

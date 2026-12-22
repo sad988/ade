@@ -1,0 +1,1627 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from native.Bool use eqb, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, not, beq, or-true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- RunScheduler, server/scheduler.ts:50-203 (version with ageing). Run ids are naturals; `active`
+-- is the Set of run ids holding a slot (kept duplicate-free by addSet); `waiters` is the array in
+-- insertion order.
+-- ============================================================================
+
+-- A waiter (scheduler.ts:24-41). queuedAt is an ISO-8601 string compared with plain `<`; here a
+-- natural with the same order (assumption: all queuedAt strings have one ISO format).
+pub record Waiter : Type 0 where
+  rid : ℕ
+  resume : Bool
+  prio : ℕ
+  qat : ℕ
+  seq : ℕ
+  bypass : Bool
+  passed : ℕ
+
+pub record Sched : Type 0 where
+  limit : ℕ
+  paused : Bool
+  active : List ℕ
+  waiters : List Waiter
+  nextSeq : ℕ
+  -- instrumentation, not in the code: each start made by the last operation, with the other
+  -- waiters as they were when it was picked
+  started : List (Waiter × List Waiter)
+
+-- ---------------------------------------------------------------------------
+-- small list library (native ℕ)
+pub len {ℓ} : {A : Type ℓ} → List A → ℕ
+len [] = 0
+len (x ∷ xs) = suc (len xs)
+
+pub allB {ℓ} : {A : Type ℓ} → (A → Bool) → List A → Bool
+allB f [] = true
+allB f (x ∷ xs) = f x && allB f xs
+
+pub anyB {ℓ} : {A : Type ℓ} → (A → Bool) → List A → Bool
+anyB f [] = false
+anyB f (x ∷ xs) = f x || anyB f xs
+
+pub filterB {ℓ} : {A : Type ℓ} → (A → Bool) → List A → List A
+filterB f [] = []
+filterB f (x ∷ xs) = cond (f x) (x ∷ filterB f xs) (filterB f xs)
+
+pub sumN {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ
+sumN g [] = 0
+sumN g (x ∷ xs) = g x + sumN g xs
+
+pub mapW : (Waiter → Waiter) → List Waiter → List Waiter
+mapW f [] = []
+mapW f (w ∷ ws) = f w ∷ mapW f ws
+
+pub memb : ℕ → List ℕ → Bool
+memb r xs = anyB (λ x. eqb x r) xs
+
+-- Set.add / Set.delete
+pub addSet : ℕ → List ℕ → List ℕ
+addSet r xs = cond (memb r xs) xs (r ∷ xs)
+
+pub delSet : ℕ → List ℕ → List ℕ
+delSet r xs = filterB (λ x. not (eqb x r)) xs
+
+-- ---------------------------------------------------------------------------
+-- ordering (scheduler.ts:171-180, 201-203).
+--   score = priority + (resume ? RESUME_BOOST = 10 : 0) + floor(passed / AGING_PASSES = 2)
+--   higher score first; then queuedAt `<`; then seq.
+pub base : Waiter → ℕ
+base w = w.prio + cond w.resume 10 0
+
+pub score : Waiter → ℕ
+score w = base w + w.passed / 2
+
+pub before : Waiter → Waiter → Bool
+before a b =
+  cond (eqb (score a) (score b))
+    (cond (eqb a.qat b.qat) (ltb a.seq b.seq) (ltb a.qat b.qat))
+    (ltb (score b) (score a))
+
+-- canStart (scheduler.ts:182-184)
+pub elig : Bool → Waiter → Bool
+elig paused w = w.resume || w.bypass || not paused
+
+-- `this.ordered().find(canStart)` and `this.waiters.filter((w) => w !== next)`: the first eligible
+-- waiter in comparator order, and the array without that one object. Scanning from the back, a
+-- waiter replaces the best one of the tail unless that one sorts strictly before it.
+pub consider : Bool → Waiter → List Waiter → Option (Waiter × List Waiter) → Option (Waiter × List Waiter)
+consider p w ws none = cond (elig p w) (some (w, ws)) none
+consider p w ws (some vr) = cond (elig p w && not (before vr.0 w)) (some (w, ws)) (some (vr.0, w ∷ vr.1))
+
+pub extract : Bool → List Waiter → Option (Waiter × List Waiter)
+extract p [] = none
+extract p (w ∷ ws) = consider p w ws (extract p ws)
+
+-- `for (const w of this.waiters) if (this.canStart(w)) w.passed++` (scheduler.ts:191-193)
+pub age : Bool → Waiter → Waiter
+age p v = cond (elig p v) (record v { passed = suc v.passed }) v
+
+-- one iteration of the while loop after the pick (scheduler.ts:190-196)
+pub picked : Sched → Waiter × List Waiter → Sched
+picked s wr =
+  record s { active = addSet wr.0.rid s.active; waiters = mapW (age s.paused) wr.1; started = s.started ++ ((wr.0, wr.1) ∷ []) }
+
+pub afterPick : (Sched → Sched) → Sched → Option (Waiter × List Waiter) → Sched
+afterPick k s none = s
+afterPick k s (some wr) = k (picked s wr)
+
+-- `while (this.active.size < this.limit) { … }` with fuel; pump gives it len waiters, which is
+-- enough: every iteration removes one waiter (pump-wc).
+pub pumpF : ℕ → Sched → Sched
+pumpF zero s = s
+pumpF (suc f) s = cond (ltb (len s.active) s.limit) (afterPick (pumpF f) s (extract s.paused s.waiters)) s
+
+pub pump : Sched → Sched
+pump s = pumpF (len s.waiters) s
+
+-- ---------------------------------------------------------------------------
+-- operations (public methods). `started` is reset at the start of each operation.
+pub data Op : Type 0 where
+  -- setLimit(n) (64-70)
+  opSetLimit : ℕ → Op
+  -- setPaused(b) (72-77)
+  opSetPaused : Bool → Op
+  -- reprioritize(runId, priority) (88-97)
+  opReprio : ℕ → ℕ → Op
+  -- acquire(runId, { kind, priority, queuedAt, bypassPause }) (105-137): rid resume prio qat bypass
+  opAcquire : ℕ → Bool → ℕ → ℕ → Bool → Op
+  -- the abort listener of the waiter with this seq (116-121)
+  opAbort : ℕ → Op
+  -- release(runId) (140-144)
+  opRelease : ℕ → Op
+  -- forget(runId) (147-160)
+  opForget : ℕ → Op
+
+pub max1 : ℕ → ℕ
+max1 zero = 1
+max1 (suc n) = suc n
+
+pub fresh : Sched → Sched
+fresh s = record s { started = [] }
+
+pub setPrio : ℕ → ℕ → Waiter → Waiter
+setPrio r p w = cond (eqb w.rid r) (record w { prio = p }) w
+
+pub newWaiter : Sched → ℕ → Bool → ℕ → ℕ → Bool → Waiter
+newWaiter s r k p q b = record { rid = r; resume = k; prio = p; qat = q; seq = s.nextSeq; bypass = b; passed = 0 }
+
+pub isWaiting : ℕ → List Waiter → Bool
+isWaiting r ws = anyB (λ w. eqb w.rid r) ws
+
+pub step : Sched → Op → Sched
+step s (opSetLimit n) =
+  cond (eqb (max1 n) s.limit) (fresh s) (pump (record (fresh s) { limit = max1 n }))
+step s (opSetPaused b) =
+  cond (beq b s.paused) (fresh s) (pump (record (fresh s) { paused = b }))
+step s (opReprio r p) = record (fresh s) { waiters = mapW (setPrio r p) s.waiters }
+step s (opAcquire r k p q b) =
+  cond (memb r s.active || isWaiting r s.waiters) (fresh s)
+    (pump (record (fresh s) { waiters = s.waiters ++ (newWaiter s r k p q b ∷ []); nextSeq = suc s.nextSeq }))
+step s (opAbort n) = record (fresh s) { waiters = filterB (λ w. not (eqb w.seq n)) s.waiters }
+step s (opRelease r) =
+  cond (memb r s.active) (pump (record (fresh s) { active = delSet r s.active })) (fresh s)
+step s (opForget r) =
+  cond (memb r s.active || anyB (λ w. eqb w.rid r) s.waiters)
+    (pump (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters }))
+    (fresh s)
+
+pub run : Sched → List Op → Sched
+run s [] = s
+run s (o ∷ os) = run (step s o) os
+
+-- `new RunScheduler({ limit, paused })`
+pub init : ℕ → Bool → Sched
+init l p = record { limit = max1 l; paused = p; active = []; waiters = []; nextSeq = 0; started = [] }
+
+pub firsts : List (Waiter × List Waiter) → List ℕ
+firsts [] = []
+firsts (pr ∷ prs) = pr.0.rid ∷ firsts prs
+
+-- sanity: limit 1; fresh run 1 takes the slot; 2 (prio 3) and 3 (prio 9) wait; 1 releases: 3 starts.
+pub sanity-1 : (run (init 1 false) (opAcquire 1 false 0 0 false ∷ opAcquire 2 false 3 1 false ∷ opAcquire 3 false 9 2 false ∷ opRelease 1 ∷ [])).active ≡ (3 ∷ [])
+unfolding run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW
+sanity-1 = refl
+
+-- sanity: ageing. Fresh prio 4 waits; a prio-5 job arrives behind each release; after two passes
+-- the prio-4 job (score 4 + 1 = 5, earlier queuedAt) beats the next prio-5 newcomer.
+pub sanity-age : firsts (run (init 1 false) (opAcquire 10 false 5 0 false ∷ opAcquire 1 false 4 0 false ∷
+    opAcquire 11 false 5 1 false ∷ opRelease 10 ∷ opAcquire 12 false 5 2 false ∷ opRelease 11 ∷
+    opAcquire 13 false 5 3 false ∷ opRelease 12 ∷ [])).started ≡ (1 ∷ [])
+unfolding run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW firsts
+sanity-age = refl
+
+-- ============================================================================
+-- P0. The comparator is a strict weak order, total on distinct seq (seq comes from this.seq++).
+-- So Array.prototype.sort is well defined on it, and `ordered().find(canStart)` is THE least
+-- eligible waiter, which is what `extract` computes. (Scores are any naturals here.)
+-- ============================================================================
+pub before-irrefl : (a : Waiter) → before a a ≡ false
+unfolding before
+before-irrefl a = grind_qf
+
+pub before-asym : (a b : Waiter) → before a b ≡ true → before b a ≡ false
+unfolding before
+before-asym a b h = grind_qf
+
+pub before-negtrans : (a b c : Waiter) → before a c ≡ true → (before a b || before b c) ≡ true
+unfolding before
+before-negtrans a b c h = grind_qf
+
+pub before-total : (a b : Waiter) → (eqb a.seq b.seq ≡ false) → (before a b || before b a) ≡ true
+unfolding before
+before-total a b h = grind_qf
+
+-- What "not sorted before" says: v's score is at most w's, and on equal score w's queuedAt is
+-- earlier, or equal with w's seq not later.
+pub maxOk : Bool → Waiter → Waiter → Bool
+maxOk p w v =
+  not (elig p v) ||
+  (leb (score v) (score w) &&
+   (not (eqb (score v) (score w)) || ltb w.qat v.qat || (eqb w.qat v.qat && leb w.seq v.seq)))
+
+pub not-before-max : (p : Bool) (w v : Waiter) → not (elig p v && before v w) ≡ true → maxOk p w v ≡ true
+unfolding before maxOk
+not-before-max p w v h = grind_qf
+
+-- ============================================================================
+-- Lists
+-- ============================================================================
+pub and-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true true b h = (refl, h)
+and-true false b h = grind_qf
+
+pub not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true true h = grind_qf
+not-true false h = refl
+
+pub allB-imp {ℓ} : {A : Type ℓ} (f g : A → Bool) → ((x : A) → f x ≡ true → g x ≡ true) → (xs : List A) → allB f xs ≡ true → allB g xs ≡ true
+unfolding allB
+allB-imp f g fg [] h = refl
+allB-imp f g fg (x ∷ xs) h =
+  let p = and-true (f x) (allB f xs) h in
+  rw (fg x p.0, allB-imp f g fg xs p.1) refl
+
+pub allB-and {ℓ} : {A : Type ℓ} (f g : A → Bool) (xs : List A) → allB f xs ≡ true → allB g xs ≡ true → allB (λ x. f x && g x) xs ≡ true
+unfolding allB
+allB-and f g [] h1 h2 = refl
+allB-and f g (x ∷ xs) h1 h2 =
+  let p = and-true (f x) (allB f xs) h1 in
+  let q = and-true (g x) (allB g xs) h2 in
+  rw (p.0, q.0, allB-and f g xs p.1 q.1) refl
+
+pub allB-append {ℓ} : {A : Type ℓ} (f : A → Bool) (xs ys : List A) → allB f (xs ++ ys) ≡ (allB f xs && allB f ys)
+unfolding allB
+allB-append f [] ys = refl
+allB-append f (x ∷ xs) ys = grind_qf (allB-append f xs ys)
+
+pub sumN-append {ℓ} : {A : Type ℓ} (g : A → ℕ) (xs ys : List A) → sumN g (xs ++ ys) ≡ sumN g xs + sumN g ys
+unfolding sumN
+sumN-append g [] ys = omega
+sumN-append g (x ∷ xs) ys = omega (sumN-append g xs ys)
+
+pub len-append-one {ℓ} : {A : Type ℓ} (xs : List A) (y : A) → len (xs ++ (y ∷ [])) ≡ suc (len xs)
+unfolding len
+len-append-one [] y = refl
+len-append-one (x ∷ xs) y = rw (len-append-one xs y) refl
+
+pub len-filter {ℓ} : {A : Type ℓ} (f : A → Bool) (xs : List A) → len (filterB f xs) ≤ len xs
+unfolding len filterB
+len-filter f [] = omega
+len-filter f (x ∷ xs) = grind (len-filter f xs)
+
+pub len-mapW : (f : Waiter → Waiter) (xs : List Waiter) → len (mapW f xs) ≡ len xs
+unfolding len mapW
+len-mapW f [] = refl
+len-mapW f (x ∷ xs) = rw (len-mapW f xs) refl
+
+pub allB-filter {ℓ} : {A : Type ℓ} (g f : A → Bool) (xs : List A) → allB g xs ≡ true → allB g (filterB f xs) ≡ true
+unfolding allB filterB
+allB-filter g f [] h = refl
+allB-filter g f (x ∷ xs) h = grind_qf (allB-filter g f xs (and-true (g x) (allB g xs) h).1)
+
+-- a property of waiters that a map does not change
+pub allB-mapW : (g : Waiter → Bool) (f : Waiter → Waiter) → ((v : Waiter) → g (f v) ≡ g v) → (xs : List Waiter) →
+  allB g (mapW f xs) ≡ allB g xs
+unfolding allB mapW
+allB-mapW g f e [] = refl
+allB-mapW g f e (x ∷ xs) = rw (e x, allB-mapW g f e xs) refl
+
+pub sumN-mapW : (g : Waiter → ℕ) (f : Waiter → Waiter) → ((v : Waiter) → g (f v) ≡ g v) → (xs : List Waiter) →
+  sumN g (mapW f xs) ≡ sumN g xs
+unfolding sumN mapW
+sumN-mapW g f e [] = refl
+sumN-mapW g f e (x ∷ xs) = rw (e x, sumN-mapW g f e xs) refl
+
+pub sumN-mapW-le : (g h : Waiter → ℕ) (f : Waiter → Waiter) → ((v : Waiter) → g (f v) ≤ h v) → (xs : List Waiter) →
+  sumN g (mapW f xs) ≤ sumN h xs
+unfolding sumN mapW
+sumN-mapW-le g h f e [] = omega
+sumN-mapW-le g h f e (x ∷ xs) = omega (e x, sumN-mapW-le g h f e xs)
+
+pub sumN-filter-le {ℓ} : {A : Type ℓ} (g : A → ℕ) (f : A → Bool) (xs : List A) → sumN g (filterB f xs) ≤ sumN g xs
+unfolding sumN filterB
+sumN-filter-le g f [] = omega
+sumN-filter-le g f (x ∷ xs) = grind (sumN-filter-le g f xs)
+
+-- a filter that drops only items where g is 0 keeps the sum
+pub sumN-filter-eq {ℓ} : {A : Type ℓ} (g : A → ℕ) (f : A → Bool) (xs : List A) →
+  allB (λ x. f x || eqb (g x) 0) xs ≡ true → sumN g (filterB f xs) ≡ sumN g xs
+unfolding sumN filterB allB
+sumN-filter-eq g f [] h = refl
+sumN-filter-eq g f (x ∷ xs) h =
+  let p = and-true (f x || eqb (g x) 0) (allB (λ y. f y || eqb (g y) 0) xs) h in
+  grind (sumN-filter-eq g f xs p.1)
+
+-- ============================================================================
+-- P1. What `extract` (= ordered().find + filter) returns.
+-- ============================================================================
+abbrev pub ExtractSpec : Bool → List Waiter → Option (Waiter × List Waiter) → Type 0
+ExtractSpec p ws none = allB (λ v. not (elig p v)) ws ≡ true
+ExtractSpec p ws (some wr) =
+  (elig p wr.0 ≡ true) ×
+  (allB (λ v. not (elig p v && before v wr.0)) wr.1 ≡ true) ×
+  (len ws ≡ suc (len wr.1)) ×
+  ((g : Waiter → Bool) → allB g ws ≡ allB g (wr.0 ∷ wr.1)) ×
+  ((g : Waiter → ℕ) → sumN g ws ≡ g wr.0 + sumN g wr.1)
+
+pub cnone-help : (p : Bool) (w : Waiter) (ws : List Waiter) (b : Bool) → elig p w ≡ b →
+  allB (λ v. not (elig p v)) ws ≡ true → ExtractSpec p (w ∷ ws) (cond b (some (w, ws)) none)
+unfolding allB len sumN
+cnone-help p w ws true e h =
+  (e, allB-imp (λ v. not (elig p v)) (λ v. not (elig p v && before v w)) (λ v hv. grind_qf) ws h, refl, λ g. refl, λ g. refl)
+cnone-help p w ws false e h = rw e h
+
+pub csome-help : (p : Bool) (w : Waiter) (ws : List Waiter) (vr : Waiter × List Waiter) (c : Bool) →
+  (elig p w && not (before vr.0 w)) ≡ c → ExtractSpec p ws (some vr) →
+  ExtractSpec p (w ∷ ws) (cond c (some (w, ws)) (some (vr.0, w ∷ vr.1)))
+unfolding allB len sumN
+csome-help p w ws vr true e h =
+  let ee = and-true (elig p w) (not (before vr.0 w)) e in
+  let k = allB-imp (λ v. not (elig p v && before v vr.0)) (λ v. not (elig p v && before v w))
+            (λ v hv. grind_qf (before-negtrans v vr.0 w)) vr.1 h.1 in
+  (ee.0, rw (h.3 (λ v. not (elig p v && before v w))) grind_qf, refl, λ g. refl, λ g. refl)
+csome-help p w ws vr false e h =
+  (h.0, grind_qf (before-asym vr.0 w, h.1), rw h.2 refl, λ g. grind_qf (h.3 g), λ g. omega (h.4 g))
+
+pub consider-spec : (p : Bool) (w : Waiter) (ws : List Waiter) (o : Option (Waiter × List Waiter)) →
+  ExtractSpec p ws o → ExtractSpec p (w ∷ ws) (consider p w ws o)
+unfolding consider
+consider-spec p w ws none h = cnone-help p w ws (elig p w) refl h
+consider-spec p w ws (some vr) h = csome-help p w ws vr (elig p w && not (before vr.0 w)) refl h
+
+pub extract-spec : (p : Bool) (ws : List Waiter) → ExtractSpec p ws (extract p ws)
+unfolding extract allB
+extract-spec p [] = refl
+extract-spec p (w ∷ ws) = consider-spec p w ws (extract p ws) (extract-spec p ws)
+
+pub shrink : (p : Bool) (ws : List Waiter) (wr : Waiter × List Waiter) → ExtractSpec p ws (some wr) →
+  (g : Waiter → Bool) → allB g ws ≡ true → (g wr.0 ≡ true) × (allB g wr.1 ≡ true)
+unfolding allB
+shrink p ws wr sp g h = and-true (g wr.0) (allB g wr.1) (sym (sp.3 g) ∙ h)
+
+-- ============================================================================
+-- The pump loop: one induction principle for all its properties.
+-- ============================================================================
+pub pump-pick :
+  (P : ℕ → Sched → Type 0) (Q : Sched → Type 0) →
+  ((f : ℕ) (s : Sched) → P (suc f) s → ltb (len s.active) s.limit ≡ true → ExtractSpec s.paused s.waiters none → Q s) →
+  ((f : ℕ) (s : Sched) (wr : Waiter × List Waiter) → P (suc f) s → ltb (len s.active) s.limit ≡ true →
+     ExtractSpec s.paused s.waiters (some wr) → P f (picked s wr)) →
+  (f : ℕ) (s : Sched) → P (suc f) s → ltb (len s.active) s.limit ≡ true →
+  ((s2 : Sched) → P f s2 → Q (pumpF f s2)) →
+  (o : Option (Waiter × List Waiter)) → ExtractSpec s.paused s.waiters o → Q (afterPick (pumpF f) s o)
+unfolding afterPick
+pump-pick P Q sn nx f s h e ih none sp = sn f s h e sp
+pump-pick P Q sn nx f s h e ih (some wr) sp = ih (picked s wr) (nx f s wr h e sp)
+
+pub pump-cond :
+  (P : ℕ → Sched → Type 0) (Q : Sched → Type 0) →
+  ((f : ℕ) (s : Sched) → P (suc f) s → ltb (len s.active) s.limit ≡ false → Q s) →
+  ((f : ℕ) (s : Sched) → P (suc f) s → ltb (len s.active) s.limit ≡ true → ExtractSpec s.paused s.waiters none → Q s) →
+  ((f : ℕ) (s : Sched) (wr : Waiter × List Waiter) → P (suc f) s → ltb (len s.active) s.limit ≡ true →
+     ExtractSpec s.paused s.waiters (some wr) → P f (picked s wr)) →
+  (f : ℕ) (s : Sched) → P (suc f) s → ((s2 : Sched) → P f s2 → Q (pumpF f s2)) →
+  (b : Bool) → ltb (len s.active) s.limit ≡ b → Q (cond b (afterPick (pumpF f) s (extract s.paused s.waiters)) s)
+pump-cond P Q sf sn nx f s h ih true e = pump-pick P Q sn nx f s h e ih (extract s.paused s.waiters) (extract-spec s.paused s.waiters)
+pump-cond P Q sf sn nx f s h ih false e = sf f s h e
+
+pub pump-ind :
+  (P : ℕ → Sched → Type 0) (Q : Sched → Type 0) →
+  ((s : Sched) → P zero s → Q s) →
+  ((f : ℕ) (s : Sched) → P (suc f) s → ltb (len s.active) s.limit ≡ false → Q s) →
+  ((f : ℕ) (s : Sched) → P (suc f) s → ltb (len s.active) s.limit ≡ true → ExtractSpec s.paused s.waiters none → Q s) →
+  ((f : ℕ) (s : Sched) (wr : Waiter × List Waiter) → P (suc f) s → ltb (len s.active) s.limit ≡ true →
+     ExtractSpec s.paused s.waiters (some wr) → P f (picked s wr)) →
+  (f : ℕ) (s : Sched) → P f s → Q (pumpF f s)
+unfolding pumpF
+pump-ind P Q s0 sf sn nx zero s h = s0 s h
+pump-ind P Q s0 sf sn nx (suc f) s h =
+  pump-cond P Q sf sn nx f s h (λ s2 h2. pump-ind P Q s0 sf sn nx f s2 h2) (ltb (len s.active) s.limit) refl
+
+pub len-addSet : (x : ℕ) (xs : List ℕ) → len (addSet x xs) ≤ suc (len xs)
+unfolding addSet len
+len-addSet x xs = grind
+
+pub memb-addSet-false : (r x : ℕ) (xs : List ℕ) → memb r xs ≡ false → eqb x r ≡ false → memb r (addSet x xs) ≡ false
+unfolding addSet memb anyB
+memb-addSet-false r x xs h e = grind_qf
+
+pub allB-len0 {ℓ} : {A : Type ℓ} (g : A → Bool) (xs : List A) → len xs ≤ 0 → allB g xs ≡ true
+unfolding allB len
+allB-len0 g [] h = refl
+allB-len0 g (x ∷ xs) h = absurd omega
+
+pub pump-fields : (f : ℕ) (s : Sched) → ((pumpF f s).limit ≡ s.limit) × ((pumpF f s).paused ≡ s.paused)
+unfolding picked
+pump-fields f s =
+  pump-ind (λ k x. (x.limit ≡ s.limit) × (x.paused ≡ s.paused)) (λ x. (x.limit ≡ s.limit) × (x.paused ≡ s.paused))
+    (λ x h. h) (λ k x h e. h) (λ k x h e sp. h) (λ k x wr h e sp. h) f s (refl, refl)
+
+-- P1a. The pump never fills a slot past the limit.
+pub pump-bound : (f : ℕ) (s : Sched) →
+  (len (pumpF f s).active ≤ len s.active) ⊎ (len (pumpF f s).active ≤ s.limit)
+unfolding picked
+pump-bound f s =
+  pump-ind (λ k x. (x.limit ≡ s.limit) × ((len x.active ≤ len s.active) ⊎ (len x.active ≤ s.limit)))
+    (λ x. (len x.active ≤ len s.active) ⊎ (len x.active ≤ s.limit))
+    (λ x h. h.1) (λ k x h e. h.1) (λ k x h e sp. h.1)
+    (λ k x wr h e sp. (h.0, inr (omega (len-addSet wr.0.rid x.active, (ltb-eq-true_iff (len x.active) x.limit).0 e, h.0))))
+    f s (refl, inl omega)
+
+abbrev pub WC : Sched → Type 0
+WC x = (allB (λ v. not (elig x.paused v)) x.waiters ≡ true) ⊎ (x.limit ≤ len x.active)
+
+-- P2. Work conservation: after the pump, no waiter that may start is left while a slot is free.
+pub pump-wc : (f : ℕ) (s : Sched) → len s.waiters ≤ f → WC (pumpF f s)
+unfolding picked
+pump-wc f s h0 =
+  pump-ind (λ k x. len x.waiters ≤ k) (λ x. WC x)
+    (λ x h. inl (allB-len0 (λ v. not (elig x.paused v)) x.waiters h))
+    (λ k x h e. inr ((ltb-eq-false_iff (len x.active) x.limit).0 e))
+    (λ k x h e sp. inl sp)
+    (λ k x wr h e sp. omega (sp.2, h, len-mapW (age x.paused) wr.1)) f s h0
+
+-- A start is fine when it was eligible and no eligible waiter then sorted before it.
+pub PickOk : Bool → Waiter × List Waiter → Bool
+PickOk p pr = elig p pr.0 && allB (λ v. not (elig p v && before v pr.0)) pr.1
+
+pub pump-picks : (f : ℕ) (s : Sched) → allB (PickOk s.paused) s.started ≡ true → allB (PickOk s.paused) (pumpF f s).started ≡ true
+unfolding picked allB PickOk
+pump-picks f s h0 =
+  (pump-ind (λ k x. (x.paused ≡ s.paused) × (allB (PickOk s.paused) x.started ≡ true))
+    (λ x. (x.paused ≡ s.paused) × (allB (PickOk s.paused) x.started ≡ true))
+    (λ x h. h) (λ k x h e. h) (λ k x h e sp. h)
+    (λ k x wr h e sp. (h.0, rw (allB-append (PickOk s.paused) x.started ((wr.0, wr.1) ∷ []), h.1, ← h.0, sp.0, sp.1) refl))
+    f s (refl, h0)).1
+
+abbrev pub Away : ℕ → Sched → Type 0
+Away r x = (allB (λ w. not (eqb w.rid r)) x.waiters ≡ true) × (memb r x.active ≡ false)
+
+pub rid-age : (p : Bool) (v : Waiter) → (age p v).rid ≡ v.rid
+unfolding age
+rid-age p v = grind_qf
+
+pub pump-away : (r f : ℕ) (s : Sched) → Away r s → Away r (pumpF f s)
+unfolding picked
+pump-away r f s h0 =
+  pump-ind (λ k x. Away r x) (λ x. Away r x) (λ x h. h) (λ k x h e. h) (λ k x h e sp. h)
+    (λ k x wr h e sp.
+      (let q = shrink x.paused x.waiters wr sp (λ w. not (eqb w.rid r)) h.0 in
+       (rw (allB-mapW (λ w. not (eqb w.rid r)) (age x.paused) (λ v. rw (rid-age x.paused v) refl) wr.1) q.1,
+        memb-addSet-false r wr.0.rid x.active h.1 (not-true (eqb wr.0.rid r) q.0))))
+    f s h0
+
+-- ============================================================================
+-- Every public operation
+-- ============================================================================
+pub cond-elim {ℓ} : {A : Type 0} (P : A → Type ℓ) (c : Bool) (x y : A) → (c ≡ true → P x) → (c ≡ false → P y) → P (cond c x y)
+cond-elim P true x y f g = f refl
+cond-elim P false x y f g = g refl
+
+abbrev pub Good : Sched → Sched → Type 0
+Good s t =
+  ((len t.active ≤ len s.active) ⊎ (len t.active ≤ t.limit)) ×
+  (WC s → WC t) ×
+  (allB (PickOk t.paused) t.started ≡ true)
+
+pub pump-good : (s x : Sched) → len x.active ≤ len s.active → x.started ≡ [] → Good s (pump x)
+unfolding pump allB
+pump-good s x ha hs =
+  let fl = pump-fields (len x.waiters) x in
+  ( grind (pump-bound (len x.waiters) x)
+  , λ _. pump-wc (len x.waiters) x omega
+  , rw fl.1 (pump-picks (len x.waiters) x (rw hs refl)) )
+
+pub fresh-good : (s : Sched) → Good s (fresh s)
+unfolding fresh allB
+fresh-good s = (inl omega, λ w. w, refl)
+
+pub elig-setPrio : (p : Bool) (r q : ℕ) (v : Waiter) → not (elig p (setPrio r q v)) ≡ not (elig p v)
+unfolding setPrio elig
+elig-setPrio p r q v = grind_qf
+
+pub step-good : (s : Sched) (op : Op) → Good s (step s op)
+unfolding step fresh allB delSet
+step-good s (opSetLimit n) =
+  cond-elim (Good s) (eqb (max1 n) s.limit) (fresh s) (pump (record (fresh s) { limit = max1 n }))
+    (λ _. fresh-good s) (λ _. pump-good s (record (fresh s) { limit = max1 n }) omega refl)
+step-good s (opSetPaused b) =
+  cond-elim (Good s) (beq b s.paused) (fresh s) (pump (record (fresh s) { paused = b }))
+    (λ _. fresh-good s) (λ _. pump-good s (record (fresh s) { paused = b }) omega refl)
+step-good s (opReprio r q) =
+  (inl omega,
+   λ wc. elim wc [ inl a ↦ inl (rw (allB-mapW (λ v. not (elig s.paused v)) (setPrio r q) (elig-setPrio s.paused r q) s.waiters) a)
+                 | inr b ↦ inr b ],
+   refl)
+step-good s (opAcquire r k q t b) =
+  cond-elim (Good s) (memb r s.active || isWaiting r s.waiters) (fresh s)
+    (pump (record (fresh s) { waiters = s.waiters ++ (newWaiter s r k q t b ∷ []); nextSeq = suc s.nextSeq }))
+    (λ _. fresh-good s)
+    (λ _. pump-good s (record (fresh s) { waiters = s.waiters ++ (newWaiter s r k q t b ∷ []); nextSeq = suc s.nextSeq }) omega refl)
+step-good s (opAbort n) =
+  (inl omega,
+   λ wc. elim wc [ inl a ↦ inl (allB-filter (λ v. not (elig s.paused v)) (λ w. not (eqb w.seq n)) s.waiters a) | inr b ↦ inr b ],
+   refl)
+step-good s (opRelease r) =
+  cond-elim (Good s) (memb r s.active) (pump (record (fresh s) { active = delSet r s.active })) (fresh s)
+    (λ _. pump-good s (record (fresh s) { active = delSet r s.active }) (len-filter (λ x. not (eqb x r)) s.active) refl)
+    (λ _. fresh-good s)
+step-good s (opForget r) =
+  cond-elim (Good s) (memb r s.active || anyB (λ w. eqb w.rid r) s.waiters)
+    (pump (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters }))
+    (fresh s)
+    (λ _. pump-good s (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters })
+            (len-filter (λ x. not (eqb x r)) s.active) refl)
+    (λ _. fresh-good s)
+
+-- ============================================================================
+-- S1. Slots
+-- ============================================================================
+-- S1a. No operation starts a run beyond the limit: afterwards the number of runs holding a slot is
+-- at most what it was before, or at most the (new) limit.
+pub S1a-no-start-past-limit : (s : Sched) (op : Op) →
+  (len (step s op).active ≤ len s.active) ⊎ (len (step s op).active ≤ (step s op).limit)
+S1a-no-start-past-limit s op = (step-good s op).0
+
+pub newLimit : Sched → Op → ℕ
+newLimit s (opSetLimit n) = cond (eqb (max1 n) s.limit) s.limit (max1 n)
+newLimit s (opSetPaused b) = s.limit
+newLimit s (opReprio r q) = s.limit
+newLimit s (opAcquire r k q t b) = s.limit
+newLimit s (opAbort n) = s.limit
+newLimit s (opRelease r) = s.limit
+newLimit s (opForget r) = s.limit
+
+pub pump-limit : (x : Sched) → (pump x).limit ≡ x.limit
+unfolding pump
+pump-limit x = (pump-fields (len x.waiters) x).0
+
+pub pump-paused : (x : Sched) → (pump x).paused ≡ x.paused
+unfolding pump
+pump-paused x = (pump-fields (len x.waiters) x).1
+
+pub limit-after : (s : Sched) (op : Op) → (step s op).limit ≡ newLimit s op
+unfolding step newLimit fresh
+limit-after s (opSetLimit n) =
+  cond-elim (λ t. t.limit ≡ cond (eqb (max1 n) s.limit) s.limit (max1 n)) (eqb (max1 n) s.limit)
+    (fresh s) (pump (record (fresh s) { limit = max1 n }))
+    (λ e. rw e refl) (λ e. rw (e, pump-limit (record (fresh s) { limit = max1 n })) refl)
+limit-after s (opSetPaused b) =
+  cond-elim (λ t. t.limit ≡ s.limit) (beq b s.paused) (fresh s) (pump (record (fresh s) { paused = b }))
+    (λ e. refl) (λ e. pump-limit (record (fresh s) { paused = b }))
+limit-after s (opReprio r q) = refl
+limit-after s (opAcquire r k q t b) =
+  cond-elim (λ x. x.limit ≡ s.limit) (memb r s.active || isWaiting r s.waiters) (fresh s)
+    (pump (record (fresh s) { waiters = s.waiters ++ (newWaiter s r k q t b ∷ []); nextSeq = suc s.nextSeq }))
+    (λ e. refl) (λ e. pump-limit (record (fresh s) { waiters = s.waiters ++ (newWaiter s r k q t b ∷ []); nextSeq = suc s.nextSeq }))
+limit-after s (opAbort n) = refl
+limit-after s (opRelease r) =
+  cond-elim (λ x. x.limit ≡ s.limit) (memb r s.active) (pump (record (fresh s) { active = delSet r s.active })) (fresh s)
+    (λ e. pump-limit (record (fresh s) { active = delSet r s.active })) (λ e. refl)
+limit-after s (opForget r) =
+  cond-elim (λ x. x.limit ≡ s.limit) (memb r s.active || anyB (λ w. eqb w.rid r) s.waiters)
+    (pump (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters }))
+    (fresh s)
+    (λ e. pump-limit (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters }))
+    (λ e. refl)
+
+-- setLimit(n) is "ok" when it does not drop the limit below the runs holding a slot.
+pub okLimit : Sched → Op → Bool
+okLimit s (opSetLimit n) = leb (len s.active) (max1 n)
+okLimit s (opSetPaused b) = true
+okLimit s (opReprio r q) = true
+okLimit s (opAcquire r k q t b) = true
+okLimit s (opAbort n) = true
+okLimit s (opRelease r) = true
+okLimit s (opForget r) = true
+
+-- S1b. active.size ≤ limit is kept by every operation, except setLimit to fewer slots than runs
+-- now holding one (documented in scheduler.ts:14: lowering drains, evicts nobody).
+pub S1b-slot-invariant : (s : Sched) (op : Op) → len s.active ≤ s.limit → okLimit s op ≡ true →
+  len (step s op).active ≤ (step s op).limit
+unfolding okLimit newLimit
+S1b-slot-invariant s (opSetLimit n) h ok = grind (S1a-no-start-past-limit s (opSetLimit n), limit-after s (opSetLimit n))
+S1b-slot-invariant s (opSetPaused b) h ok = grind (S1a-no-start-past-limit s (opSetPaused b), limit-after s (opSetPaused b))
+S1b-slot-invariant s (opReprio r q) h ok = grind (S1a-no-start-past-limit s (opReprio r q), limit-after s (opReprio r q))
+S1b-slot-invariant s (opAcquire r k q t b) h ok = grind (S1a-no-start-past-limit s (opAcquire r k q t b), limit-after s (opAcquire r k q t b))
+S1b-slot-invariant s (opAbort n) h ok = grind (S1a-no-start-past-limit s (opAbort n), limit-after s (opAbort n))
+S1b-slot-invariant s (opRelease r) h ok = grind (S1a-no-start-past-limit s (opRelease r), limit-after s (opRelease r))
+S1b-slot-invariant s (opForget r) h ok = grind (S1a-no-start-past-limit s (opForget r), limit-after s (opForget r))
+
+pub runOk : Sched → List Op → Bool
+runOk s [] = true
+runOk s (o ∷ os) = okLimit s o && runOk (step s o) os
+
+-- S1c. Over a whole trace with no setLimit below the current number of active runs.
+pub S1c-slot-bound-trace : (s : Sched) (ops : List Op) → len s.active ≤ s.limit → runOk s ops ≡ true →
+  len (run s ops).active ≤ (run s ops).limit
+unfolding run runOk
+S1c-slot-bound-trace s [] h ok = h
+S1c-slot-bound-trace s (o ∷ os) h ok =
+  let p = and-true (okLimit s o) (runOk (step s o) os) ok in
+  S1c-slot-bound-trace (step s o) os (S1b-slot-invariant s o h p.0) p.1
+
+-- S1d. Lowering the limit below the active count keeps those runs (drain, as documented).
+pub S1d-lower-limit-drains :
+  (len (run (init 2 false) (opAcquire 1 false 5 0 false ∷ opAcquire 2 false 5 1 false ∷ opSetLimit 1 ∷ [])).active ≡ 2) ×
+  ((run (init 2 false) (opAcquire 1 false 5 0 false ∷ opAcquire 2 false 5 1 false ∷ opSetLimit 1 ∷ [])).limit ≡ 1)
+unfolding run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW
+S1d-lower-limit-drains = (refl, refl)
+
+-- ============================================================================
+-- S2. Pause: while the queue is paused, a step starts only "resume" waiters and runs started by
+-- the user directly (bypassPause). (The pump runs with the flag the operation left.)
+-- ============================================================================
+pub paused-only : (p : Bool) (xs : List (Waiter × List Waiter)) → p ≡ true → allB (PickOk p) xs ≡ true →
+  allB (λ pr. pr.0.resume || pr.0.bypass) xs ≡ true
+unfolding elig PickOk
+paused-only true xs e h = allB-imp (PickOk true) (λ pr. pr.0.resume || pr.0.bypass) (λ pr hp. grind_qf) xs h
+paused-only false xs e h = grind_qf
+
+pub S2-paused-starts-only-resume-or-bypass : (s : Sched) (op : Op) → (step s op).paused ≡ true →
+  allB (λ pr. pr.0.resume || pr.0.bypass) (step s op).started ≡ true
+S2-paused-starts-only-resume-or-bypass s op hp =
+  paused-only (step s op).paused (step s op).started hp (step-good s op).2
+
+pub S2b-paused-but-started :
+  ((run (init 1 true) (opAcquire 7 false 5 0 true ∷ [])).active ≡ (7 ∷ [])) ×
+  ((run (init 1 true) (opAcquire 8 true 5 0 false ∷ [])).active ≡ (8 ∷ [])) ×
+  ((run (init 1 true) (opAcquire 9 false 9 0 false ∷ [])).active ≡ [])
+unfolding run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW
+S2b-paused-but-started = (refl, refl, refl)
+
+-- ============================================================================
+-- S3. Order (new): every run that a step starts was eligible and had the maximal score among the
+-- eligible waiters at that moment; on equal score its queuedAt was earliest, and on equal
+-- queuedAt its seq was not later.
+-- ============================================================================
+pub S3Ok : Bool → Waiter × List Waiter → Bool
+S3Ok p pr = elig p pr.0 && allB (maxOk p pr.0) pr.1
+
+pub S3-started-has-max-score : (s : Sched) (op : Op) → allB (S3Ok (step s op).paused) (step s op).started ≡ true
+unfolding S3Ok PickOk
+S3-started-has-max-score s op =
+  allB-imp (PickOk (step s op).paused) (S3Ok (step s op).paused)
+    (λ pr h.
+      let q = and-true (elig (step s op).paused pr.0) (allB (λ v. not (elig (step s op).paused v && before v pr.0)) pr.1) h in
+      rw (q.0, allB-imp (λ v. not (elig (step s op).paused v && before v pr.0)) (maxOk (step s op).paused pr.0)
+                 (λ v hv. not-before-max (step s op).paused pr.0 v hv) pr.1 q.1) refl)
+    (step s op).started (step-good s op).2
+
+-- ============================================================================
+-- S5. Work conservation in every reachable state.
+-- ============================================================================
+pub WC-run : (s : Sched) (ops : List Op) → WC s → WC (run s ops)
+unfolding run
+WC-run s [] h = h
+WC-run s (o ∷ os) h = WC-run (step s o) os ((step-good s o).1 h)
+
+pub S5-work-conserving : (l : ℕ) (p : Bool) (ops : List Op) → WC (run (init l p) ops)
+unfolding init allB
+S5-work-conserving l p ops = WC-run (init l p) ops (inl refl)
+
+-- ============================================================================
+-- S4. A run at a gate holds no slot (waitForGate: release first, acquire(resume) after a decision).
+-- ============================================================================
+pub touches : ℕ → Op → Bool
+touches r (opSetLimit n) = false
+touches r (opSetPaused b) = false
+touches r (opReprio x q) = false
+touches r (opAcquire x k q t b) = eqb x r
+touches r (opAbort n) = false
+touches r (opRelease x) = false
+touches r (opForget x) = false
+
+pub anyB-filter-false {ℓ} : {A : Type ℓ} (g f : A → Bool) (xs : List A) → anyB g xs ≡ false → anyB g (filterB f xs) ≡ false
+unfolding anyB filterB
+anyB-filter-false g f [] h = refl
+anyB-filter-false g f (x ∷ xs) h =
+  let t : anyB g xs ≡ false = grind_qf in
+  grind_qf (anyB-filter-false g f xs t)
+
+pub memb-delSet-self : (r : ℕ) (xs : List ℕ) → memb r (delSet r xs) ≡ false
+unfolding memb delSet anyB filterB
+memb-delSet-self r [] = refl
+memb-delSet-self r (x ∷ xs) = grind_qf (memb-delSet-self r xs)
+
+pub rid-setPrio : (x q : ℕ) (v : Waiter) → (setPrio x q v).rid ≡ v.rid
+unfolding setPrio
+rid-setPrio x q v = grind_qf
+
+pub pump-away' : (r : ℕ) (x : Sched) → Away r x → Away r (pump x)
+unfolding pump
+pump-away' r x h = pump-away r (len x.waiters) x h
+
+pub step-away : (r : ℕ) (s : Sched) (op : Op) → touches r op ≡ false → Away r s → Away r (step s op)
+unfolding step fresh touches delSet memb newWaiter allB
+step-away r s (opSetLimit n) t h =
+  cond-elim (Away r) (eqb (max1 n) s.limit) (fresh s) (pump (record (fresh s) { limit = max1 n }))
+    (λ _. h) (λ _. pump-away' r (record (fresh s) { limit = max1 n }) h)
+step-away r s (opSetPaused b) t h =
+  cond-elim (Away r) (beq b s.paused) (fresh s) (pump (record (fresh s) { paused = b }))
+    (λ _. h) (λ _. pump-away' r (record (fresh s) { paused = b }) h)
+step-away r s (opReprio x q) t h =
+  (rw (allB-mapW (λ w. not (eqb w.rid r)) (setPrio x q) (λ v. rw (rid-setPrio x q v) refl) s.waiters) h.0, h.1)
+step-away r s (opAcquire x k q u b) t h =
+  cond-elim (Away r) (anyB (λ y. eqb y x) s.active || isWaiting x s.waiters) (fresh s)
+    (pump (record (fresh s) { waiters = s.waiters ++ (newWaiter s x k q u b ∷ []); nextSeq = suc s.nextSeq }))
+    (λ _. h)
+    (λ _. pump-away' r (record (fresh s) { waiters = s.waiters ++ (newWaiter s x k q u b ∷ []); nextSeq = suc s.nextSeq })
+            (rw (allB-append (λ w. not (eqb w.rid r)) s.waiters (newWaiter s x k q u b ∷ []), h.0, t) refl, h.1))
+step-away r s (opAbort n) t h = (allB-filter (λ w. not (eqb w.rid r)) (λ w. not (eqb w.seq n)) s.waiters h.0, h.1)
+step-away r s (opRelease x) t h =
+  cond-elim (Away r) (anyB (λ y. eqb y x) s.active) (pump (record (fresh s) { active = delSet x s.active })) (fresh s)
+    (λ _. pump-away' r (record (fresh s) { active = delSet x s.active })
+            (h.0, anyB-filter-false (λ y. eqb y r) (λ y. not (eqb y x)) s.active h.1))
+    (λ _. h)
+step-away r s (opForget x) t h =
+  cond-elim (Away r) (anyB (λ y. eqb y x) s.active || anyB (λ w. eqb w.rid x) s.waiters)
+    (pump (record (fresh s) { active = delSet x s.active; waiters = filterB (λ w. not (eqb w.rid x)) s.waiters }))
+    (fresh s)
+    (λ _. pump-away' r (record (fresh s) { active = delSet x s.active; waiters = filterB (λ w. not (eqb w.rid x)) s.waiters })
+            (allB-filter (λ w. not (eqb w.rid r)) (λ w. not (eqb w.rid x)) s.waiters h.0,
+             anyB-filter-false (λ y. eqb y r) (λ y. not (eqb y x)) s.active h.1))
+    (λ _. h)
+
+pub release-away : (r : ℕ) (s : Sched) → allB (λ w. not (eqb w.rid r)) s.waiters ≡ true → Away r (step s (opRelease r))
+unfolding step fresh
+release-away r s h =
+  cond-elim (Away r) (memb r s.active) (pump (record (fresh s) { active = delSet r s.active })) (fresh s)
+    (λ _. pump-away' r (record (fresh s) { active = delSet r s.active }) (h, memb-delSet-self r s.active))
+    (λ e. (h, e))
+
+pub run-away : (r : ℕ) (s : Sched) (ops : List Op) → allB (λ o. not (touches r o)) ops ≡ true → Away r s → Away r (run s ops)
+unfolding run allB
+run-away r s [] t h = h
+run-away r s (o ∷ os) t h =
+  let p = and-true (not (touches r o)) (allB (λ o2. not (touches r o2)) os) t in
+  run-away r (step s o) os p.1 (step-away r s o (not-true (touches r o) p.0) h)
+
+pub S4-gate-holds-no-slot : (r : ℕ) (s : Sched) (ops : List Op) →
+  allB (λ w. not (eqb w.rid r)) s.waiters ≡ true →
+  allB (λ o. not (touches r o)) ops ≡ true →
+  memb r (run (step s (opRelease r)) ops).active ≡ false
+S4-gate-holds-no-slot r s ops hw ht = (run-away r (step s (opRelease r)) ops ht (release-away r s hw)).1
+
+-- ============================================================================
+-- Idempotence and one waiter per run
+-- ============================================================================
+-- I1. acquire() of a run that is already waiting changes nothing (scheduler.ts:107-108).
+pub I1-acquire-waiting-is-noop : (s : Sched) (r : ℕ) (k : Bool) (q t : ℕ) (b : Bool) →
+  isWaiting r s.waiters ≡ true → step s (opAcquire r k q t b) ≡ fresh s
+unfolding step
+I1-acquire-waiting-is-noop s r k q t b h = rw (h, or-true (memb r s.active)) refl
+
+pub ind : ℕ → Waiter → ℕ
+ind r v = cond (eqb v.rid r) 1 0
+
+pub countR : ℕ → List Waiter → ℕ
+countR r ws = sumN (ind r) ws
+
+pub ind-age : (r : ℕ) (p : Bool) (v : Waiter) → ind r (age p v) ≡ ind r v
+unfolding ind age
+ind-age r p v = grind_qf
+
+pub ind-setPrio : (r x q : ℕ) (v : Waiter) → ind r (setPrio x q v) ≡ ind r v
+unfolding ind setPrio
+ind-setPrio r x q v = grind_qf
+
+pub notwait-count0 : (x r : ℕ) (ws : List Waiter) → isWaiting x ws ≡ false → eqb x r ≡ true → countR r ws ≡ 0
+unfolding isWaiting countR sumN anyB ind
+notwait-count0 x r [] h e = refl
+notwait-count0 x r (v ∷ vs) h e =
+  let t : anyB (λ w. eqb w.rid x) vs ≡ false = grind_qf in
+  grind (notwait-count0 x r vs t)
+
+pub notmemb-eq : (x r : ℕ) (xs : List ℕ) → memb x xs ≡ false → eqb x r ≡ true → memb r xs ≡ false
+unfolding memb anyB
+notmemb-eq x r [] h e = refl
+notmemb-eq x r (y ∷ ys) h e =
+  let t : anyB (λ z. eqb z x) ys ≡ false = grind_qf in
+  grind (notmemb-eq x r ys t)
+
+pub count0-allB : (r : ℕ) (ws : List Waiter) → countR r ws ≡ 0 → allB (λ w. not (eqb w.rid r)) ws ≡ true
+unfolding countR sumN allB ind
+count0-allB r [] h = refl
+count0-allB r (v ∷ vs) h =
+  let t : sumN (ind r) vs ≡ 0 = grind in
+  grind_qf (count0-allB r vs t)
+
+pub memb-addSet-true : (r x : ℕ) (xs : List ℕ) → memb r (addSet x xs) ≡ true → (eqb x r ≡ true) ⊎ (memb r xs ≡ true)
+unfolding addSet memb anyB
+memb-addSet-true r x xs h = grind_qf
+
+pub memb-delSet-true : (r x : ℕ) (xs : List ℕ) → memb r (delSet x xs) ≡ true → memb r xs ≡ true
+unfolding memb delSet
+memb-delSet-true r x xs h = go (memb r xs) refl
+  where
+    go : (b : Bool) → memb r xs ≡ b → memb r xs ≡ true
+    go true e = e
+    go false e = absurd (true≢false (sym h ∙ anyB-filter-false (λ y. eqb y r) (λ y. not (eqb y x)) xs e))
+
+abbrev pub UE : ℕ → List ℕ → List Waiter → Type 0
+UE r act ws = (countR r ws ≤ 1) × (memb r act ≡ true → countR r ws ≡ 0)
+
+pub ind-one : (r : ℕ) (v : Waiter) → eqb v.rid r ≡ true → ind r v ≡ 1
+unfolding ind
+ind-one r v e = rw e refl
+
+pub pump-UE : (r f : ℕ) (s : Sched) → UE r s.active s.waiters → UE r (pumpF f s).active (pumpF f s).waiters
+unfolding picked countR
+pump-UE r f s h0 =
+  pump-ind (λ k x. UE r x.active x.waiters) (λ x. UE r x.active x.waiters) (λ x h. h) (λ k x h e. h) (λ k x h e sp. h)
+    (λ k x wr h e sp.
+      let c = sp.4 (ind r) in
+      let m = sumN-mapW (ind r) (age x.paused) (ind-age r x.paused) wr.1 in
+      ( omega (c, m, h.0)
+      , λ hm. elim (memb-addSet-true r wr.0.rid x.active hm)
+                [ inl a ↦ omega (c, m, h.0, ind-one r wr.0 a)
+                | inr b ↦ omega (c, m, h.1 b) ] ))
+    f s h0
+
+pub pump-UE' : (r : ℕ) (x : Sched) → UE r x.active x.waiters → UE r (pump x).active (pump x).waiters
+unfolding pump
+pump-UE' r x h = pump-UE r (len x.waiters) x h
+
+pub UE-append : (r : ℕ) (act : List ℕ) (ws : List Waiter) (nw : Waiter) → UE r act ws →
+  memb nw.rid act ≡ false → isWaiting nw.rid ws ≡ false → UE r act (ws ++ (nw ∷ []))
+unfolding countR sumN ind
+UE-append r act ws nw h hm hw = go (eqb nw.rid r) refl
+  where
+    go : (b : Bool) → eqb nw.rid r ≡ b → UE r act (ws ++ (nw ∷ []))
+    go true e =
+      let c0 = notwait-count0 nw.rid r ws hw e in
+      let m0 = notmemb-eq nw.rid r act hm e in
+      (omega (sumN-append (ind r) ws (nw ∷ []), c0, ind-one r nw e), λ hm2. absurd (grind_qf (m0, hm2)))
+    go false e =
+      let i0 : ind r nw ≡ 0 = rw e refl in
+      (omega (sumN-append (ind r) ws (nw ∷ []), i0, h.0), λ hm2. omega (sumN-append (ind r) ws (nw ∷ []), i0, h.1 hm2))
+
+pub or-false : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or-false true b h = grind_qf
+or-false false b h = (refl, h)
+
+pub step-UE : (r : ℕ) (s : Sched) (op : Op) → UE r s.active s.waiters → UE r (step s op).active (step s op).waiters
+unfolding step fresh countR newWaiter
+step-UE r s (opSetLimit n) h =
+  cond-elim (λ t. UE r t.active t.waiters) (eqb (max1 n) s.limit) (fresh s) (pump (record (fresh s) { limit = max1 n }))
+    (λ _. h) (λ _. pump-UE' r (record (fresh s) { limit = max1 n }) h)
+step-UE r s (opSetPaused b) h =
+  cond-elim (λ t. UE r t.active t.waiters) (beq b s.paused) (fresh s) (pump (record (fresh s) { paused = b }))
+    (λ _. h) (λ _. pump-UE' r (record (fresh s) { paused = b }) h)
+step-UE r s (opReprio x q) h =
+  let m = sumN-mapW (ind r) (setPrio x q) (ind-setPrio r x q) s.waiters in
+  (rw m h.0, λ hm. rw m (h.1 hm))
+step-UE r s (opAcquire x k q t b) h =
+  cond-elim (λ u. UE r u.active u.waiters) (memb x s.active || isWaiting x s.waiters) (fresh s)
+    (pump (record (fresh s) { waiters = s.waiters ++ (newWaiter s x k q t b ∷ []); nextSeq = suc s.nextSeq }))
+    (λ _. h)
+    (λ e. let o = or-false (memb x s.active) (isWaiting x s.waiters) e in
+          pump-UE' r (record (fresh s) { waiters = s.waiters ++ (newWaiter s x k q t b ∷ []); nextSeq = suc s.nextSeq })
+            (UE-append r s.active s.waiters (newWaiter s x k q t b) h o.0 o.1))
+step-UE r s (opAbort n) h =
+  let le = sumN-filter-le (ind r) (λ w. not (eqb w.seq n)) s.waiters in
+  (omega (le, h.0), λ hm. omega (le, h.1 hm))
+step-UE r s (opRelease x) h =
+  cond-elim (λ u. UE r u.active u.waiters) (memb x s.active) (pump (record (fresh s) { active = delSet x s.active })) (fresh s)
+    (λ _. pump-UE' r (record (fresh s) { active = delSet x s.active }) (h.0, λ hm. h.1 (memb-delSet-true r x s.active hm)))
+    (λ _. h)
+step-UE r s (opForget x) h =
+  let le = sumN-filter-le (ind r) (λ w. not (eqb w.rid x)) s.waiters in
+  cond-elim (λ u. UE r u.active u.waiters) (memb x s.active || anyB (λ w. eqb w.rid x) s.waiters)
+    (pump (record (fresh s) { active = delSet x s.active; waiters = filterB (λ w. not (eqb w.rid x)) s.waiters }))
+    (fresh s)
+    (λ _. pump-UE' r (record (fresh s) { active = delSet x s.active; waiters = filterB (λ w. not (eqb w.rid x)) s.waiters })
+            (omega (le, h.0), λ hm. omega (le, h.1 (memb-delSet-true r x s.active hm))))
+    (λ _. h)
+
+pub run-UE : (r : ℕ) (s : Sched) (ops : List Op) → UE r s.active s.waiters → UE r (run s ops).active (run s ops).waiters
+unfolding run
+run-UE r s [] h = h
+run-UE r s (o ∷ os) h = run-UE r (step s o) os (step-UE r s o h)
+
+-- I2. In every reachable state each run has at most one waiter, and none while it holds a slot.
+pub I2-one-waiter-per-run : (l : ℕ) (p : Bool) (ops : List Op) (r : ℕ) →
+  (countR r (run (init l p) ops).waiters ≤ 1) ×
+  (memb r (run (init l p) ops).active ≡ true → countR r (run (init l p) ops).waiters ≡ 0)
+unfolding init countR sumN memb anyB
+I2-one-waiter-per-run l p ops r = run-UE r (init l p) ops (omega, λ hm. absurd (grind_qf))
+
+-- S4c. So in every reachable state, a run that holds a slot and releases it at a gate holds no
+-- slot afterwards, whatever other runs, settings and the user do, until it calls acquire() again.
+pub S4c-gate-holds-no-slot-reachable : (l : ℕ) (p : Bool) (ops1 : List Op) (r : ℕ) (ops2 : List Op) →
+  memb r (run (init l p) ops1).active ≡ true →
+  allB (λ o. not (touches r o)) ops2 ≡ true →
+  memb r (run (step (run (init l p) ops1) (opRelease r)) ops2).active ≡ false
+S4c-gate-holds-no-slot-reachable l p ops1 r ops2 hm ht =
+  S4-gate-holds-no-slot r (run (init l p) ops1) ops2
+    (count0-allB r (run (init l p) ops1).waiters ((I2-one-waiter-per-run l p ops1 r).1 hm)) ht
+
+-- I1b. The old S4b trace (a second acquire of a waiting run, then the run releases at a gate) no
+-- longer gives the run its slot back.
+pub I1b-old-stale-waiter-trace-fixed :
+  memb 2 (run (init 1 false)
+    (opAcquire 1 false 5 0 false ∷ opAcquire 2 false 5 1 false ∷ opAcquire 2 false 5 1 false ∷
+     opRelease 1 ∷ opRelease 2 ∷ [])).active ≡ false
+unfolding run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW
+I1b-old-stale-waiter-trace-fixed = refl
+
+-- ============================================================================
+-- L. Liveness (ageing). Fix a waiting run r ("w") with base score bw = priority + 10·resume and
+-- seq wseq; strong = w.resume || w.bypassPause (w may start even while paused).
+--   pOf      : how often w was passed over (w.passed)
+--   harmless : a waiter v that w's lead can never lose: v.passed ≤ w.passed and
+--              19 < bw + floor((w.passed − v.passed) / 2). Every waiter's base is ≤ 19.
+--   Dn       : the number of waiters other than w that are not harmless.
+--   aged     : 19 < bw + floor(w.passed / 2), i.e. w.passed ≥ 2·(20 − bw): then a newcomer
+--              (passed 0) is harmless.
+-- ============================================================================
+pub pind : ℕ → Waiter → ℕ
+pind r v = cond (eqb v.rid r) v.passed 0
+
+pub pOf : ℕ → List Waiter → ℕ
+pOf r ws = sumN (pind r) ws
+
+pub harmless : ℕ → ℕ → Waiter → Bool
+harmless pw bw v = leb v.passed pw && ltb 19 (bw + (pw - v.passed) / 2)
+
+pub dangI : ℕ → ℕ → ℕ → Waiter → ℕ
+dangI r pw bw v = cond (not (eqb v.rid r) && not (harmless pw bw v)) 1 0
+
+pub Dn : ℕ → ℕ → List Waiter → ℕ
+Dn r bw ws = sumN (dangI r (pOf r ws) bw) ws
+
+pub aged : ℕ → ℕ → Bool
+aged bw pw = ltb 19 (bw + pw / 2)
+
+pub WInfo : ℕ → ℕ → ℕ → Bool → Waiter → Bool
+WInfo r bw wseq strong v = not (eqb v.rid r) || (eqb (base v) bw && eqb v.seq wseq && beq (v.resume || v.bypass) strong)
+
+pub Prio9 : Waiter → Bool
+Prio9 v = leb v.prio 9
+
+abbrev pub LInv : ℕ → ℕ → ℕ → Bool → Sched → Type 0
+LInv r bw wseq strong x =
+  (countR r x.waiters ≤ 1) × (allB (WInfo r bw wseq strong) x.waiters ≡ true) ×
+  (allB Prio9 x.waiters ≡ true) × ((strong || not x.paused) ≡ true)
+
+pub ind0-neq : (r : ℕ) (u : Waiter) → ind r u ≡ 0 → eqb u.rid r ≡ false
+unfolding ind
+ind0-neq r u h = grind_qf
+
+pub pind-neq : (r : ℕ) (u : Waiter) → eqb u.rid r ≡ false → pind r u ≡ 0
+unfolding pind
+pind-neq r u h = rw h refl
+
+pub allB-pOf0 : (r : ℕ) (xs : List Waiter) → allB (λ v. not (eqb v.rid r)) xs ≡ true → pOf r xs ≡ 0
+unfolding allB pOf sumN pind
+allB-pOf0 r [] h = refl
+allB-pOf0 r (v ∷ vs) h =
+  let p = and-true (not (eqb v.rid r)) (allB (λ v2. not (eqb v2.rid r)) vs) h in
+  grind (allB-pOf0 r vs p.1)
+
+pub allB-count0 : (r : ℕ) (xs : List Waiter) → allB (λ v. not (eqb v.rid r)) xs ≡ true → countR r xs ≡ 0
+unfolding allB countR sumN ind
+allB-count0 r [] h = refl
+allB-count0 r (v ∷ vs) h =
+  let p = and-true (not (eqb v.rid r)) (allB (λ v2. not (eqb v2.rid r)) vs) h in
+  grind (allB-count0 r vs p.1)
+
+-- with exactly one waiter of r, that waiter's passed is pOf
+pub uniq-passed : (r : ℕ) (xs : List Waiter) → countR r xs ≡ 1 →
+  allB (λ v. not (eqb v.rid r) || eqb v.passed (pOf r xs)) xs ≡ true
+unfolding countR sumN allB ind pOf pind
+uniq-passed r [] h = absurd omega
+uniq-passed r (v ∷ vs) h = go (eqb v.rid r) refl (λ c. uniq-passed r vs c)
+  where
+    go : (b : Bool) → eqb v.rid r ≡ b →
+      (countR r vs ≡ 1 → allB (λ v2. not (eqb v2.rid r) || eqb v2.passed (pOf r vs)) vs ≡ true) →
+      allB (λ v2. not (eqb v2.rid r) || eqb v2.passed (pOf r (v ∷ vs))) (v ∷ vs) ≡ true
+    go true e ih =
+      let c0 : countR r vs ≡ 0 = grind in
+      let a0 = count0-allB r vs c0 in
+      let p0 = allB-pOf0 r vs a0 in
+      let e2 : pOf r (v ∷ vs) ≡ v.passed = grind in
+      rw e2 (grind_qf (allB-imp (λ v2. not (eqb v2.rid r)) (λ v2. not (eqb v2.rid r) || eqb v2.passed v.passed) (λ v2 h2. grind_qf) vs a0))
+    go false e ih =
+      let c1 : countR r vs ≡ 1 = grind in
+      let e2 : pOf r (v ∷ vs) ≡ pOf r vs = grind in
+      rw e2 (grind_qf (ih c1))
+
+pub pOf-age-zero : (r : ℕ) (p : Bool) (xs : List Waiter) → countR r xs ≡ 0 → pOf r (mapW (age p) xs) ≡ pOf r xs
+pOf-age-zero r p xs h =
+  let a0 = count0-allB r xs h in
+  rw (allB-pOf0 r xs a0,
+      allB-pOf0 r (mapW (age p) xs) (rw (allB-mapW (λ v. not (eqb v.rid r)) (age p) (λ v. rw (rid-age p v) refl) xs) a0)) refl
+
+pub pOf-age-one : (r : ℕ) (p : Bool) (xs : List Waiter) → countR r xs ≡ 1 →
+  allB (λ v. not (eqb v.rid r) || elig p v) xs ≡ true → pOf r (mapW (age p) xs) ≡ suc (pOf r xs)
+unfolding countR sumN allB ind pOf pind mapW
+pOf-age-one r p [] h he = absurd omega
+pOf-age-one r p (v ∷ vs) h he = go (eqb v.rid r) refl (λ c a. pOf-age-one r p vs c a)
+  where
+    go : (b : Bool) → eqb v.rid r ≡ b →
+      (countR r vs ≡ 1 → allB (λ v2. not (eqb v2.rid r) || elig p v2) vs ≡ true → pOf r (mapW (age p) vs) ≡ suc (pOf r vs)) →
+      pOf r (mapW (age p) (v ∷ vs)) ≡ suc (pOf r (v ∷ vs))
+    go true e ih =
+      let c0 : countR r vs ≡ 0 = grind in
+      let q = and-true (not (eqb v.rid r) || elig p v) (allB (λ v2. not (eqb v2.rid r) || elig p v2) vs) he in
+      let el : elig p v ≡ true = grind_qf in
+      let ag : age p v ≡ record v { passed = suc v.passed } = (unfold age in rw el refl) in
+      grind (pOf-age-zero r p vs c0, ag)
+    go false e ih =
+      let c1 : countR r vs ≡ 1 = grind in
+      let q = and-true (not (eqb v.rid r) || elig p v) (allB (λ v2. not (eqb v2.rid r) || elig p v2) vs) he in
+      grind (ih c1 q.1, rid-age p v)
+
+pub winfo-age : (r bw wseq : ℕ) (strong p : Bool) (v : Waiter) → WInfo r bw wseq strong (age p v) ≡ WInfo r bw wseq strong v
+unfolding WInfo age base
+winfo-age r bw wseq strong p v = grind_qf
+
+pub prio-age : (p : Bool) (v : Waiter) → Prio9 (age p v) ≡ Prio9 v
+unfolding Prio9 age
+prio-age p v = grind_qf
+
+pub winfo-elig : (r bw wseq : ℕ) (strong p : Bool) (v : Waiter) → WInfo r bw wseq strong v ≡ true → (strong || not p) ≡ true →
+  (not (eqb v.rid r) || elig p v) ≡ true
+unfolding WInfo elig
+winfo-elig r bw wseq strong p v h e = grind_qf
+
+-- ageing keeps a harmless waiter harmless (w is eligible, so w.passed grows by one at each start;
+-- v's grows by one too, or not at all if v may not start)
+pub dang-age : (r pw bw : ℕ) (p : Bool) (v : Waiter) → dangI r (suc pw) bw (age p v) ≤ dangI r pw bw v
+unfolding dangI harmless age
+dang-age r pw bw p v = grind
+
+-- a harmless waiter sorts after w: w's score is strictly larger
+pub harm-before : (pw bw : ℕ) (u v : Waiter) → harmless pw bw u ≡ true → leb u.prio 9 ≡ true →
+  eqb (base v) bw ≡ true → eqb v.passed pw ≡ true → before v u ≡ true
+unfolding harmless before score base
+harm-before pw bw u v h hp hb hv = grind
+
+pub pt-help : (r pw bw wseq : ℕ) (strong p : Bool) (u v : Waiter) → harmless pw bw u ≡ true → leb u.prio 9 ≡ true →
+  (strong || not p) ≡ true →
+  ((not (eqb v.rid r) || eqb v.passed pw) && (WInfo r bw wseq strong v && not (elig p v && before v u))) ≡ true →
+  not (eqb v.rid r) ≡ true
+pt-help r pw bw wseq strong p u v h hp hs hv = go (eqb v.rid r) refl
+  where
+    go : (b : Bool) → eqb v.rid r ≡ b → not (eqb v.rid r) ≡ true
+    go false e = rw e refl
+    go true e =
+      let a = and-true (not (eqb v.rid r) || eqb v.passed pw) (WInfo r bw wseq strong v && not (elig p v && before v u)) hv in
+      let b = and-true (WInfo r bw wseq strong v) (not (elig p v && before v u)) a.1 in
+      let wi : (eqb (base v) bw && eqb v.seq wseq && beq (v.resume || v.bypass) strong) ≡ true = (unfold WInfo in grind_qf) in
+      let bse0 = and-true (eqb (base v) bw && eqb v.seq wseq) (beq (v.resume || v.bypass) strong) wi in
+      let bse = and-true (eqb (base v) bw) (eqb v.seq wseq) bse0.0 in
+      let pss : eqb v.passed pw ≡ true = grind_qf in
+      let el : elig p v ≡ true = grind_qf (winfo-elig r bw wseq strong p v b.0 hs) in
+      let bf = harm-before pw bw u v h hp bse.0 pss in
+      absurd (grind_qf)
+
+-- so the run that the pump starts instead of w is never harmless
+pub picked-dangerous : (r pw bw wseq : ℕ) (strong p : Bool) (u : Waiter) (rest : List Waiter) →
+  eqb u.rid r ≡ false → leb u.prio 9 ≡ true → (strong || not p) ≡ true →
+  countR r rest ≡ 1 → pOf r rest ≡ pw →
+  allB (WInfo r bw wseq strong) rest ≡ true →
+  allB (λ v. not (elig p v && before v u)) rest ≡ true →
+  dangI r pw bw u ≡ 1
+unfolding dangI
+picked-dangerous r pw bw wseq strong p u rest hu hp hs hc hpw hw hb = go (harmless pw bw u) refl
+  where
+    go : (b : Bool) → harmless pw bw u ≡ b → ◌≡◌ {A = ℕ} (cond (not (eqb u.rid r) && not b) 1 0) 1
+    go false e = rw hu refl
+    go true e =
+      let up = uniq-passed r rest hc in
+      let all3 = allB-and (λ v. not (eqb v.rid r) || eqb v.passed (pOf r rest)) (λ v. WInfo r bw wseq strong v && not (elig p v && before v u)) rest
+                   up (allB-and (WInfo r bw wseq strong) (λ v. not (elig p v && before v u)) rest hw hb) in
+      let none-r = allB-imp
+            (λ v. (not (eqb v.rid r) || eqb v.passed (pOf r rest)) && (WInfo r bw wseq strong v && not (elig p v && before v u)))
+            (λ v. not (eqb v.rid r))
+            (λ v hv. pt-help r pw bw wseq strong p u v e hp hs (rw (← hpw) hv)) rest all3 in
+      absurd (omega (allB-count0 r rest none-r, hc))
+
+pub countR-split : (r : ℕ) (p : Bool) (ws : List Waiter) (wr : Waiter × List Waiter) → ExtractSpec p ws (some wr) →
+  countR r ws ≡ ind r wr.0 + countR r wr.1
+unfolding countR
+countR-split r p ws wr sp = sp.4 (ind r)
+
+pub pOf-split : (r : ℕ) (p : Bool) (ws : List Waiter) (wr : Waiter × List Waiter) → ExtractSpec p ws (some wr) →
+  pOf r ws ≡ pind r wr.0 + pOf r wr.1
+unfolding pOf
+pOf-split r p ws wr sp = sp.4 (pind r)
+
+pub countR-age : (r : ℕ) (p : Bool) (xs : List Waiter) → countR r (mapW (age p) xs) ≡ countR r xs
+unfolding countR
+countR-age r p xs = sumN-mapW (ind r) (age p) (ind-age r p) xs
+
+-- What the pump keeps, from the state x it starts in to every state y on the way.
+abbrev pub LQ : ℕ → ℕ → ℕ → Bool → Sched → Sched → Type 0
+LQ r bw wseq strong x y =
+  LInv r bw wseq strong y ×
+  (countR r y.waiters ≤ countR r x.waiters) ×
+  (countR r y.waiters ≡ 1 →
+     (len y.started + Dn r bw y.waiters ≤ Dn r bw x.waiters) × (pOf r y.waiters ≡ pOf r x.waiters + len y.started))
+
+-- one start while w waits: the started run was dangerous, w was passed over once more, and no
+-- other waiter became dangerous
+pub live-pick-dn : (r bw wseq : ℕ) (strong : Bool) (x y : Sched) (wr : Waiter × List Waiter) →
+  LQ r bw wseq strong x y → ExtractSpec y.paused y.waiters (some wr) →
+  countR r (mapW (age y.paused) wr.1) ≡ 1 →
+  (suc (len y.started) + Dn r bw (mapW (age y.paused) wr.1) ≤ Dn r bw x.waiters) ×
+  (pOf r (mapW (age y.paused) wr.1) ≡ pOf r x.waiters + suc (len y.started))
+unfolding Dn Prio9
+live-pick-dn r bw wseq strong x y wr h sp c1 =
+  let cI = countR-split r y.paused y.waiters wr sp in
+  let cm = countR-age r y.paused wr.1 in
+  let cw1 : countR r wr.1 ≡ 1 = omega (cm, c1) in
+  let cy1 : countR r y.waiters ≡ 1 = omega (cI, cw1, h.0.0) in
+  let i0 : ind r wr.0 ≡ 0 = omega (cI, cw1, h.0.0) in
+  let hu = ind0-neq r wr.0 i0 in
+  let ih = h.2 cy1 in
+  let sw = shrink y.paused y.waiters wr sp (WInfo r bw wseq strong) h.0.1 in
+  let s9 = shrink y.paused y.waiters wr sp Prio9 h.0.2 in
+  let pYe = pOf-split r y.paused y.waiters wr sp in
+  let hpw : pOf r wr.1 ≡ pOf r y.waiters = omega (pYe, pind-neq r wr.0 hu) in
+  let pd = picked-dangerous r (pOf r y.waiters) bw wseq strong y.paused wr.0 wr.1 hu s9.0 h.0.3 cw1 hpw sw.1 sp.1 in
+  let dYe : Dn r bw y.waiters ≡ dangI r (pOf r y.waiters) bw wr.0 + sumN (dangI r (pOf r y.waiters) bw) wr.1 =
+    sp.4 (dangI r (pOf r y.waiters) bw) in
+  let el = allB-imp (WInfo r bw wseq strong) (λ v. not (eqb v.rid r) || elig y.paused v)
+             (λ v hv. winfo-elig r bw wseq strong y.paused v hv h.0.3) wr.1 sw.1 in
+  let pA = pOf-age-one r y.paused wr.1 cw1 el in
+  let pB : pOf r (mapW (age y.paused) wr.1) ≡ suc (pOf r y.waiters) = omega (pA, hpw) in
+  let dB : sumN (dangI r (pOf r (mapW (age y.paused) wr.1)) bw) (mapW (age y.paused) wr.1) ≤ sumN (dangI r (pOf r y.waiters) bw) wr.1 =
+    rw pB (sumN-mapW-le (dangI r (suc (pOf r y.waiters)) bw) (dangI r (pOf r y.waiters) bw) (age y.paused)
+             (λ v. dang-age r (pOf r y.waiters) bw y.paused v) wr.1) in
+  let dBe : Dn r bw (mapW (age y.paused) wr.1) ≤ sumN (dangI r (pOf r y.waiters) bw) wr.1 = dB in
+  (omega (ih.0, dYe, pd, dBe), omega (pB, ih.1))
+
+pub live-pick : (r bw wseq : ℕ) (strong : Bool) (x y : Sched) (wr : Waiter × List Waiter) →
+  LQ r bw wseq strong x y → ExtractSpec y.paused y.waiters (some wr) → LQ r bw wseq strong x (picked y wr)
+unfolding picked
+live-pick r bw wseq strong x y wr h sp =
+  let cI = countR-split r y.paused y.waiters wr sp in
+  let cm = countR-age r y.paused wr.1 in
+  let sw = shrink y.paused y.waiters wr sp (WInfo r bw wseq strong) h.0.1 in
+  let s9 = shrink y.paused y.waiters wr sp Prio9 h.0.2 in
+  let inv : LInv r bw wseq strong (picked y wr) =
+    ( omega (cI, cm, h.0.0)
+    , rw (allB-mapW (WInfo r bw wseq strong) (age y.paused) (winfo-age r bw wseq strong y.paused) wr.1) sw.1
+    , rw (allB-mapW Prio9 (age y.paused) (prio-age y.paused) wr.1) s9.1
+    , h.0.3 ) in
+  (inv, omega (cI, cm, h.1),
+   λ c1. let q = live-pick-dn r bw wseq strong x y wr h sp c1 in
+         let la = len-append-one y.started (wr.0, wr.1) in
+         (omega (q.0, la), omega (q.1, la)))
+
+pub pump-live : (r bw wseq : ℕ) (strong : Bool) (f : ℕ) (x : Sched) → x.started ≡ [] → LInv r bw wseq strong x →
+  LQ r bw wseq strong x (pumpF f x)
+pump-live r bw wseq strong f x hs hi =
+  let l0 : len x.started ≡ 0 = (unfold len in rw hs refl) in
+  pump-ind (λ k y. LQ r bw wseq strong x y) (λ y. LQ r bw wseq strong x y)
+    (λ y h. h) (λ k y h e. h) (λ k y h e sp. h)
+    (λ k y wr h e sp. live-pick r bw wseq strong x y wr h sp)
+    f x (hi, omega, λ c. (omega (l0), omega (l0)))
+
+-- ---------------------------------------------------------------------------
+-- One operation. The operations the bound allows: any limit change and any release; pausing only
+-- when w may start while paused (strong); reprioritize / acquire only of other runs and with a
+-- priority in 0..9 (zod: RUN_PRIORITY_MIN..MAX); abort of other waiters; forget of other runs.
+-- (w's own acquire, reprioritize, abort or forget are excluded: they change or end w's wait.)
+pub allowedOp : ℕ → ℕ → Bool → Op → Bool
+allowedOp r wseq strong (opSetLimit n) = true
+allowedOp r wseq strong (opSetPaused b) = strong || not b
+allowedOp r wseq strong (opReprio x q) = not (eqb x r) && leb q 9
+allowedOp r wseq strong (opAcquire x k q t b) = not (eqb x r) && leb q 9
+allowedOp r wseq strong (opAbort n) = not (eqb n wseq)
+allowedOp r wseq strong (opRelease x) = true
+allowedOp r wseq strong (opForget x) = not (eqb x r)
+
+-- an arrival that may overtake w: a new waiter while w is not yet aged
+pub young : ℕ → ℕ → Sched → Op → ℕ
+young r bw s (opSetLimit n) = 0
+young r bw s (opSetPaused b) = 0
+young r bw s (opReprio x q) = 0
+young r bw s (opAcquire x k q t b) = cond (aged bw (pOf r s.waiters)) 0 1
+young r bw s (opAbort n) = 0
+young r bw s (opRelease x) = 0
+young r bw s (opForget x) = 0
+
+abbrev pub SL : ℕ → ℕ → ℕ → Bool → ℕ → Sched → Sched → Type 0
+SL r bw wseq strong yg s t =
+  LInv r bw wseq strong t ×
+  (countR r t.waiters ≤ countR r s.waiters) ×
+  (countR r t.waiters ≡ 1 →
+     (len t.started + Dn r bw t.waiters ≤ Dn r bw s.waiters + yg) × (pOf r s.waiters + len t.started ≤ pOf r t.waiters))
+
+pub live-via-pump : (r bw wseq : ℕ) (strong : Bool) (yg : ℕ) (s x : Sched) → x.started ≡ [] → LInv r bw wseq strong x →
+  countR r x.waiters ≤ countR r s.waiters →
+  (countR r x.waiters ≡ 1 → (Dn r bw x.waiters ≤ Dn r bw s.waiters + yg) × (pOf r s.waiters ≤ pOf r x.waiters)) →
+  SL r bw wseq strong yg s (pump x)
+unfolding pump
+live-via-pump r bw wseq strong yg s x hs hi hc hd =
+  let q = pump-live r bw wseq strong (len x.waiters) x hs hi in
+  (q.0, omega (q.1, hc),
+   λ c1. let c0 : countR r x.waiters ≡ 1 = omega (q.1, hi.0, c1) in
+         let a = q.2 c1 in
+         let b = hd c0 in
+         (omega (a.0, b.0), omega (a.1, b.1)))
+
+pub live-direct : (r bw wseq : ℕ) (strong : Bool) (yg : ℕ) (s t : Sched) → t.started ≡ [] → LInv r bw wseq strong t →
+  countR r t.waiters ≤ countR r s.waiters →
+  (countR r t.waiters ≡ 1 → (Dn r bw t.waiters ≤ Dn r bw s.waiters + yg) × (pOf r s.waiters ≤ pOf r t.waiters)) →
+  SL r bw wseq strong yg s t
+live-direct r bw wseq strong yg s t hs hi hc hd =
+  let l0 : len t.started ≡ 0 = (unfold len in rw hs refl) in
+  (hi, hc, λ c1. let b = hd c1 in (omega (l0, b.0), omega (l0, b.1)))
+
+pub live-fresh : (r bw wseq : ℕ) (strong : Bool) (yg : ℕ) (s : Sched) → LInv r bw wseq strong s → SL r bw wseq strong yg s (fresh s)
+unfolding fresh
+live-fresh r bw wseq strong yg s hi = live-direct r bw wseq strong yg s (fresh s) refl hi omega (λ c. (omega, omega))
+
+pub allB-mapW-imp : (g : Waiter → Bool) (f : Waiter → Waiter) → ((v : Waiter) → g v ≡ true → g (f v) ≡ true) →
+  (xs : List Waiter) → allB g xs ≡ true → allB g (mapW f xs) ≡ true
+unfolding allB mapW
+allB-mapW-imp g f k [] h = refl
+allB-mapW-imp g f k (x ∷ xs) h =
+  let p = and-true (g x) (allB g xs) h in
+  rw (k x p.0, allB-mapW-imp g f k xs p.1) refl
+
+pub winfo-setPrio : (r bw wseq x q : ℕ) (strong : Bool) (v : Waiter) → eqb x r ≡ false →
+  WInfo r bw wseq strong (setPrio x q v) ≡ WInfo r bw wseq strong v
+unfolding WInfo setPrio base
+winfo-setPrio r bw wseq x q strong v h = grind
+
+pub prio-setPrio : (x q : ℕ) (v : Waiter) → leb q 9 ≡ true → Prio9 v ≡ true → Prio9 (setPrio x q v) ≡ true
+unfolding Prio9 setPrio
+prio-setPrio x q v h1 h2 = grind_qf
+
+pub pind-setPrio : (r x q : ℕ) (v : Waiter) → pind r (setPrio x q v) ≡ pind r v
+unfolding pind setPrio
+pind-setPrio r x q v = grind_qf
+
+pub dangI-setPrio : (r pw bw x q : ℕ) (v : Waiter) → dangI r pw bw (setPrio x q v) ≡ dangI r pw bw v
+unfolding dangI harmless setPrio
+dangI-setPrio r pw bw x q v = grind_qf
+
+pub pOf-setPrio : (r x q : ℕ) (ws : List Waiter) → pOf r (mapW (setPrio x q) ws) ≡ pOf r ws
+unfolding pOf
+pOf-setPrio r x q ws = sumN-mapW (pind r) (setPrio x q) (pind-setPrio r x q) ws
+
+pub Dn-setPrio : (r bw x q : ℕ) (ws : List Waiter) → Dn r bw (mapW (setPrio x q) ws) ≡ Dn r bw ws
+unfolding Dn
+Dn-setPrio r bw x q ws =
+  rw (pOf-setPrio r x q ws) (sumN-mapW (dangI r (pOf r ws) bw) (setPrio x q) (dangI-setPrio r (pOf r ws) bw x q) ws)
+
+pub countR-setPrio : (r x q : ℕ) (ws : List Waiter) → countR r (mapW (setPrio x q) ws) ≡ countR r ws
+unfolding countR
+countR-setPrio r x q ws = sumN-mapW (ind r) (setPrio x q) (ind-setPrio r x q) ws
+
+-- filters (abort, forget) that keep w
+pub countR-filter : (r : ℕ) (f : Waiter → Bool) (ws : List Waiter) → countR r (filterB f ws) ≤ countR r ws
+unfolding countR
+countR-filter r f ws = sumN-filter-le (ind r) f ws
+
+pub pOf-filter : (r : ℕ) (f : Waiter → Bool) (ws : List Waiter) → allB (λ v. f v || eqb (pind r v) 0) ws ≡ true →
+  pOf r (filterB f ws) ≡ pOf r ws
+unfolding pOf
+pOf-filter r f ws h = sumN-filter-eq (pind r) f ws h
+
+pub Dn-filter : (r bw : ℕ) (f : Waiter → Bool) (ws : List Waiter) → allB (λ v. f v || eqb (pind r v) 0) ws ≡ true →
+  Dn r bw (filterB f ws) ≤ Dn r bw ws
+unfolding Dn
+Dn-filter r bw f ws h = rw (pOf-filter r f ws h) (sumN-filter-le (dangI r (pOf r ws) bw) f ws)
+
+pub keep-abort : (r bw wseq n : ℕ) (strong : Bool) (v : Waiter) → eqb n wseq ≡ false → WInfo r bw wseq strong v ≡ true →
+  (not (eqb v.seq n) || eqb (pind r v) 0) ≡ true
+unfolding WInfo pind
+keep-abort r bw wseq n strong v e h = grind
+
+pub keep-forget : (r x : ℕ) (v : Waiter) → eqb x r ≡ false → (not (eqb v.rid x) || eqb (pind r v) 0) ≡ true
+unfolding pind
+keep-forget r x v e = grind
+
+-- an arrival (acquire of another run)
+pub countR-snoc : (r : ℕ) (ws : List Waiter) (nw : Waiter) → countR r (ws ++ (nw ∷ [])) ≡ countR r ws + ind r nw
+unfolding countR sumN
+countR-snoc r ws nw = omega (sumN-append (ind r) ws (nw ∷ []))
+
+pub pOf-snoc : (r : ℕ) (ws : List Waiter) (nw : Waiter) → pOf r (ws ++ (nw ∷ [])) ≡ pOf r ws + pind r nw
+unfolding pOf sumN
+pOf-snoc r ws nw = omega (sumN-append (pind r) ws (nw ∷ []))
+
+pub Dn-snoc : (r bw : ℕ) (ws : List Waiter) (nw : Waiter) → pind r nw ≡ 0 →
+  Dn r bw (ws ++ (nw ∷ [])) ≡ Dn r bw ws + dangI r (pOf r ws) bw nw
+unfolding Dn sumN
+Dn-snoc r bw ws nw h =
+  let pe : pOf r (ws ++ (nw ∷ [])) ≡ pOf r ws = omega (pOf-snoc r ws nw, h) in
+  rw pe (omega (sumN-append (dangI r (pOf r ws) bw) ws (nw ∷ [])))
+
+pub dang-new : (r pw bw : ℕ) (s : Sched) (x : ℕ) (k : Bool) (q t : ℕ) (b : Bool) → eqb x r ≡ false →
+  dangI r pw bw (newWaiter s x k q t b) ≤ cond (aged bw pw) 0 1
+unfolding dangI harmless aged newWaiter
+dang-new r pw bw s x k q t b e = grind
+
+pub step-live : (r bw wseq : ℕ) (strong : Bool) (s : Sched) (op : Op) → allowedOp r wseq strong op ≡ true →
+  LInv r bw wseq strong s → SL r bw wseq strong (young r bw s op) s (step s op)
+unfolding step fresh allowedOp young allB
+step-live r bw wseq strong s (opSetLimit n) al hi =
+  cond-elim (SL r bw wseq strong 0 s) (eqb (max1 n) s.limit) (fresh s) (pump (record (fresh s) { limit = max1 n }))
+    (λ _. live-fresh r bw wseq strong 0 s hi)
+    (λ _. live-via-pump r bw wseq strong 0 s (record (fresh s) { limit = max1 n }) refl hi omega (λ c. (omega, omega)))
+step-live r bw wseq strong s (opSetPaused b) al hi =
+  cond-elim (SL r bw wseq strong 0 s) (beq b s.paused) (fresh s) (pump (record (fresh s) { paused = b }))
+    (λ _. live-fresh r bw wseq strong 0 s hi)
+    (λ _. live-via-pump r bw wseq strong 0 s (record (fresh s) { paused = b }) refl (hi.0, hi.1, hi.2, al) omega (λ c. (omega, omega)))
+step-live r bw wseq strong s (opReprio x q) al hi =
+  let a = and-true (not (eqb x r)) (leb q 9) al in
+  let xr = not-true (eqb x r) a.0 in
+  let cE = countR-setPrio r x q s.waiters in
+  live-direct r bw wseq strong 0 s (record (fresh s) { waiters = mapW (setPrio x q) s.waiters }) refl
+    ( omega (cE, hi.0)
+    , rw (allB-mapW (WInfo r bw wseq strong) (setPrio x q) (λ v. winfo-setPrio r bw wseq x q strong v xr) s.waiters) hi.1
+    , allB-mapW-imp Prio9 (setPrio x q) (λ v hv. prio-setPrio x q v a.1 hv) s.waiters hi.2
+    , hi.3 )
+    (omega cE)
+    (λ c. (omega (Dn-setPrio r bw x q s.waiters), omega (pOf-setPrio r x q s.waiters)))
+step-live r bw wseq strong s (opAcquire x k q t b) al hi =
+  let a = and-true (not (eqb x r)) (leb q 9) al in
+  let xr = not-true (eqb x r) a.0 in
+  let nw = newWaiter s x k q t b in
+  let i0 : ind r nw ≡ 0 = (unfold ind newWaiter in rw xr refl) in
+  let p0 : pind r nw ≡ 0 = (unfold pind newWaiter in rw xr refl) in
+  let wi : WInfo r bw wseq strong nw ≡ true = (unfold WInfo newWaiter in rw xr refl) in
+  let n9 : Prio9 nw ≡ true = (unfold Prio9 newWaiter in a.1) in
+  cond-elim (SL r bw wseq strong (cond (aged bw (pOf r s.waiters)) 0 1) s) (memb x s.active || isWaiting x s.waiters) (fresh s)
+    (pump (record (fresh s) { waiters = s.waiters ++ (nw ∷ []); nextSeq = suc s.nextSeq }))
+    (λ _. live-fresh r bw wseq strong (cond (aged bw (pOf r s.waiters)) 0 1) s hi)
+    (λ _. live-via-pump r bw wseq strong (cond (aged bw (pOf r s.waiters)) 0 1) s
+            (record (fresh s) { waiters = s.waiters ++ (nw ∷ []); nextSeq = suc s.nextSeq }) refl
+            ( omega (countR-snoc r s.waiters nw, i0, hi.0)
+            , rw (allB-append (WInfo r bw wseq strong) s.waiters (nw ∷ []), hi.1, wi) refl
+            , rw (allB-append Prio9 s.waiters (nw ∷ []), hi.2, n9) refl
+            , hi.3 )
+            (omega (countR-snoc r s.waiters nw, i0))
+            (λ c. (omega (Dn-snoc r bw s.waiters nw p0, dang-new r (pOf r s.waiters) bw s x k q t b xr),
+                   omega (pOf-snoc r s.waiters nw, p0))))
+step-live r bw wseq strong s (opAbort n) al hi =
+  let nr = not-true (eqb n wseq) al in
+  let kp = allB-imp (WInfo r bw wseq strong) (λ v. not (eqb v.seq n) || eqb (pind r v) 0)
+             (λ v hv. keep-abort r bw wseq n strong v nr hv) s.waiters hi.1 in
+  let cF = countR-filter r (λ w. not (eqb w.seq n)) s.waiters in
+  live-direct r bw wseq strong 0 s (record (fresh s) { waiters = filterB (λ w. not (eqb w.seq n)) s.waiters }) refl
+    ( omega (cF, hi.0)
+    , allB-filter (WInfo r bw wseq strong) (λ w. not (eqb w.seq n)) s.waiters hi.1
+    , allB-filter Prio9 (λ w. not (eqb w.seq n)) s.waiters hi.2
+    , hi.3 )
+    cF
+    (λ c. (omega (Dn-filter r bw (λ w. not (eqb w.seq n)) s.waiters kp),
+           omega (pOf-filter r (λ w. not (eqb w.seq n)) s.waiters kp)))
+step-live r bw wseq strong s (opRelease x) al hi =
+  cond-elim (SL r bw wseq strong 0 s) (memb x s.active) (pump (record (fresh s) { active = delSet x s.active })) (fresh s)
+    (λ _. live-via-pump r bw wseq strong 0 s (record (fresh s) { active = delSet x s.active }) refl hi omega (λ c. (omega, omega)))
+    (λ _. live-fresh r bw wseq strong 0 s hi)
+step-live r bw wseq strong s (opForget x) al hi =
+  let xr = not-true (eqb x r) al in
+  let kp = allB-imp (WInfo r bw wseq strong) (λ v. not (eqb v.rid x) || eqb (pind r v) 0)
+             (λ v hv. keep-forget r x v xr) s.waiters hi.1 in
+  let cF = countR-filter r (λ w. not (eqb w.rid x)) s.waiters in
+  cond-elim (SL r bw wseq strong 0 s) (memb x s.active || anyB (λ w. eqb w.rid x) s.waiters)
+    (pump (record (fresh s) { active = delSet x s.active; waiters = filterB (λ w. not (eqb w.rid x)) s.waiters }))
+    (fresh s)
+    (λ _. live-via-pump r bw wseq strong 0 s
+            (record (fresh s) { active = delSet x s.active; waiters = filterB (λ w. not (eqb w.rid x)) s.waiters }) refl
+            ( omega (cF, hi.0)
+            , allB-filter (WInfo r bw wseq strong) (λ w. not (eqb w.rid x)) s.waiters hi.1
+            , allB-filter Prio9 (λ w. not (eqb w.rid x)) s.waiters hi.2
+            , hi.3 )
+            cF
+            (λ c. (omega (Dn-filter r bw (λ w. not (eqb w.rid x)) s.waiters kp),
+                   omega (pOf-filter r (λ w. not (eqb w.rid x)) s.waiters kp))))
+    (λ _. live-fresh r bw wseq strong 0 s hi)
+
+-- ---------------------------------------------------------------------------
+-- Traces
+pub allowedT : ℕ → ℕ → Bool → List Op → Bool
+allowedT r wseq strong [] = true
+allowedT r wseq strong (o ∷ os) = allowedOp r wseq strong o && allowedT r wseq strong os
+
+-- the number of runs started over a trace
+pub startsT : Sched → List Op → ℕ
+startsT s [] = 0
+startsT s (o ∷ os) = len (step s o).started + startsT (step s o) os
+
+pub youngT : ℕ → ℕ → Sched → List Op → ℕ
+youngT r bw s [] = 0
+youngT r bw s (o ∷ os) = young r bw s o + youngT r bw (step s o) os
+
+abbrev pub RL : ℕ → ℕ → ℕ → Bool → Sched → List Op → Type 0
+RL r bw wseq strong s ops =
+  LInv r bw wseq strong (run s ops) ×
+  (countR r (run s ops).waiters ≤ countR r s.waiters) ×
+  (countR r (run s ops).waiters ≡ 1 →
+     (startsT s ops + Dn r bw (run s ops).waiters ≤ Dn r bw s.waiters + youngT r bw s ops) ×
+     (pOf r s.waiters + startsT s ops ≤ pOf r (run s ops).waiters))
+
+pub run-live : (r bw wseq : ℕ) (strong : Bool) (s : Sched) (ops : List Op) →
+  LInv r bw wseq strong s → allowedT r wseq strong ops ≡ true → RL r bw wseq strong s ops
+unfolding run allowedT startsT youngT
+run-live r bw wseq strong s [] hi al = (hi, omega, λ c. (omega, omega))
+run-live r bw wseq strong s (o ∷ os) hi al =
+  let a = and-true (allowedOp r wseq strong o) (allowedT r wseq strong os) al in
+  let st = step-live r bw wseq strong s o a.0 hi in
+  let ih = run-live r bw wseq strong (step s o) os st.0 a.1 in
+  (ih.0, omega (ih.1, st.1),
+   λ c1. let c0 : countR r (step s o).waiters ≡ 1 = omega (ih.1, st.0.0, c1) in
+         let x = ih.2 c1 in
+         let y = st.2 c0 in
+         (omega (x.0, y.0), omega (x.1, y.1)))
+
+-- L1. While w waits, every start (of another run) costs one unit of the potential Dn (the other
+-- waiters that can still overtake w) and passes w over once more; only arrivals before w is aged
+-- add to Dn.
+pub L1-starts-bounded : (r bw wseq : ℕ) (strong : Bool) (s : Sched) (ops : List Op) →
+  LInv r bw wseq strong s → allowedT r wseq strong ops ≡ true → countR r (run s ops).waiters ≡ 1 →
+  (startsT s ops + Dn r bw (run s ops).waiters ≤ Dn r bw s.waiters + youngT r bw s ops) ×
+  (pOf r s.waiters + startsT s ops ≤ pOf r (run s ops).waiters)
+L1-starts-bounded r bw wseq strong s ops hi al c = (run-live r bw wseq strong s ops hi al).2 c
+
+pub aged-mono : (bw p1 p2 : ℕ) → p1 ≤ p2 → aged bw p1 ≡ true → aged bw p2 ≡ true
+unfolding aged
+aged-mono bw p1 p2 le h = grind
+
+pub young-aged : (r bw : ℕ) (s : Sched) (o : Op) → aged bw (pOf r s.waiters) ≡ true → young r bw s o ≡ 0
+unfolding young
+young-aged r bw s (opSetLimit n) h = refl
+young-aged r bw s (opSetPaused b) h = refl
+young-aged r bw s (opReprio x q) h = refl
+young-aged r bw s (opAcquire x k q t b) h = rw h refl
+young-aged r bw s (opAbort n) h = refl
+young-aged r bw s (opRelease x) h = refl
+young-aged r bw s (opForget x) h = refl
+
+-- once w is aged no arrival is dangerous (an arrival has passed = 0 ≤ w.passed)
+pub youngT-aged : (r bw wseq : ℕ) (strong : Bool) (s : Sched) (ops : List Op) →
+  LInv r bw wseq strong s → allowedT r wseq strong ops ≡ true → aged bw (pOf r s.waiters) ≡ true →
+  countR r (run s ops).waiters ≡ 1 → youngT r bw s ops ≡ 0
+unfolding run allowedT youngT
+youngT-aged r bw wseq strong s [] hi al ag c = refl
+youngT-aged r bw wseq strong s (o ∷ os) hi al ag c =
+  let a = and-true (allowedOp r wseq strong o) (allowedT r wseq strong os) al in
+  let st = step-live r bw wseq strong s o a.0 hi in
+  let rl = run-live r bw wseq strong (step s o) os st.0 a.1 in
+  let c0 : countR r (step s o).waiters ≡ 1 = omega (rl.1, st.0.0, c) in
+  let ag2 = aged-mono bw (pOf r s.waiters) (pOf r (step s o).waiters) (omega ((st.2 c0).1)) ag in
+  omega (young-aged r bw s o ag, youngT-aged r bw wseq strong (step s o) os st.0 a.1 ag2 c)
+
+pub sum-le-len : (g h : Waiter → ℕ) → ((v : Waiter) → g v + h v ≤ 1) → (ws : List Waiter) → sumN g ws + sumN h ws ≤ len ws
+unfolding sumN len
+sum-le-len g h k [] = omega
+sum-le-len g h k (v ∷ vs) = omega (k v, sum-le-len g h k vs)
+
+pub dang-ind : (r pw bw : ℕ) (v : Waiter) → dangI r pw bw v + ind r v ≤ 1
+unfolding dangI ind
+dang-ind r pw bw v = grind
+
+-- Dn counts other waiters only
+pub Dn-le : (r bw : ℕ) (ws : List Waiter) → countR r ws ≡ 1 → Dn r bw ws + 1 ≤ len ws
+unfolding Dn countR
+Dn-le r bw ws c = omega (c, sum-le-len (dangI r (pOf r ws) bw) (ind r) (dang-ind r (pOf r ws) bw) ws)
+
+-- L2. Once w has been passed over 2·(20 − bw) times (aged), w is overtaken by at most the other
+-- waiters present at that moment: if w still waits after a trace, that trace started at most
+-- len waiters − 1 runs.
+pub L2-aged-bound : (r bw wseq : ℕ) (strong : Bool) (s : Sched) (ops : List Op) →
+  LInv r bw wseq strong s → allowedT r wseq strong ops ≡ true → aged bw (pOf r s.waiters) ≡ true →
+  countR r (run s ops).waiters ≡ 1 → startsT s ops + 1 ≤ len s.waiters
+L2-aged-bound r bw wseq strong s ops hi al ag c =
+  let rl = run-live r bw wseq strong s ops hi al in
+  let c0 : countR r s.waiters ≡ 1 = omega (rl.1, hi.0, c) in
+  omega ((rl.2 c).0, youngT-aged r bw wseq strong s ops hi al ag c, Dn-le r bw s.waiters c0)
+
+pub run-append : (s : Sched) (xs ys : List Op) → run s (xs ++ ys) ≡ run (run s xs) ys
+unfolding run
+run-append s [] ys = refl
+run-append s (x ∷ xs) ys = run-append (step s x) xs ys
+
+pub startsT-append : (s : Sched) (xs ys : List Op) → startsT s (xs ++ ys) ≡ startsT s xs + startsT (run s xs) ys
+unfolding run startsT
+startsT-append s [] ys = omega
+startsT-append s (x ∷ xs) ys = omega (startsT-append (step s x) xs ys)
+
+pub allowedT-append : (r wseq : ℕ) (strong : Bool) (xs ys : List Op) →
+  allowedT r wseq strong (xs ++ ys) ≡ (allowedT r wseq strong xs && allowedT r wseq strong ys)
+unfolding allowedT
+allowedT-append r wseq strong [] ys = refl
+allowedT-append r wseq strong (x ∷ xs) ys = grind_qf (allowedT-append r wseq strong xs ys)
+
+pub aged-after : (bw p0 k : ℕ) → (20 - bw) + (20 - bw) ≤ k → aged bw (p0 + k) ≡ true
+unfolding aged
+aged-after bw p0 k h = grind
+
+-- L3. Liveness. Let w wait in s (queue not paused, or w a resume/bypass waiter), with base score
+-- bw = priority + 10·resume ≤ 19. Split any allowed trace in two: after a first part that started
+-- 2·(20 − bw) runs, the rest starts at most (waiters at that point) − 1 runs while w still waits.
+-- So w starts by start number 2·(20 − bw) + len W1, where W1 = the waiters after the first part;
+-- len W1 ≤ len (s.waiters) + the arrivals during the first part.
+pub L3-liveness : (r bw wseq : ℕ) (strong : Bool) (s : Sched) (ops1 ops2 : List Op) →
+  LInv r bw wseq strong s → allowedT r wseq strong (ops1 ++ ops2) ≡ true →
+  (20 - bw) + (20 - bw) ≤ startsT s ops1 →
+  countR r (run s (ops1 ++ ops2)).waiters ≡ 1 →
+  startsT (run s ops1) ops2 + 1 ≤ len (run s ops1).waiters
+L3-liveness r bw wseq strong s ops1 ops2 hi al hk c =
+  let a = and-true (allowedT r wseq strong ops1) (allowedT r wseq strong ops2) (sym (allowedT-append r wseq strong ops1 ops2) ∙ al) in
+  let c2 : countR r (run (run s ops1) ops2).waiters ≡ 1 = rw (← run-append s ops1 ops2) c in
+  let r1 = run-live r bw wseq strong s ops1 hi a.0 in
+  let r2 = run-live r bw wseq strong (run s ops1) ops2 r1.0 a.1 in
+  let c1 : countR r (run s ops1).waiters ≡ 1 = omega (r2.1, r1.0.0, c2) in
+  let ag = aged-mono bw (pOf r s.waiters + startsT s ops1) (pOf r (run s ops1).waiters) ((r1.2 c1).1)
+             (aged-after bw (pOf r s.waiters) (startsT s ops1) hk) in
+  L2-aged-bound r bw wseq strong (run s ops1) ops2 r1.0 a.1 ag c2
+
+-- ============================================================================
+-- B2 (circuit breaker; the counter is in Breaker.antt). In the lifecycle's finally
+-- (debate-engine.ts:2421-2424) recordOutcome (which may call setPaused(true), :823) runs BEFORE
+-- scheduler.forget(runId). So when the breaker trips, the slot that the failed run frees goes to
+-- no fresh queued job, only to "resume"/bypassPause waiters.
+-- ============================================================================
+pub paused-after-forget : (s : Sched) (r : ℕ) → (step s (opForget r)).paused ≡ s.paused
+unfolding step pump fresh
+paused-after-forget s r =
+  cond-elim (λ t. t.paused ≡ s.paused) (memb r s.active || anyB (λ w. eqb w.rid r) s.waiters)
+    (pump (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters }))
+    (fresh s)
+    (λ _. (pump-fields (len (filterB (λ w. not (eqb w.rid r)) s.waiters))
+             (record (fresh s) { active = delSet r s.active; waiters = filterB (λ w. not (eqb w.rid r)) s.waiters })).1)
+    (λ _. refl)
+
+pub paused-after-pause : (s : Sched) → (step s (opSetPaused true)).paused ≡ true
+unfolding step pump fresh
+paused-after-pause s =
+  cond-elim (λ t. t.paused ≡ true) (beq true s.paused) (fresh s) (pump (record (fresh s) { paused = true }))
+    (λ e. grind_qf) (λ _. (pump-fields (len s.waiters) (record (fresh s) { paused = true })).1)
+
+pub B2-breaker-before-release : (s : Sched) (r : ℕ) →
+  allB (λ pr. pr.0.resume || pr.0.bypass) (step (step s (opSetPaused true)) (opForget r)).started ≡ true
+B2-breaker-before-release s r =
+  S2-paused-starts-only-resume-or-bypass (step s (opSetPaused true)) (opForget r)
+    (rw (paused-after-forget (step s (opSetPaused true)) r) (paused-after-pause s))
+
+-- B2b. The other order would be wrong: forget first hands the slot to fresh queued job 2.
+pub twoQueued : Sched
+twoQueued = run (init 1 false) (opAcquire 1 false 5 0 false ∷ opAcquire 2 false 5 1 false ∷ [])
+
+pub B2b-reverse-order-would-start-fresh :
+  (memb 2 (step (step twoQueued (opForget 1)) (opSetPaused true)).active ≡ true) ×
+  (memb 2 (step (step twoQueued (opSetPaused true)) (opForget 1)).active ≡ false)
+unfolding twoQueued run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW
+B2b-reverse-order-would-start-fresh = (refl, refl)
+
+-- L4. The old starvation scenario (S6 of the first review) now ends: limit 1, a fresh priority-0
+-- job (run 0) waits behind runs 1 and 2 that keep cycling through a gate (release, then acquire
+-- again as "resume" waiters, base score 10). After 20 passes run 0 reaches score 10, ties and
+-- wins on its earlier queuedAt.
+pub cyc : ℕ → ℕ → List Op
+cyc zero t = []
+cyc (suc n) t = opRelease 1 ∷ opAcquire 1 true 0 t false ∷ opRelease 2 ∷ opAcquire 2 true 0 t false ∷ cyc n (suc t)
+
+pub starveInit : List Op
+starveInit = opAcquire 1 false 0 0 false ∷ opAcquire 0 false 0 1 false ∷ opAcquire 2 true 0 2 false ∷ []
+
+pub L4-old-starvation-ends :
+  (memb 0 (run (init 1 false) (starveInit ++ cyc 9 3)).active ≡ false) ×
+  (memb 0 (run (init 1 false) (starveInit ++ cyc 11 3)).active ≡ true)
+unfolding starveInit cyc run step pump pumpF afterPick picked extract consider before score base elig age init max1 fresh newWaiter addSet delSet memb anyB isWaiting filterB len mapW
+L4-old-starvation-ends = (refl, refl)
+
+-- ============================================================================
+-- Differential testing support (not a property): per-step (active, waiting run ids) of a trace.
+-- ============================================================================
+pub rids : List Waiter → List ℕ
+rids [] = []
+rids (w ∷ ws) = w.rid ∷ rids ws
+
+pub traceSumm : Sched → List Op → List (List ℕ × List ℕ)
+traceSumm s [] = []
+traceSumm s (o ∷ os) = ((step s o).active, rids (step s o).waiters) ∷ traceSumm (step s o) os
+
+-- the waiters in comparator order (insertion sort; `before` is a strict weak order, total on
+-- distinct seq, so this is the order of snapshot().waitingRunIds)
+pub insertB : Waiter → List Waiter → List Waiter
+insertB w [] = w ∷ []
+insertB w (v ∷ vs) = cond (before w v) (w ∷ v ∷ vs) (v ∷ insertB w vs)
+
+pub sortB : List Waiter → List Waiter
+sortB [] = []
+sortB (w ∷ ws) = insertB w (sortB ws)
+
+pub traceOrd : Sched → List Op → List (List ℕ × List ℕ)
+traceOrd s [] = []
+traceOrd s (o ∷ os) = ((step s o).active, rids (sortB (step s o).waiters)) ∷ traceOrd (step s o) os

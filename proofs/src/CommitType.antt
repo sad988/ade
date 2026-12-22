@@ -1,0 +1,192 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- Commit types: COMMIT_TYPES, COMMIT_TYPE_ALIASES, normalizeCommitType (shared/contracts.ts:269-291)
+-- and CONVENTIONAL_PREFIX / splitCommitPrefix / commitTypeForRun / commitSubject
+-- (server/continuous-extras.ts:176-211). Strings are abstracted to the word they hold after
+-- trim().toLowerCase(); `other` is any word that is neither a type nor an alias.
+-- ============================================================================
+pub data CT : Type 0 where
+  feat : CT
+  fix : CT
+  chore : CT
+  docs : CT
+  refactor : CT
+  test : CT
+  perf : CT
+  style : CT
+  build : CT
+  ci : CT
+
+pub data Word : Type 0 where
+  wT : CT → Word
+  bug : Word
+  bugs : Word
+  bugfix : Word
+  hotfix : Word
+  feature : Word
+  features : Word
+  doc : Word
+  tests : Word
+  other : Word
+
+-- normalizeCommitType
+pub normalize : Word → Option CT
+normalize (wT t) = some t
+normalize bug = some fix
+normalize bugs = some fix
+normalize bugfix = some fix
+normalize hotfix = some fix
+normalize feature = some feat
+normalize features = some feat
+normalize doc = some docs
+normalize tests = some test
+normalize other = none
+
+-- COMMIT_TYPE_WORDS = [...COMMIT_TYPES, ...Object.keys(COMMIT_TYPE_ALIASES)] (contracts.ts:281-284)
+-- and CONVENTIONAL_PREFIX = ^(<COMMIT_TYPE_WORDS joined by |>)(\([^)]*\))?!?:\s* with flag i
+-- (continuous-extras.ts:177). The order of the list only picks which alternative is tried first;
+-- a regex backtracks to the others, so the set of words decides what matches.
+-- Words are coded as naturals to compare them.
+pub ctCode : CT → ℕ
+ctCode feat = 0
+ctCode fix = 1
+ctCode chore = 2
+ctCode docs = 3
+ctCode refactor = 4
+ctCode test = 5
+ctCode perf = 6
+ctCode style = 7
+ctCode build = 8
+ctCode ci = 9
+
+pub code : Word → ℕ
+code (wT t) = ctCode t
+code bug = 10
+code bugs = 11
+code bugfix = 12
+code hotfix = 13
+code feature = 14
+code features = 15
+code doc = 16
+code tests = 17
+code other = 99
+
+pub commitTypes : List Word
+commitTypes = wT feat ∷ wT fix ∷ wT chore ∷ wT docs ∷ wT refactor ∷ wT test ∷ wT perf ∷ wT style ∷ wT build ∷ wT ci ∷ []
+
+-- Object.keys(COMMIT_TYPE_ALIASES), contracts.ts:270-279
+pub aliasKeys : List Word
+aliasKeys = bug ∷ bugs ∷ bugfix ∷ hotfix ∷ feature ∷ features ∷ doc ∷ tests ∷ []
+
+pub memW : Word → List Word → Bool
+memW w [] = false
+memW w (v ∷ vs) = eqb (code w) (code v) || memW w vs
+
+-- does "<word>:" (or "<word>(scope)!:") open the title as a prefix?
+pub prefixWord : Word → Bool
+prefixWord w = memW w (commitTypes ++ aliasKeys)
+
+pub isSome : Option CT → Bool
+isSome none = false
+isSome (some t) = true
+
+-- C1. Normalizing is idempotent: a commit type normalizes to itself, so
+-- normalize(normalize(v)) = normalize(v); its result is always one of COMMIT_TYPES (by CT).
+pub C1-normalize-idempotent : (w : Word) (t : CT) → normalize w ≡ some t → normalize (wT t) ≡ some t
+unfolding normalize
+C1-normalize-idempotent w t h = refl
+
+-- C2 (now both ways). The prefix regex recognises exactly the words normalizeCommitType accepts:
+-- every recognised prefix gives a type (splitCommitPrefix never returns type null for a title it
+-- split), and every accepted type or alias is recognised.
+pub prefix-ct : (t : CT) → prefixWord (wT t) ≡ true
+unfolding prefixWord memW code ctCode commitTypes aliasKeys
+prefix-ct feat = refl
+prefix-ct fix = refl
+prefix-ct chore = refl
+prefix-ct docs = refl
+prefix-ct refactor = refl
+prefix-ct test = refl
+prefix-ct perf = refl
+prefix-ct style = refl
+prefix-ct build = refl
+prefix-ct ci = refl
+
+pub C2-prefix-iff-normalizes : (w : Word) → prefixWord w ≡ isSome (normalize w)
+unfolding prefixWord memW code commitTypes aliasKeys normalize isSome ctCode
+C2-prefix-iff-normalizes (wT t) = prefix-ct t
+C2-prefix-iff-normalizes bug = refl
+C2-prefix-iff-normalizes bugs = refl
+C2-prefix-iff-normalizes bugfix = refl
+C2-prefix-iff-normalizes hotfix = refl
+C2-prefix-iff-normalizes feature = refl
+C2-prefix-iff-normalizes features = refl
+C2-prefix-iff-normalizes doc = refl
+C2-prefix-iff-normalizes tests = refl
+C2-prefix-iff-normalizes other = refl
+
+-- A title: "<word>: <rest>" or text with no prefix. `rest` is abstract.
+pub data Title : Type 0 where
+  prefixed : Word → ℕ → Title
+  plain : ℕ → Title
+
+pub data Subject : Type 0 where
+  -- `${type}: ${rest}`
+  subj : CT → Title → Subject
+
+-- the rest that splitCommitPrefix leaves: the text after the prefix, or the whole title
+pub splitRest : Title → Title
+splitRest (prefixed w r) = cond (prefixWord w) (plain r) (prefixed w r)
+splitRest (plain r) = plain r
+
+pub splitType : Title → Option CT
+splitType (prefixed w r) = cond (prefixWord w) (normalize w) none
+splitType (plain r) = none
+
+pub orElseCT : Option CT → CT → CT
+orElseCT none d = d
+orElseCT (some t) d = t
+
+-- commitTypeForRun: intake.commitType ?? splitCommitPrefix(title).type ?? inferCommitType(...);
+-- inferCommitType is kept abstract (any function of the title).
+pub commitSubject : Option CT → (Title → CT) → Title → Subject
+commitSubject jobType infer t = subj (orElseCT jobType (orElseCT (splitType t) (infer t))) (splitRest t)
+
+-- C3. A recognised prefix is used and stripped.
+pub C3-prefix-stripped : (t : CT) (r : ℕ) (infer : Title → CT) →
+  commitSubject none infer (prefixed (wT t) r) ≡ subj t (plain r)
+unfolding commitSubject splitRest splitType normalize orElseCT
+C3-prefix-stripped t r infer = rw (prefix-ct t) refl
+
+-- C4 (was a counterexample, now PROVED). Every word that normalizes to a type, every alias
+-- included ("tests", "doc", "features", "bug", …), is stripped as a title prefix and gives the
+-- commit type: "tests: add parser coverage" → "test: add parser coverage".
+pub C4-every-type-word-stripped : (w : Word) (t : CT) (r : ℕ) (infer : Title → CT) →
+  normalize w ≡ some t → commitSubject none infer (prefixed w r) ≡ subj t (plain r)
+unfolding commitSubject splitRest splitType orElseCT isSome
+C4-every-type-word-stripped w t r infer h =
+  let p : prefixWord w ≡ true = rw (C2-prefix-iff-normalizes w, h) refl in
+  rw (p, h) refl
+
+-- the three words that were not stripped before
+pub C4b-old-counterexamples-fixed : (r : ℕ) (infer : Title → CT) →
+  (commitSubject none infer (prefixed tests r) ≡ subj test (plain r)) ×
+  (commitSubject none infer (prefixed doc r) ≡ subj docs (plain r)) ×
+  (commitSubject none infer (prefixed features r) ≡ subj feat (plain r))
+unfolding normalize
+C4b-old-counterexamples-fixed r infer =
+  (C4-every-type-word-stripped tests test r infer refl,
+   C4-every-type-word-stripped doc docs r infer refl,
+   C4-every-type-word-stripped features feat r infer refl)
+
+-- C5. A word that is not a type keeps its place in the subject, and the type is inferred.
+pub C5-other-not-stripped : (r : ℕ) (infer : Title → CT) →
+  commitSubject none infer (prefixed other r) ≡ subj (infer (prefixed other r)) (prefixed other r)
+unfolding commitSubject splitRest splitType orElseCT prefixWord memW code commitTypes aliasKeys ctCode
+C5-other-not-stripped r infer = refl
