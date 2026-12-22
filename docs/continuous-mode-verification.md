@@ -63,4 +63,4 @@ Bugs found by the live run (all fixed, with tests):
 4. Delivery reported a worktree with no changes as delivered when its branch had no upstream (in PR mode it would push an empty branch). It now counts commits no other branch has.
 5. ADE branch names had a stray dash (`ade/-60gv6-…`).
 
-Still PENDING (need you): 15 needs the Paseo app pointed at a test daemon; 19 and 20 write to GitHub (a scratch repo, push + PR, issue labels); 21 needs a Linear API key. Migration and the new build on the main daemon (item 1 on real data) happen when you reload the plugin there.
+Still PENDING (need you): 15 needs the Paseo app pointed at a test daemon; 19 and 20 write to GitHub (a scratch repo, push + PR, issue labels); 21 needs a Linear API key. Main daemon, 12-22: plugin reloaded with this build; the real `ade-runs.json` (9 completed runs) migrated to `ade-runs/` (9 files, `ade-runs.json.migrated` kept, plus a manual copy `ade-runs.json.bak-before-continuous`); plugin log "Plugin ready"; `ade.queue.get` engineReady, `ade.runs.list` 9 runs, settings `ready`, 4 templates.
