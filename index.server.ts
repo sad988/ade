@@ -23,6 +23,7 @@ import {
   setQueuePausedRpc,
   setRunPriorityRpc,
   submitJobRpc,
+  importJobsRpc,
   updateRunRpc,
 } from "./shared/contracts";
 import { adeSettings } from "./shared/settings";
@@ -88,6 +89,10 @@ export default function contribute(server: PluginServerContext) {
       submitJob: async (input, paseo) => {
         await initPromise;
         return ensureEngine(paseo).submitJob(input);
+      },
+      importJobs: async (input, paseo) => {
+        await initPromise;
+        return ensureEngine(paseo).importJobs(input);
       },
       queueState: () => engine?.getQueueState() ?? null,
     },
@@ -182,6 +187,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(submitJobRpc, async (input, { paseo }) => {
     await initPromise;
     return ensureEngine(paseo).submitJob(input);
+  });
+
+  server.handle(importJobsRpc, async (input, { paseo }) => {
+    await initPromise;
+    return ensureEngine(paseo).importJobs(input);
   });
 
   server.handle(createRunRpc, async (input, { paseo }) => {

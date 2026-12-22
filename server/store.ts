@@ -43,8 +43,6 @@ export interface QueueMeta {
   pausedReason?: string;
   pausedAt?: string;
   consecutiveFailures: number;
-  /** External intake items already queued (GitHub/Linear keys), newest last. */
-  externalSeen?: string[];
   /** Local date (YYYY-MM-DD) the last daily digest was sent. */
   lastDigestDate?: string;
 }
@@ -163,9 +161,6 @@ export class AdeRunStore {
                 typeof meta.consecutiveFailures === "number" && meta.consecutiveFailures >= 0
                   ? Math.floor(meta.consecutiveFailures)
                   : 0,
-              ...(Array.isArray(meta.externalSeen)
-                ? { externalSeen: meta.externalSeen.filter((k): k is string => typeof k === "string") }
-                : {}),
               ...(typeof meta.lastDigestDate === "string" ? { lastDigestDate: meta.lastDigestDate } : {}),
             };
             continue;
@@ -231,7 +226,7 @@ export class AdeRunStore {
   }
 
   getQueueMeta(): QueueMeta {
-    return { ...this.queueMeta, ...(this.queueMeta.externalSeen ? { externalSeen: [...this.queueMeta.externalSeen] } : {}) };
+    return { ...this.queueMeta };
   }
 
   setQueueMeta(patch: Partial<QueueMeta>): QueueMeta {

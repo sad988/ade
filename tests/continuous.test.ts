@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -771,7 +772,7 @@ describe("intake", () => {
 
     expect((await readdir(inbox)).filter((f) => f.endsWith(".md"))).toEqual([]);
     const failed = await readdir(path.join(inbox, "failed"));
-    expect(await readFile(path.join(inbox, "failed", failed[0]!), "utf8")).toContain("not queued: gate must be one of");
+    expect(await readFile(path.join(inbox, "failed", failed[0]!), "utf8")).toMatch(/not queued: row 1: gate must be one of/);
 
     // The result file is written next to the processed file when the run finishes.
     engine.cancelRun(run.id);
@@ -782,7 +783,48 @@ describe("intake", () => {
       result = await readFile(resultFile, "utf8").then(JSON.parse, () => null);
       if (!result) await new Promise((r) => setTimeout(r, 20));
     }
-    expect(result).toMatchObject({ runId: run.id, status: "canceled" });
+    expect(result).toMatchObject({ runs: [{ runId: run.id, status: "canceled" }] });
+  });
+
+  it("picks up JSON and CSV job files with several jobs; one bad row rejects the whole file", async () => {
+    const dir = await makeTmpDir();
+    const projectRoot = path.join(dir, "repo");
+    const { engine, store } = await setup({
+      settings: { maxActiveRuns: 1 },
+      projects: [{ projectId: "prj_repo", projectDisplayName: "repo", projectRootPath: projectRoot, projectKind: "directory" }],
+    });
+    engine.setQueuePaused(true);
+    const inbox = path.join(projectRoot, ".ade", "inbox");
+    await mkdir(inbox, { recursive: true });
+    const old = new Date(Date.now() - 10_000);
+    const files: Record<string, string> = {
+      "a.json": JSON.stringify([{ title: "fix: Crash", goal: "Fix the crash", priority: 7 }, { title: "Docs", type: "docs", goal: "Write docs" }]),
+      "b.csv": "title;type;goal\nCleanup;chore;Remove dead code\n",
+      "c.csv": "title,priority,goal\nOk,5,fine\nBad,99,nope\n",
+    };
+    for (const [name, body] of Object.entries(files)) {
+      await writeFile(path.join(inbox, name), body, "utf8");
+      await utimes(path.join(inbox, name), old, old);
+    }
+    const { queued, failed } = await engine.pollInboxOnce();
+    expect(queued).toHaveLength(3);
+    expect(failed).toEqual([path.join(inbox, "c.csv")]);
+    const runs = queued.map((id) => store.get(id)!);
+    expect(runs.map((r) => [r.title, r.intake?.commitType, r.intake?.priority, r.intake?.source])).toEqual([
+      ["Crash", "fix", 7, "inbox_folder"],
+      ["Docs", "docs", 5, "inbox_folder"],
+      ["Cleanup", "chore", 5, "inbox_folder"],
+    ]);
+    const processed = await readdir(path.join(inbox, "processed"));
+    expect(processed.filter((f) => f.endsWith(".json") || f.endsWith(".csv"))).toHaveLength(2);
+    expect(processed.some((f) => f.endsWith(".ade.txt"))).toBe(true);
+    // The JSON file stays valid JSON after the move (the note is a side file).
+    const movedJson = processed.find((f) => f.endsWith("-a.json"))!;
+    expect(() => JSON.parse(readFileSync(path.join(inbox, "processed", movedJson), "utf8"))).not.toThrow();
+    const failedFiles = await readdir(path.join(inbox, "failed"));
+    const note = failedFiles.find((f) => f.endsWith(".ade.txt"))!;
+    expect(await readFile(path.join(inbox, "failed", note), "utf8")).toMatch(/row 3: priority must be/);
+    for (const id of queued) engine.cancelRun(id);
   });
 });
 
@@ -800,6 +842,7 @@ describe("agent intake tools", () => {
     };
     const seen: unknown[] = [];
     const submitted: unknown[] = [];
+    const imported: unknown[] = [];
     registerAdeHooks(server as never, {
       store,
       settings: settingsWith() as never,
@@ -809,6 +852,11 @@ describe("agent intake tools", () => {
           submitted.push(input);
           const run = persistedRun("/w", { id: "run_tool", status: "queued", intake: { source: "agent_tool", priority: 5, queuedAt: "x" } });
           return { run, deduplicated: false };
+        },
+        importJobs: async (input) => {
+          imported.push(input);
+          const run = persistedRun("/w", { id: "run_imp", status: "queued", intake: { source: "file_import", priority: 5, queuedAt: "x" } });
+          return { runs: [run], deduplicated: 0 };
         },
         queueState: () => ({
           paused: false,
@@ -833,7 +881,7 @@ describe("agent intake tools", () => {
     };
     const open = hooks.get("agent.open.before")!;
     const res = (await open({ request: baseRequest }, { paseo: "P" })) as { tools: { name: string; execute: Function }[] };
-    expect(res.tools.map((t) => t.name)).toEqual(["ade_submit_job", "ade_job_status"]);
+    expect(res.tools.map((t) => t.name)).toEqual(["ade_submit_job", "ade_import_jobs", "ade_job_status"]);
     expect(seen).toContain("P");
 
     expect(await open({ request: { ...baseRequest, purpose: "history" } }, { paseo: "P" })).toBeUndefined();
@@ -850,6 +898,21 @@ describe("agent intake tools", () => {
     expect(submitted[0]).toMatchObject({ goal: "Refactor X", priority: 6, projectPath: "/home/u/repo", source: "agent_tool", submittedBy: "agent Helper" });
     expect(out.text).toContain("Queued for ADE.");
     expect(out.text).toContain("position 1 in queue");
+
+    const typed = await submit.execute(
+      { goal: "Crash on save", commitType: "bug" },
+      { agent: { id: "agt_1", title: "Helper", cwd: "/home/u/repo" }, paseo: "P", signal: new AbortController().signal },
+    );
+    expect(typed.isError).toBeUndefined();
+    expect(submitted[1]).toMatchObject({ commitType: "fix" });
+
+    const importTool = res.tools.find((t) => t.name === "ade_import_jobs")!;
+    const imp = await importTool.execute(
+      { path: "backlog.csv" },
+      { agent: { id: "agt_1", title: "Helper", cwd: "/home/u/repo" }, paseo: "P", signal: new AbortController().signal },
+    );
+    expect(imported[0]).toMatchObject({ path: "/home/u/repo/backlog.csv", submittedBy: "agent Helper" });
+    expect(imp.text).toContain("Queued 1 job(s) from /home/u/repo/backlog.csv");
   });
 });
 

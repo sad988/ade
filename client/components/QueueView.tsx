@@ -8,9 +8,12 @@ import {
   adeEventsSub,
   type AdeRunSummary,
   cancelRunRpc,
+  type CommitType,
   deleteJobTemplateRpc,
   type GatePolicy,
   getQueueRpc,
+  importJobsRpc,
+  type JobFileFormat,
   type JobTemplate,
   listJobTemplatesRpc,
   type QueueState,
@@ -22,7 +25,7 @@ import {
   setRunPriorityRpc,
   submitJobRpc,
 } from "../../shared/contracts";
-import { GATE_POLICY_OPTIONS, queueSections, relativeTime } from "../lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, GATE_POLICY_OPTIONS, importRequestFromText, queueSections, relativeTime } from "../lib/queue-helpers";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
 
 type Theme = PluginHostProps["theme"];
@@ -137,6 +140,46 @@ function SmallButton({
         </Text>
       ) : null}
     </Pressable>
+  );
+}
+
+function ChoiceChips<T extends string | null>({
+  options,
+  value,
+  onChange,
+  theme,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  theme: Theme;
+}) {
+  const smSize = theme.fontSize?.sm ?? 12;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      {options.map((o) => {
+        const on = o.value === value;
+        return (
+          <Pressable
+            key={o.value ?? "auto"}
+            accessibilityRole="button"
+            accessibilityState={{ selected: on }}
+            onPress={() => onChange(o.value)}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: on ? theme.colors.accent : theme.colors.border,
+            }}
+          >
+            <Text style={{ color: on ? theme.colors.accent : theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
+              {o.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
   );
 }
 
@@ -279,6 +322,7 @@ export function QueueView({
   const toast = useToast();
   const queryClient = useQueryClient();
   const submitJob = useRpc(submitJobRpc);
+  const importJobs = useRpc(importJobsRpc);
   const setPaused = useRpc(setQueuePausedRpc);
   const setPriority = useRpc(setRunPriorityRpc);
   const cancelRun = useRpc(cancelRunRpc);
@@ -294,6 +338,9 @@ export function QueueView({
   const [gatePolicy, setGatePolicy] = useState<GatePolicy>("review_plan");
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [templateName, setTemplateName] = useState("");
+  const [commitType, setCommitType] = useState<CommitType | null>(null);
+  const [importText, setImportText] = useState("");
+  const [importFormat, setImportFormat] = useState<JobFileFormat | null>(null);
 
   const templatesQuery = useQuery({
     queryKey: ["ade", "templates", host.id, projectId],
@@ -304,6 +351,7 @@ export function QueueView({
     setTemplateId(t?.id ?? null);
     if (t?.gatePolicy) setGatePolicy(t.gatePolicy);
     if (t?.priority !== undefined) setPriorityValue(t.priority);
+    setCommitType(t?.commitType ?? null);
   };
 
   useEffect(() => {
@@ -326,6 +374,7 @@ export function QueueView({
         priority,
         gatePolicy,
         ...(templateId ? { template: templateId } : {}),
+        ...(commitType ? { commitType } : {}),
         knowledgePaths: [],
         referenceUrls: [],
         source: "ui",
@@ -333,6 +382,23 @@ export function QueueView({
     onSuccess: ({ run }) => {
       setGoal("");
       toast.show(`Queued "${run.title}"${projectName ? ` for ${projectName}` : ""}`, { variant: "success" });
+      refreshQueue();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  });
+
+  const importMutation = useMutation({
+    mutationFn: () => {
+      const request = importRequestFromText(importText, importFormat);
+      if (!request) throw new Error("Paste a job list or a file path first.");
+      return importJobs({ ...request, ...(projectId ? { projectId } : {}) });
+    },
+    onSuccess: ({ runs, deduplicated }) => {
+      setImportText("");
+      toast.show(
+        `Imported ${runs.length - deduplicated} job(s)${deduplicated ? `, ${deduplicated} already queued` : ""}`,
+        { variant: "success" },
+      );
       refreshQueue();
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
@@ -541,6 +607,20 @@ export function QueueView({
           <PriorityStepper value={priority} onChange={setPriorityValue} theme={theme} />
         </View>
         <View style={{ gap: 6 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Commit type</Text>
+          <ChoiceChips
+            options={COMMIT_TYPE_OPTIONS}
+            value={commitType}
+            onChange={setCommitType}
+            theme={theme}
+          />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+            {commitType
+              ? `ADE commits the result locally as "${commitType}: …". Pushing is up to you.`
+              : "Auto: from the template, else guessed from the text (fix for bugs, docs, chore, … otherwise feat). Committed locally, never pushed."}
+          </Text>
+        </View>
+        <View style={{ gap: 6 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Gate policy</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {GATE_POLICY_OPTIONS.map((o) => {
@@ -575,6 +655,57 @@ export function QueueView({
             theme={theme}
             disabled={!canSubmit}
             onPress={() => submitMutation.mutate()}
+          />
+        </View>
+      </Panel>
+
+      <Panel title="Import job file" theme={theme}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+          Paste a job list (JSON, CSV or Markdown) or the path of such a file on this host. Rows without their own project go
+          to the project selected above. Every row is checked first; if one is invalid nothing is queued.
+        </Text>
+        <TextInput
+          value={importText}
+          onChangeText={setImportText}
+          multiline
+          numberOfLines={5}
+          placeholder={'/home/me/backlog.csv\n— or —\ntitle,type,priority,goal\nLogin crash,bug,8,"Login crashes on empty password"'}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          style={{
+            backgroundColor: theme.colors.surface0,
+            color: theme.colors.foreground,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            borderRadius: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            minHeight: 96,
+            textAlignVertical: "top",
+            fontFamily: "monospace",
+          }}
+        />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Format</Text>
+          <ChoiceChips
+            options={[
+              { value: null, label: "Auto" },
+              { value: "json", label: "JSON" },
+              { value: "csv", label: "CSV" },
+              { value: "md", label: "Markdown" },
+            ]}
+            value={importFormat}
+            onChange={setImportFormat}
+            theme={theme}
+          />
+        </View>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+          <SmallButton
+            label={importMutation.isPending ? "Importing…" : "Import"}
+            icon="FileUp"
+            primary
+            theme={theme}
+            disabled={!importText.trim() || importMutation.isPending}
+            onPress={() => importMutation.mutate()}
           />
         </View>
       </Panel>
@@ -655,13 +786,13 @@ export function QueueView({
           folder) and can check progress with ade_job_status.
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          • Drop a Markdown file into {"<project>"}/.ade/inbox/ — frontmatter: title, priority (0–9), gate
-          (manual | review_plan | auto_if_green | full_auto), template, project (sub-path), by, urls. The body is the goal.
-          Processed files move to .ade/inbox/processed/ with a .result.json when the run finishes.
+          • Drop a job file (.json, .csv or .md) into {"<project>"}/.ade/inbox/ — fields: title, goal (or description),
+          type (feat, fix/bug, chore, docs, …), priority (0–9), gate (manual | review_plan | auto_if_green | full_auto),
+          template, project (sub-path), by, urls, id. Markdown: frontmatter = one job, or one “## ” section per job.
+          Processed files move to .ade/inbox/processed/ with a .result.json listing each job’s run.
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          • Label GitHub issues (gh CLI) or Linear issues (API key) — enable in settings. Labels ade:p0–ade:p9 set
-          priority, ade:manual / ade:review_plan / ade:auto_if_green / ade:full_auto set the gate policy.
+          • Or ask a Paseo agent to “import this file into ADE” (ade_import_jobs tool).
         </Text>
       </Panel>
     </ScrollView>

@@ -1,4 +1,4 @@
-import type { AdeRunSummary, GatePolicy, QueueState } from "../../shared/contracts";
+import type { AdeRunSummary, CommitType, GatePolicy, JobFileFormat, QueueState } from "../../shared/contracts";
 
 export const GATE_POLICY_OPTIONS: { value: GatePolicy; label: string; hint: string }[] = [
   { value: "manual", label: "Manual", hint: "You approve both the plan and the result. No timeouts." },
@@ -62,4 +62,31 @@ export function relativeTime(iso: string, nowMs = Date.now()): string {
   const h = Math.round(m / 60);
   if (h < 36) return `${h}h ago`;
   return `${Math.round(h / 24)}d ago`;
+}
+
+/** Commit types offered in Quick add (null = Auto: from the template, else guessed from the text). */
+export const COMMIT_TYPE_OPTIONS: { value: CommitType | null; label: string }[] = [
+  { value: null, label: "Auto" },
+  { value: "feat", label: "feat" },
+  { value: "fix", label: "fix (bug)" },
+  { value: "chore", label: "chore" },
+  { value: "docs", label: "docs" },
+  { value: "refactor", label: "refactor" },
+  { value: "test", label: "test" },
+];
+
+/**
+ * What the Import box holds: a single line that looks like a file path is read on the host;
+ * anything else is the job list itself.
+ */
+export function importRequestFromText(
+  text: string,
+  format: JobFileFormat | null,
+): { path: string; format?: JobFileFormat } | { content: string; format?: JobFileFormat } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const single = !/\r?\n/.test(trimmed);
+  const looksLikePath = single && /^(~|\/|[A-Za-z]:[\\/]|\.{1,2}\/)/.test(trimmed) && /\.(json|csv|tsv|md|markdown)$/i.test(trimmed);
+  const fmt = format ? { format } : {};
+  return looksLikePath ? { path: trimmed, ...fmt } : { content: trimmed, ...fmt };
 }

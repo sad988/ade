@@ -1,12 +1,12 @@
 /**
  * Continuous Mode helpers that run around a run's lifecycle:
  * - cross-run file-conflict detection (two ADE runs changing the same files of one project),
- * - result delivery (commit / push + pull request) in ADE-created worktrees,
+ * - result delivery (a local Conventional Commits commit) in ADE-created worktrees,
  * - the daily queue digest.
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { AdeRun } from "../shared/contracts";
+import { type AdeRun, COMMIT_TYPES, type CommitType, normalizeCommitType } from "../shared/contracts";
 
 const execFileAsync = promisify(execFile);
 
@@ -90,7 +90,7 @@ export function formatConflicts(conflicts: readonly FileConflict[]): string {
 // Delivery
 // ---------------------------------------------------------------------------
 
-export type DeliveryMode = "branch" | "commit" | "pull_request";
+export type DeliveryMode = "branch" | "commit";
 export type DeliveryEntry = NonNullable<AdeRun["delivery"]>[number];
 
 /** ADE-created worktrees of a run (never the user's own checkout). */
@@ -106,10 +106,46 @@ export function deliveryCwds(run: AdeRun): string[] {
   return Array.from(cwds);
 }
 
+const CONVENTIONAL_PREFIX = new RegExp(`^(${COMMIT_TYPES.join("|")}|bugs?|bugfix|hotfix|feature)(\\([^)]*\\))?!?:\\s*`, "i");
+
+/** Split a leading Conventional Commits prefix off a title ("fix: Login crash" → fix, "Login crash"). */
+export function splitCommitPrefix(title: string): { type: CommitType | null; rest: string } {
+  const m = CONVENTIONAL_PREFIX.exec(title.trim());
+  if (!m) return { type: null, rest: title.trim() };
+  return { type: normalizeCommitType(m[1]), rest: title.trim().slice(m[0].length).trim() };
+}
+
+/** Guess the commit type from a job's title and goal (English and Vietnamese keywords). */
+export function inferCommitType(text: string): CommitType {
+  const t = text.toLowerCase();
+  const has = (re: RegExp) => re.test(t);
+  if (has(/\b(fix|fixes|fixed|bug|bugs|crash|broken|regression|hotfix)\b|lỗi|sửa/)) return "fix";
+  if (has(/\b(refactor|restructure|rename)\b|tái cấu trúc/)) return "refactor";
+  if (has(/\b(tests?|coverage|spec file)\b|kiểm thử/)) return "test";
+  if (has(/\b(docs?|documentation|readme|changelog|contributing|guide)\b|tài liệu/)) return "docs";
+  if (has(/\b(perf|performance|faster|speed up|optimi[sz]e)\b|hiệu năng|tối ưu/)) return "perf";
+  if (has(/\b(ci|pipeline|workflow)\b/)) return "ci";
+  if (has(/\b(chore|bump|upgrade|dependenc\w*|deps|cleanup|clean up|gitignore|license|config|lint)\b|dọn dẹp/)) return "chore";
+  return "feat";
+}
+
+/** Commit type of a run: the job's own type, else a "type:" prefix in its title, else inferred. */
+export function commitTypeForRun(run: AdeRun): CommitType {
+  return run.intake?.commitType ?? splitCommitPrefix(run.title).type ?? inferCommitType(`${run.title}\n${run.goal.split("\n")[0] ?? ""}`);
+}
+
+/** Conventional Commits subject line: "fix: login crash on empty password" (≤ 72 chars). */
+export function commitSubject(run: AdeRun): string {
+  const type = commitTypeForRun(run);
+  const rest = splitCommitPrefix(run.title).rest.replace(/[.\s]+$/, "") || run.id;
+  const subject = `${type}: ${rest}`;
+  return subject.length <= 72 ? subject : `${subject.slice(0, 71).trimEnd()}…`;
+}
+
 export function commitMessage(run: AdeRun): string {
   const tasks = run.executions.filter((e) => e.status === "completed").map((e) => `- ${e.title}`);
   return [
-    `ADE: ${run.title}`.slice(0, 72),
+    commitSubject(run),
     "",
     run.goal.split("\n")[0]!.slice(0, 300),
     "",
@@ -119,24 +155,12 @@ export function commitMessage(run: AdeRun): string {
   ].join("\n");
 }
 
-export function pullRequestBody(run: AdeRun): string {
-  const lines = [
-    run.agreedPlanSummary || run.goal,
-    "",
-    "## Tasks",
-    ...run.executions.map(
-      (e) => `- ${e.status === "completed" ? "✅" : "⚠️"} ${e.title}${e.lastReviewVerdict ? ` — review ${e.lastReviewVerdict}` : ""}`,
-    ),
-    "",
-    `Opened by ADE run \`${run.id}\`${run.intake?.submittedBy ? ` (requested by ${run.intake.submittedBy})` : ""}.`,
-  ];
-  if (run.intake?.externalUrl) lines.push(`Refs: ${run.intake.externalUrl}`);
-  return lines.join("\n").slice(0, 60_000);
-}
-
-/** Commit (and optionally push + open a PR for) each ADE worktree of a completed run. */
+/**
+ * Commit each ADE worktree of a completed run locally on its `ade/*` branch. ADE never pushes:
+ * pushing and merging stay with the user.
+ */
 export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn = defaultExec): Promise<DeliveryEntry[]> {
-  if (mode === "branch") return [];
+  if (mode !== "commit") return [];
   const entries: DeliveryEntry[] = [];
   for (const cwd of deliveryCwds(run)) {
     const entry: DeliveryEntry = { cwd };
@@ -150,32 +174,24 @@ export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn =
       }
       const status = (await exec("git", ["status", "--porcelain"], { cwd, timeoutMs: 15_000 })).stdout.trim();
       if (status) {
+        const message = commitMessage(run);
         await exec("git", ["add", "-A"], { cwd, timeoutMs: 60_000 });
-        await exec("git", ["commit", "-m", commitMessage(run)], { cwd, timeoutMs: 60_000 });
-      }
-      const ahead = await exec("git", ["log", "--oneline", "@{upstream}..HEAD"], { cwd, timeoutMs: 15_000 })
-        .then((r) => r.stdout.trim().length > 0)
-        .catch(() =>
-          // No upstream yet: count commits that no other branch (local or remote) has.
-          exec("git", ["rev-list", "--count", "HEAD", "--not", `--exclude=${branch}`, "--branches", "--remotes"], {
-            cwd,
-            timeoutMs: 15_000,
-          })
-            .then((r) => Number.parseInt(r.stdout.trim(), 10) > 0)
-            .catch(() => true),
-        );
-      entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
-      if (!status && !ahead) entry.skipped = "nothing to commit";
-      if (mode === "pull_request" && ahead) {
-        await exec("git", ["push", "-u", "origin", branch], { cwd, timeoutMs: 180_000 });
-        entry.pushed = true;
-        const pr = await exec(
-          "gh",
-          ["pr", "create", "--head", branch, "--title", `ADE: ${run.title}`.slice(0, 120), "--body", pullRequestBody(run)],
-          { cwd, timeoutMs: 120_000 },
-        );
-        const url = pr.stdout.trim().split(/\s+/).find((w) => /^https?:\/\//.test(w));
-        if (url) entry.prUrl = url;
+        await exec("git", ["commit", "-m", message], { cwd, timeoutMs: 60_000 });
+        entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
+        entry.message = message.split("\n")[0]!;
+      } else {
+        // Nothing left to commit. Commits of its own (an agent committed) still count as the result.
+        const own = await exec("git", ["rev-list", "--count", "HEAD", "--not", `--exclude=${branch}`, "--branches", "--remotes"], {
+          cwd,
+          timeoutMs: 15_000,
+        })
+          .then((r) => Number.parseInt(r.stdout.trim(), 10) > 0)
+          .catch(() => false);
+        if (own) {
+          entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
+        } else {
+          entry.skipped = "nothing to commit";
+        }
       }
     } catch (error) {
       entry.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);

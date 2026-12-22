@@ -48,15 +48,60 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
 
 | Channel | How | Project | Notes |
 |---|---|---|---|
-| Queue view → Quick add | ADE screen → Queue card | picked from Paseo projects | priority, gate policy |
-| Agent tool `ade_submit_job` | ask any Paseo agent "give this to ADE…" | agent's cwd (or `projectPath`) | `ade_job_status` reports progress; ADE's own agents never get these tools (`submitToolScope`) |
-| Inbox folder | `<project>/.ade/inbox/*.md` | the project root (or `project:` sub-path) | polled every `inboxPollSeconds`. The job is written to disk before its file moves to `processed/` (with `<file>.result.json` on finish). Rejected files go to `failed/` with the reason appended. Add `.ade/` to `.gitignore` |
+| Queue view → Quick add | ADE screen → Queue card | picked from Paseo projects | priority, gate policy, commit type |
+| Queue view → Import job file | paste a JSON / CSV / Markdown job list, or a file path on the host | the project picked in Quick add, or each row's `project` | RPC `ade.jobs.import`; see "Job files" |
+| Agent tool `ade_submit_job` | ask any Paseo agent "give this to ADE…" | agent's cwd (or `projectPath`) | optional `commitType`; `ade_job_status` reports progress; ADE's own agents never get these tools (`submitToolScope`) |
+| Agent tool `ade_import_jobs` | ask an agent "import backlog.csv into ADE" | the project containing the file (or `projectPath`) | same parser and rules as the Import box |
+| Inbox folder | `<project>/.ade/inbox/*.{md,json,csv}` | the project root (or each row's `project` sub-path) | polled every `inboxPollSeconds`. The jobs are written to disk before the file moves to `processed/` (`<file>.result.json` lists each job's run as it finishes). A file with any invalid row goes to `failed/` with the reasons (appended to Markdown, `<file>.ade.txt` for JSON/CSV) and nothing from it is queued. Add `.ade/` to `.gitignore` |
 | RPC `ade.jobs.submit` | other plugins / tooling | `projectId` or `projectPath` | `dedupeKey` returns the existing unfinished run instead of queuing twice |
-| GitHub issues | label an issue (`githubIssueLabel`, off by default) | each Paseo git project, via `gh issue list` in its root | read-only, uses your gh login; each issue queued once |
-| Linear issues | label an issue (`linearApiKey` + `linearLabel`) | team key → project (`linearTeamProjects`, `ENG=/path`) | read-only GraphQL; each issue queued once |
 | Recurring | a Paseo schedule whose agent calls `ade_submit_job` | — | no separate scheduler in ADE |
 
-On GitHub and Linear issues, labels `ade:p0`…`ade:p9` set the priority and `ade:manual` / `ade:review_plan` / `ade:auto_if_green` / `ade:full_auto` set the gate policy. Seen issue keys are kept in `_queue.json`, last 1000.
+ADE does not connect to issue trackers (no GitHub, no Linear). Issues come in as files you provide.
+
+## Job files (JSON, CSV, Markdown)
+
+One file holds one or many jobs. The same fields work in every format; names are case-insensitive and common tracker/spreadsheet column names are accepted:
+
+| Field | Also accepted | Meaning |
+|---|---|---|
+| `title` | name, summary, subject | short title; a `type:` prefix (`fix: Login crash`) sets the commit type |
+| `goal` | description, body, details, task, content | what to do (defaults to the title) |
+| `type` | committype, kind, category | commit type: `feat`, `fix` (also `bug`, `bugs`, `hotfix`), `chore`, `docs`, `refactor`, `test`, `perf`, `style`, `build`, `ci` |
+| `priority` | prio | 0–9, `P0`–`P9`, or `low` (2) / `medium` (5) / `high` (8) / `urgent` (9) |
+| `gate` | gatepolicy, policy | `manual`, `review_plan`, `auto_if_green`, `full_auto` |
+| `labels` | tags | a commit type and `p0`…`p9` among the labels are used |
+| `template`, `project`, `by`, `urls`, `id` | path; author, reporter; links; key, ref, issue, ticket | `id` is kept as the commit's `Refs:` and makes re-importing the same row a no-op while its run is active |
+
+```json
+[
+  { "id": "T-12", "title": "Login crash", "type": "bug", "priority": "high", "goal": "Crash on empty password…" },
+  { "title": "feat: Dark mode", "description": "Add a theme toggle" }
+]
+```
+
+```csv
+id,title,type,priority,gate,goal
+T-12,Login crash,bug,8,manual,"Crash on empty password, see log"
+T-13,Dark mode,feat,5,,Add a theme toggle
+```
+
+The CSV needs a header row with a `title` or `goal` (or `description`) column; `,`, `;` and tab separators and quoted fields work.
+
+Markdown: with `---` frontmatter the file is one job (fields in the frontmatter, the body is the goal). Without frontmatter each `## ` heading is one job, with optional `key: value` lines right under the heading:
+
+```markdown
+# Backlog            (text before the first ## is ignored)
+
+## fix: Broken footer link
+priority: 6
+The footer link 404s.
+
+## Add FAQ page
+type: docs
+Write an FAQ from the support tickets.
+```
+
+Every row is validated first (fields, project, template). If any row is invalid, nothing from the file is queued and the error lists the rows (`row 3: priority must be …`; CSV rows are numbered like a spreadsheet, header = 1).
 
 ## Job templates
 
@@ -75,28 +120,15 @@ User templates live in `~/.paseo/ade-job-templates.json`, either global or limit
 
 ## Delivery, conflicts, digest
 
-- **Delivery** (`deliveryMode`):
-  - `branch` (default): changes stay on the ADE branch.
-  - `commit`: commits them on that branch.
-  - `pull_request`: also runs `git push -u origin <branch>` and `gh pr create`.
+- **Local commit** (`deliveryMode`):
+  - `commit` (default): when a run completes, ADE commits its changes **locally** on the ADE branch with a Conventional Commits message: `fix: Login crash` + the goal, the tasks, `ADE run: <id>` and `Refs: <id>` for imported rows.
+  - `branch`: changes stay uncommitted on the ADE branch.
 
-  Delivery runs only on ADE-created worktrees whose branch starts with `ade/`, never on your own checkout. Results are kept in `run.delivery` and shown in run details, the inbox `result.json`, and a notification. Commands run on the server via `execFile`, outside Paseo permission prompts.
+  **ADE never pushes** and never merges: pushing is your decision. Executor agents are told not to commit or push themselves. The commit type comes from the job (`type` / Quick add / `commitType`), else from its template (Quick fix → `fix`, Feature → `feat`, Chore → `chore`), else from a `type:` prefix in the title, else it is guessed from the title and goal (bug/fix/lỗi/sửa → `fix`, docs/readme → `docs`, refactor, test, perf, ci, cleanup/deps/config → `chore`, otherwise `feat`). Commits run only in ADE-created worktrees whose branch starts with `ade/`, never in your own checkout. Results are kept in `run.delivery` (branch, commit, subject) and shown in run details, the inbox `result.json`, and a notification.
 - **File conflicts**: at the final gate ADE compares the run's changed files with other ADE runs on the same project. Compared runs are unfinished, or completed within 7 days, and not failed or canceled. Overlaps are listed in the gate summary and in a `Run coordination` forum post. With `blockAutoApproveOnConflicts` (on), a green run still waits for you.
 - **Daily digest** (`dailyDigestHour`, default 18, `-1` = off): one notification per local day covering the last 24 h: completed, failed, working, queued, and waiting for you.
 
-Inbox file format:
-
-```markdown
----
-title: Fix flaky login test
-priority: 7            # 0–9, higher starts sooner (default 5)
-gate: review_plan      # manual | review_plan | auto_if_green | full_auto
-project: packages/web  # optional, path inside the project
-by: alice
-urls: https://example.com/issue/12
----
-The login e2e test fails 1 in 5 runs on CI…
-```
+Inbox files use the formats in "Job files" above.
 
 Queued jobs get their worktree workspace only when they get a slot. The branch then starts from the base as it is at that moment, and a waiting job holds no worktree.
 
@@ -114,9 +146,10 @@ Queued jobs get their worktree workspace only when they get a slot. The branch t
 ## Settings (`ade-config` v7)
 
 - **v6:** `maxActiveRuns` (1–8, 2), `pauseQueueAfterFailures` (0–20, 3), `maxResumeAttempts` (0–10, 3), `intakeDefaultGatePolicy` (`review_plan`), `submitToolScope` (`all_agents` / `off`), `inboxFolderEnabled` (on), `inboxProjectRoots`, `inboxPollSeconds` (10–3600, 30), `autoArchiveWorktreesDays` (0–365, 0 = off).
-- **v7:** `deliveryMode` (`branch` / `commit` / `pull_request`), `blockAutoApproveOnConflicts` (on), `dailyDigestHour` (-1–23, 18), `githubIssueLabel` (empty = off), `linearApiKey` (empty = off), `linearLabel` (`ade`), `linearTeamProjects`, `externalPollSeconds` (60–86400, 300).
+- **v7:** `deliveryMode`, `blockAutoApproveOnConflicts` (on), `dailyDigestHour` (-1–23, 18).
+- **v8:** `deliveryMode` is `commit` (default) or `branch`; `pull_request` and the GitHub/Linear intake settings are removed. Migrating from v7 turns `branch` (the old default) and `pull_request` into `commit`.
 
-**Product defaults (confirmed by the owner, 2026-12-22):** 2 runs working at once; queued jobs use `review_plan`; results stay on the ADE branch (`deliveryMode` = `branch`); only local users of this machine submit jobs (no remote intake endpoint).
+**Product defaults (confirmed by the owner, 2026-12-22):** 2 runs working at once; queued jobs use `review_plan`; results are committed locally on the ADE branch with Conventional Commits names and never pushed (pushing is the user's decision); only local users of this machine submit jobs, issues come in as JSON / CSV / Markdown files (no GitHub, no Linear).
 
 ## Plan status
 
@@ -129,17 +162,17 @@ Queued jobs get their worktree workspace only when they get a slot. The branch t
 | 0.5 Per-run files, debounced writes, archive | done |
 | 1 Job model + Queue view + agent tool + inbox folder + RPC | done |
 | 1 Job templates (per-project presets) | done (4 built-in + user templates, global or per project) |
-| 1 External trackers (GitHub issues, Linear) | done: read-only polling, off by default (gh CLI / Linear API key) |
+| 1 Job files (JSON / CSV / Markdown, many jobs per file) | done: inbox folder, Import box, `ade.jobs.import`, `ade_import_jobs`. GitHub/Linear polling removed (12-22, owner decision) |
 | 2 Gate policies incl. auto-approve when green | done |
 | 2 Circuit breaker, provider backoff | done |
 | 2 Stalled-turn watchdog | existing: 10 min turn timeout × 3 attempts |
 | 2 Worktree retention sweep | done (off by default) |
-| 2 Auto commit / push / PR | done, opt-in (`deliveryMode`, default `branch`) |
+| 2 Local commit, Conventional Commits naming | done (`deliveryMode` default `commit`); ADE never pushes; push/PR removed (owner decision) |
 | 2 Cross-run file-conflict warning | done (gate summary + forum post + holds auto-approval). No automatic rebase. |
 | 3 Queue view, sidebar queue card, intake line in run details | done |
 | 3 Daily digest | done |
 | 3 Throughput charts | not done: the Queue view shows counts only |
-| Live-app verification | PENDING: see `continuous-mode-verification.md` |
+| Live-app verification | see `continuous-mode-verification.md` |
 
 ## Known limits
 

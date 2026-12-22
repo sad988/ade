@@ -273,7 +273,7 @@ describe("ADE client helpers", () => {
   });
 });
 
-import { GATE_POLICY_OPTIONS, queueSections, relativeTime } from "../client/lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, GATE_POLICY_OPTIONS, importRequestFromText, queueSections, relativeTime } from "../client/lib/queue-helpers";
 import type { AdeRunSummary } from "../shared/contracts";
 
 describe("queue helpers (Continuous Mode)", () => {
@@ -330,5 +330,17 @@ describe("queue helpers (Continuous Mode)", () => {
     expect(relativeTime("2026-12-17T12:00:00.000Z", now)).toBe("3d ago");
     expect(relativeTime("nope", now)).toBe("");
     expect(GATE_POLICY_OPTIONS.map((o) => o.value)).toEqual(["manual", "review_plan", "auto_if_green", "full_auto"]);
+  });
+});
+
+describe("import box", () => {
+  it("treats a single path-like line as a host file, anything else as content", () => {
+    expect(importRequestFromText("  ", null)).toBeNull();
+    expect(importRequestFromText("/home/me/backlog.csv", null)).toEqual({ path: "/home/me/backlog.csv" });
+    expect(importRequestFromText("~/jobs.json", "json")).toEqual({ path: "~/jobs.json", format: "json" });
+    expect(importRequestFromText("./todo.md", null)).toEqual({ path: "./todo.md" });
+    expect(importRequestFromText("title,goal\nA,B", "csv")).toEqual({ content: "title,goal\nA,B", format: "csv" });
+    expect(importRequestFromText("/not-a-job-file.txt", null)).toEqual({ content: "/not-a-job-file.txt" });
+    expect(COMMIT_TYPE_OPTIONS[0]).toEqual({ value: null, label: "Auto" });
   });
 });

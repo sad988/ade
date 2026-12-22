@@ -7,15 +7,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildDigest,
   commitMessage,
+  commitSubject,
   deliverRun,
   deliveryCwds,
   type ExecFn,
   findFileConflicts,
   formatConflicts,
+  inferCommitType,
   pathsFromStatusLines,
+  splitCommitPrefix,
 } from "../server/continuous-extras";
 import { AdeDebateEngine } from "../server/debate-engine";
-import { fetchGithubIssues, fetchLinearIssues, hintsFromLabels, parseTeamProjects } from "../server/external-intake";
 import { inboxJobFromText } from "../server/inbox";
 import { BUILT_IN_TEMPLATES, JobTemplateStore, mergeTemplateConfig } from "../server/job-templates";
 import { AdeRunStore } from "../server/store";
@@ -140,7 +142,6 @@ describe("delivery", () => {
       if (cmd === "git" && args[0] === "status") return { stdout: dirty ? " M a.ts\n" : "", stderr: "" };
       if (cmd === "git" && args[0] === "log") throw new Error("no upstream");
       if (cmd === "git" && args[0] === "rev-parse") return { stdout: "abc1234\n", stderr: "" };
-      if (cmd === "gh") return { stdout: "https://github.com/o/r/pull/7\n", stderr: "" };
       return { stdout: "", stderr: "" };
     };
     return { fn, calls };
@@ -155,33 +156,50 @@ describe("delivery", () => {
     expect(deliveryCwds(run())).toEqual([]);
   });
 
-  it("commits, pushes and opens a PR on ade/* branches; skips other branches", async () => {
+  it("commits locally on ade/* branches with a Conventional Commits message, never pushes", async () => {
     const r = run({ createdWorkspaceIds: ["wks_1"], executions: [exec("Add thing", [])] });
     expect(await deliverRun(r, "branch")).toEqual([]);
 
     const commit = fakeExec("ade/abc-repo", true);
     const [c] = await deliverRun(r, "commit", commit.fn);
-    expect(c).toMatchObject({ cwd: "/w/a", branch: "ade/abc-repo", commit: "abc1234" });
+    expect(c).toMatchObject({ cwd: "/w/a", branch: "ade/abc-repo", commit: "abc1234", message: "feat: Run A" });
     expect(commit.calls).toContain("git add -A");
-    expect(commit.calls.some((x) => x.startsWith("git commit -m ADE: Run A"))).toBe(true);
-    expect(commit.calls.some((x) => x.startsWith("git push"))).toBe(false);
+    expect(commit.calls.some((x) => x.startsWith("git commit -m feat: Run A"))).toBe(true);
+    expect(commit.calls.some((x) => x.includes("push") || x.startsWith("gh "))).toBe(false);
 
-    const pr = fakeExec("ade/abc-repo", true);
-    const [p] = await deliverRun(r, "pull_request", pr.fn);
-    expect(p).toMatchObject({ pushed: true, prUrl: "https://github.com/o/r/pull/7" });
-    expect(pr.calls).toContain("git push -u origin ade/abc-repo");
-
-    // Clean worktree whose branch has no commits of its own: nothing delivered, nothing pushed.
+    // Clean worktree whose branch has no commits of its own: nothing to commit.
     const clean = fakeExec("ade/abc-repo", false, 0);
-    const [n] = await deliverRun(r, "pull_request", clean.fn);
+    const [n] = await deliverRun(r, "commit", clean.fn);
     expect(n).toMatchObject({ skipped: "nothing to commit" });
-    expect(clean.calls.some((x) => x.startsWith("git push") || x.startsWith("gh "))).toBe(false);
+    expect(clean.calls.some((x) => x.startsWith("git commit"))).toBe(false);
+
+    // Clean, but an agent already committed on the branch: report that commit, add none.
+    const own = fakeExec("ade/abc-repo", false, 2);
+    const [o] = await deliverRun(r, "commit", own.fn);
+    expect(o).toMatchObject({ commit: "abc1234" });
+    expect(o!.skipped).toBeUndefined();
+    expect(own.calls.some((x) => x.startsWith("git commit"))).toBe(false);
 
     const main = fakeExec("main", true);
-    const [m] = await deliverRun(r, "pull_request", main.fn);
+    const [m] = await deliverRun(r, "commit", main.fn);
     expect(m!.skipped).toMatch(/not an ADE branch/);
     expect(main.calls.some((x) => x.startsWith("git commit"))).toBe(false);
     expect(commitMessage(r)).toContain("ADE run: run_a");
+  });
+
+  it("picks the commit type: job type, then a title prefix, then inferred from the text", () => {
+    expect(commitSubject(run({ title: "Login crash", intake: { source: "ui", priority: 5, queuedAt: "x", commitType: "fix" } }))).toBe("fix: Login crash");
+    expect(commitSubject(run({ title: "bug: Login crash." }))).toBe("fix: Login crash");
+    expect(commitSubject(run({ title: "docs(readme): Usage section" }))).toBe("docs: Usage section");
+    expect(commitSubject(run({ title: "Fix flaky login test" }))).toBe("fix: Fix flaky login test");
+    expect(commitSubject(run({ title: "Sửa lỗi đăng nhập" }))).toBe("fix: Sửa lỗi đăng nhập");
+    expect(commitSubject(run({ title: "Update README", goal: "Document usage" }))).toBe("docs: Update README");
+    expect(commitSubject(run({ title: "Add a .gitignore", goal: "ignore node_modules" }))).toBe("chore: Add a .gitignore");
+    expect(commitSubject(run({ title: "Add dark mode", goal: "New toggle" }))).toBe("feat: Add dark mode");
+    expect(commitSubject(run({ title: "x".repeat(100) })).length).toBeLessThanOrEqual(72);
+    expect(inferCommitType("Refactor the parser")).toBe("refactor");
+    expect(splitCommitPrefix("feat!: Drop v1")).toEqual({ type: "feat", rest: "Drop v1" });
+    expect(splitCommitPrefix("Feature flags")).toEqual({ type: null, rest: "Feature flags" });
   });
 });
 
@@ -229,68 +247,6 @@ describe("templates", () => {
 
   it("inbox files can name a template", () => {
     expect(inboxJobFromText("---\ntemplate: Quick fix\n---\nDo", "/r/a.md", "/r", 1).template).toBe("Quick fix");
-  });
-});
-
-describe("external intake", () => {
-  it("reads labeled GitHub issues through gh and maps label hints", async () => {
-    expect(hintsFromLabels(["bug", "ade:p8", "ade:full_auto", "ade:nope"])).toEqual({ priority: 8, gatePolicy: "full_auto" });
-    const errors: string[] = [];
-    const jobs = await fetchGithubIssues({
-      roots: ["/r1", "/r2"],
-      label: "ade",
-      exec: async (_cmd, args, opts) => {
-        expect(args).toContain("--label");
-        if (opts.cwd === "/r2") throw new Error("gh: not logged in");
-        return {
-          stdout: JSON.stringify([
-            { number: 12, title: "Fix login", body: "Steps…", url: "https://github.com/o/r/issues/12", labels: [{ name: "ade" }, { name: "ade:p7" }], author: { login: "al" } },
-          ]),
-          stderr: "",
-        };
-      },
-      onError: (root, m) => errors.push(`${root}: ${m}`),
-    });
-    expect(jobs).toEqual([
-      expect.objectContaining({ key: "github:https://github.com/o/r/issues/12", title: "#12 Fix login", projectPath: "/r1", priority: 7, submittedBy: "github @al" }),
-    ]);
-    expect(jobs[0]!.goal).toContain("GitHub issue: https://github.com/o/r/issues/12");
-    expect(errors).toEqual(["/r2: gh: not logged in"]);
-  });
-
-  it("reads labeled Linear issues and maps teams to projects", async () => {
-    const teams = parseTeamProjects(["eng=/repo/eng", "bad", "OPS = /repo/ops "]);
-    expect(Array.from(teams.entries())).toEqual([["ENG", "/repo/eng"], ["OPS", "/repo/ops"]]);
-    const errors: string[] = [];
-    let auth = "";
-    const jobs = await fetchLinearIssues({
-      apiKey: "lin_api_x",
-      label: "ade",
-      teamProjects: teams,
-      fetch: async (_url, init) => {
-        auth = init.headers.Authorization!;
-        return {
-          ok: true,
-          status: 200,
-          async json() {
-            return {
-              data: {
-                issues: {
-                  nodes: [
-                    { identifier: "ENG-1", title: "Speed up", description: "Slow page", url: "https://linear.app/x/ENG-1", team: { key: "ENG" }, labels: { nodes: [{ name: "ade:auto_if_green" }] } },
-                    { identifier: "MKT-2", title: "Nope", url: "https://linear.app/x/MKT-2", team: { key: "MKT" } },
-                  ],
-                },
-              },
-            };
-          },
-        };
-      },
-      onError: (m) => errors.push(m),
-    });
-    expect(auth).toBe("lin_api_x");
-    expect(jobs).toEqual([expect.objectContaining({ key: "linear:ENG-1", projectPath: "/repo/eng", gatePolicy: "auto_if_green" })]);
-    expect(errors[0]).toMatch(/MKT has no project mapping/);
   });
 });
 
@@ -424,19 +380,50 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     engine.cancelRun("q1");
   });
 
-  it("queues each labeled GitHub issue once", async () => {
-    const execFake: ExecFn = async (cmd) => {
-      if (cmd !== "gh") return { stdout: "", stderr: "" };
-      return { stdout: JSON.stringify([{ number: 3, title: "Bug", body: "b", url: "https://github.com/o/r/issues/3", labels: [] }]), stderr: "" };
-    };
-    const { engine, store } = await setup({ githubIssueLabel: "ade", maxActiveRuns: 1 }, execFake);
-    const first = await engine.pollExternalOnce();
-    expect(first.queued).toHaveLength(1);
-    const queuedRun = store.get(first.queued[0]!)!;
-    expect(queuedRun.intake).toMatchObject({ source: "github", externalUrl: "https://github.com/o/r/issues/3" });
-    expect((await engine.pollExternalOnce()).queued).toHaveLength(0);
-    expect(store.getQueueMeta().externalSeen).toEqual(["github:https://github.com/o/r/issues/3"]);
-    engine.cancelRun(queuedRun.id);
+  it("imports a CSV job list: types, priorities, all-or-nothing, re-import by id is a no-op", async () => {
+    const { engine, store, projectRoot } = await setup({ maxActiveRuns: 1 });
+    engine.setQueuePaused(true);
+    const csv = ["id,title,type,priority,gate,goal", 'T-1,Login crash,bug,8,manual,"Crash on empty password, see log"', "T-2,Dark mode,feature,low,,Add a toggle"].join("\n");
+    const first = await engine.importJobs({ content: csv, projectPath: projectRoot });
+    expect(first.deduplicated).toBe(0);
+    expect(first.runs.map((r) => [r.title, r.intake?.commitType, r.intake?.priority, r.intake?.gatePolicy, r.intake?.source])).toEqual([
+      ["Login crash", "fix", 8, "manual", "file_import"],
+      ["Dark mode", "feat", 2, "review_plan", "file_import"],
+    ]);
+    expect(first.runs[0]!.goal).toBe("Crash on empty password, see log");
+    expect(first.runs[0]!.intake?.externalUrl).toBe("T-1");
+
+    const again = await engine.importJobs({ content: csv, projectPath: projectRoot });
+    expect(again.deduplicated).toBe(2);
+    expect(again.runs.map((r) => r.id)).toEqual(first.runs.map((r) => r.id));
+
+    const before = store.listSummaries().length;
+    await expect(engine.importJobs({ content: "title,priority\nOk,5\nBad,42", projectPath: projectRoot })).rejects.toThrow(/row 3: priority/);
+    await expect(engine.importJobs({ content: "title,template\nOk,\nBad,No such template", projectPath: projectRoot })).rejects.toThrow(
+      /row 3: Job template "No such template" not found/,
+    );
+    expect(store.listSummaries().length).toBe(before);
+    for (const r of first.runs) engine.cancelRun(r.id);
+  });
+
+  it("imports a JSON or Markdown job file by path", async () => {
+    const { engine, projectRoot } = await setup({ maxActiveRuns: 1 });
+    const jsonFile = path.join(projectRoot, "backlog.json");
+    await writeFile(jsonFile, JSON.stringify({ jobs: [{ title: "chore: Bump deps", description: "Update all" }, { name: "Speed up", body: "Faster page", labels: ["perf", "p7"] }] }), "utf8");
+    const fromJson = await engine.importJobs({ path: jsonFile });
+    expect(fromJson.runs.map((r) => [r.title, r.intake?.commitType, r.intake?.priority, r.intake?.submittedBy])).toEqual([
+      ["Bump deps", "chore", 5, "backlog.json"],
+      ["Speed up", "perf", 7, "backlog.json"],
+    ]);
+    const mdFile = path.join(projectRoot, "todo.md");
+    await writeFile(mdFile, "# Backlog\n\n## fix: Broken link\npriority: 6\n\nThe footer link 404s.\n\n## Add FAQ page\ntype: docs\nWrite an FAQ.\n", "utf8");
+    const fromMd = await engine.importJobs({ path: mdFile });
+    expect(fromMd.runs.map((r) => [r.title, r.intake?.commitType, r.intake?.priority, r.goal])).toEqual([
+      ["Broken link", "fix", 6, "The footer link 404s."],
+      ["Add FAQ page", "docs", 5, "Write an FAQ."],
+    ]);
+    await expect(engine.importJobs({ path: path.join(projectRoot, "missing.csv") })).rejects.toThrow(/not found/);
+    for (const r of [...fromJson.runs, ...fromMd.runs]) engine.cancelRun(r.id);
   });
 
   it("delivers a completed run with deliveryMode commit", async () => {
@@ -452,7 +439,9 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "rpc" });
     const done = await waitFor(() => (store.get(r.id)?.delivery ? store.get(r.id) : null), 6000);
     expect(done.status).toBe("completed");
-    expect(done.delivery).toEqual([expect.objectContaining({ branch: "ade/xyz-repo", commit: "def5678" })]);
-    expect(calls.some((c) => c.startsWith("git commit"))).toBe(true);
+    expect(done.delivery).toEqual([expect.objectContaining({ branch: "ade/xyz-repo", commit: "def5678", message: "feat: Ship" })]);
+    expect(calls.some((c) => c.startsWith("git commit -m feat: Ship"))).toBe(true);
+    expect(calls.some((c) => c.includes("push"))).toBe(false);
+    expect(done.logs.some((l) => l.message.includes('Local commit "feat: Ship"') && l.message.includes("Not pushed."))).toBe(true);
   });
 });

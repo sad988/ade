@@ -729,7 +729,7 @@ export function buildExecutorPrompt(input: {
     specSection
       ? "Implement the assigned task carefully, adhere to all documentation and Specification requirements, and verify all spec requirement IDs and acceptance criteria before finishing."
       : "Implement the assigned task carefully, adhere to all documentation, and run relevant verification/tests before finishing.",
-    "Do NOT push to remote or merge branches unless explicitly instructed — a human approval gate handles final merge/acceptance.",
+    "Do NOT run `git commit`, `git push` or merge branches: leave your changes uncommitted in the working tree. ADE reviews them and makes one local commit with a Conventional Commits message after approval; pushing is the user's decision.",
     "",
     `## Overall Goal\n${input.goal}`,
     `## Agreed Plan Summary\n${input.agreedPlanSummary}`,

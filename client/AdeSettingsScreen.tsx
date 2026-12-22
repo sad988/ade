@@ -84,7 +84,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const [knowledgeDraft, setKnowledgeDraft] = useState("");
   const [inboxRootsDraft, setInboxRootsDraft] = useState("");
   const inboxRootsInputRef = useRef<SettingsInputHandle>(null);
-  const [externalDraft, setExternalDraft] = useState({ githubIssueLabel: "", linearApiKey: "", linearLabel: "ade", linearTeamProjects: "" });
   const [hindsightUrlDraft, setHindsightUrlDraft] = useState("");
   const [graphifyUrlDraft, setGraphifyUrlDraft] = useState("");
   const [docMaxFilesDraft, setDocMaxFilesDraft] = useState("25");
@@ -122,13 +121,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       setKnowledgeDraft(nextKnowledge);
       knowledgeInputRef.current?.replaceText(nextKnowledge);
     }
-
-    setExternalDraft({
-      githubIssueLabel: readyValues.githubIssueLabel,
-      linearApiKey: readyValues.linearApiKey,
-      linearLabel: readyValues.linearLabel,
-      linearTeamProjects: readyValues.linearTeamProjects.join(", "),
-    });
 
     const nextInboxRoots = readyValues.inboxProjectRoots.join(", ");
     if (!prev || prev.inboxProjectRoots.join(", ") !== nextInboxRoots) {
@@ -515,16 +507,15 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Delivery, Digest & External Intake">
+      <SettingsSection title="Commit & Digest">
         <SettingsCard>
           <SettingsSelect
-            label="Deliver completed runs"
-            hint="Applies only to ADE-created worktrees on ade/* branches. Commit / push run on the server outside Paseo permission prompts; pull requests use your gh login."
+            label="Completed runs"
+            hint='ADE-created worktrees on ade/* branches only. The commit is local, named in Conventional Commits style ("feat: …", "fix: …", "chore: …"; type from the job, its template, or guessed). ADE never pushes: pushing and merging are up to you.'
             value={draft.deliveryMode}
             options={[
-              { label: "Leave changes on the ADE branch (default)", value: "branch" },
-              { label: "Commit on the ADE branch", value: "commit" },
-              { label: "Commit, push and open a pull request (gh)", value: "pull_request" },
+              { label: "Commit locally on the ADE branch (default)", value: "commit" },
+              { label: "Leave changes uncommitted", value: "branch" },
             ]}
             onValueChange={(v) => {
               const next = { ...draft, deliveryMode: v as AdeSettings["deliveryMode"] };
@@ -553,67 +544,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             )}
             onValueChange={(v) => {
               const next = { ...draft, dailyDigestHour: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsInput
-            key={`gh-${inputScopeKey}`}
-            label="GitHub issue label"
-            hint="Queue open issues with this label in every git project (gh CLI, read-only). Empty = off."
-            initialValue={externalDraft.githubIssueLabel}
-            onChangeText={(githubIssueLabel) => setExternalDraft((d) => ({ ...d, githubIssueLabel }))}
-            placeholder="ade"
-          />
-          <SettingsInput
-            key={`linKey-${inputScopeKey}`}
-            label="Linear API key"
-            hint="Personal API key for read-only Linear intake. Empty = off. Stored in Paseo plugin settings on this host."
-            initialValue={externalDraft.linearApiKey}
-            onChangeText={(linearApiKey) => setExternalDraft((d) => ({ ...d, linearApiKey }))}
-            placeholder="lin_api_…"
-          />
-          <SettingsInput
-            key={`linLabel-${inputScopeKey}`}
-            label="Linear label"
-            initialValue={externalDraft.linearLabel}
-            onChangeText={(linearLabel) => setExternalDraft((d) => ({ ...d, linearLabel }))}
-            placeholder="ade"
-          />
-          <SettingsInput
-            key={`linTeams-${inputScopeKey}`}
-            label="Linear teams → projects"
-            hint="Comma-separated TEAMKEY=/path/to/project entries."
-            initialValue={externalDraft.linearTeamProjects}
-            onChangeText={(linearTeamProjects) => setExternalDraft((d) => ({ ...d, linearTeamProjects }))}
-            placeholder="ENG=/home/me/repo"
-          />
-          <SettingsSelect
-            label="External poll interval"
-            value={String(draft.externalPollSeconds)}
-            options={["60", "300", "900", "3600"].map((n) => ({ label: `${Number(n) / 60} minute(s)`, value: n })).concat(
-              ["60", "300", "900", "3600"].includes(String(draft.externalPollSeconds))
-                ? []
-                : [{ label: `${draft.externalPollSeconds} seconds`, value: String(draft.externalPollSeconds) }],
-            )}
-            onValueChange={(v) => {
-              const next = { ...draft, externalPollSeconds: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsAction
-            label="Save external intake"
-            actionLabel={settingsState.saving ? "Saving..." : "Save"}
-            disabled={settingsState.saving}
-            onPress={() => {
-              const next = {
-                ...draft,
-                githubIssueLabel: externalDraft.githubIssueLabel.trim(),
-                linearApiKey: externalDraft.linearApiKey.trim(),
-                linearLabel: externalDraft.linearLabel.trim() || "ade",
-                linearTeamProjects: splitList(externalDraft.linearTeamProjects),
-              };
               setDraft(next);
               void saveAll(next);
             }}

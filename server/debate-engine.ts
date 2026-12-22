@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PaseoAgentHandle, PaseoAgentRunResult, PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
@@ -13,6 +14,7 @@ import {
   type QueueState,
   RUN_PRIORITY_DEFAULT,
   type RunIntake,
+  type JobFileFormat,
   type SubmitJobInput,
   isExecutionTarget,
   type ProjectTargetInput,
@@ -92,7 +94,7 @@ import {
 } from "./memory";
 import { resolveRoleLaunches, type ResolvedRoleLaunch } from "./provider-selector";
 import type { ProjectPrefsStore } from "./project-prefs";
-import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJob, writeInboxResult } from "./inbox";
+import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJobs, writeInboxResult } from "./inbox";
 import {
   buildDigest,
   defaultExec,
@@ -102,7 +104,7 @@ import {
   formatConflicts,
   localDateKey,
 } from "./continuous-extras";
-import { type ExternalJob, type FetchFn, fetchGithubIssues, fetchLinearIssues, parseTeamProjects } from "./external-intake";
+import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./job-import";
 import { type JobTemplateStore, mergeTemplateConfig } from "./job-templates";
 import { gatePolicyConfig, RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
@@ -504,6 +506,9 @@ function sanitizeBranchSlug(name: string): string {
   );
 }
 
+/** A job as the intake channels hand it to the engine. */
+export type JobSubmission = SubmitJobInput & { source: IntakeSource; inboxFile?: string; externalUrl?: string };
+
 export class AdeDebateEngine {
   private readonly paseo: PaseoApi;
   private readonly store: AdeRunStore;
@@ -530,12 +535,8 @@ export class AdeDebateEngine {
   private maxResumeAttempts = 3;
   private pauseQueueAfterFailures = 3;
   private inboxPolling = false;
-  private externalPolling = false;
-  private lastExternalPollMs = 0;
-  private readonly externalErrorsLogged = new Set<string>();
   private readonly jobTemplates: JobTemplateStore | null;
   private readonly exec: ExecFn;
-  private readonly fetchFn: FetchFn;
   private lastWorktreeSweepMs = 0;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollWake: (() => void) | null = null;
@@ -551,10 +552,8 @@ export class AdeDebateEngine {
     /** Initial scheduler limit before settings are read (start()). */
     maxActiveRuns?: number;
     jobTemplates?: JobTemplateStore | null;
-    /** Command runner for delivery and gh (tests inject a fake). */
+    /** Command runner for delivery (tests inject a fake). */
     exec?: ExecFn;
-    /** HTTP client for Linear intake (tests inject a fake). */
-    fetch?: FetchFn;
   }) {
     this.paseo = deps.paseo;
     this.store = deps.store;
@@ -565,7 +564,6 @@ export class AdeDebateEngine {
     this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
     this.jobTemplates = deps.jobTemplates ?? null;
     this.exec = deps.exec ?? defaultExec;
-    this.fetchFn = deps.fetch ?? ((url, init) => fetch(url, init) as unknown as ReturnType<FetchFn>);
     const meta = this.store.getQueueMeta();
     this.scheduler = new RunScheduler({
       limit: deps.maxActiveRuns ?? 2,
@@ -594,7 +592,7 @@ export class AdeDebateEngine {
     this.ready = true;
     this.publishQueue();
 
-    // Maintenance tick: worktree retention (hourly), daily digest, external intake (GitHub/Linear).
+    // Maintenance tick: worktree retention (hourly), daily digest.
     this.intervals.push(
       setInterval(() => {
         void this.maintenanceTick().catch((err) => console.error("[ADE] Maintenance error:", err));
@@ -869,11 +867,11 @@ export class AdeDebateEngine {
     }
   }
 
-  /** deliveryMode commit / pull_request: commit (push, open PR) in the run's ADE worktrees. */
+  /** deliveryMode commit: commit the result locally (Conventional Commits) in the run's ADE worktrees. Never pushes. */
   async deliver(runId: string): Promise<void> {
     const values = await readSettingsValues(this.settings);
-    const mode = values?.deliveryMode ?? "branch";
-    if (mode === "branch") return;
+    const mode = values?.deliveryMode ?? "commit";
+    if (mode !== "commit") return;
     const run = this.store.get(runId);
     if (!run || run.status !== "completed") return;
     const entries = await deliverRun(run, mode, this.exec);
@@ -881,22 +879,21 @@ export class AdeDebateEngine {
       r.delivery = entries;
     });
     const errors = entries.filter((e) => e.error);
-    const prs = entries.filter((e) => e.prUrl).map((e) => e.prUrl!);
     const commits = entries.filter((e) => e.commit && !e.skipped);
     this.store.appendLog(
       runId,
       errors.length > 0 ? "warn" : "info",
       entries.length === 0
-        ? `Delivery (${mode}): no ADE worktree to deliver.`
-        : `Delivery (${mode}): ${entries
-            .map((e) => `${e.branch ?? e.cwd}: ${e.error ? `error — ${e.error}` : e.skipped ? e.skipped : `${e.commit ?? ""}${e.pushed ? " pushed" : ""}${e.prUrl ? ` ${e.prUrl}` : ""}`}`)
-            .join("; ")}`,
+        ? "Local commit: no ADE worktree to commit."
+        : `Local commit${commits[0]?.message ? ` "${commits[0].message}"` : ""}: ${entries
+            .map((e) => `${e.branch ?? e.cwd}: ${e.error ? `error — ${e.error}` : e.skipped ? e.skipped : (e.commit ?? "")}`)
+            .join("; ")}. Not pushed.`,
     );
-    if (prs.length > 0 || errors.length > 0 || commits.length > 0) {
+    if (errors.length > 0 || commits.length > 0) {
       void this.notifications
         .send({
-          title: errors.length > 0 ? "ADE delivery had errors" : prs.length > 0 ? "ADE opened pull request(s)" : "ADE committed results",
-          body: `${run.title}: ${prs.length > 0 ? prs.join(" ") : errors.length > 0 ? errors[0]!.error! : commits.map((c) => `${c.branch} ${c.commit}`).join(", ")}`.slice(0, 300),
+          title: errors.length > 0 ? "ADE commit had errors" : "ADE committed results locally",
+          body: `${run.title}: ${errors.length > 0 ? errors[0]!.error! : commits.map((c) => `${c.branch} ${c.commit}`).join(", ")}`.slice(0, 300),
           key: `ade-delivery-${runId}`,
         })
         .catch(() => {});
@@ -941,28 +938,32 @@ export class AdeDebateEngine {
       const entries = await listInboxFiles(Array.from(roots));
       for (const entry of entries) {
         if (this.disposing) break;
-        let job;
-        let queuedRun: AdeRun;
-        let deduplicated: boolean;
-        // Where the file will live once picked up; recorded on the run before the move so a
+        let queuedRuns: AdeRun[];
+        let deduplicated: number;
+        // Where the file will live once picked up; recorded on the runs before the move so a
         // fast-failing run still finds it for its result file.
         const dest = inboxDestination(entry.file, "processed");
         try {
-          job = await readInboxJob(entry);
-          ({ run: queuedRun, deduplicated } = await this.submitJob({
-            ...(job.title ? { title: job.title } : {}),
-            goal: job.goal,
-            projectPath: job.projectPath,
-            ...(job.priority !== undefined ? { priority: job.priority } : {}),
-            ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
-            ...(job.template ? { template: job.template } : {}),
-            knowledgePaths: [],
-            referenceUrls: job.referenceUrls,
-            submittedBy: job.submittedBy ?? "inbox folder",
-            dedupeKey: job.dedupeKey,
-            source: "inbox_folder",
-            inboxFile: dest,
-          }));
+          const jobs = await readInboxJobs(entry);
+          ({ runs: queuedRuns, deduplicated } = await this.submitJobs(
+            jobs.map((job) => ({
+              label: `row ${job.row}`,
+              ...(job.title ? { title: job.title } : {}),
+              goal: job.goal,
+              projectPath: job.projectPath,
+              ...(job.priority !== undefined ? { priority: job.priority } : {}),
+              ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
+              ...(job.commitType ? { commitType: job.commitType } : {}),
+              ...(job.template ? { template: job.template } : {}),
+              knowledgePaths: [],
+              referenceUrls: job.referenceUrls,
+              submittedBy: job.submittedBy ?? "inbox folder",
+              dedupeKey: job.dedupeKey,
+              ...(job.ref ? { externalUrl: job.ref } : {}),
+              source: "inbox_folder" as const,
+              inboxFile: dest,
+            })),
+          ));
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           failed.push(entry.file);
@@ -974,16 +975,22 @@ export class AdeDebateEngine {
         }
         // The job must be on disk before its file leaves the inbox (a crash in between would lose it).
         await this.store.flush();
-        queued.push(queuedRun.id);
+        queued.push(...queuedRuns.map((r) => r.id));
         try {
-          await moveInboxFileTo(entry.file, dest, `queued as run ${queuedRun.id}${deduplicated ? " (duplicate)" : ""}`);
-        } catch (error) {
-          // Queued, but the file stayed in the inbox: the next poll dedupes it while the run is unfinished.
-          this.store.appendLog(
-            queuedRun.id,
-            "warn",
-            `Queued from ${entry.file} but could not move the file to processed/: ${error instanceof Error ? error.message : String(error)}`,
+          await moveInboxFileTo(
+            entry.file,
+            dest,
+            `queued ${queuedRuns.length} job(s): ${queuedRuns.map((r) => r.id).join(", ")}${deduplicated ? ` (${deduplicated} already queued)` : ""}`,
           );
+        } catch (error) {
+          // Queued, but the file stayed in the inbox: the next poll dedupes it while the runs are unfinished.
+          for (const r of queuedRuns) {
+            this.store.appendLog(
+              r.id,
+              "warn",
+              `Queued from ${entry.file} but could not move the file to processed/: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
         }
       }
     } finally {
@@ -1025,12 +1032,6 @@ export class AdeDebateEngine {
       await this.sweepWorktrees(nowMs).catch((err) => console.error("[ADE] Worktree sweep error:", err));
     }
     await this.maybeSendDigest(nowMs).catch((err) => console.error("[ADE] Digest error:", err));
-    const values = await readSettingsValues(this.settings);
-    const every = (values?.externalPollSeconds ?? 300) * 1000;
-    if (nowMs - this.lastExternalPollMs >= every) {
-      this.lastExternalPollMs = nowMs;
-      await this.pollExternalOnce().catch((err) => console.error("[ADE] External intake error:", err));
-    }
   }
 
   /** Send the daily digest once per local day, at or after `dailyDigestHour`. */
@@ -1054,94 +1055,117 @@ export class AdeDebateEngine {
     return true;
   }
 
-  /** Queue labeled GitHub issues (gh CLI) and Linear issues (API key) that were not queued yet. */
-  async pollExternalOnce(): Promise<{ queued: string[] }> {
-    const queued: string[] = [];
-    if (this.externalPolling || this.disposing) return { queued };
-    this.externalPolling = true;
-    try {
-      const values = await readSettingsValues(this.settings);
-      if (!values) return { queued };
-      const jobs: ExternalJob[] = [];
-      const logOnce = (key: string, message: string) => {
-        if (this.externalErrorsLogged.has(key)) return;
-        this.externalErrorsLogged.add(key);
-        console.warn(`[ADE] External intake: ${message}`);
-      };
-      if (values.githubIssueLabel.trim()) {
-        let roots: string[] = [];
-        try {
-          const res = await this.paseo.projects.list();
-          roots = res.projects.filter((p) => p.projectKind === "git").map((p) => p.projectRootPath);
-        } catch {
-          roots = [];
-        }
-        jobs.push(
-          ...(await fetchGithubIssues({
-            roots,
-            label: values.githubIssueLabel.trim(),
-            exec: this.exec,
-            onError: (root, message) => logOnce(`gh:${root}`, `gh issue list failed in ${root}: ${message}`),
-          })),
-        );
-      }
-      if (values.linearApiKey.trim()) {
-        jobs.push(
-          ...(await fetchLinearIssues({
-            apiKey: values.linearApiKey.trim(),
-            label: values.linearLabel.trim() || "ade",
-            teamProjects: parseTeamProjects(values.linearTeamProjects),
-            fetch: this.fetchFn,
-            onError: (message) => logOnce(`linear:${message}`, message),
-          })),
-        );
-      }
-      const seen = new Set(this.store.getQueueMeta().externalSeen ?? []);
-      for (const job of jobs) {
-        if (seen.has(job.key) || this.disposing) continue;
-        try {
-          const { run } = await this.submitJob({
-            title: job.title,
-            goal: job.goal,
-            projectPath: job.projectPath,
-            ...(job.priority !== undefined ? { priority: job.priority } : {}),
-            ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
-            knowledgePaths: [],
-            referenceUrls: [],
-            submittedBy: job.submittedBy ?? job.source,
-            dedupeKey: job.key,
-            source: job.source,
-            externalUrl: job.url,
-          });
-          queued.push(run.id);
-        } catch (error) {
-          logOnce(`submit:${job.key}`, `${job.key} not queued: ${error instanceof Error ? error.message : String(error)}`);
-        }
-        // Seen either way: a job that cannot be queued is not retried every poll.
-        seen.add(job.key);
-        this.store.setQueueMeta({ externalSeen: Array.from(seen).slice(-1000) });
-      }
-    } finally {
-      this.externalPolling = false;
-    }
-    return { queued };
-  }
-
   /**
    * Accept a job into the queue: resolve its Paseo project, apply the gate policy, and create a
    * queued run. The run's worktree workspace is created when it gets a scheduler slot.
    */
-  async submitJob(input: SubmitJobInput & { source: IntakeSource; inboxFile?: string; externalUrl?: string }): Promise<{
+  async submitJob(input: JobSubmission): Promise<{
     run: AdeRun;
     deduplicated: boolean;
   }> {
+    const prepared = await this.prepareJob(input);
+    if (prepared.existing) return { run: prepared.existing, deduplicated: true };
+    return { run: await prepared.create(), deduplicated: false };
+  }
+
+  /**
+   * Queue several jobs at once (a job file). Every job is validated first; if any is invalid
+   * nothing is queued and the error names each failing job.
+   */
+  async submitJobs(inputs: readonly (JobSubmission & { label?: string })[]): Promise<{ runs: AdeRun[]; deduplicated: number }> {
+    if (inputs.length === 0) throw new Error("No jobs to queue.");
+    const prepared: Awaited<ReturnType<AdeDebateEngine["prepareJob"]>>[] = [];
+    const errors: string[] = [];
+    for (const [i, input] of inputs.entries()) {
+      try {
+        prepared.push(await this.prepareJob(input));
+      } catch (error) {
+        errors.push(`${input.label ?? `job ${i + 1}`}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (errors.length > 0) {
+      throw new Error(errors.slice(0, 10).join("; ") + (errors.length > 10 ? ` (+${errors.length - 10} more)` : ""));
+    }
+    const runs: AdeRun[] = [];
+    let deduplicated = 0;
+    for (const p of prepared) {
+      if (p.existing) {
+        deduplicated += 1;
+        runs.push(p.existing);
+      } else {
+        runs.push(await p.create());
+      }
+    }
+    return { runs, deduplicated };
+  }
+
+  /**
+   * ade.jobs.import: queue every job of a JSON / CSV / Markdown job list, given as a file path on
+   * this host or as content. Rows without their own `project` go to `projectId` / `projectPath`, or
+   * to the project that contains the file.
+   */
+  async importJobs(input: {
+    path?: string;
+    content?: string;
+    format?: JobFileFormat;
+    projectId?: string;
+    projectPath?: string;
+    submittedBy?: string;
+  }): Promise<{ runs: AdeRun[]; deduplicated: number }> {
+    let content = input.content ?? "";
+    let filePath: string | undefined;
+    if (input.path?.trim()) {
+      filePath = path.resolve(resolveUserPath(input.path.trim()));
+      const st = await stat(filePath).catch(() => null);
+      if (!st?.isFile()) throw new Error(`Job file not found: ${filePath}`);
+      if (st.size > MAX_JOB_FILE_BYTES) throw new Error(`Job file is larger than ${MAX_JOB_FILE_BYTES} bytes.`);
+      content = await readFile(filePath, "utf8");
+    }
+    const format = input.format ?? detectJobFormat(filePath, content);
+    const parsed = parseJobFile(content, format);
+    if (parsed.errors.length > 0) {
+      throw new Error(`Not imported (${format}): ${parsed.errors.slice(0, 10).join("; ")}`);
+    }
+    const base = input.projectPath?.trim() || (filePath ? path.dirname(filePath) : undefined);
+    if (!input.projectId && !base && parsed.jobs.some((j) => !j.project)) {
+      throw new Error("Choose a project for the imported jobs (projectId or projectPath).");
+    }
+    const project = input.projectId ? await this.resolveProject({ projectId: input.projectId }) : null;
+    const baseDir = project?.rootPath ?? (base ? resolveUserPath(base) : undefined);
+    const sourceKey = filePath ?? project?.rootPath ?? baseDir ?? "content";
+    return this.submitJobs(
+      parsed.jobs.map((job) => {
+        const projectPath = job.project ? path.resolve(baseDir ?? process.cwd(), resolveUserPath(job.project)) : undefined;
+        return {
+          label: `row ${job.row}`,
+          ...(job.title ? { title: job.title } : {}),
+          goal: job.goal,
+          ...(projectPath ? { projectPath } : project ? { projectId: project.projectId } : { projectPath: baseDir! }),
+          ...(job.priority !== undefined ? { priority: job.priority } : {}),
+          ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
+          ...(job.commitType ? { commitType: job.commitType } : {}),
+          ...(job.template ? { template: job.template } : {}),
+          knowledgePaths: [],
+          referenceUrls: job.referenceUrls,
+          submittedBy: job.submittedBy ?? input.submittedBy ?? (filePath ? path.basename(filePath) : "file import"),
+          ...(job.id ? { dedupeKey: `job:${sourceKey}:${job.id}`, externalUrl: job.id } : {}),
+          source: "file_import" as const,
+        };
+      }),
+    );
+  }
+
+  /** Validate a job and resolve everything it needs; `create()` then queues it. */
+  private async prepareJob(input: JobSubmission): Promise<
+    { existing: AdeRun; create?: undefined } | { existing?: undefined; create: () => Promise<AdeRun> }
+  > {
     const goal = input.goal.trim();
     if (!goal) throw new Error("Job goal must not be empty.");
     if (input.dedupeKey) {
       const existing = this.store
         .listUnfinished()
         .find((r) => r.intake?.dedupeKey === input.dedupeKey);
-      if (existing) return { run: existing, deduplicated: true };
+      if (existing) return { existing };
     }
 
     const project = await this.resolveProject({
@@ -1158,39 +1182,43 @@ export class AdeDebateEngine {
     const gatePolicy: GatePolicy =
       input.gatePolicy ?? template?.gatePolicy ?? s?.intakeDefaultGatePolicy ?? "review_plan";
     const saved = this.projectPrefs?.get(project.projectId) ?? null;
+    const commitType = input.commitType ?? template?.commitType;
 
-    const intake: RunIntake = {
-      source: input.source,
-      ...(input.submittedBy ? { submittedBy: input.submittedBy } : {}),
-      priority: input.priority ?? template?.priority ?? RUN_PRIORITY_DEFAULT,
-      gatePolicy,
-      ...(template ? { templateId: template.id, templateName: template.name } : {}),
-      ...(input.externalUrl ? { externalUrl: input.externalUrl } : {}),
-      queuedAt: new Date().toISOString(),
-      ...(input.inboxFile ? { inboxFile: input.inboxFile } : {}),
-      ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
-    };
-
-    const fullGoal = template?.instructions.trim()
-      ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
-      : goal;
-    const run = await this.startRun({
-      ...(input.title ? { title: input.title } : {}),
-      goal: fullGoal,
-      targets: [],
-      projectTargets: [{ ...project, targetRole: "full" }],
-      primaryProjectId: project.projectId,
-      knowledgePaths: mergeUniqueStrings(saved?.knowledgePaths ?? [], template?.knowledgePaths ?? [], input.knowledgePaths),
-      referenceUrls: mergeUniqueStrings(saved?.referenceUrls ?? [], template?.referenceUrls ?? [], input.referenceUrls),
-      ...(input.specSeed ? { specSeed: input.specSeed } : {}),
-      configOverrides: {
-        ...gatePolicyConfig(gatePolicy),
-        ...mergeTemplateConfig(template?.configOverrides ?? {}, input.configOverrides),
+    return {
+      create: async () => {
+        const intake: RunIntake = {
+          source: input.source,
+          ...(input.submittedBy ? { submittedBy: input.submittedBy } : {}),
+          priority: input.priority ?? template?.priority ?? RUN_PRIORITY_DEFAULT,
+          gatePolicy,
+          ...(template ? { templateId: template.id, templateName: template.name } : {}),
+          ...(input.externalUrl ? { externalUrl: input.externalUrl } : {}),
+          ...(commitType ? { commitType } : {}),
+          queuedAt: new Date().toISOString(),
+          ...(input.inboxFile ? { inboxFile: input.inboxFile } : {}),
+          ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+        };
+        const fullGoal = template?.instructions.trim()
+          ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
+          : goal;
+        return this.startRun({
+          ...(input.title ? { title: input.title } : {}),
+          goal: fullGoal,
+          targets: [],
+          projectTargets: [{ ...project, targetRole: "full" }],
+          primaryProjectId: project.projectId,
+          knowledgePaths: mergeUniqueStrings(saved?.knowledgePaths ?? [], template?.knowledgePaths ?? [], input.knowledgePaths),
+          referenceUrls: mergeUniqueStrings(saved?.referenceUrls ?? [], template?.referenceUrls ?? [], input.referenceUrls),
+          ...(input.specSeed ? { specSeed: input.specSeed } : {}),
+          configOverrides: {
+            ...gatePolicyConfig(gatePolicy),
+            ...mergeTemplateConfig(template?.configOverrides ?? {}, input.configOverrides),
+          },
+          intake,
+          deferWorkspaces: true,
+        });
       },
-      intake,
-      deferWorkspaces: true,
-    });
-    return { run, deduplicated: false };
+    };
   }
 
   /** Find the Paseo project by id, or the one whose root contains the given path (deepest root wins). */

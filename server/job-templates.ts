@@ -19,6 +19,7 @@ export const BUILT_IN_TEMPLATES: JobTemplate[] = [
     referenceUrls: [],
     configOverrides: { maxDebateRounds: 1, maxReviewCycles: 1 },
     builtIn: true,
+    commitType: "fix",
   },
   {
     id: "builtin-feature",
@@ -30,6 +31,7 @@ export const BUILT_IN_TEMPLATES: JobTemplate[] = [
     referenceUrls: [],
     configOverrides: { maxDebateRounds: 3, maxReviewCycles: 2 },
     builtIn: true,
+    commitType: "feat",
   },
   {
     id: "builtin-chore",
@@ -42,6 +44,7 @@ export const BUILT_IN_TEMPLATES: JobTemplate[] = [
     referenceUrls: [],
     configOverrides: { maxDebateRounds: 1, maxReviewCycles: 1 },
     builtIn: true,
+    commitType: "chore",
   },
   {
     id: "builtin-formal",

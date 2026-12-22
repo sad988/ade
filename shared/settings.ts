@@ -64,25 +64,17 @@ export const adeSettingsSchema = z.object({
   inboxPollSeconds: z.number().int().min(10).max(3600).default(30),
   /** Archive ADE worktrees of finished runs after this many days (0 = keep until archived manually). */
   autoArchiveWorktreesDays: z.number().int().min(0).max(365).default(0),
-  // Continuous Mode, delivery & external intake (ade-config v7).
+  // Continuous Mode, delivery (ade-config v7; v8: local commits only, no GitHub/Linear intake).
   /**
-   * What ADE does with a completed run's ADE worktrees: leave the branch (default), commit the
-   * changes on the ADE branch, or commit + push + open a pull request with the gh CLI.
+   * What ADE does with a completed run's ADE worktrees: commit the changes locally on the ADE branch
+   * with a Conventional Commits message ("fix: …", default), or leave them uncommitted. ADE never
+   * pushes; pushing and merging are up to you.
    */
-  deliveryMode: z.enum(["branch", "commit", "pull_request"]).default("branch"),
+  deliveryMode: z.enum(["branch", "commit"]).default("commit"),
   /** Do not auto-approve a green final gate when another ADE run changed the same files. */
   blockAutoApproveOnConflicts: z.boolean().default(true),
   /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
   dailyDigestHour: z.number().int().min(-1).max(23).default(18),
-  /** Queue open GitHub issues with this label (gh CLI, per git project); empty = off. */
-  githubIssueLabel: z.string().default(""),
-  /** Linear API key for Linear intake; empty = off. */
-  linearApiKey: z.string().default(""),
-  /** Queue Linear issues with this label. */
-  linearLabel: z.string().default("ade"),
-  /** Map Linear team keys to project paths: "ENG=/path/to/repo". */
-  linearTeamProjects: z.array(z.string()).default([]),
-  externalPollSeconds: z.number().int().min(60).max(86400).default(300),
 });
 
 export type AdeSettings = z.infer<typeof adeSettingsSchema>;
@@ -90,7 +82,15 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 7,
+  version: 8,
   schema: adeSettingsSchema,
-  migrate: (values) => adeSettingsSchema.parse(values ?? {}),
+  migrate: (values, fromVersion) => {
+    const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
+    // v8: ADE commits locally and never pushes. "pull_request" is gone, and "branch" was only the
+    // v7 default, so both become "commit". GitHub/Linear intake fields are dropped by the schema.
+    if (fromVersion < 8 && (raw.deliveryMode === "pull_request" || raw.deliveryMode === "branch")) {
+      raw.deliveryMode = "commit";
+    }
+    return adeSettingsSchema.parse(raw);
+  },
 });

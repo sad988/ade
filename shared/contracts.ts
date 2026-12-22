@@ -259,8 +259,36 @@ export type MemoryRunConfig = z.infer<typeof MemoryRunConfigSchema>;
 export const GatePolicySchema = z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]);
 export type GatePolicy = z.infer<typeof GatePolicySchema>;
 
-export const IntakeSourceSchema = z.enum(["ui", "agent_tool", "inbox_folder", "rpc", "github", "linear"]);
+export const IntakeSourceSchema = z.enum(["ui", "agent_tool", "inbox_folder", "file_import", "rpc"]);
 export type IntakeSource = z.infer<typeof IntakeSourceSchema>;
+
+/**
+ * Conventional Commits type ADE uses for the local commit of a finished job ("fix: …").
+ * Aliases: bug/bugs/bugfix/hotfix → fix, feature → feat, doc → docs, tests → test.
+ */
+export const COMMIT_TYPES = ["feat", "fix", "chore", "docs", "refactor", "test", "perf", "style", "build", "ci"] as const;
+export type CommitType = (typeof COMMIT_TYPES)[number];
+const COMMIT_TYPE_ALIASES: Record<string, CommitType> = {
+  bug: "fix",
+  bugs: "fix",
+  bugfix: "fix",
+  hotfix: "fix",
+  feature: "feat",
+  features: "feat",
+  doc: "docs",
+  tests: "test",
+};
+/** Normalize a user-given commit type (case, aliases); null when it is not a known type. */
+export function normalizeCommitType(value: unknown): CommitType | null {
+  if (typeof value !== "string") return null;
+  const v = value.trim().toLowerCase();
+  if ((COMMIT_TYPES as readonly string[]).includes(v)) return v as CommitType;
+  return COMMIT_TYPE_ALIASES[v] ?? null;
+}
+export const CommitTypeSchema = z.preprocess(
+  (v) => (typeof v === "string" ? (normalizeCommitType(v) ?? v) : v),
+  z.enum(COMMIT_TYPES),
+);
 
 export const RUN_PRIORITY_MIN = 0;
 export const RUN_PRIORITY_MAX = 9;
@@ -281,8 +309,10 @@ export const RunIntakeSchema = z.object({
   /** Job template applied at submission (id). */
   templateId: z.string().optional(),
   templateName: z.string().optional(),
-  /** Link to the external item (GitHub issue / Linear issue URL). */
+  /** Reference of the imported item (id or link from the source file); shown as "Refs:" in the commit. */
   externalUrl: z.string().optional(),
+  /** Conventional Commits type for the local commit; inferred from the job when absent. */
+  commitType: CommitTypeSchema.optional(),
 });
 export type RunIntake = z.infer<typeof RunIntakeSchema>;
 
@@ -382,15 +412,15 @@ export const AdeRunSchema = z.object({
     .optional(),
   /** A revision pass in progress (plan debate or execution); re-applied if a restart interrupts it. */
   activeRevision: z.object({ kind: z.enum(["plan", "final"]), note: z.string() }).optional(),
-  /** Delivery of the result (deliveryMode commit / pull_request), one entry per ADE worktree. */
+  /** Local commit of the result (deliveryMode commit), one entry per ADE worktree. ADE never pushes. */
   delivery: z
     .array(
       z.object({
         cwd: z.string(),
         branch: z.string().optional(),
         commit: z.string().optional(),
-        pushed: z.boolean().optional(),
-        prUrl: z.string().optional(),
+        /** The commit's subject line ("fix: login crash"). */
+        message: z.string().optional(),
         skipped: z.string().optional(),
         error: z.string().optional(),
       }),
@@ -681,6 +711,8 @@ export const JobTemplateSchema = z.object({
   referenceUrls: z.array(z.string()).default([]),
   configOverrides: RunConfigSchema.partial().default({}),
   builtIn: z.boolean().optional(),
+  /** Default Conventional Commits type for jobs using this template. */
+  commitType: CommitTypeSchema.optional(),
 });
 export type JobTemplate = z.infer<typeof JobTemplateSchema>;
 
@@ -718,6 +750,8 @@ export const SubmitJobInputSchema = z.object({
   submittedBy: z.string().max(120).optional(),
   dedupeKey: z.string().max(200).optional(),
   configOverrides: RunConfigSchema.partial().optional(),
+  /** Conventional Commits type for ADE's local commit (feat, fix, chore, docs, …; "bug" = fix). */
+  commitType: CommitTypeSchema.optional(),
 });
 export type SubmitJobInput = z.infer<typeof SubmitJobInputSchema>;
 
@@ -728,6 +762,38 @@ export const submitJobRpc = defineRpc({
     run: AdeRunSchema,
     /** True when an active run with the same dedupeKey already existed and was returned instead. */
     deduplicated: z.boolean(),
+  }),
+});
+
+/** Formats ADE reads job lists from (inbox folder files and ade.jobs.import). */
+export const JobFileFormatSchema = z.enum(["json", "csv", "md"]);
+export type JobFileFormat = z.infer<typeof JobFileFormatSchema>;
+
+/**
+ * Queue every job in a JSON, CSV or Markdown job list (see docs/continuous-mode.md, "Job files").
+ * All rows are validated first: if any row is invalid nothing is queued and the error lists the rows.
+ */
+export const importJobsRpc = defineRpc({
+  name: "ade.jobs.import",
+  input: z
+    .object({
+      /** Path of the job file on the daemon host; or give `content`. */
+      path: z.string().optional(),
+      content: z.string().max(500_000).optional(),
+      /** Default: from the file extension, else guessed from the content. */
+      format: JobFileFormatSchema.optional(),
+      /** Project for rows without their own `project`; default: the project containing `path`. */
+      projectId: z.string().optional(),
+      projectPath: z.string().optional(),
+      submittedBy: z.string().max(120).optional(),
+    })
+    .refine((v) => Boolean(v.path?.trim()) !== Boolean(v.content?.trim()), {
+      message: "Give either path or content.",
+    }),
+  output: z.object({
+    runs: z.array(AdeRunSchema),
+    /** Rows matching a still-active run with the same id; not queued again. */
+    deduplicated: z.number().int().nonnegative(),
   }),
 });
 

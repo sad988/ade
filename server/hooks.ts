@@ -13,6 +13,7 @@ import {
   FORMAL_TASK_ID,
   GatePolicySchema,
   isExecutionTarget,
+  normalizeCommitType,
   type QueueState,
   RUN_PRIORITY_MAX,
   RUN_PRIORITY_MIN,
@@ -304,6 +305,11 @@ export interface AdeIntakeBridge {
     input: SubmitJobInput & { source: "agent_tool" },
     paseo: PaseoApi,
   ): Promise<{ run: AdeRun; deduplicated: boolean }>;
+  /** Queue every job of a JSON / CSV / Markdown job file on this host. */
+  importJobs(
+    input: { path: string; projectPath?: string; submittedBy?: string },
+    paseo: PaseoApi,
+  ): Promise<{ runs: AdeRun[]; deduplicated: number }>;
   queueState(): QueueState | null;
 }
 
@@ -369,9 +375,16 @@ export function registerAdeHooks(
         .max(80)
         .optional()
         .describe('Job template name or id, e.g. "Quick fix", "Feature", "Chore", "Formal proof", or a project template.'),
+      commitType: z.string().max(20).optional().describe(
+        "Conventional Commits type for ADE's local commit: feat, fix (a bug), chore, docs, refactor, test, perf, style, build, ci. Default: from the template, else inferred.",
+      ),
     }),
     async execute(input, { agent, paseo }) {
       if (!intake) return { text: "ADE intake is not available in this plugin build.", isError: true };
+      const commitType = input.commitType ? normalizeCommitType(input.commitType) : null;
+      if (input.commitType && !commitType) {
+        return { text: `Unknown commit type "${input.commitType}". Use feat, fix (bug), chore, docs, refactor, test, perf, style, build or ci.`, isError: true };
+      }
       try {
         const { run, deduplicated } = await intake.submitJob(
           {
@@ -381,6 +394,7 @@ export function registerAdeHooks(
             ...(input.priority !== undefined ? { priority: input.priority } : {}),
             ...(input.gatePolicy ? { gatePolicy: input.gatePolicy } : {}),
             ...(input.template ? { template: input.template } : {}),
+            ...(commitType ? { commitType } : {}),
             knowledgePaths: [],
             referenceUrls: input.referenceUrls ?? [],
             submittedBy: `agent ${agent.title ?? agent.id}`,
@@ -393,6 +407,39 @@ export function registerAdeHooks(
         };
       } catch (error) {
         return { text: `ADE could not queue the job: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+      }
+    },
+  });
+
+  const adeImportJobsTool = defineAgentTool({
+    name: "ade_import_jobs",
+    title: "Import jobs into ADE",
+    description:
+      "Queue every job listed in a JSON, CSV or Markdown file (one job per array item / row / `## ` section; fields title, goal or description, type such as feat/fix/chore, priority, gate). All rows are validated first; if any is invalid nothing is queued. Use when the user gives ADE a file of issues or tasks.",
+    input: z.object({
+      path: z.string().min(1).describe("Path of the job file on this machine (absolute, or relative to this agent's working directory)."),
+      projectPath: z
+        .string()
+        .optional()
+        .describe("Paseo project for rows without their own project. Default: the project containing the file."),
+    }),
+    async execute(input, { agent, paseo }) {
+      if (!intake) return { text: "ADE intake is not available in this plugin build.", isError: true };
+      try {
+        const file = path.isAbsolute(input.path) ? input.path : path.resolve(agent.cwd, input.path);
+        const { runs, deduplicated } = await intake.importJobs(
+          { path: file, ...(input.projectPath ? { projectPath: input.projectPath } : {}), submittedBy: `agent ${agent.title ?? agent.id}` },
+          paseo,
+        );
+        const queue = intake.queueState();
+        return {
+          text: [
+            `Queued ${runs.length - deduplicated} job(s) from ${file}${deduplicated ? ` (${deduplicated} already queued)` : ""}:`,
+            ...runs.map((r) => `- ${describeRunForAgent(r, queue)}`),
+          ].join("\n"),
+        };
+      } catch (error) {
+        return { text: `ADE did not import the file: ${error instanceof Error ? error.message : String(error)}`, isError: true };
       }
     },
   });
@@ -519,7 +566,7 @@ export function registerAdeHooks(
       const state = await settings.read();
       const scope = state.status === "ready" ? state.values.submitToolScope : "all_agents";
       if (scope === "off" || !request.capabilities.tools) return;
-      const intakeTools = [adeSubmitJobTool, adeJobStatusTool].filter(
+      const intakeTools = [adeSubmitJobTool, adeImportJobsTool, adeJobStatusTool].filter(
         (t) => !request.capabilities.disabledTools.includes(t.name) && !request.tools.some((x) => x.name === t.name),
       );
       if (intakeTools.length === 0) return;
