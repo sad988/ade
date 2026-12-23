@@ -378,6 +378,8 @@ export const RunIntakeSchema = z.object({
   commitType: CommitTypeSchema.optional(),
   /** Manual drag-and-drop ordering among equal-score waiters (0 = unset, 1..k = compact rank). */
   queueOrder: z.number().int().positive().optional(),
+  /** Ordered linked jobs: run ids this job waits for (resolved from dependsOn at intake). */
+  dependsOnRunIds: z.array(z.string()).optional(),
 });
 export type RunIntake = z.infer<typeof RunIntakeSchema>;
 
@@ -504,13 +506,26 @@ export const AdeRunSchema = z.object({
         error: z.string().optional(),
         /** Changed files left out of the commit (secrets such as `.env` or keys, or too large). */
         excluded: z.array(z.string()).optional(),
+        /** Full commit sha of the delivered worktree (HEAD after delivery, ADE commit or agent's own). */
+        commitSha: z.string().optional(),
       }),
     )
     .optional(),
   /** Quality gate results (deslop / e2e / spec), one entry per evaluation. */
   gates: z.array(GateResultSchema).optional(),
+  /** Stamped once the delivery step ran for a completed run (every deliveryMode); dependents may start. */
+  deliverySettledAt: z.string().optional(),
+  /** Ordered linked jobs: predecessors still being waited on (status stays "queued"). */
+  dependencyWait: z
+    .object({
+      runIds: z.array(z.string()),
+      since: z.string(),
+    })
+    .optional(),
   /** How many times the run was resumed after a restart. */
   resumeCount: z.number().int().nonnegative().optional(),
+  /** Provider/model each role was switched to by quota fallback (role → providerModel id). */
+  roleOverrides: z.record(z.string(), z.string()).optional(),
   error: z.string().optional(),
 });
 export type AdeRun = z.infer<typeof AdeRunSchema>;
@@ -897,6 +912,10 @@ export const QueueStateSchema = z.object({
   activeRunIds: z.array(z.string()),
   /** Runs waiting for a slot, in start order. */
   waitingRunIds: z.array(z.string()),
+  /** Queued runs held back by ordered linked jobs: run id → the run ids it waits for. */
+  waitingOnDependencyRunIds: z
+    .array(z.object({ runId: z.string(), waitingOnRunIds: z.array(z.string()) }))
+    .default([]),
   /** Runs paused at an approval gate (they hold no slot). */
   gateRunIds: z.array(z.string()),
   /** False until the engine has a Paseo connection and has recovered interrupted runs. */
@@ -996,6 +1015,8 @@ export const SubmitJobInputSchema = z.object({
   configOverrides: RunConfigSchema.partial().optional(),
   /** Conventional Commits type for ADE's local commit (feat, fix, chore, docs, …; "bug" = fix). */
   commitType: CommitTypeSchema.optional(),
+  /** Ordered linked jobs: run ids this job waits for before it may start (resolved at intake). */
+  dependsOn: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
 });
 export type SubmitJobInput = z.infer<typeof SubmitJobInputSchema>;
 
@@ -1032,6 +1053,8 @@ export const importJobsRpc = defineRpc({
       projectId: z.string().optional(),
       projectPath: z.string().optional(),
       submittedBy: z.string().max(120).optional(),
+      /** True: every row after the first waits for the previous row (ordered linked jobs). */
+      sequential: z.boolean().optional(),
     })
     .refine((v) => Boolean(v.path?.trim()) !== Boolean(v.content?.trim()), {
       message: "Give either path or content.",

@@ -15,6 +15,7 @@
  *   by        — by, submittedby, author, reporter, requester
  *   urls      — urls, links, references, url, link
  *   id        — id, key, ref, issue, ticket  (re-importing the same id while its run is active is a no-op)
+ *   dependsOn — dependsOn, after, depends, blockedBy, requires  (ids of jobs/runs this one waits for)
  *
  * A "type: " prefix in the title ("fix: Login crash") also sets the commit type.
  *
@@ -52,6 +53,8 @@ export interface ParsedJob {
   submittedBy?: string;
   referenceUrls: string[];
   id?: string;
+  /** Raw dependency references (run ids, ids of jobs in the same file, external ids / dedupe keys). */
+  dependsOn?: string[];
 }
 
 export interface ParsedJobFile {
@@ -102,6 +105,11 @@ const FIELD_ALIASES: Record<string, string> = {
   ref: "id",
   issue: "id",
   ticket: "id",
+  dependson: "dependsOn",
+  after: "dependsOn",
+  depends: "dependsOn",
+  blockedby: "dependsOn",
+  requires: "dependsOn",
 };
 
 function canonicalField(name: string): string | null {
@@ -193,6 +201,8 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
   const submittedBy = asText(fields.by);
   const id = asText(fields.id);
   const referenceUrls = asList(fields.urls).filter((u) => /^https?:\/\//i.test(u));
+  const dependsOn = Array.from(new Set(asList(fields.dependsOn)));
+  if (dependsOn.length > 50) throw new Error(`dependsOn lists at most 50 jobs (got ${dependsOn.length}).`);
   return {
     row,
     ...(title ? { title: title.slice(0, 120) } : {}),
@@ -205,6 +215,7 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     ...(submittedBy ? { submittedBy: submittedBy.slice(0, 120) } : {}),
     referenceUrls,
     ...(id ? { id: id.slice(0, 120) } : {}),
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
   };
 }
 

@@ -563,11 +563,320 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     };
     const { engine, store, projectRoot } = await setup({ deliveryMode: "commit" }, execFake);
     const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "ui" });
-    const done = await waitFor(() => (store.get(r.id)?.delivery ? store.get(r.id) : null), 6000);
+    const done = await waitFor(() => {
+      const x = store.get(r.id);
+      return x?.deliverySettledAt ? x : null;
+    }, 6000);
     expect(done.status).toBe("completed");
-    expect(done.delivery).toEqual([expect.objectContaining({ branch: "ade/xyz-repo", commit: "def5678", message: "feat: Ship" })]);
+    expect(done.delivery).toEqual([
+      expect.objectContaining({ branch: "ade/xyz-repo", commit: "def5678", commitSha: "def5678", message: "feat: Ship" }),
+    ]);
     expect(calls.some((c) => c.startsWith("git commit -m feat: Ship"))).toBe(true);
     expect(calls.some((c) => c.includes("push"))).toBe(false);
     expect(done.logs.some((l) => l.message.includes('Local commit "feat: Ship"') && l.message.includes("Not pushed."))).toBe(true);
+  });
+
+  it("settles delivery for every deliveryMode: commit commits, other modes only stamp deliverySettledAt", async () => {
+    const gitCalls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      gitCalls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/xyz-repo\n", stderr: "" };
+      if (args[0] === "status") return { stdout: " M a\0", stderr: "" };
+      if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store, projectRoot } = await setup({ deliveryMode: "branch" }, execFake);
+    const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "ui" });
+    const done = await waitFor(() => {
+      const x = store.get(r.id);
+      return x?.status === "completed" && x.deliverySettledAt ? x : null;
+    }, 6000);
+    expect(done.delivery).toBeUndefined();
+    expect(done.deliverySettledAt).toBeTruthy();
+    expect(gitCalls.filter((c) => c.startsWith("git "))).toHaveLength(0);
+  });
+
+  it("settleDelivery is single-flight and idempotent; non-completed runs never settle", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "commit") await gate;
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/xyz-repo\n", stderr: "" };
+      if (args[0] === "status") return { stdout: " M a\0", stderr: "" };
+      if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({ deliveryMode: "commit" }, execFake);
+    store.upsert(
+      run({
+        id: "run_old",
+        status: "completed",
+        createdWorkspaceIds: ["wks_1"],
+        executions: [exec("t", [], { targetCwd: "/w/a" })],
+      }),
+    );
+    store.upsert(run({ id: "run_failed", status: "failed", error: "boom" }));
+
+    const p1 = engine.settleDelivery("run_old");
+    const p2 = engine.settleDelivery("run_old");
+    const p3 = engine.settleDelivery("run_failed");
+    release();
+    await Promise.all([p1, p2, p3]);
+
+    expect(calls.filter((c) => c.startsWith("git commit"))).toHaveLength(1);
+    const settled = store.get("run_old")!;
+    expect(settled.deliverySettledAt).toBeTruthy();
+    expect(settled.delivery).toEqual([expect.objectContaining({ commitSha: "def5678" })]);
+    expect(store.get("run_failed")!.deliverySettledAt).toBeUndefined();
+
+    // A later call is a no-op: same stamp, still one commit.
+    await engine.settleDelivery("run_old");
+    expect(store.get("run_old")!.deliverySettledAt).toBe(settled.deliverySettledAt);
+    expect(calls.filter((c) => c.startsWith("git commit"))).toHaveLength(1);
+  });
+
+  it("settles delivery for runs completed before the signal existed: delivers when owed, stamps only when already delivered", async () => {
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/x-repo\n", stderr: "" };
+      if (args[0] === "status") return { stdout: " M a.ts\0", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", stderr: "" };
+      if (args[0] === "rev-parse") return { stdout: "abc1234ffffffffffffffffffffffffffffffffff\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({ deliveryMode: "commit" }, execFake);
+    // Crash-recovery case: completed, never delivered, no stamp → the settle at boot must run
+    // the real delivery step (commit + commitSha + stamp).
+    store.upsert(
+      run({
+        id: "run_legacy",
+        status: "completed",
+        createdWorkspaceIds: ["wks_1"],
+        executions: [exec("t", [], { targetCwd: "/w/a" })],
+      }),
+    );
+    // Already delivered before the signal existed → stamp only, never commit again.
+    store.upsert(
+      run({
+        id: "run_legacy_delivered",
+        status: "completed",
+        createdWorkspaceIds: ["wks_1"],
+        executions: [exec("t", [], { targetCwd: "/w/a" })],
+        delivery: [{ cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: "abc1234ffffffffffffffffffffffffffffffffff" }],
+      }),
+    );
+    store.upsert(run({ id: "run_failed", status: "failed", error: "boom" }));
+
+    await engine.start();
+    await waitFor(() => (store.get("run_legacy")?.deliverySettledAt ? store.get("run_legacy") : null), 4000);
+    await waitFor(() => (store.get("run_legacy_delivered")?.deliverySettledAt ? store.get("run_legacy_delivered") : null), 4000);
+
+    const legacy = store.get("run_legacy")!;
+    expect(legacy.delivery).toEqual([
+      expect.objectContaining({ cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: "abc1234ffffffffffffffffffffffffffffffffff" }),
+    ]);
+    expect(calls.filter((c) => c.startsWith("git commit"))).toHaveLength(1);
+    // The already-delivered run kept its entries and was not committed again.
+    expect(store.get("run_legacy_delivered")!.delivery).toEqual([
+      { cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: "abc1234ffffffffffffffffffffffffffffffffff" },
+    ]);
+    expect(store.get("run_failed")!.deliverySettledAt).toBeUndefined();
+  });
+
+  it("merges each settled predecessor's delivered commitSha into the dependent's git workspaces", async () => {
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({}, execFake);
+    const sha = "f".repeat(40);
+    store.upsert(
+      run({
+        id: "run_pred",
+        status: "completed",
+        deliverySettledAt: "2026-12-20T01:00:00.000Z",
+        delivery: [{ cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: sha }],
+      }),
+    );
+    store.upsert(
+      run({
+        id: "run_dep",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    expect(engine.resumeRun("run_dep")).toBe(true);
+    await waitFor(() => (store.get("run_dep")!.logs.some((l) => l.message.includes("Merged predecessor")) ? true : null), 5000);
+    expect(calls).toContain(`git merge --no-edit ${sha}`);
+    engine.cancelRun("run_dep");
+  });
+
+  it("aborts and warns when a predecessor merge fails; the dependent keeps going", async () => {
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      if (args[0] === "merge" && args[1] !== "--abort") throw new Error("merge conflict in src/a.ts");
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({}, execFake);
+    const sha = "e".repeat(40);
+    store.upsert(
+      run({
+        id: "run_pred",
+        status: "completed",
+        deliverySettledAt: "2026-12-20T01:00:00.000Z",
+        delivery: [{ cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: sha }],
+      }),
+    );
+    store.upsert(
+      run({
+        id: "run_dep",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    expect(engine.resumeRun("run_dep")).toBe(true);
+    const warned = await waitFor(
+      () => (store.get("run_dep")!.logs.some((l) => l.level === "warn" && l.message.includes("Could not merge predecessor")) ? store.get("run_dep") : null),
+      5000,
+    );
+    expect(warned.logs.find((l) => l.message.includes("Could not merge predecessor"))!.message).toContain("merge conflict");
+    expect(calls).toContain(`git merge --no-edit ${sha}`);
+    expect(calls).toContain("git merge --abort");
+    // The conflict is also posted to the run forum.
+    expect(warned.forum.posts.some((p) => p.kind === "status" && p.body.includes("Could not merge predecessor"))).toBe(true);
+    // The run was not failed by the merge: it proceeded into its lifecycle.
+    expect(["queued", "reading_docs", "debating", "executing", "awaiting_plan_approval", "awaiting_final_approval"]).toContain(
+      store.get("run_dep")!.status,
+    );
+    engine.cancelRun("run_dep");
+  });
+
+  it("still merges by sha when the predecessor's worktree was archived, and skips entries without commitSha", async () => {
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({}, execFake);
+    const sha = "d".repeat(40);
+    // The predecessor's worktree is gone (archived): only its target/delivery records remain.
+    // The merge uses the commit sha, which lives in the shared object store — the path is irrelevant.
+    store.upsert(
+      run({
+        id: "run_pred",
+        status: "completed",
+        deliverySettledAt: "2026-12-20T01:00:00.000Z",
+        targets: [{ workspaceId: "wks_gone", cwd: "/gone/worktree", name: "gone", projectName: "repo", isGit: true, targetRole: "full" }],
+        delivery: [
+          { cwd: "/gone/worktree", branch: "ade/x-repo", commit: "abc1234", commitSha: sha },
+          { cwd: "/gone/worktree", branch: "ade/x-repo", skipped: "only excluded files changed" },
+        ],
+      }),
+    );
+    store.upsert(
+      run({
+        id: "run_dep",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    expect(engine.resumeRun("run_dep")).toBe(true);
+    await waitFor(() => (store.get("run_dep")!.logs.some((l) => l.message.includes("Merged predecessor")) ? true : null), 5000);
+    expect(calls.filter((c) => c.startsWith("git merge --no-edit"))).toEqual([`git merge --no-edit ${sha}`]);
+    engine.cancelRun("run_dep");
+  });
+
+  it("never merges into a non-ADE worktree (project root / user branch); warns and posts instead", async () => {
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      // The dependent's target is the user's own checkout on their branch (directory fallback).
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "main\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({}, execFake);
+    const sha = "c".repeat(40);
+    store.upsert(
+      run({
+        id: "run_pred",
+        status: "completed",
+        deliverySettledAt: "2026-12-20T01:00:00.000Z",
+        delivery: [{ cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: sha }],
+      }),
+    );
+    store.upsert(
+      run({
+        id: "run_dep",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred"] },
+      }),
+    );
+    expect(engine.resumeRun("run_dep")).toBe(true);
+    const warned = await waitFor(
+      () => (store.get("run_dep")!.logs.some((l) => l.level === "warn" && l.message.includes("not an ADE worktree")) ? store.get("run_dep") : null),
+      5000,
+    );
+    expect(calls.filter((c) => c.startsWith("git merge"))).toEqual([]);
+    expect(warned.forum.posts.some((p) => p.kind === "status" && p.body.includes("not an ADE worktree"))).toBe(true);
+    engine.cancelRun("run_dep");
+  });
+
+  it("warns and posts when a predecessor has no commitSha to merge (branch mode, skipped delivery, unmapped project)", async () => {
+    const calls: string[] = [];
+    const execFake: ExecFn = async (cmd, args) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const { engine, store } = await setup({}, execFake);
+    const sha = "b".repeat(40);
+    // deliveryMode branch: the run delivered a branch but no local commit → no commitSha.
+    store.upsert(
+      run({
+        id: "run_pred_branch",
+        status: "completed",
+        deliverySettledAt: "2026-12-20T01:00:00.000Z",
+        delivery: [{ cwd: "/w/a", branch: "ade/x-feature" }],
+      }),
+    );
+    // A commitSha whose cwd maps to no known project is not merged anywhere.
+    store.upsert(
+      run({
+        id: "run_pred_unmapped",
+        status: "completed",
+        deliverySettledAt: "2026-12-20T01:00:00.000Z",
+        targets: [{ workspaceId: "wks_1", cwd: "/w/a", name: "a", projectName: "repo", isGit: true, targetRole: "full" }],
+        delivery: [{ cwd: "/elsewhere", branch: "ade/x-other", commit: "def5678", commitSha: sha }],
+      }),
+    );
+    store.upsert(
+      run({
+        id: "run_dep",
+        status: "queued",
+        intake: { source: "rpc", priority: 5, queuedAt: "x", dependsOnRunIds: ["run_pred_branch", "run_pred_unmapped"] },
+      }),
+    );
+    expect(engine.resumeRun("run_dep")).toBe(true);
+    const warned = await waitFor(
+      () =>
+        store.get("run_dep")!.logs.some((l) => l.level === "warn" && l.message.includes("no delivered commit to merge"))
+          ? store.get("run_dep")
+          : null,
+      5000,
+    );
+    expect(calls.filter((c) => c.startsWith("git merge --no-edit"))).toEqual([]);
+    const post = warned.forum.posts.find((p) => p.kind === "status" && p.summary.includes("Dependency merge incomplete"));
+    expect(post).toBeTruthy();
+    expect(post!.body).toContain("no delivered commit to merge");
+    expect(post!.body).toContain("maps to no known project");
+    engine.cancelRun("run_dep");
   });
 });

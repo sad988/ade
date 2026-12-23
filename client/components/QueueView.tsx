@@ -25,7 +25,7 @@ import {
   setRunPriorityRpc,
   submitJobRpc,
 } from "../../shared/contracts";
-import { COMMIT_TYPE_OPTIONS, GATE_POLICY_OPTIONS, importRequestFromText, queueSections, relativeTime } from "../lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, GATE_POLICY_OPTIONS, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../lib/queue-helpers";
 import { progressRatio } from "../lib/run-board-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
@@ -378,6 +378,8 @@ export function QueueView({
   const [commitType, setCommitType] = useState<CommitType | null>(null);
   const [importText, setImportText] = useState("");
   const [importFormat, setImportFormat] = useState<JobFileFormat | null>(null);
+  const [importSequential, setImportSequential] = useState(false);
+  const [dependsOnText, setDependsOnText] = useState("");
 
   const templatesQuery = useQuery({
     queryKey: ["ade", "templates", host.id, projectId],
@@ -399,6 +401,7 @@ export function QueueView({
   }, [projectId, projectRefs]);
 
   const sections = useMemo(() => queueSections(runs, queue), [runs, queue]);
+  const titleById = useMemo(() => new Map(runs.map((r) => [r.id, r.title])), [runs]);
   const smSize = theme.fontSize?.sm ?? 12;
 
   const refreshQueue = () => void queryClient.invalidateQueries({ queryKey: ["ade", "queue", host.id] });
@@ -412,12 +415,14 @@ export function QueueView({
         gatePolicy,
         ...(templateId ? { template: templateId } : {}),
         ...(commitType ? { commitType } : {}),
+        ...(parseDependsOnInput(dependsOnText).length > 0 ? { dependsOn: parseDependsOnInput(dependsOnText) } : {}),
         knowledgePaths: [],
         referenceUrls: [],
         source: "ui",
       }),
     onSuccess: ({ run }) => {
       setGoal("");
+      setDependsOnText("");
       toast.show(`Đã thêm "${run.title}" vào hàng đợi${projectName ? ` cho ${projectName}` : ""}`, { variant: "success" });
       refreshQueue();
     },
@@ -428,7 +433,7 @@ export function QueueView({
     mutationFn: () => {
       const request = importRequestFromText(importText, importFormat);
       if (!request) throw new Error("Hãy dán danh sách công việc hoặc đường dẫn file trước.");
-      return importJobs({ ...request, ...(projectId ? { projectId } : {}) });
+      return importJobs({ ...request, ...(projectId ? { projectId } : {}), ...(importSequential ? { sequential: true } : {}) });
     },
     onSuccess: ({ runs, deduplicated }) => {
       setImportText("");
@@ -670,6 +675,31 @@ export function QueueView({
           </Text>
         </View>
         <View style={{ gap: 6 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chạy sau (tùy chọn)</Text>
+          <TextInput
+            value={dependsOnText}
+            onChangeText={setDependsOnText}
+            placeholder="ID lượt chạy cần xong trước, cách nhau bởi dấu phẩy"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{
+              backgroundColor: theme.colors.surface0,
+              color: theme.colors.foreground,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              borderRadius: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+            }}
+          />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+            Công việc liên kết: lượt này chỉ bắt đầu sau khi mọi lượt chạy trước hoàn tất và bàn
+            giao xong, kể cả khi còn suất chạy trống. Commit của lượt trước được merge vào worktree
+            của lượt này.
+          </Text>
+        </View>
+        <View style={{ gap: 6 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chế độ duyệt</Text>
           <ChoiceChips
             options={GATE_POLICY_OPTIONS}
@@ -731,6 +761,31 @@ export function QueueView({
             theme={theme}
           />
         </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ selected: importSequential }}
+          onPress={() => setImportSequential((v) => !v)}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            alignSelf: "flex-start",
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: importSequential ? theme.colors.accent : theme.colors.border,
+          }}
+        >
+          <Text style={{ color: importSequential ? theme.colors.accent : theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
+            Chạy lần lượt
+          </Text>
+        </Pressable>
+        {importSequential ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+            Mỗi công việc trong file chờ công việc trước đó hoàn tất — các lượt chạy liên kết thực hiện tuần tự.
+          </Text>
+        ) : null}
         <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
           <ActionButton
             label={importMutation.isPending ? "Đang nhập…" : "Nhập"}
@@ -771,6 +826,8 @@ export function QueueView({
         ) : (
           sections.waiting.map((run, index) => {
             const p = run.priority ?? RUN_PRIORITY_DEFAULT;
+            const depNames = dependencyWaitTitles(run, queue, (id) => titleById.get(id));
+            const depText = depNames.length > 0 ? ` · Chờ: ${depNames.join(", ")}` : "";
             return (
               <JobRow
                 key={run.id}
@@ -779,7 +836,7 @@ export function QueueView({
                 onOpen={() => onOpenRun(run.id)}
                 railColor={theme.colors.foregroundMuted}
                 leading={<StatusBadge label={`#${index + 1}`} theme={theme} />}
-                detail={`${run.targetNames.join(", ")} · từ ${run.intakeSource ?? "ui"} · vào hàng đợi ${relativeTime(run.queuedAt ?? run.createdAt)}`}
+                detail={`${run.targetNames.join(", ")} · từ ${run.intakeSource ?? "ui"} · vào hàng đợi ${relativeTime(run.queuedAt ?? run.createdAt)}${depText}`}
                 trailing={
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <PriorityStepper

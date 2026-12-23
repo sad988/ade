@@ -1,0 +1,65 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/continuous.test.ts",
+    "tests/settings-migration.test.ts",
+    "tests/provider-fallback.test.ts",
+    "tests/provider-fallback-engine.test.ts",
+    "-t",
+    "FP-"
+  ],
+  "properties": {
+    "FP-1": {
+      "codeRefs": [
+        "server/debate-engine.ts#waitForRunDependencies",
+        "server/debate-engine.ts#settleDelivery"
+      ],
+      "propertyTests": [
+        "tests/continuous.test.ts > job dependencies (ordered linked jobs) > FP-1: a job is active or finished only if every predecessor is completed and settled"
+      ]
+    },
+    "FP-2": {
+      "codeRefs": [
+        "server/debate-engine.ts#waitForRunDependencies"
+      ],
+      "propertyTests": [
+        "tests/continuous.test.ts > job dependencies (ordered linked jobs) > FP-2: at most one linked job is active, for slot limits 1, 2, 6 and 8"
+      ]
+    },
+    "FP-3": {
+      "codeRefs": [
+        "server/debate-engine.ts#waitForRunDependencies",
+        "server/debate-engine.ts#cancelRun"
+      ],
+      "propertyTests": [
+        "tests/continuous.test.ts > job dependencies (ordered linked jobs) > FP-3: after a cancel or failure at position k, no later linked job ever starts"
+      ]
+    },
+    "FP-4": {
+      "codeRefs": [
+        "server/provider-fallback.ts#pickFallbackModel"
+      ],
+      "propertyTests": [
+        "tests/provider-fallback.test.ts > FP-4 fallback-never-exhausted > FP-4: returned model is a non-exhausted non-current candidate; none means all skipped"
+      ]
+    },
+    "FP-5": {
+      "codeRefs": [
+        "server/debate-engine.ts#runRoleTurnWithFallback"
+      ],
+      "propertyTests": [
+        "tests/provider-fallback-engine.test.ts > FP-5 fallback-swaps-bounded > FP-5: swaps never exceed maxModelFallbacks and a failed turn swaps no more"
+      ]
+    },
+    "FP-6": {
+      "codeRefs": [
+        "shared/settings.ts#adeSettings.migrate"
+      ],
+      "propertyTests": [
+        "tests/settings-migration.test.ts > settings v9 (maxActiveRuns 6) > FP-6: migrate-slots-in-range — every stored slot count 1..8 stays in range and only 2 becomes 6"
+      ]
+    }
+  }
+}

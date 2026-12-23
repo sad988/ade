@@ -1,0 +1,62 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌, ◌<◌
+from native.Bool use ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Budget : Type 0 where
+  swaps : ℕ
+  failed : Bool
+
+pub budgetInit : Budget
+budgetInit = record { swaps = zero; failed = false }
+
+abbrev pub quotaStep : ℕ → Budget → Budget
+quotaStep max b =
+  cond b.failed b
+    (cond (ltb b.swaps max)
+      (record b { swaps = suc b.swaps })
+      (record b { failed = true }))
+
+pub data QuotaEvent : Type 0 where
+  quota : QuotaEvent
+
+abbrev pub runBudget : ℕ → Budget → List QuotaEvent → Budget
+runBudget max b [] = b
+runBudget max b (e ∷ es) = runBudget max (quotaStep max b) es
+
+pub quotaStep-failed : (max : ℕ) → (b : Budget) → b.failed ≡ true → quotaStep max b ≡ b
+quotaStep-failed max b h = rw h refl
+
+pub quotaStep-bound-go : (max : ℕ) → (b : Budget) → (f l : Bool) →
+  b.failed ≡ f → ltb b.swaps max ≡ l → b.swaps ≤ max → (quotaStep max b).swaps ≤ max
+quotaStep-bound-go max b true l e el h = rw e h
+quotaStep-bound-go max b false true e el h =
+  let lt : b.swaps < max = (ltb-eq-true_iff b.swaps max).0 el in
+  rw (e, el) (omega lt)
+quotaStep-bound-go max b false false e el h = rw (e, el) h
+
+pub quotaStep-bound : (max : ℕ) → (b : Budget) → b.swaps ≤ max → (quotaStep max b).swaps ≤ max
+quotaStep-bound max b h =
+  quotaStep-bound-go max b b.failed (ltb b.swaps max) refl refl h
+
+pub runBudget-bound-from : (max : ℕ) → (b : Budget) → b.swaps ≤ max → (es : List QuotaEvent) →
+  (runBudget max b es).swaps ≤ max
+runBudget-bound-from max b hsw [] = hsw
+runBudget-bound-from max b hsw (e ∷ es) =
+  runBudget-bound-from max (quotaStep max b) (quotaStep-bound max b hsw) es
+
+pub runBudget-failed-const : (max : ℕ) → (b : Budget) → b.failed ≡ true → (es : List QuotaEvent) →
+  runBudget max b es ≡ b
+runBudget-failed-const max b h [] = refl
+runBudget-failed-const max b h (e ∷ es) =
+  rw (quotaStep-failed max b h) (runBudget-failed-const max b h es)
+
+pub fallback-swaps-bounded : (max : ℕ) → (es : List QuotaEvent) →
+  ((runBudget max budgetInit es).swaps ≤ max) ×
+  ((es1 es2 : List QuotaEvent) → (runBudget max budgetInit es1).failed ≡ true →
+    runBudget max (runBudget max budgetInit es1) es2 ≡ runBudget max budgetInit es1)
+unfolding budgetInit
+fallback-swaps-bounded max es =
+  ( runBudget-bound-from max budgetInit omega es,
+    λ es1 es2 h. runBudget-failed-const max (runBudget max budgetInit es1) h es2 )

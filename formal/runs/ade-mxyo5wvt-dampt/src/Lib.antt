@@ -1,0 +1,10 @@
+-- model: formal model managed by ADE.
+-- Each module file must be named by its parent: `pub mod Foo` here makes src/Foo.antt the module
+-- model.Foo. Theorems agreed in the plan must be declared with the exact approved names.
+
+pub mod ListN
+pub mod FallbackModel
+pub mod BudgetModel
+pub mod MigrateModel
+pub mod InRunModel
+pub mod ChainModel

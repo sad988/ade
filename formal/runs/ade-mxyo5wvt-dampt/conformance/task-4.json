@@ -1,0 +1,24 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/task-deps.test.ts",
+    "tests/continuous.test.ts",
+    "-t",
+    "FP-"
+  ],
+  "properties": {
+    "FP-7": {
+      "codeRefs": [
+        "server/debate-engine.ts#mayStartTask",
+        "server/debate-engine.ts#runWorkspaceExecutions"
+      ],
+      "propertyTests": [
+        "tests/task-deps.test.ts > mayStartTask > FP-7: agrees with in-run-start-rule on exhaustive dependency states",
+        "tests/continuous.test.ts > in-run task dependencies > FP-7: dependents of a failed code task are skipped without an agent turn, cascading",
+        "tests/continuous.test.ts > in-run task dependencies > FP-7: a cyclic plan skips the stuck tasks without starting them"
+      ]
+    }
+  }
+}

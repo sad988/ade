@@ -1,0 +1,441 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, cond, false, true, true≢false, or-true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from native.Nat use eq-or-lt_of_le, eq-zero-or-pos, suc_inj, suc-ne-zero, zero-lt-suc, le_refl, le_of_eq, not-suc-le_self
+from model.ListN use len, nthOr, setN, valid, allB, and-true, nthOr-setN-same, nthOr-setN-ne, len-setN, setN-out
+
+abbrev pub stAct : ℕ → Bool
+stAct s = eqb s 1
+
+abbrev pub stDone : ℕ → Bool
+stDone s = eqb s 2
+
+abbrev pub stFail : ℕ → Bool
+stFail s = eqb s 3
+
+abbrev pub stCancel : ℕ → Bool
+stCancel s = eqb s 4
+
+abbrev pub stIn123 : ℕ → Bool
+stIn123 s = (stDone s || stAct s) || stFail s
+
+abbrev pub stIn34 : ℕ → Bool
+stIn34 s = stFail s || stCancel s
+
+abbrev pub stIn04 : ℕ → Bool
+stIn04 s = (eqb s 0) || stCancel s
+
+abbrev pub numActive : List ℕ → ℕ
+numActive [] = zero
+numActive (x ∷ xs) = cond (eqb x 1) (suc (numActive xs)) (numActive xs)
+
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = zero ∷ zeros n
+
+pub nthOr-zeros : (n i : ℕ) → nthOr (zeros n) i zero ≡ zero
+nthOr-zeros zero i = refl
+nthOr-zeros (suc n) zero = refl
+nthOr-zeros (suc n) (suc k) = nthOr-zeros n k
+
+pub data Act : Type 0 where
+  start : ℕ → Act
+  complete : ℕ → Act
+  fail : ℕ → Act
+  cancel : ℕ → Act
+
+abbrev pub canStart : ℕ → ℕ → List ℕ → Bool
+canStart L zero st = (eqb (nthOr st zero 0) 0) && ltb (numActive st) L
+canStart L (suc k) st =
+  (eqb (nthOr st (suc k) 0) 0) && ltb (numActive st) L && stDone (nthOr st k 0)
+
+abbrev pub canCancel : ℕ → List ℕ → Bool
+canCancel zero st = false
+canCancel (suc k) st = (eqb (nthOr st (suc k) 0) 0) && stIn34 (nthOr st k 0)
+
+abbrev pub step : ℕ → Act → List ℕ → List ℕ
+step L (start i) st = cond (canStart L i st) (setN st i 1) st
+step L (complete i) st = cond (stAct (nthOr st i 0)) (setN st i 2) st
+step L (fail i) st = cond (stAct (nthOr st i 0)) (setN st i 3) st
+step L (cancel i) st = cond (canCancel i st) (setN st i 4) st
+
+abbrev pub run : ℕ → List Act → List ℕ → List ℕ
+run L [] st = st
+run L (a ∷ acts) st = run L acts (step L a st)
+
+abbrev pub init : ℕ → List ℕ
+init = zeros
+
+abbrev pub Inv1 : List ℕ → Type 0
+Inv1 st = (k : ℕ) → stIn123 (nthOr st (suc k) 0) ≡ true → stDone (nthOr st k 0) ≡ true
+
+abbrev pub Bounded : List ℕ → Type 0
+Bounded st = (i : ℕ) → ltb (nthOr st i 0) 5 ≡ true
+
+pub cond-bool {ℓ} : {A : Type ℓ} → (P : A → Type ℓ) → (c : Bool) → (x y : A) →
+  (c ≡ true → P x) → (c ≡ false → P y) → P (cond c x y)
+cond-bool P true x y f g = f refl
+cond-bool P false x y f g = g refl
+
+pub done-in123 : (s : ℕ) → stDone s ≡ true → stIn123 s ≡ true
+done-in123 s h = rw h refl
+
+pub or-false-split : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or-false-split true b h = absurd (true≢false h)
+or-false-split false b h = (refl, h)
+
+pub in123-false : (s : ℕ) → stIn123 s ≡ false →
+  (stDone s ≡ false) × (stAct s ≡ false) × (stFail s ≡ false)
+in123-false s h =
+  let p = or-false-split (stDone s || stAct s) (stFail s) h in
+  let q = or-false-split (stDone s) (stAct s) p.0 in
+  (q.0, q.1, p.1)
+
+pub in04-false : (s : ℕ) → stIn04 s ≡ false → (eqb s 0 ≡ false) × (stCancel s ≡ false)
+in04-false s h = or-false-split (eqb s 0) (stCancel s) h
+
+pub in04-in123 : (s : ℕ) → ltb s 5 ≡ true → stIn04 s ≡ false → stIn123 s ≡ true
+in04-in123 s hb h = grind_qf
+
+pub descend : (st : List ℕ) → Inv1 st → (q : ℕ) →
+  stIn123 (nthOr st q 0) ≡ true → (r : ℕ) → r < q → stDone (nthOr st r 0) ≡ true
+descend st inv zero h r hr = absurd omega
+descend st inv (suc k) h r hr =
+  let hk : stDone (nthOr st k 0) ≡ true = inv k h in
+  let hrk : r ≤ k = omega in
+  elim (eq-or-lt_of_le hrk)
+    [ inl e ↦ rw e hk
+    | inr l ↦ descend st inv k (done-in123 _ hk) r l ]
+
+pub active-exists : (xs : List ℕ) → 0 < numActive xs →
+  (j : ℕ) × (stAct (nthOr xs j 0) ≡ true)
+active-exists [] h = absurd omega
+active-exists (x ∷ xs) h =
+  (cond-bool (λ m. (0 < m) → (j : ℕ) × (stAct (nthOr (x ∷ xs) j 0) ≡ true))
+    (eqb x 1) (suc (numActive xs)) (numActive xs)
+    (λ e pos. (zero, e))
+    (λ e hpos. let w = active-exists xs hpos in (suc w.0, w.1))) h
+
+pub act-in123 : (s : ℕ) → stAct s ≡ true → stIn123 s ≡ true
+act-in123 s h = rw (h, or-true (stDone s)) refl
+
+pub one-neq-two : (suc zero ≡ suc (suc zero)) → ⊥
+one-neq-two e = suc-ne-zero zero (sym (suc_inj e))
+
+pub tail-inv1 : (x : ℕ) → (xs : List ℕ) → Inv1 (x ∷ xs) → Inv1 xs
+tail-inv1 x xs inv k h = inv (suc k) h
+
+pub active-le-one : (xs : List ℕ) → Inv1 xs → numActive xs ≤ 1
+active-le-one [] inv = omega
+active-le-one (x ∷ xs) inv =
+  (cond-bool (λ m. m ≤ 1) (eqb x 1) (suc (numActive xs)) (numActive xs)
+    (λ e.
+      elim (eq-zero-or-pos (numActive xs))
+        [ inl z ↦ rw z omega
+        | inr p ↦
+            let w = active-exists xs p in
+            let hq : stIn123 (nthOr (x ∷ xs) (suc w.0) 0) ≡ true =
+              act-in123 _ w.1 in
+            let hd : stDone (nthOr (x ∷ xs) zero 0) ≡ true =
+              descend (x ∷ xs) inv (suc w.0) hq zero (zero-lt-suc w.0) in
+            absurd (one-neq-two ((sym ((eqb-eq-true_iff x 1).0 e)) ∙ ((eqb-eq-true_iff x 2).0 hd))) ])
+    (λ e. active-le-one xs (tail-inv1 x xs inv)))
+
+pub suc-ne-self : (n : ℕ) → suc n ≢ n
+suc-ne-self n e = not-suc-le_self n (le_of_eq e)
+
+pub ltb5 : (v : ℕ) → v < 5 → ltb v 5 ≡ true
+ltb5 v h = (ltb-eq-true_iff v 5).1 h
+
+pub bounded-setN-go : (st : List ℕ) → (i j v : ℕ) → Bounded st → ltb v 5 ≡ true →
+  j < len st → (b : Bool) → eqb i j ≡ b → ltb (nthOr (setN st j v) i 0) 5 ≡ true
+bounded-setN-go st i j v hb hv hlen true e =
+  rw ((eqb-eq-true_iff i j).0 e,
+      nthOr-setN-same st j v zero hlen) hv
+bounded-setN-go st i j v hb hv hlen false e =
+  rw (nthOr-setN-ne st j i v zero (λ e2. ((eqb-eq-false_iff i j).0 e) (sym e2))) (hb i)
+
+pub bounded-setN-val : (st : List ℕ) → (j v : ℕ) → Bounded st → ltb v 5 ≡ true →
+  (b : Bool) → ltb j (len st) ≡ b → Bounded (setN st j v)
+bounded-setN-val st j v hb hv true e =
+  λ i. bounded-setN-go st i j v hb hv ((ltb-eq-true_iff j (len st)).0 e) (eqb i j) refl
+bounded-setN-val st j v hb hv false e =
+  rw (setN-out st j v ((ltb-eq-false_iff j (len st)).0 e)) hb
+
+pub bounded-setN : (st : List ℕ) → (j v : ℕ) → Bounded st → ltb v 5 ≡ true →
+  Bounded (setN st j v)
+bounded-setN st j v hb hv =
+  bounded-setN-val st j v hb hv (ltb j (len st)) refl
+
+pub bounded-zeros : (n : ℕ) → Bounded (zeros n)
+bounded-zeros n = λ i. rw (nthOr-zeros n i) (ltb5 zero omega)
+
+pub step-bounded : (L : ℕ) → (a : Act) → (st : List ℕ) → Bounded st → Bounded (step L a st)
+step-bounded L (start i) st hb =
+  cond-bool Bounded (canStart L i st) (setN st i 1) st
+    (λ e. bounded-setN st i 1 hb (ltb5 1 omega))
+    (λ e. hb)
+step-bounded L (complete i) st hb =
+  cond-bool Bounded (stAct (nthOr st i 0)) (setN st i 2) st
+    (λ e. bounded-setN st i 2 hb (ltb5 2 omega))
+    (λ e. hb)
+step-bounded L (fail i) st hb =
+  cond-bool Bounded (stAct (nthOr st i 0)) (setN st i 3) st
+    (λ e. bounded-setN st i 3 hb (ltb5 3 omega))
+    (λ e. hb)
+step-bounded L (cancel i) st hb =
+  cond-bool Bounded (canCancel i st) (setN st i 4) st
+    (λ e. bounded-setN st i 4 hb (ltb5 4 omega))
+    (λ e. hb)
+
+pub run-bounded : (L : ℕ) → (acts : List Act) → (st : List ℕ) → Bounded st →
+  Bounded (run L acts st)
+run-bounded L [] st hb = hb
+run-bounded L (a ∷ acts) st hb =
+  run-bounded L acts (step L a st) (step-bounded L a st hb)
+
+pub n02 : zero ≢ 2
+n02 e = suc-ne-zero (suc zero) (sym e)
+
+pub n12 : suc zero ≢ suc (suc zero)
+n12 e = suc-ne-zero zero (sym (suc_inj e))
+
+pub n32 : suc (suc (suc zero)) ≢ suc (suc zero)
+n32 e = suc-ne-zero zero (suc_inj (suc_inj e))
+
+pub n40 : suc (suc (suc (suc zero))) ≢ zero
+n40 e = suc-ne-zero (suc (suc (suc zero))) e
+
+pub n41 : suc (suc (suc (suc zero))) ≢ suc zero
+n41 e = suc-ne-zero (suc (suc zero)) (suc_inj e)
+
+pub n42 : suc (suc (suc (suc zero))) ≢ suc (suc zero)
+n42 e = suc-ne-zero (suc zero) (suc_inj (suc_inj e))
+
+pub n43 : suc (suc (suc (suc zero))) ≢ suc (suc (suc zero))
+n43 e = suc-ne-zero zero (suc_inj (suc_inj (suc_inj e)))
+
+pub done-zero-false : stDone 0 ≡ false
+done-zero-false = (eqb-eq-false_iff 0 2).1 n02
+
+pub done-one-false : stDone 1 ≡ false
+done-one-false = (eqb-eq-false_iff 1 2).1 n12
+
+pub done-three-false : stDone 3 ≡ false
+done-three-false = (eqb-eq-false_iff 3 2).1 n32
+
+pub in123-four-false : stIn123 4 ≡ false
+in123-four-false =
+  rw ((eqb-eq-false_iff 4 2).1 n42,
+      (eqb-eq-false_iff 4 1).1 n41,
+      (eqb-eq-false_iff 4 3).1 n43) refl
+
+pub in04-of-not-in123 : (s : ℕ) → ltb s 5 ≡ true → stIn123 s ≡ false → stIn04 s ≡ true
+in04-of-not-in123 s hb h = grind_qf
+
+pub in34-not-done : (s : ℕ) → stIn34 s ≡ true → stDone s ≡ false
+in34-not-done s h = grind_qf
+
+pub done-two-true : stDone 2 ≡ true
+done-two-true = (eqb-eq-true_iff 2 2).1 refl
+
+pub in123-one : stIn123 1 ≡ true
+in123-one = act-in123 1 ((eqb-eq-true_iff 1 1).1 refl)
+
+pub in123-two : stIn123 2 ≡ true
+in123-two = done-in123 2 done-two-true
+
+pub in123-three : stIn123 3 ≡ true
+in123-three = rw ((eqb-eq-true_iff 3 3).1 refl) (or-true (stDone 3 || stAct 3))
+
+pub canStart-eq0 : (L : ℕ) → (i : ℕ) → (st : List ℕ) →
+  canStart L i st ≡ true → eqb (nthOr st i 0) 0 ≡ true
+canStart-eq0 L zero st h = (and-true _ _ h).0
+canStart-eq0 L (suc k) st h = (and-true _ _ ((and-true _ _ h).0)).0
+
+pub canStart-suc-done : (L : ℕ) → (k : ℕ) → (st : List ℕ) →
+  canStart L (suc k) st ≡ true → stDone (nthOr st k 0) ≡ true
+canStart-suc-done L k st h = (and-true _ _ h).1
+
+pub canCancel-eq0 : (i : ℕ) → (st : List ℕ) →
+  canCancel i st ≡ true → eqb (nthOr st i 0) 0 ≡ true
+canCancel-eq0 zero st h = absurd (true≢false (sym h))
+canCancel-eq0 (suc k) st h = (and-true _ _ h).0
+
+pub inv1-setN-go2 : (st : List ℕ) → (i v : ℕ) → Inv1 st → i < len st →
+  ((k : ℕ) → suc k ≡ i → stIn123 v ≡ true → stDone (nthOr st k 0) ≡ true) →
+  ((k : ℕ) → k ≡ i → stIn123 (nthOr st (suc k) 0) ≡ true → stDone v ≡ true) →
+  (k : ℕ) → i ≢ suc k → stIn123 (nthOr (setN st i v) (suc k) 0) ≡ true →
+  (b : Bool) → eqb i k ≡ b → stDone (nthOr (setN st i v) k 0) ≡ true
+inv1-setN-go2 st i v inv hlen J P k hine hq true e =
+  let hik : i ≡ k = (eqb-eq-true_iff i k).0 e in
+  let hq' : stIn123 (nthOr st (suc k) 0) ≡ true =
+    subst (λ s. stIn123 s ≡ true)
+      (nthOr-setN-ne st i (suc k) v zero hine) hq in
+  rw (sym hik, nthOr-setN-same st i v zero hlen) (P k (sym hik) hq')
+inv1-setN-go2 st i v inv hlen J P k hine hq false e =
+  let hik : i ≢ k = (eqb-eq-false_iff i k).0 e in
+  let hq' : stIn123 (nthOr st (suc k) 0) ≡ true =
+    subst (λ s. stIn123 s ≡ true)
+      (nthOr-setN-ne st i (suc k) v zero hine) hq in
+  rw (nthOr-setN-ne st i k v zero hik) (inv k hq')
+
+pub inv1-setN-go1 : (st : List ℕ) → (i v : ℕ) → Inv1 st → i < len st →
+  ((k : ℕ) → suc k ≡ i → stIn123 v ≡ true → stDone (nthOr st k 0) ≡ true) →
+  ((k : ℕ) → k ≡ i → stIn123 (nthOr st (suc k) 0) ≡ true → stDone v ≡ true) →
+  (k : ℕ) → stIn123 (nthOr (setN st i v) (suc k) 0) ≡ true →
+  (b : Bool) → eqb i (suc k) ≡ b → stDone (nthOr (setN st i v) k 0) ≡ true
+inv1-setN-go1 st i v inv hlen J P k hq true e =
+  let hij : i ≡ suc k = (eqb-eq-true_iff i (suc k)).0 e in
+  let hq1 : stIn123 (nthOr (setN st i v) i 0) ≡ true =
+    subst (λ j. stIn123 (nthOr (setN st i v) j 0) ≡ true) (sym hij) hq in
+  let hq2 : stIn123 v ≡ true =
+    subst (λ s. stIn123 s ≡ true) (nthOr-setN-same st i v zero hlen) hq1 in
+  let g : stDone (nthOr st k 0) ≡ true = J k (sym hij) hq2 in
+  let kni : i ≢ k = λ e2. suc-ne-self k (sym ((sym e2) ∙ hij)) in
+  rw (nthOr-setN-ne st i k v zero kni) g
+inv1-setN-go1 st i v inv hlen J P k hq false e =
+  inv1-setN-go2 st i v inv hlen J P k
+    ((eqb-eq-false_iff i (suc k)).0 e) hq (eqb i k) refl
+
+pub inv1-setN : (st : List ℕ) → (i v : ℕ) → Inv1 st → i < len st →
+  ((k : ℕ) → suc k ≡ i → stIn123 v ≡ true → stDone (nthOr st k 0) ≡ true) →
+  ((k : ℕ) → k ≡ i → stIn123 (nthOr st (suc k) 0) ≡ true → stDone v ≡ true) →
+  Inv1 (setN st i v)
+inv1-setN st i v inv hlen J P = λ k hq.
+  inv1-setN-go1 st i v inv hlen J P k hq (eqb i (suc k)) refl
+
+pub inv1-setN-len : (st : List ℕ) → (i v : ℕ) → Inv1 st →
+  ((k : ℕ) → suc k ≡ i → stIn123 v ≡ true → stDone (nthOr st k 0) ≡ true) →
+  ((k : ℕ) → k ≡ i → stIn123 (nthOr st (suc k) 0) ≡ true → stDone v ≡ true) →
+  (b : Bool) → ltb i (len st) ≡ b → Inv1 (setN st i v)
+inv1-setN-len st i v inv J P true e =
+  inv1-setN st i v inv ((ltb-eq-true_iff i (len st)).0 e) J P
+inv1-setN-len st i v inv J P false e =
+  rw (setN-out st i v ((ltb-eq-false_iff i (len st)).0 e)) inv
+
+pub step-inv1 : (L : ℕ) → (a : Act) → (st : List ℕ) → Inv1 st → Inv1 (step L a st)
+step-inv1 L (start i) st inv =
+  cond-bool Inv1 (canStart L i st) (setN st i 1) st
+    (λ e. inv1-setN-len st i 1 inv
+      (λ k hk hin.
+        let hcan' : canStart L (suc k) st ≡ true =
+          subst (λ x. canStart L x st ≡ true) (sym hk) e in
+        canStart-suc-done L k st hcan')
+      (λ k hik hin.
+        let hdi : stDone (nthOr st i 0) ≡ true =
+          subst (λ x. stDone (nthOr st x 0) ≡ true) hik (inv k hin) in
+        let h0 : nthOr st i 0 ≡ zero =
+          (eqb-eq-true_iff _ _).0 (canStart-eq0 L i st e) in
+        absurd (true≢false
+          ((sym (subst (λ s. stDone s ≡ true) h0 hdi)) ∙ done-zero-false)))
+      (ltb i (len st)) refl)
+    (λ e. inv)
+step-inv1 L (complete i) st inv =
+  cond-bool Inv1 (stAct (nthOr st i 0)) (setN st i 2) st
+    (λ e. inv1-setN-len st i 2 inv
+      (λ k hk hin.
+        let h1i : nthOr st i 0 ≡ 1 =
+          (eqb-eq-true_iff _ _).0 e in
+        let h1 : nthOr st (suc k) 0 ≡ 1 =
+          subst (λ j. nthOr st j 0 ≡ 1) (sym hk) h1i in
+        let hq' : stIn123 (nthOr st (suc k) 0) ≡ true =
+          subst (λ s. stIn123 s ≡ true) (sym h1) in123-one in
+        inv k hq')
+      (λ k hik hin. done-two-true)
+      (ltb i (len st)) refl)
+    (λ e. inv)
+step-inv1 L (fail i) st inv =
+  cond-bool Inv1 (stAct (nthOr st i 0)) (setN st i 3) st
+    (λ e. inv1-setN-len st i 3 inv
+      (λ k hk hin.
+        let h1i : nthOr st i 0 ≡ 1 =
+          (eqb-eq-true_iff _ _).0 e in
+        let h1 : nthOr st (suc k) 0 ≡ 1 =
+          subst (λ j. nthOr st j 0 ≡ 1) (sym hk) h1i in
+        let hq' : stIn123 (nthOr st (suc k) 0) ≡ true =
+          subst (λ s. stIn123 s ≡ true) (sym h1) in123-one in
+        inv k hq')
+      (λ k hik hin.
+        let hdi : stDone (nthOr st i 0) ≡ true =
+          subst (λ x. stDone (nthOr st x 0) ≡ true) hik (inv k hin) in
+        let h1 : nthOr st i 0 ≡ 1 =
+          (eqb-eq-true_iff _ _).0 e in
+        absurd (true≢false
+          ((sym (subst (λ s. stDone s ≡ true) h1 hdi)) ∙ done-one-false)))
+      (ltb i (len st)) refl)
+    (λ e. inv)
+step-inv1 L (cancel i) st inv =
+  cond-bool Inv1 (canCancel i st) (setN st i 4) st
+    (λ e. inv1-setN-len st i 4 inv
+      (λ k hk hin.
+        absurd (true≢false ((sym hin) ∙ in123-four-false)))
+      (λ k hik hin.
+        let hdi : stDone (nthOr st i 0) ≡ true =
+          subst (λ x. stDone (nthOr st x 0) ≡ true) hik (inv k hin) in
+        let h0 : nthOr st i 0 ≡ zero =
+          (eqb-eq-true_iff _ _).0 (canCancel-eq0 i st e) in
+        absurd (true≢false
+          ((sym (subst (λ s. stDone s ≡ true) h0 hdi)) ∙ done-zero-false)))
+      (ltb i (len st)) refl)
+    (λ e. inv)
+
+pub run-inv1 : (L : ℕ) → (acts : List Act) → (st : List ℕ) → Inv1 st →
+  Inv1 (run L acts st)
+run-inv1 L [] st inv = inv
+run-inv1 L (a ∷ acts) st inv =
+  run-inv1 L acts (step L a st) (step-inv1 L a st inv)
+
+pub n01 : zero ≢ suc zero
+n01 e = suc-ne-zero zero (sym e)
+
+pub n03 : zero ≢ suc (suc (suc zero))
+n03 e = suc-ne-zero (suc (suc zero)) (sym e)
+
+pub in123-zero-false : stIn123 0 ≡ false
+in123-zero-false =
+  rw ((eqb-eq-false_iff 0 2).1 n02,
+      (eqb-eq-false_iff 0 1).1 n01,
+      (eqb-eq-false_iff 0 3).1 n03) refl
+
+pub inv1-zeros : (n : ℕ) → Inv1 (zeros n)
+inv1-zeros n k h =
+  let hz : stIn123 zero ≡ true =
+    subst (λ s. stIn123 s ≡ true) (nthOr-zeros n (suc k)) h in
+  absurd (true≢false ((sym hz) ∙ in123-zero-false))
+
+pub chain-order-invariant : (n L : ℕ) → (acts : List Act) →
+  Inv1 (run L acts (zeros n)) ×
+  ((i : ℕ) → stDone (nthOr (zeros n) i 0) ≡ true →
+    stDone (nthOr (run L acts (zeros n)) i 0) ≡ true)
+chain-order-invariant n L acts =
+  (run-inv1 L acts (zeros n) (inv1-zeros n),
+   λ i h.
+     absurd (true≢false
+       ((sym (subst (λ s. stDone s ≡ true) (nthOr-zeros n i) h)) ∙ done-zero-false)))
+
+pub chain-one-active : (n L : ℕ) → (acts : List Act) →
+  numActive (run L acts (zeros n)) ≤ 1
+chain-one-active n L acts =
+  active-le-one _ (run-inv1 L acts (zeros n) (inv1-zeros n))
+
+pub chain-failure-blocks-successors : (n L : ℕ) → (acts : List Act) →
+  (k j : ℕ) → k < j →
+  stIn34 (nthOr (run L acts (zeros n)) k 0) ≡ true →
+  stIn04 (nthOr (run L acts (zeros n)) j 0) ≡ true
+chain-failure-blocks-successors n L acts k j hkj h34 =
+  let st = run L acts (zeros n) in
+  cond-bool (λ _b. stIn04 (nthOr st j 0) ≡ true)
+    (stIn04 (nthOr st j 0)) true false
+    (λ e. e)
+    (λ e.
+      let hb = run-bounded L acts (zeros n) (bounded-zeros n) in
+      let hinv = run-inv1 L acts (zeros n) (inv1-zeros n) in
+      let hq : stIn123 (nthOr st j 0) ≡ true =
+        in04-in123 _ (hb j) e in
+      let hd : stDone (nthOr st k 0) ≡ true = descend st hinv j hq k hkj in
+      let hf : stDone (nthOr st k 0) ≡ false = in34-not-done _ h34 in
+      absurd (true≢false ((sym hd) ∙ hf)))

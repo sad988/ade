@@ -330,6 +330,16 @@ export class AdeRunStore {
     }
   }
 
+  /**
+   * The archived run only when it is already cached in memory (no file I/O). Synchronous
+   * paths (queue snapshots) use this; anything that must see every archived run awaits
+   * getArchived instead.
+   */
+  peekArchived(runId: string): AdeRun | null {
+    const cached = this.archived.get(runId);
+    return cached ? structuredClone(cached) : null;
+  }
+
   /** A run evicted to the archive folder (read on demand; not kept in memory beyond a small cache). */
   async getArchived(runId: string): Promise<AdeRun | null> {
     const cached = this.archived.get(runId);
@@ -344,6 +354,19 @@ export class AdeRunStore {
     } catch {
       return null;
     }
+  }
+
+  /** Every run held in memory (live history, finished included), for dependency resolution. */
+  listRuns(): AdeRun[] {
+    return Array.from(this.runs.values()).map((r) => structuredClone(r));
+  }
+
+  /**
+   * Iterate the live runs without cloning (hot paths like queue snapshots). The runs are the
+   * store's own objects: read them, never mutate them here.
+   */
+  forEachRun(fn: (run: AdeRun) => void): void {
+    for (const run of this.runs.values()) fn(run);
   }
 
   listSummaries(): AdeRunSummary[] {

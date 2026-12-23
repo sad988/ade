@@ -1045,7 +1045,8 @@ describe("queue reorder (drag-and-drop)", () => {
 
 describe("ade.loop.ping", () => {
   it("reports engine bootstrap and live queue/circuit-breaker state", async () => {
-    const { engine, store } = await setup({ settings: { pauseQueueAfterFailures: 4 } });
+    // Pin the slot limit: the settings default (6 since v9) would replace the constructor's 2 on start().
+    const { engine, store } = await setup({ settings: { pauseQueueAfterFailures: 4, maxActiveRuns: 2 } });
 
     const before = engine.loopPing();
     expect(before.engineStarted).toBe(false); // start() not finished yet
