@@ -239,8 +239,11 @@ describe("delivery safety", () => {
         exec("bad", [], { isWorktree: true, executionCwd: "/w/bad", status: "failed" }),
       ],
     });
-    // The task ran in its own worktree: only that worktree holds its changes.
-    expect(deliveryCwds(r)).toEqual(["/w/ok"]);
+    // The task ran in its own worktree, but the run's own ADE worktree is committed too: run
+    // ade-mxyhkt7x-mnegy edited it by absolute path and its work was never committed.
+    expect(deliveryCwds(r)).toEqual(["/w/a", "/w/ok"]);
+    // A target ADE did not create (the user's checkout) is never committed.
+    expect(deliveryCwds({ ...r, createdWorkspaceIds: [] })).toEqual(["/w/ok"]);
     const onlyFailed = run({ createdWorkspaceIds: ["wks_1"], executions: [exec("bad", [], { status: "failed" })] });
     expect(deliveryCwds(onlyFailed)).toEqual([]);
   });

@@ -98,6 +98,11 @@ export type DeliveryEntry = NonNullable<AdeRun["delivery"]>[number];
 /**
  * ADE-created worktrees of a run (never the user's own checkout) that hold a completed task's
  * work. Worktrees of failed or skipped tasks are not committed.
+ *
+ * An ADE-created target counts even when the task ran in its own task worktree: agents can
+ * edit the target by absolute path (run ade-mxyhkt7x-mnegy did, because its task worktree
+ * started from an older base), and the formal model is written to the primary target. A target
+ * with nothing to commit is reported as skipped.
  */
 export function deliveryCwds(run: AdeRun): string[] {
   const cwds = new Set<string>();
@@ -105,7 +110,7 @@ export function deliveryCwds(run: AdeRun): string[] {
   const created = new Set(run.createdWorkspaceIds ?? []);
   for (const t of run.targets) {
     if (!created.has(t.workspaceId) || !t.isGit) continue;
-    if (done.some((ex) => ex.executionCwd === t.cwd || (!ex.isWorktree && ex.targetCwd === t.cwd))) cwds.add(t.cwd);
+    if (done.some((ex) => ex.executionCwd === t.cwd || ex.targetCwd === t.cwd)) cwds.add(t.cwd);
   }
   for (const ex of done) {
     if (ex.isWorktree && ex.executionCwd) cwds.add(ex.executionCwd);
