@@ -729,30 +729,128 @@ export class AdeDebateEngine {
       if (TERMINAL_RUN_STATUSES.has(run.status)) {
         throw new Error(`Run ${runId} is ${run.status}; priority only applies to unfinished runs.`);
       }
+      // Use pure priority write first, then clear queueOrder separately
       run.intake = {
         ...(run.intake ?? { source: "ui" as const, queuedAt: run.createdAt }),
         priority,
       };
     });
     if (!updated) throw new Error(`Run not found: ${runId}`);
+    // Clear queueOrder when priority changes explicitly
+    this.store.mutate(runId, (run) => {
+      if (run.intake?.queueOrder) {
+        run.intake = { ...run.intake, queueOrder: undefined };
+      }
+    });
     this.scheduler.reprioritize(runId, priority);
     return updated;
+  }
+
+  /** Internal helper: pure priority write without queueOrder cleanup or scheduler reprioritize. */
+  private applyRunPriority(runId: string, priority: number): void {
+    this.store.mutate(runId, (run) => {
+      run.intake = {
+        ...(run.intake ?? { source: "ui" as const, queuedAt: run.createdAt }),
+        priority,
+      };
+    });
+  }
+
+  /** Reorder a fresh queued run relative to another fresh queued run (drag-and-drop). */
+  reorderQueue(runId: string, targetRunId: string, position: "before" | "after"): { run: AdeRun; queue: QueueState; waitingRunIds: string[] } {
+    const run = this.store.get(runId);
+    const target = this.store.get(targetRunId);
+    if (!run || !target) {
+      throw new Error(`Run not found: ${!run ? runId : targetRunId}`);
+    }
+    if (runId === targetRunId) {
+      throw new Error("Cannot reorder a run relative to itself.");
+    }
+
+    const snap = this.scheduler.snapshot();
+
+    // Both must be unstarted queued runs (fresh, not active in scheduler)
+    if (!isUnstartedQueuedRun(run, snap.activeRunIds.includes(runId))) {
+      throw new Error(`Run ${runId} is not an unstarted queued run (active, resumed, or not queued).`);
+    }
+    if (!isUnstartedQueuedRun(target, snap.activeRunIds.includes(targetRunId))) {
+      throw new Error(`Target run ${targetRunId} is not an unstarted queued run (active, resumed, or not queued).`);
+    }
+
+    // Align priority to target tier when crossing tiers
+    const nextPriority = target.intake?.priority ?? RUN_PRIORITY_DEFAULT;
+
+    // Apply priority change if different (using pure helper, no cleanup)
+    if (run.intake?.priority !== nextPriority) {
+      this.applyRunPriority(runId, nextPriority);
+    }
+
+    // Re-fetch run after priority update
+    const updatedRun = this.store.get(runId) ?? run;
+
+    // Reposition the scheduler waiter first: it is the single source of truth for
+    // the resulting order (manualOrder ranks follow the waiter array, not store order).
+    const { waitingRunIds, freshOrder } = this.scheduler.repositionWaiter(
+      runId,
+      targetRunId,
+      position,
+      nextPriority,
+    );
+
+    // Persist compact queueOrder across affected fresh queued runs in a single atomic
+    // batch. Basis = the scheduler's post-reorder fresh-waiter order so a restart
+    // reproduces exactly what the user saw; fresh queued runs that have not acquired
+    // a waiter yet keep their store order at the tail.
+    const freshQueued = this.store.listUnfinished().filter(
+      (r) => isUnstartedQueuedRun(r, snap.activeRunIds.includes(r.id))
+    );
+    const freshQueuedIds = new Set(freshQueued.map((r) => r.id));
+    const orderedIds = [
+      ...freshOrder.filter((id) => freshQueuedIds.has(id)),
+      ...freshQueued.map((r) => r.id).filter((id) => !freshOrder.includes(id)),
+    ];
+
+    // Assign compact queueOrder = 1..k in the resulting order
+    const queueOrderMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => {
+      queueOrderMap.set(id, idx + 1);
+    });
+
+    const updated = this.store.mutateMany(orderedIds, (runToUpdate) => {
+      const qo = queueOrderMap.get(runToUpdate.id);
+      if (qo) {
+        runToUpdate.intake = {
+          ...(runToUpdate.intake ?? { source: "ui" as const, queuedAt: runToUpdate.createdAt }),
+          priority: runToUpdate.intake?.priority ?? RUN_PRIORITY_DEFAULT,
+          queueOrder: qo,
+        };
+      }
+    });
+
+    this.publishQueue();
+    return {
+      run: updated.find((r) => r.id === runId) ?? updatedRun,
+      queue: this.getQueueState(),
+      waitingRunIds,
+    };
   }
 
   /** Resume every unfinished run that no lifecycle in this process is driving. */
   recoverUnfinishedRuns(): string[] {
     const resumed: string[] = [];
     // Free slots go to whoever asks first, so resume in scheduler order: runs that had already
-    // started, then higher priority, then oldest queued.
+    // started, then higher priority, then manual order (if set), then oldest queued.
     const order = (r: AdeRun) => ({
       started: r.startedAt ? 0 : 1,
       priority: -(r.intake?.priority ?? RUN_PRIORITY_DEFAULT),
+      hasQueueOrder: r.intake?.queueOrder ? 0 : 1,
+      queueOrder: -(r.intake?.queueOrder ?? 0),
       queuedAt: Date.parse(r.intake?.queuedAt ?? r.createdAt) || 0,
     });
     const unfinished = this.store.listUnfinished().sort((a, b) => {
       const x = order(a);
       const y = order(b);
-      return x.started - y.started || x.priority - y.priority || x.queuedAt - y.queuedAt;
+      return x.started - y.started || x.priority - y.priority || x.hasQueueOrder - y.hasQueueOrder || x.queueOrder - y.queueOrder || x.queuedAt - y.queuedAt;
     });
     for (const run of unfinished) {
       if (this.activeAbortControllers.has(run.id)) continue;
@@ -1763,6 +1861,7 @@ export class AdeDebateEngine {
           run.intake = {
             ...(run.intake ?? { source: "ui" as const, queuedAt: run.createdAt }),
             priority: input.priority,
+            queueOrder: undefined,
           };
           queuedPriority = input.priority;
         }
@@ -1848,10 +1947,16 @@ export class AdeDebateEngine {
     decision: "approve" | "revise" | "cancel";
     note?: string;
     selectedTaskIds?: string[];
+    expectedGateKind?: "plan" | "final";
   }): AdeRun {
     const run = this.store.get(input.runId);
     if (!run) {
       throw new Error(`Run not found: ${input.runId}`);
+    }
+
+    // Stale-card guard: reject if gate kind doesn't match
+    if (input.expectedGateKind && run.pendingGate?.kind !== input.expectedGateKind) {
+      throw new Error(`Run ${input.runId} gate kind changed from ${input.expectedGateKind} to ${run.pendingGate?.kind}; please refresh.`);
     }
 
     const pending = this.pendingApprovals.get(input.runId);
@@ -1954,7 +2059,15 @@ export class AdeDebateEngine {
     }
   }
 
-  cancelRun(runId: string): AdeRun | null {
+  cancelRun(runId: string, expectedStatus?: string): AdeRun | null {
+    const run = this.store.get(runId);
+    if (!run) return null;
+
+    // Stale-card guard: reject if status has changed
+    if (expectedStatus && run.status !== expectedStatus) {
+      throw new Error(`Run ${runId} status changed from ${expectedStatus} to ${run.status} while dragging; please refresh.`);
+    }
+
     const controller = this.activeAbortControllers.get(runId);
     controller?.abort();
     // The run loop's finally also cleans up; this covers runs canceled outside it (queued,
@@ -1970,10 +2083,14 @@ export class AdeDebateEngine {
       pending.resolve({ decision: "cancel", note: "Canceled by user." });
       this.pendingApprovals.delete(runId);
     }
-    return this.store.mutate(runId, (run) => {
-      if (run.status !== "completed" && run.status !== "failed") {
-        run.status = "canceled";
-        run.pendingGate = null;
+    return this.store.mutate(runId, (r) => {
+      if (r.status !== "completed" && r.status !== "failed") {
+        r.status = "canceled";
+        r.pendingGate = null;
+        // Clear queueOrder when canceled
+        if (r.intake?.queueOrder) {
+          r.intake = { ...r.intake, queueOrder: undefined };
+        }
       }
     });
   }
@@ -2313,6 +2430,7 @@ export class AdeDebateEngine {
             priority: queued.intake?.priority ?? RUN_PRIORITY_DEFAULT,
             queuedAt: queued.intake?.queuedAt ?? queued.createdAt,
             ...(bypassPause ? { bypassPause: true } : {}),
+            ...(queued.intake?.queueOrder ? { manualOrder: queued.intake.queueOrder } : {}),
           },
           signal,
         );
@@ -2321,6 +2439,10 @@ export class AdeDebateEngine {
       this.store.mutate(runId, (r) => {
         if (!r.startedAt) r.startedAt = new Date().toISOString();
         delete r.interruptedAt;
+        // Clear queueOrder when run gets a slot (no longer in fresh queue)
+        if (r.intake?.queueOrder) {
+          r.intake = { ...r.intake, queueOrder: undefined };
+        }
       });
       await this.materializeDeferredTargets(runId);
 
@@ -2442,6 +2564,10 @@ export class AdeDebateEngine {
           if (gateDecision.decision === "cancel") {
             this.store.mutate(runId, (r) => {
               r.status = "canceled";
+              // Clear queueOrder when canceled at gate
+              if (r.intake?.queueOrder) {
+                r.intake = { ...r.intake, queueOrder: undefined };
+              }
             });
             return;
           }

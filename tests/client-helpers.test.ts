@@ -355,6 +355,7 @@ import {
   isCircuitBreakerPause,
   KANBAN_LOOP_STATE_META,
   kanbanBoardColumns,
+  kanbanDropAction,
   loopState,
   PRIORITY_OPTIONS,
   priorityBadgeLabel,
@@ -366,6 +367,7 @@ import {
   sortKanbanRuns,
   summarizeMemoryStatus,
   summarizeProjectPrefs,
+  todoDropPlan,
   todoQueueBadges,
 } from "../client/lib/kanban-helpers";
 import type {
@@ -898,5 +900,67 @@ describe("project config form helpers", () => {
     });
     // Unknown id stays a legacy string so nothing is lost.
     expect(pickerValueToRoleSelection("other/x", providers)).toBe("other/x");
+  });
+});
+
+describe("kanban drag-and-drop drop plans", () => {
+  const ids = ["a", "b", "c", "d"];
+
+  it("plans before/after drops onto another TODO card", () => {
+    expect(todoDropPlan(ids, "a", "c", "before")).toEqual({
+      kind: "reorder",
+      targetRunId: "c",
+      position: "before",
+    });
+    expect(todoDropPlan(ids, "d", "b", "after")).toEqual({
+      kind: "reorder",
+      targetRunId: "b",
+      position: "after",
+    });
+  });
+
+  it("treats drops on empty column space as append-at-end", () => {
+    expect(todoDropPlan(ids, "a", null, null)).toEqual({
+      kind: "reorder",
+      targetRunId: "d",
+      position: "after",
+    });
+    expect(todoDropPlan(["a"], "a", null, null)).toBeNull();
+  });
+
+  it("returns null for same-slot no-ops and self-hovers", () => {
+    expect(todoDropPlan(ids, "a", "a", "before")).toBeNull();
+    // a already sits before b: dropping "before b" changes nothing.
+    expect(todoDropPlan(ids, "a", "b", "before")).toBeNull();
+    // d already sits after c: dropping "after c" changes nothing.
+    expect(todoDropPlan(ids, "d", "c", "after")).toBeNull();
+    // but moving a after b is a real change.
+    expect(todoDropPlan(ids, "a", "b", "after")?.kind).toBe("reorder");
+  });
+
+  it("rejects hovers outside the fresh TODO set", () => {
+    expect(todoDropPlan(["a", "b"], "a", "zzz", "before")).toEqual({
+      kind: "reject",
+      reason: "Thẻ đích không còn trong cột TODO",
+    });
+  });
+
+  it("kanbanDropAction only allows intra-TODO moves", () => {
+    const base = { dragRunId: "a", orderedTodoIds: ids };
+    expect(
+      kanbanDropAction({ ...base, fromColumn: "todo", toColumn: "executing" }),
+    ).toEqual({ kind: "reject", reason: expect.stringContaining("chỉ đổi cột") });
+    expect(
+      kanbanDropAction({ ...base, fromColumn: "done", toColumn: "todo" }),
+    ).toEqual({ kind: "reject", reason: expect.stringContaining("TODO") });
+    expect(
+      kanbanDropAction({
+        ...base,
+        fromColumn: "todo",
+        toColumn: "todo",
+        hoverRunId: "c",
+        position: "before",
+      }),
+    ).toEqual({ kind: "reorder", targetRunId: "c", position: "before" });
   });
 });

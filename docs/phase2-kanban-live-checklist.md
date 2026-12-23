@@ -363,6 +363,38 @@ daemon" warning and falls back to automatic selection instead of failing the run
 
 **Result**: PENDING
 
+### Item 10 — TODO drag-and-drop reorder, ↑/↓ fallback, and restart persistence
+
+**Steps**
+
+1. With ≥3 fresh tickets in TODO (queue may be paused — order is still meaningful),
+   drag the **⠿** grip of the bottom card onto the top card: the 2 px insertion bar
+   should track the pointer and the card should fade while dragging. Release — the
+   card lands in the dropped slot and `ade.queue.reorder` succeeds.
+2. Repeat with the **↑**/**↓** buttons on a card: each press moves the ticket one
+   slot; the TODO order updates immediately.
+3. Cross-tier drag: give one ticket priority 3 and another 7, drag the P3 ticket
+   below the P7 one — its priority badge should read P7 afterwards (priority aligns
+   to the target tier) and it should stay below.
+4. Rejected drops: try dragging a card from a non-TODO column (no grip exists) and
+   confirm nothing happens; confirm `ade.queue.reorder` rejects
+   `runId === targetRunId` and non-fresh targets via direct RPC if desired.
+5. **Restart persistence**: reorder two tickets, restart the Paseo daemon/plugin
+   (or reload the plugin), reopen Kanban — the TODO order must match the pre-restart
+   order (`queueOrder` survived via `recoverUnfinishedRuns` → `manualOrder`).
+
+**Pass criterion**: drag and ↑/↓ produce the same order; cross-tier drags align
+priority without losing the manual order; order survives a daemon restart.
+
+| Evidence | Value |
+| --- | --- |
+| runId(s) | |
+| rpc | `ade.queue.reorder` request/response for one drag |
+| run record | `intake.queueOrder` values before/after restart |
+| screenshotPath | TODO column mid-drag (insertion bar visible) |
+
+**Result**: PENDING
+
 ## 7. Execution log
 
 | Date | Who | Items | Result | Notes |

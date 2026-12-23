@@ -836,6 +836,210 @@ describe("project memory probe honors run memory overrides", () => {
 });
 
 // ---------------------------------------------------------------------------
+// ade.queue.reorder: drag-and-drop ordering of fresh queued tickets
+// ---------------------------------------------------------------------------
+
+describe("queue reorder (drag-and-drop)", () => {
+  async function threeQueued() {
+    const ctx = await setup();
+    ctx.engine.setQueuePaused(true);
+    const mk = (goal: string, priority: number) =>
+      ctx.engine.submitJob({
+        goal,
+        projectId: "prj_repo",
+        source: "ui",
+        priority,
+        knowledgePaths: [],
+        referenceUrls: [],
+      });
+    const a = await mk("Ticket A", 5);
+    const b = await mk("Ticket B", 5);
+    const c = await mk("Ticket C", 5);
+    await waitFor(
+      () => (ctx.engine.getQueueState().waitingRunIds.length === 3 ? true : null),
+      5000,
+      "three waiters",
+    );
+    return { ...ctx, a: a.run, b: b.run, c: c.run };
+  }
+
+  it("reorders same-score waiters before/after and persists compact queueOrder", async () => {
+    const { engine, store, a, b, c } = await threeQueued();
+    expect(engine.getQueueState().waitingRunIds).toEqual([a.id, b.id, c.id]);
+
+    const res = engine.reorderQueue(c.id, a.id, "before");
+    expect(res.waitingRunIds).toEqual([c.id, a.id, b.id]);
+    expect(engine.getQueueState().waitingRunIds).toEqual([c.id, a.id, b.id]);
+
+    // Compact queueOrder 1..k persisted across every fresh queued run.
+    expect(store.get(c.id)?.intake?.queueOrder).toBe(1);
+    expect(store.get(a.id)?.intake?.queueOrder).toBe(2);
+    expect(store.get(b.id)?.intake?.queueOrder).toBe(3);
+
+    // Drag B after C: order becomes c, b, a.
+    const res2 = engine.reorderQueue(b.id, c.id, "after");
+    expect(res2.waitingRunIds).toEqual([c.id, b.id, a.id]);
+    expect(store.get(c.id)?.intake?.queueOrder).toBe(1);
+    expect(store.get(b.id)?.intake?.queueOrder).toBe(2);
+    expect(store.get(a.id)?.intake?.queueOrder).toBe(3);
+
+    for (const r of [a, b, c]) engine.cancelRun(r.id);
+  });
+
+  it("aligns priority to the target tier on cross-tier drags and keeps queueOrder", async () => {
+    const ctx = await setup();
+    const { engine, store } = ctx;
+    engine.setQueuePaused(true);
+    const low = await engine.submitJob({
+      goal: "Low tier",
+      projectId: "prj_repo",
+      source: "ui",
+      priority: 3,
+      knowledgePaths: [],
+      referenceUrls: [],
+    });
+    const high = await engine.submitJob({
+      goal: "High tier",
+      projectId: "prj_repo",
+      source: "ui",
+      priority: 7,
+      knowledgePaths: [],
+      referenceUrls: [],
+    });
+    await waitFor(() => (engine.getQueueState().waitingRunIds.length === 2 ? true : null), 5000, "two waiters");
+    expect(engine.getQueueState().waitingRunIds).toEqual([high.run.id, low.run.id]);
+
+    // Drag the P3 ticket before the P7 one: priority aligns to 7 and it leads.
+    const res = engine.reorderQueue(low.run.id, high.run.id, "before");
+    expect(res.waitingRunIds).toEqual([low.run.id, high.run.id]);
+    expect(store.get(low.run.id)?.intake?.priority).toBe(7);
+    expect(store.get(low.run.id)?.intake?.queueOrder).toBe(1);
+    expect(store.get(high.run.id)?.intake?.queueOrder).toBe(2);
+
+    // Regression: the aligned priority did NOT clear the manual order — a fresh
+    // engine recovering from the same store keeps the dragged order.
+    engine.dispose();
+    const engine2 = new AdeDebateEngine({
+      paseo: ctx.paseo as never,
+      store,
+      settings: settingsWith() as never,
+      notifications: notifications as never,
+      projectPrefs: ctx.prefs,
+      jobTemplates: ctx.templates,
+      memoryStatus: ctx.memoryStatus,
+      maxActiveRuns: 2,
+    });
+    engines.push(engine2);
+    await engine2.start();
+    await waitFor(() => (engine2.getQueueState().waitingRunIds.length === 2 ? true : null), 5000, "recovered waiters");
+    expect(engine2.getQueueState().waitingRunIds).toEqual([low.run.id, high.run.id]);
+    engine2.cancelRun(high.run.id);
+    engine2.cancelRun(low.run.id);
+  }, 15000);
+
+  it("rejects reorder for missing, non-fresh, self, or terminal runs", async () => {
+    const { engine, a, b, c } = await threeQueued();
+
+    expect(() => engine.reorderQueue(a.id, a.id, "before")).toThrow();
+    expect(() => engine.reorderQueue(a.id, "run_missing", "before")).toThrow(/not found/i);
+    expect(() => engine.reorderQueue("run_missing", a.id, "before")).toThrow(/not found/i);
+
+    const done = engine.cancelRun(a.id);
+    expect(done?.status).toBe("canceled");
+    expect(() => engine.reorderQueue(a.id, b.id, "before")).toThrow(/not an unstarted queued run/);
+    expect(() => engine.reorderQueue(b.id, a.id, "before")).toThrow(/not an unstarted queued run/);
+    engine.cancelRun(b.id);
+    engine.cancelRun(c.id);
+  });
+
+  it("clears queueOrder on explicit setRunPriority, cancel, and when the run starts", async () => {
+    const { engine, store, a, b, c } = await threeQueued();
+    engine.reorderQueue(c.id, a.id, "before");
+    // After the reorder every fresh run has a queueOrder.
+    for (const r of [a, b, c]) {
+      expect(store.get(r.id)?.intake?.queueOrder).toBeGreaterThan(0);
+    }
+
+    // Explicit priority change clears queueOrder on that run and resets manualOrder.
+    engine.setRunPriority(b.id, 9);
+    expect(store.get(b.id)?.intake?.queueOrder).toBeUndefined();
+    expect(store.get(a.id)?.intake?.queueOrder).toBeGreaterThan(0);
+
+    // Cancel clears queueOrder.
+    engine.cancelRun(a.id);
+    expect(store.get(a.id)?.intake?.queueOrder).toBeUndefined();
+    engine.cancelRun(b.id);
+    engine.cancelRun(c.id);
+  });
+
+  it("rejects stale approval gate kinds and mismatched cancel expectations", async () => {
+    const { engine, store } = await setup();
+    engine.setQueuePaused(true);
+    const mk = (goal: string) =>
+      engine.submitJob({
+        goal,
+        projectId: "prj_repo",
+        source: "ui",
+        priority: 5,
+        knowledgePaths: [],
+        referenceUrls: [],
+      });
+    const gated = await mk("Gate me");
+    const plain = await mk("Plain queued");
+
+    // expectedStatus guard on cancelRun: a queued run rejects a wrong expectation.
+    expect(() => engine.cancelRun(plain.run.id, "completed")).toThrow(/status changed/i);
+    const canceled = engine.cancelRun(plain.run.id, "queued");
+    expect(canceled?.status).toBe("canceled");
+
+    // Stale card: the gate is "plan", so a decision expecting "final" is rejected.
+    store.mutate(gated.run.id, (r) => {
+      r.status = "awaiting_plan_approval";
+      r.pendingGate = { kind: "plan", requestedAt: new Date().toISOString(), summary: "Plan ready" };
+    });
+    expect(() =>
+      engine.resolveApproval({ runId: gated.run.id, decision: "approve", expectedGateKind: "final" }),
+    ).toThrow(/gate kind changed/i);
+    // Matching kind passes the guard.
+    expect(() =>
+      engine.resolveApproval({ runId: gated.run.id, decision: "revise", note: "smaller", expectedGateKind: "plan" }),
+    ).not.toThrow();
+    engine.cancelRun(gated.run.id);
+  }, 15000);
+
+  it("keeps the dragged order after a restart via persisted queueOrder", async () => {
+    const ctx = await threeQueued();
+    const { engine, store, a, b, c } = ctx;
+    engine.reorderQueue(c.id, a.id, "before");
+    engine.reorderQueue(b.id, c.id, "after");
+    expect(engine.getQueueState().waitingRunIds).toEqual([c.id, b.id, a.id]);
+
+    // Simulate a daemon restart: dispose (runs stay queued) and recover on a
+    // fresh engine over the same store.
+    engine.dispose();
+    const engine2 = new AdeDebateEngine({
+      paseo: ctx.paseo as never,
+      store,
+      settings: settingsWith() as never,
+      notifications: notifications as never,
+      projectPrefs: ctx.prefs,
+      jobTemplates: ctx.templates,
+      memoryStatus: ctx.memoryStatus,
+      maxActiveRuns: 2,
+    });
+    engines.push(engine2);
+    await engine2.start();
+    await waitFor(
+      () => (engine2.getQueueState().waitingRunIds.length === 3 ? true : null),
+      5000,
+      "recovered waiters",
+    );
+    expect(engine2.getQueueState().waitingRunIds).toEqual([c.id, b.id, a.id]);
+    for (const r of [a, b, c]) engine2.cancelRun(r.id);
+  }, 15000);
+});
+
+// ---------------------------------------------------------------------------
 // ade.loop.ping
 // ---------------------------------------------------------------------------
 

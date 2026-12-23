@@ -376,6 +376,8 @@ export const RunIntakeSchema = z.object({
   externalUrl: z.string().optional(),
   /** Conventional Commits type for the local commit; inferred from the job when absent. */
   commitType: CommitTypeSchema.optional(),
+  /** Manual drag-and-drop ordering among equal-score waiters (0 = unset, 1..k = compact rank). */
+  queueOrder: z.number().int().positive().optional(),
 });
 export type RunIntake = z.infer<typeof RunIntakeSchema>;
 
@@ -539,6 +541,8 @@ export const AdeRunSummarySchema = z.object({
   queuedAt: z.string().optional(),
   startedAt: z.string().optional(),
   resumeCount: z.number().int().nonnegative().optional(),
+  /** Manual drag-and-drop ordering among equal-score waiters (0 = unset, 1..k = compact rank). */
+  queueOrder: z.number().int().positive().optional(),
   error: z.string().optional(),
 });
 export type AdeRunSummary = z.infer<typeof AdeRunSummarySchema>;
@@ -828,6 +832,8 @@ export const approveRunRpc = defineRpc({
     decision: z.enum(["approve", "revise", "cancel"]),
     note: z.string().optional(),
     selectedTaskIds: z.array(z.string()).optional(),
+    /** Stale-card guard: reject if pendingGate.kind does not match (e.g., plan vs final). */
+    expectedGateKind: z.enum(["plan", "final"]).optional(),
   }),
   output: z.object({
     run: AdeRunSchema,
@@ -838,6 +844,8 @@ export const cancelRunRpc = defineRpc({
   name: "ade.runs.cancel",
   input: z.object({
     runId: z.string(),
+    /** Stale-card guard: reject if run.status does not match (e.g., card moved while dragging). */
+    expectedStatus: RunStatusSchema.optional(),
   }),
   output: z.object({
     run: AdeRunSchema.nullable(),
@@ -915,6 +923,21 @@ export const setRunPriorityRpc = defineRpc({
     priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX),
   }),
   output: z.object({ run: AdeRunSchema }),
+});
+
+export const reorderQueueRpc = defineRpc({
+  name: "ade.queue.reorder",
+  input: z.object({
+    runId: z.string(),
+    targetRunId: z.string(),
+    position: z.enum(["before", "after"]),
+  }),
+  output: z.object({
+    run: AdeRunSchema,
+    queue: QueueStateSchema,
+    /** Actual resulting order (may differ from request due to aging). */
+    waitingRunIds: z.array(z.string()),
+  }),
 });
 
 /** Reusable job presets (per project or for all projects). */
