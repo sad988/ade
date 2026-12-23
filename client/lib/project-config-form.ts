@@ -39,6 +39,7 @@ export interface ProjectConfigFormState {
   memoryEnabled: boolean;
   hindsightEnabled: boolean;
   hindsightUrl: string;
+  hindsightBankMode: "per_project" | "shared" | "";
   hindsightAllowBankInit: boolean;
   hindsightBankUrl: string;
   graphifyEnabled: boolean;
@@ -76,6 +77,7 @@ export function emptyProjectConfigForm(): ProjectConfigFormState {
     memoryEnabled: true,
     hindsightEnabled: true,
     hindsightUrl: "",
+    hindsightBankMode: "",
     hindsightAllowBankInit: false,
     hindsightBankUrl: "",
     graphifyEnabled: true,
@@ -120,6 +122,7 @@ export function projectConfigFormFromPrefs(pref: ProjectPrefs | null): ProjectCo
     if (m.enabled !== undefined) f.memoryEnabled = m.enabled;
     if (m.hindsightEnabled !== undefined) f.hindsightEnabled = m.hindsightEnabled;
     if (m.hindsightUrl !== undefined) f.hindsightUrl = m.hindsightUrl;
+    f.hindsightBankMode = m.hindsightBankMode ?? "";
     f.hindsightAllowBankInit = m.hindsightAllowBankInit === true;
     if (m.hindsightBankUrl !== undefined) f.hindsightBankUrl = m.hindsightBankUrl;
     if (m.graphifyEnabled !== undefined) f.graphifyEnabled = m.graphifyEnabled;
@@ -229,6 +232,7 @@ export function projectConfigFormToSaveInput(
       enabled: form.memoryEnabled,
       hindsightEnabled: form.hindsightEnabled,
       hindsightUrl: form.hindsightUrl.trim() || null,
+      hindsightBankMode: clearable(form.hindsightBankMode),
       hindsightAllowBankInit: form.hindsightAllowBankInit,
       hindsightBankUrl: form.hindsightBankUrl.trim() || null,
       graphifyEnabled: form.graphifyEnabled,

@@ -1,0 +1,49 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/formal"
+  ],
+  "properties": {
+    "FP-2": {
+      "codeRefs": [
+        "server/memory.ts#resolveHindsightBank",
+        "server/memory.ts#recallMemory"
+      ],
+      "note": "Model variable userUrlSet means 'hindsightBankUrl is set AND differs from the shared hindsightUrl' — resolveHindsightBank ignores a user URL identical to the shared one (server/memory.ts:368).",
+      "propertyTests": [
+        "tests/formal/memory-wiring.formal.test.ts > FP-2 recall-tags-iff-shared-and-project > source = user if userUrlSet; project if per_project+root+derivable; else shared",
+        "tests/formal/memory-wiring.formal.test.ts > FP-2 recall-tags-iff-shared-and-project > recallMemory sends tags iff source is shared and a projectId exists"
+      ]
+    },
+    "FP-3": {
+      "codeRefs": [
+        "server/memory.ts#retainMemory",
+        "server/memory.ts#retainOutcomeOf",
+        "server/debate-engine.ts#retainRunMemory"
+      ],
+      "propertyTests": [
+        "tests/formal/task-2.formal.test.ts > FP-3 retain-success-iff-accepted > retainMemory ok iff received && !isError && status accepted && operation_id present"
+      ]
+    },
+    "FP-4": {
+      "codeRefs": [
+        "server/memory.ts#recallMemory",
+        "server/debate-engine.ts#prepareRunContext"
+      ],
+      "propertyTests": [
+        "tests/formal/task-2.formal.test.ts > FP-4 recall-ok-implies-nonempty > kind = error on call failure, ok iff results non-empty, empty iff zero"
+      ]
+    },
+    "FP-5": {
+      "codeRefs": [
+        "server/debate-engine.ts#settleDeliveryInner",
+        "server/debate-engine.ts#retainRunMemory"
+      ],
+      "propertyTests": [
+        "tests/formal/task-2.formal.test.ts > FP-5 retain-at-most-once-after-enable > settle/resume/retainAttempt/failTerminal events retain at most once, only once enabled"
+      ]
+    }
+  }
+}

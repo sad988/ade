@@ -41,6 +41,12 @@ const PRIORITY_FILENAMES = new Set([
 export interface DocScanOptions {
   targets: WorkspaceTargetInput[];
   primaryWorkspaceId?: string;
+  /**
+   * Paseo project root on the host (never a worktree). ADE worktrees carry no
+   * `graphify-out`; when set, a graph detected there is surfaced once with a
+   * base-branch caveat.
+   */
+  projectRootPath?: string;
   knowledgePaths: string[];
   referenceUrls: string[];
   maxFiles: number;
@@ -318,6 +324,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
     }
   };
 
+  let graphDocPath: string | undefined;
   for (const target of options.targets) {
     const rootDir = resolveUserPath(target.cwd);
 
@@ -338,6 +345,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
 
     // Surface graphify knowledge-graph presence so agents know to query it via MCP.
     if (signals.graphifyGraphPath) {
+      graphDocPath = signals.graphifyGraphPath;
       const graphRel = path.relative(rootDir, signals.graphifyGraphPath);
       docs.push({
         id: `doc-${docs.length + 1}`,
@@ -363,6 +371,34 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
         label: `${target.projectName}/${candidate.relPath}`,
         workspaceId: target.workspaceId,
         projectName: target.projectName,
+      });
+    }
+  }
+
+  // MEM-1: ADE targets are usually worktrees without graphify-out; the graph
+  // lives under the Paseo project root. Surface it once, with the caveat that
+  // it reflects the project's base branch, not this run's worktree changes.
+  if (options.projectRootPath?.trim()) {
+    const projectRoot = resolveUserPath(options.projectRootPath);
+    const projectSignals = await detectWorkspaceSignals(projectRoot).catch(() => null);
+    const projectGraph = projectSignals?.graphifyGraphPath;
+    if (projectGraph && projectGraph !== graphDocPath) {
+      const projectName = path.basename(projectRoot);
+      docs.push({
+        id: `doc-${docs.length + 1}`,
+        sourceType: "workspace",
+        label: `${projectName}/graphify-out (graphify knowledge graph — project root)`,
+        pathOrUrl: projectGraph,
+        projectName,
+        sizeChars: 0,
+        excerpt:
+          `A graphify knowledge graph was detected at ${projectGraph} under the Paseo ` +
+          `project root ${projectRoot}. ADE agents run in worktrees that do not contain ` +
+          `this graph, and it reflects the project's base branch — not uncommitted ` +
+          `changes inside this run's worktree. When the graphify MCP server is attached, ` +
+          `prefer its query/path/explain tools with the project_path hint for ` +
+          `code-structure and relationship questions over scanning raw files.`,
+        truncated: false,
       });
     }
   }

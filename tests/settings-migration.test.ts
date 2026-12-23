@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AdeDebateEngine } from "../server/debate-engine";
 import { AdeRunStore } from "../server/store";
-import { adeSettings, adeSettingsSchema } from "../shared/settings";
+import { adeSettings, adeSettingsSchema, normalizeGraphifyUrl } from "../shared/settings";
 
 const tmpDirs: string[] = [];
 const stores: AdeRunStore[] = [];
@@ -54,7 +54,7 @@ afterEach(async () => {
 
 describe("settings v9 (maxActiveRuns 6)", () => {
   it("REQ-1: defaults maxActiveRuns to 6", () => {
-    expect(adeSettings.version).toBe(9);
+    expect(adeSettings.version).toBe(10);
     expect(adeSettingsSchema.parse({}).maxActiveRuns).toBe(6);
   });
 
@@ -96,6 +96,60 @@ describe("settings v9 (maxActiveRuns 6)", () => {
   it("REQ-1: keeps the v8 deliveryMode migration", async () => {
     const migrated = adeSettingsSchema.parse(await adeSettings.migrate!({ deliveryMode: "branch" }, 7));
     expect(migrated.deliveryMode).toBe("commit");
+  });
+});
+
+describe("settings v10 (Graphify /mcp, per-project bank, path mappings)", () => {
+  it("REQ-1: version is 10 and defaults graphifyUrl to the /mcp endpoint", () => {
+    expect(adeSettings.version).toBe(10);
+    const defaults = adeSettingsSchema.parse({});
+    expect(defaults.graphifyUrl).toBe("http://localhost:8889/mcp");
+    expect(defaults.hindsightBankMode).toBe("per_project");
+    expect(defaults.graphifyPathMappings).toEqual([
+      { hostPath: "~/projects", serverPath: "/workspace" },
+    ]);
+  });
+
+  it("REQ-1: migrates the legacy default /sse Graphify URL on every pre-v10 version", async () => {
+    const migrate = adeSettings.migrate!;
+    for (const fromVersion of [0, 5, 8, 9]) {
+      const migrated = adeSettingsSchema.parse(
+        await migrate({ graphifyUrl: "http://localhost:8889/sse" }, fromVersion),
+      );
+      expect(migrated.graphifyUrl).toBe("http://localhost:8889/mcp");
+    }
+    const loopback = adeSettingsSchema.parse(
+      await migrate({ graphifyUrl: "http://127.0.0.1:8889/sse/" }, 9),
+    );
+    expect(loopback.graphifyUrl).toBe("http://localhost:8889/mcp");
+  });
+
+  it("REQ-1: keeps custom Graphify URLs, including a deliberate /sse transport", async () => {
+    const migrate = adeSettings.migrate!;
+    for (const url of [
+      "http://host:9000/sse",
+      "http://localhost:8889/mcp",
+      "https://graphify.example.com/sse",
+      "not a url",
+    ]) {
+      const migrated = adeSettingsSchema.parse(await migrate({ graphifyUrl: url }, 9));
+      expect(migrated.graphifyUrl).toBe(url);
+    }
+    // A v10 store is never re-migrated.
+    const v10 = adeSettingsSchema.parse(
+      await migrate({ graphifyUrl: "http://localhost:8889/sse" }, 10),
+    );
+    expect(v10.graphifyUrl).toBe("http://localhost:8889/sse");
+  });
+
+  it("REQ-1: normalizeGraphifyUrl only rewrites the legacy default shape", () => {
+    expect(normalizeGraphifyUrl("http://localhost:8889/sse")).toBe("http://localhost:8889/mcp");
+    expect(normalizeGraphifyUrl("http://127.0.0.1:8889/sse/")).toBe("http://localhost:8889/mcp");
+    expect(normalizeGraphifyUrl("http://localhost:8889/sse?x=1")).toBe("http://localhost:8889/mcp");
+    expect(normalizeGraphifyUrl("http://host:9000/sse")).toBe("http://host:9000/sse");
+    expect(normalizeGraphifyUrl("http://localhost:9999/sse")).toBe("http://localhost:9999/sse");
+    expect(normalizeGraphifyUrl("http://localhost:8889/mcp")).toBe("http://localhost:8889/mcp");
+    expect(normalizeGraphifyUrl(":::not-a-url")).toBe(":::not-a-url");
   });
 });
 

@@ -85,6 +85,7 @@ export function projectPrefsToRunConfig(pref: ProjectPrefs | null | undefined): 
     if (mem.enabled !== undefined) memory.enabled = mem.enabled;
     if (mem.hindsightEnabled !== undefined) memory.hindsightEnabled = mem.hindsightEnabled;
     if (mem.hindsightUrl !== undefined) memory.hindsightUrl = mem.hindsightUrl;
+    if (mem.hindsightBankMode !== undefined) memory.hindsightBankMode = mem.hindsightBankMode;
     if (mem.hindsightBankUrl !== undefined) memory.hindsightBankUrl = mem.hindsightBankUrl;
     if (mem.hindsightAllowBankInit !== undefined) memory.hindsightAllowBankInit = mem.hindsightAllowBankInit;
     if (mem.graphifyEnabled !== undefined) memory.graphifyEnabled = mem.graphifyEnabled;

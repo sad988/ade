@@ -49,7 +49,7 @@ async function tmp(prefix = "ade-gates-"): Promise<string> {
 
 describe("ade-config v9 migration", () => {
   it("migrates v8 settings with every gate off", () => {
-    expect(adeSettings.version).toBe(9);
+    expect(adeSettings.version).toBe(10);
     const v8 = {
       deliveryMode: "commit",
       defaultMaxDebateRounds: 4,

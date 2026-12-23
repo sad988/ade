@@ -3,6 +3,7 @@ import type { MemoryRunConfig, ProjectPrefs } from "../shared/contracts";
 import { projectPrefsToRunConfig } from "./config-resolver";
 import {
   inspectHindsightBank,
+  normalizeGraphifyUrl,
   registerHindsightProject,
   resolveHindsightBankUrl,
   resolveMemoryConfig,
@@ -47,9 +48,10 @@ export interface HindsightEnsureResult {
  * Ensure a project's Hindsight memory is usable, following the proved FP-3
  * call order: `get_bank` → decide → optional non-destructive `update_bank`.
  *
- * - The configured shared `hindsightUrl` is used unchanged unless the user
- *   explicitly set `hindsightBankUrl`; project isolation happens via
- *   `project:<projectId>` tags.
+ * - The bank comes from `resolveHindsightBank`: explicit `hindsightBankUrl` →
+ *   per-project bank derived from `projectRootPath` (per_project mode) → the
+ *   shared `hindsightUrl`. `project:<projectId>` tags apply on the shared bank
+ *   only.
  * - `update_bank` is emitted if and only if `hindsightAllowBankInit === true`
  *   AND `get_bank` returned `okEmpty` (a confirmed valid response with empty
  *   `name` and `mission`). It is never emitted on `error`, `unknownShape`, or
@@ -216,6 +218,15 @@ export async function inspectGraphify(options: {
 export interface ProjectMemoryLookup {
   projectId?: string;
   rootPath?: string;
+  /**
+   * Whether `rootPath` is the verified project root (defaults to true for
+   * callers that probe an actual project). Pass false when `rootPath` is only
+   * a workspace/target cwd — it still drives pref lookup, projectId fallback
+   * and graph probing, but must not feed `projectRootPath`, or the probe could
+   * derive a per-project bank from a worktree directory name while the run
+   * engine uses the shared bank.
+   */
+  rootIsProjectRoot?: boolean;
 }
 
 export interface ProjectMemoryContext {
@@ -254,9 +265,23 @@ export function resolveProjectMemoryContext(
 
   const overrides = pref ? projectPrefsToRunConfig(pref) : null;
   const memory = resolveMemoryConfig(settings, overrides?.memory ?? null);
+  // The project root (prefs first, then the lookup path) drives the
+  // per-project bank slug and the Graphify path mapping — never a worktree.
+  // An empty-string rootPath counts as absent and falls through, and a
+  // rootPath explicitly flagged as not-the-project-root (e.g. a run's target
+  // cwd) is used for lookup/probing only, never for bank derivation.
+  memory.projectRootPath =
+    (pref?.rootPath?.trim() ? pref.rootPath : undefined) ??
+    (input.rootIsProjectRoot !== false ? input.rootPath?.trim() || undefined : undefined);
 
-  const rootDirs = [pref?.rootPath, input.rootPath].filter(
-    (d): d is string => typeof d === "string" && d.trim().length > 0,
+  // Graph probing order: the resolved project root first (it owns the
+  // graphify-out graph), then the pref/input roots, deduplicated.
+  const rootDirs = Array.from(
+    new Set(
+      [memory.projectRootPath, pref?.rootPath, input.rootPath].filter(
+        (d): d is string => typeof d === "string" && d.trim().length > 0,
+      ),
+    ),
   );
 
   return { projectId, pref, memory, rootDirs };
@@ -333,10 +358,13 @@ export async function ensureProjectMemory(
         hindsightEnabled: override.hindsightEnabled ?? ctx.memory.hindsightEnabled,
         hindsightUrl: override.hindsightUrl ?? ctx.memory.hindsightUrl,
         hindsightBankUrl: override.hindsightBankUrl ?? ctx.memory.hindsightBankUrl,
+        hindsightBankMode: override.hindsightBankMode ?? ctx.memory.hindsightBankMode,
+        projectRootPath: ctx.memory.projectRootPath,
         hindsightAllowBankInit:
           override.hindsightAllowBankInit ?? ctx.memory.hindsightAllowBankInit,
         graphifyEnabled: override.graphifyEnabled ?? ctx.memory.graphifyEnabled,
-        graphifyUrl: override.graphifyUrl ?? ctx.memory.graphifyUrl,
+        graphifyUrl: normalizeGraphifyUrl(override.graphifyUrl ?? ctx.memory.graphifyUrl),
+        graphifyPathMappings: ctx.memory.graphifyPathMappings,
         scope: override.scope ?? ctx.memory.scope,
       }
     : ctx.memory;

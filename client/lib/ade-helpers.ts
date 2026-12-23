@@ -114,6 +114,46 @@ export function validateAllDocLimits(
   };
 }
 
+/** One host→server path mapping for the Graphify `project_path` hint. */
+export interface GraphifyPathMappingDraft {
+  hostPath: string;
+  serverPath: string;
+}
+
+/** Serialize mappings for the settings text field: `host=server` pairs, comma-separated. */
+export function graphifyPathMappingsToText(
+  mappings: readonly GraphifyPathMappingDraft[],
+): string {
+  return mappings.map((m) => `${m.hostPath}=${m.serverPath}`).join(", ");
+}
+
+/**
+ * Parse the settings text field back into mappings. Entries are separated by
+ * commas or newlines; each entry is `hostPath=serverPath` split on the FIRST
+ * `=`. Entries without a separator or with an empty side are reported in
+ * `invalid` and skipped.
+ */
+export function parseGraphifyPathMappingsText(text: string): {
+  mappings: GraphifyPathMappingDraft[];
+  invalid: string[];
+} {
+  const mappings: GraphifyPathMappingDraft[] = [];
+  const invalid: string[] = [];
+  for (const token of text.split(/[,\n]/)) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    const hostPath = eq === -1 ? "" : trimmed.slice(0, eq).trim();
+    const serverPath = eq === -1 ? "" : trimmed.slice(eq + 1).trim();
+    if (!hostPath || !serverPath) {
+      invalid.push(trimmed);
+      continue;
+    }
+    mappings.push({ hostPath, serverPath });
+  }
+  return { mappings, invalid };
+}
+
 /**
  * Ensures primaryWorkspaceId always points to an execution-eligible ("full") target,
  * auto-reassigning to the first remaining full target when missing or demoted.

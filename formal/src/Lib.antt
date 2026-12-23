@@ -1,0 +1,310 @@
+-- model: formal model managed by ADE.
+-- The approved theorems are declared in this root module as model.<theorem-name>.
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌≤◌, ◌<◌, ◌+◌
+from native.Bool use eqb, ltb
+from native.Nat use suc-ne-zero
+from std.Bool use
+  Bool, and-eq-true_iff, cond, false, false≢true, not, or-true, true, true-or,
+  true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+
+-- ---------------------------------------------------------------------------
+-- FP-1: Graphify URL normalization and transport selection.
+
+pub record GraphifyUrl : Type 0 where
+  hostIsLoopback : Bool
+  port : ℕ
+  pathIsSse : Bool
+  trailingSlash : Bool
+  isNewDefault : Bool
+
+abbrev pub graphifyNewDefault : GraphifyUrl
+graphifyNewDefault =
+  record {
+    hostIsLoopback = true;
+    port = 8889;
+    pathIsSse = false;
+    trailingSlash = false;
+    isNewDefault = true;
+  }
+
+abbrev pub graphifyLegacy : GraphifyUrl → Bool
+graphifyLegacy u = u.hostIsLoopback && eqb u.port 8889 && u.pathIsSse
+
+abbrev pub normalizeGraphifyUrl : GraphifyUrl → GraphifyUrl
+normalizeGraphifyUrl u = cond (graphifyLegacy u) graphifyNewDefault u
+
+pub data GraphifyTransport : Type 0 where
+  sse http : GraphifyTransport
+
+abbrev pub graphifyTransportFor : GraphifyUrl → GraphifyTransport
+graphifyTransportFor u = cond u.pathIsSse sse http
+
+pub cond-bool {ℓ} : {A : Type ℓ} → (P : A → Type ℓ) → (c : Bool) → (x y : A) →
+  (c ≡ true → P x) → (c ≡ false → P y) → P (cond c x y)
+cond-bool P true x y f g = f refl
+cond-bool P false x y f g = g refl
+
+pub normalize-idempotent : (u : GraphifyUrl) → normalizeGraphifyUrl (normalizeGraphifyUrl u) ≡ normalizeGraphifyUrl u
+normalize-idempotent u =
+  cond-bool (λ v. normalizeGraphifyUrl v ≡ normalizeGraphifyUrl u) (graphifyLegacy u)
+    graphifyNewDefault u
+    (λ h. rw h refl)
+    (λ h. refl)
+
+pub normalize-nonlegacy-unchanged : (u : GraphifyUrl) → graphifyLegacy u ≡ false → normalizeGraphifyUrl u ≡ u
+normalize-nonlegacy-unchanged u h = rw h refl
+
+pub normalize-legacy-default : (u : GraphifyUrl) → graphifyLegacy u ≡ true → normalizeGraphifyUrl u ≡ graphifyNewDefault
+normalize-legacy-default u h = rw h refl
+
+pub transport-after-normalize : (u : GraphifyUrl) →
+  graphifyTransportFor (normalizeGraphifyUrl u) ≡
+    cond (graphifyLegacy u) http (graphifyTransportFor u)
+transport-after-normalize u =
+  cond-bool (λ v. graphifyTransportFor v ≡ cond (graphifyLegacy u) http (graphifyTransportFor u))
+    (graphifyLegacy u) graphifyNewDefault u
+    (λ h. rw h refl)
+    (λ h. rw h refl)
+
+pub transport-legacy-http : (u : GraphifyUrl) → graphifyLegacy u ≡ true → graphifyTransportFor (normalizeGraphifyUrl u) ≡ http
+transport-legacy-http u h =
+  let e = transport-after-normalize u in
+  rw (e, h) refl
+
+pub transport-nonlegacy-sse : (u : GraphifyUrl) → graphifyLegacy u ≡ false → u.pathIsSse ≡ true →
+  graphifyTransportFor (normalizeGraphifyUrl u) ≡ sse
+transport-nonlegacy-sse u hl hs =
+  let e = transport-after-normalize u in
+  rw (e, hl, hs) refl
+
+pub graphify-normalize-sound : (u : GraphifyUrl) →
+  (normalizeGraphifyUrl (normalizeGraphifyUrl u) ≡ normalizeGraphifyUrl u) ×
+  ((graphifyLegacy u ≡ true) → normalizeGraphifyUrl u ≡ graphifyNewDefault) ×
+  ((graphifyLegacy u ≡ false) → normalizeGraphifyUrl u ≡ u) ×
+  ((graphifyLegacy u ≡ true) → graphifyTransportFor (normalizeGraphifyUrl u) ≡ http) ×
+  ((graphifyLegacy u ≡ false) → u.pathIsSse ≡ true → graphifyTransportFor (normalizeGraphifyUrl u) ≡ sse)
+graphify-normalize-sound u =
+  (normalize-idempotent u,
+   normalize-legacy-default u,
+   normalize-nonlegacy-unchanged u,
+   transport-legacy-http u,
+   transport-nonlegacy-sse u)
+
+-- ---------------------------------------------------------------------------
+-- FP-2: Hindsight bank resolution and the recall tag filter.
+
+pub data BankSource : Type 0 where
+  srcUser srcProject srcShared : BankSource
+
+abbrev pub sourceIsShared : BankSource → Bool
+sourceIsShared srcShared = true
+sourceIsShared _ = false
+
+abbrev pub sourceIsUser : BankSource → Bool
+sourceIsUser srcUser = true
+sourceIsUser _ = false
+
+abbrev pub sourceIsProject : BankSource → Bool
+sourceIsProject srcProject = true
+sourceIsProject _ = false
+
+abbrev pub resolveBankSource : Bool → Bool → Bool → Bool → BankSource
+resolveBankSource userUrlSet sharedMode projectRootKnown derivable =
+  cond userUrlSet srcUser
+    (cond (not sharedMode && projectRootKnown && derivable) srcProject srcShared)
+
+abbrev pub recallSendsTags : BankSource → Bool → Bool
+recallSendsTags src projectIdPresent = sourceIsShared src && projectIdPresent
+
+pub recall-tags-iff-shared-and-project :
+    (userUrlSet sharedMode projectRootKnown derivable projectIdPresent : Bool) →
+    ((userUrlSet ≡ true) → resolveBankSource userUrlSet sharedMode projectRootKnown derivable ≡ srcUser) ×
+    ((userUrlSet ≡ false) → (not sharedMode && projectRootKnown && derivable) ≡ true →
+      resolveBankSource userUrlSet sharedMode projectRootKnown derivable ≡ srcProject) ×
+    ((userUrlSet ≡ false) → (not sharedMode && projectRootKnown && derivable) ≡ false →
+      resolveBankSource userUrlSet sharedMode projectRootKnown derivable ≡ srcShared) ×
+    (recallSendsTags (resolveBankSource userUrlSet sharedMode projectRootKnown derivable) projectIdPresent ≡
+      (sourceIsShared (resolveBankSource userUrlSet sharedMode projectRootKnown derivable) && projectIdPresent)) ×
+    ((resolveBankSource userUrlSet sharedMode projectRootKnown derivable ≡ srcShared) →
+      recallSendsTags (resolveBankSource userUrlSet sharedMode projectRootKnown derivable) projectIdPresent ≡ projectIdPresent) ×
+    ((resolveBankSource userUrlSet sharedMode projectRootKnown derivable ≡ srcUser) →
+      recallSendsTags (resolveBankSource userUrlSet sharedMode projectRootKnown derivable) projectIdPresent ≡ false) ×
+    ((resolveBankSource userUrlSet sharedMode projectRootKnown derivable ≡ srcProject) →
+      recallSendsTags (resolveBankSource userUrlSet sharedMode projectRootKnown derivable) projectIdPresent ≡ false)
+recall-tags-iff-shared-and-project userUrlSet sharedMode projectRootKnown derivable projectIdPresent =
+  (λ hu. rw hu refl,
+   λ hu hc. rw (hu, hc) refl,
+   λ hu hc. rw (hu, hc) refl,
+   refl,
+   λ hs. rw hs refl,
+   λ hs. rw hs refl,
+   λ hs. rw hs refl)
+
+-- ---------------------------------------------------------------------------
+-- FP-3: retain is successful only for an accepted reply with an operation id.
+
+pub record RetainReply : Type 0 where
+  received : Bool
+  isError : Bool
+  statusAccepted : Bool
+  hasOperationId : Bool
+
+pub data RetainOutcome : Type 0 where
+  retainAccepted retainRejected : RetainOutcome
+
+abbrev pub retainAcceptCondition : RetainReply → Bool
+retainAcceptCondition r =
+  r.received && not r.isError && r.statusAccepted && r.hasOperationId
+
+abbrev pub retainOutcome : RetainReply → RetainOutcome
+retainOutcome r = cond (retainAcceptCondition r) retainAccepted retainRejected
+
+abbrev pub retainOutcomeAccepted : RetainOutcome → Bool
+retainOutcomeAccepted retainAccepted = true
+retainOutcomeAccepted _ = false
+
+abbrev pub retainSuccessLogged : RetainReply → Bool
+retainSuccessLogged r = retainOutcomeAccepted (retainOutcome r)
+
+pub retain-success-iff-accepted : (r : RetainReply) →
+  (retainOutcome r ≡ retainAccepted ↔ retainAcceptCondition r ≡ true) ×
+  (retainSuccessLogged r ≡ true ↔ retainOutcome r ≡ retainAccepted) ×
+  (r.statusAccepted ≡ false → retainSuccessLogged r ≡ false)
+retain-success-iff-accepted r = grind_qf
+
+-- ---------------------------------------------------------------------------
+-- FP-4: recall result classification.
+
+pub data RecallKind : Type 0 where
+  recallError recallOk recallEmpty : RecallKind
+
+abbrev pub recallKind : Bool → ℕ → RecallKind
+recallKind callFailed resultCount =
+  cond callFailed recallError
+    (cond (ltb 0 resultCount) recallOk recallEmpty)
+
+pub recall-error-ne-ok : recallError ≢ recallOk
+recall-error-ne-ok = cc
+
+pub recall-empty-ne-ok : recallEmpty ≢ recallOk
+recall-empty-ne-ok = cc
+
+pub ltb-zero-zero-false : ltb zero zero ≡ false
+ltb-zero-zero-false = refl
+
+pub recall-ok-implies-nonempty : (callFailed : Bool) → (resultCount : ℕ) →
+  ((callFailed ≡ true) → recallKind callFailed resultCount ≡ recallError) ×
+  ((callFailed ≡ false) → (ltb 0 resultCount ≡ true) → recallKind callFailed resultCount ≡ recallOk) ×
+  ((callFailed ≡ false) → resultCount ≡ zero → recallKind callFailed resultCount ≡ recallEmpty) ×
+  (recallKind callFailed resultCount ≡ recallOk → callFailed ≡ false × 0 < resultCount)
+recall-ok-implies-nonempty true n =
+  (λ _. refl,
+   λ h. absurd (true≢false h),
+   λ h. absurd (true≢false h),
+   λ h. absurd (recall-error-ne-ok h))
+recall-ok-implies-nonempty false zero =
+  (λ h. absurd (false≢true h),
+   λ _ h. absurd (false≢true ((sym ltb-zero-zero-false) ∙ h)),
+   λ _ _ . refl,
+   λ h. absurd (recall-empty-ne-ok h))
+recall-ok-implies-nonempty false (suc n) =
+  (λ h. absurd (false≢true h),
+   λ _ h. rw h refl,
+   λ _ h. absurd (suc-ne-zero n h),
+   λ _ . (refl, omega))
+
+-- ---------------------------------------------------------------------------
+-- FP-5: retain at most once, and only once the run may retain: after delivery
+-- settlement (completed runs) or after a failed terminal state with finished
+-- work (the failed-run path retains without deliverySettledAt).
+
+pub data RetainEvent : Type 0 where
+  evSettle evResume evRetainAttempt evFailTerminal : RetainEvent
+
+pub record RetainState : Type 0 where
+  settled : Bool
+  failedTerminal : Bool
+  retained : Bool
+  retainCalls : ℕ
+
+abbrev pub initialRetainState : RetainState
+initialRetainState = record { settled = false; failedTerminal = false; retained = false; retainCalls = 0 }
+
+abbrev pub retainEnabled : RetainState → Bool
+retainEnabled s = s.settled || s.failedTerminal
+
+abbrev pub retainGuard : RetainState → Bool
+retainGuard s = retainEnabled s && not s.retained
+
+abbrev pub retainStep : RetainEvent → RetainState → RetainState
+retainStep evSettle s =
+  record { settled = true; failedTerminal = s.failedTerminal; retained = s.retained; retainCalls = s.retainCalls }
+retainStep evResume s = s
+retainStep evFailTerminal s =
+  record { settled = s.settled; failedTerminal = true; retained = s.retained; retainCalls = s.retainCalls }
+retainStep evRetainAttempt s =
+  cond (retainGuard s)
+    (record { settled = s.settled; failedTerminal = s.failedTerminal; retained = true; retainCalls = s.retainCalls + 1 })
+    s
+
+abbrev pub runRetainEvents : List RetainEvent → RetainState → RetainState
+runRetainEvents [] s = s
+runRetainEvents (e ∷ es) s = runRetainEvents es (retainStep e s)
+
+abbrev pub RetainInv : RetainState → Type 0
+RetainInv s =
+  (s.retainCalls ≤ 1) ×
+  (((s.retained ≡ false) → s.retainCalls ≡ zero) ×
+   (s.retainCalls ≡ suc zero → retainEnabled s ≡ true))
+
+pub not-true-is-false : (b : Bool) → not b ≡ true → b ≡ false
+not-true-is-false true h = absurd (false≢true h)
+not-true-is-false false h = refl
+
+pub guard-true-parts : (s : RetainState) → retainGuard s ≡ true →
+  (retainEnabled s ≡ true) × (s.retained ≡ false)
+guard-true-parts s h =
+  let p = (and-eq-true_iff (retainEnabled s) (not s.retained)).0 h in
+  (p.0, not-true-is-false _ p.1)
+
+pub retain-attempt-accepted-inv : (s : RetainState) → RetainInv s → retainGuard s ≡ true →
+  RetainInv (record { settled = s.settled; failedTerminal = s.failedTerminal; retained = true; retainCalls = s.retainCalls + 1 })
+retain-attempt-accepted-inv s i hg =
+  let parts = guard-true-parts s hg in
+  let calls-zero = i.1.0 parts.1 in
+  (omega,
+   (λ h. absurd (true≢false h),
+    λ _. parts.0))
+
+pub retain-step-inv : (e : RetainEvent) → (s : RetainState) → RetainInv s → RetainInv (retainStep e s)
+retain-step-inv evSettle s i =
+  (i.0, (i.1.0, λ _ . true-or s.failedTerminal))
+retain-step-inv evResume s i = i
+retain-step-inv evFailTerminal s i =
+  (i.0, (i.1.0, λ _ . or-true s.settled))
+retain-step-inv evRetainAttempt s i =
+  cond-bool RetainInv (retainGuard s)
+    (record { settled = s.settled; failedTerminal = s.failedTerminal; retained = true; retainCalls = s.retainCalls + 1 }) s
+    (λ hg. retain-attempt-accepted-inv s i hg)
+    (λ hg. i)
+
+pub retain-run-inv : (es : List RetainEvent) → (s : RetainState) → RetainInv s →
+  RetainInv (runRetainEvents es s)
+retain-run-inv [] s i = i
+retain-run-inv (e ∷ es) s i = retain-run-inv es (retainStep e s) (retain-step-inv e s i)
+
+pub initial-retain-inv : RetainInv initialRetainState
+initial-retain-inv =
+  (omega, (λ _. refl, λ h. absurd (suc-ne-zero zero (sym h))))
+
+pub retain-at-most-once-after-enable : (es : List RetainEvent) →
+  (runRetainEvents es initialRetainState).retainCalls ≤ 1 ×
+  ((runRetainEvents es initialRetainState).retainCalls ≡ suc zero →
+    retainEnabled (runRetainEvents es initialRetainState) ≡ true)
+retain-at-most-once-after-enable es =
+  let i = retain-run-inv es initialRetainState initial-retain-inv in
+  (i.0, i.1.1)

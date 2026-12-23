@@ -114,7 +114,8 @@ Six config groups (`server/project-prefs.ts`, `ProjectPrefsStore`):
    `projectPrefsToRunConfig` — the runtime still reads the global settings for those three.
 4. **Per-run documentation scan limits** (`docScan`) — `docMaxFiles` (`5–100`),
    `docMaxCharsPerFile` (`1000–40000`), `docTotalMaxChars` (`5000–150000`).
-5. **Memory** (`memory`) — `enabled`, `hindsightEnabled`, `hindsightUrl`, `hindsightBankUrl?`
+5. **Memory** (`memory`) — `enabled`, `hindsightEnabled`, `hindsightUrl`,
+   `hindsightBankMode` (`per_project` default / `shared`), `hindsightBankUrl?`
    (explicit opt-in override only), `hindsightAllowBankInit` (default `false`),
    `graphifyEnabled`, `graphifyUrl`, `scope` (`all_roles`/`debate_only`/`execution_only`).
 6. **Per-role models** (`models`) — `proposer`, `critic`, `synthesizer`, `executor`,
@@ -184,12 +185,24 @@ by tests/callers); the config panel itself populates its per-role pickers from
 `prepareRunContext` (before the docs scan). It is **non-blocking by contract**: every outcome
 degrades to a recorded status and `ticketFailed` is always `false`.
 
-### Hindsight — shared bank by default, isolation by tags
+### Hindsight — per-project bank by default, shared bank opt-in
 
-- The configured shared `hindsightUrl` (default `http://localhost:8888/mcp/memory/`) is used
-  **unchanged**; existing memories in the shared bank stay immediately usable. Projects are
-  isolated by the `project:<projectId>` tag merged into `recall`/`retain` tag lists
-  (`withProjectMemoryTags`).
+- Bank resolution (`resolveHindsightBank`) picks, in order: an explicit user
+  `hindsightBankUrl` → the **per-project bank** derived from the Paseo project
+  root (never a worktree name) with the same slug rule as `init-ai-project.sh`
+  (lowercase, runs of characters outside `[a-z0-9-]` become `-`, `-` trimmed —
+  e.g. `TCI_CLM` → `http://localhost:8888/mcp/tci-clm/`) when
+  `hindsightBankMode === "per_project"` → the shared `hindsightUrl`. Setting
+  `hindsightBankMode: "shared"` is the opt-out that keeps every project on the
+  shared bank.
+- The `project:<projectId>` isolation tag is merged into `recall`/`retain` tag
+  lists **only on the shared bank** — a per-project or user bank already
+  isolates by endpoint, so tags are never sent there.
+- **Lazy bank creation**: a derived per-project bank that does not exist yet is
+  created by Hindsight on the first `retain` (`_ensure_bank_exists`, the same
+  lazy auto-create interactive sessions rely on). ADE accepts this; a recall
+  error on a not-yet-created bank is logged with its reason and the run
+  continues.
 - `inspectHindsightBank` calls the read-only `get_bank` tool and classifies strictly:
   `okWithMission` (valid bank record with name/mission), `okEmpty` (valid record, both empty),
   `error` (transport/MCP failure/timeout), `unknownShape` (unrecognized payload — never
@@ -199,11 +212,36 @@ degrades to a recorded status and `ticketFailed` is always `false`.
   on `error`, `unknownShape`, or `okWithMission`. `delete_bank`/`clear_memories` are never
   called (the result type pins `deleteBank: false`, `clearMemories: false`).
 - **Optional dedicated bank**: `hindsightBankUrl` is honored only when the user explicitly
-  sets it — the UI warns that a new bank URL may create a new bank server-side on first
-  `retain` and isolates the project from the shared bank.
+  sets it — it wins over the per-project derivation, the UI warns that a new bank URL may
+  create a new bank server-side on first `retain`, and the project is isolated from both
+  the shared and the derived per-project bank.
 - Ensure statuses: `ready` (existing bank untouched), `registered` (empty bank initialized),
   `skipped` (disabled / init not allowed), `unavailable` (probe or init failed — run
   continues).
+
+### Recall & retain at run time (honest logging)
+
+- **Recall** (`recallMemory`) sends `{query, max_tokens: 1500, budget: "low",
+  prefer_observations: true}` plus `tags: ["project:<id>"]` only when the
+  resolved bank is the shared one and a project id exists (REQ-3). Results are
+  formatted into the debate brief as short lines `- (<fact_type>, <YYYY-MM-DD>)
+  <text>` under a header warning that memories may be stale and must be checked
+  against the code — raw JSON never reaches the brief. A recall returning 0
+  results logs "0 results", and a tool/validation error logs a short reason;
+  neither is logged as a success.
+- **Retain** (`retainMemory`) sends string-only `metadata`
+  (`run_id`, `status`, `project`, optional `commit`/`branch`), lowercase
+  deduplicated tags (`ade`, `run:<id>`, `ws:<id>`, plus `project:<id>` only on
+  the shared bank) and a stable `document_id` `ade-run:<runId>` so a re-run
+  cannot duplicate the document. It fires **without blocking** right after the
+  delivery-settled stamp for completed runs (failed runs with finished work
+  retain without a commit), at most once per run.
+- **Success is confirmed, not assumed**: the log says the summary was "accepted"
+  (with the `operation_id`, noting processing is asynchronous) only when the
+  reply parses to `status: "accepted"` plus a non-empty `operation_id`. Any
+  other reply — including MCP `isError` text or a JSON-RPC error — is logged as
+  a warning with a short reason. The outcome is stored on the run as
+  `memoryRetain {status, operationId?, reason?, at}`.
 
 ### Graphify — honest status, status + hint only
 
@@ -213,6 +251,19 @@ single GET probe → `ready` on 2xx, `unavailable` on non-2xx/404/error/timeout;
 found and no endpoint → `missing` (also the result when Graphify is disabled). There is no
 `"registered"` state and ADE never executes shell commands for Graphify; it reports status
 and a hint only.
+
+Agent-facing wiring (ade-config v10): the default endpoint is
+`http://localhost:8889/mcp` over **Streamable HTTP** — the path's trailing `/sse`
+selects the SSE transport instead, and a stored legacy `/sse` default migrates to
+`/mcp` when settings are read (custom `/sse` URLs keep SSE). The Graphify
+**server** runs in a container that sees the host's project directory under a
+different mount point, while ADE agents run on the host in worktrees, so the
+`project_path` hint is translated from the **Paseo project root** (never the
+worktree) through `graphifyPathMappings` — the longest whole-segment `hostPath`
+prefix wins (`~` expanded; default `~/projects` → `/workspace`). When a graph
+was detected the hint states that the graph reflects the project's base
+branch, not the worktree's uncommitted changes; when no graph was detected the
+hint instead states that Graphify is unavailable for this project.
 
 ### Status store
 

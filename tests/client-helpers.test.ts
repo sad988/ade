@@ -2,14 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   buildMergedMemoryConfig,
   buildSpecSubmission,
+  graphifyPathMappingsToText,
   isTerminalRunStatus,
   matchesWorkspaceFilter,
+  parseGraphifyPathMappingsText,
   reconcileTargetsAndPrimary,
   resolveSourceRunLink,
   validateAllDocLimits,
   validateDocLimitField,
   type WorkspaceCardSnapshot,
 } from "../client/lib/ade-helpers";
+import { projectBankSlugForPath } from "../shared/project-config";
 import type { SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
 
 describe("ADE client helpers", () => {
@@ -698,6 +701,7 @@ describe("project config summaries", () => {
         memory: {
           enabled: true,
           hindsightEnabled: true,
+          hindsightBankMode: "per_project",
           hindsightAllowBankInit: false,
           graphifyEnabled: false,
           scope: "debate_only",
@@ -714,7 +718,7 @@ describe("project config summaries", () => {
       "Tranh luận: tối đa 4 vòng tranh luận, có đặc tả",
       "Thực thi & cổng: chính sách Duyệt kế hoạch; 2 vòng duyệt, song song tự động ≤6, tạo worktree, commit cục bộ, quyền autonomous",
       "Quét tài liệu: ≤40 file, ≤12000 ký tự/file, tổng ≤60000 ký tự",
-      "Bộ nhớ: bật, Hindsight ngân hàng chung (gắn thẻ project), Graphify tắt, phạm vi debate_only",
+      "Bộ nhớ: bật, Hindsight ngân hàng theo dự án (demo), Graphify tắt, phạm vi debate_only",
       "Mô hình riêng: 2/5 vai trò",
     ]);
   });
@@ -744,6 +748,51 @@ describe("project config summaries", () => {
     expect(lines[0]).toContain("Hindsight ngân hàng riêng");
     expect(lines[0]).toContain("cho phép khởi tạo ngân hàng trống");
     expect(lines[0]).toContain("Graphify bật");
+  });
+
+  it("labels the shared bank mode with the project tag note", () => {
+    const lines = summarizeProjectPrefs(
+      pref({
+        rootPath: "/home/u/projects/TCI_CLM",
+        memory: {
+          enabled: true,
+          hindsightEnabled: true,
+          hindsightBankMode: "shared",
+          hindsightAllowBankInit: false,
+          graphifyEnabled: true,
+        },
+      }),
+    );
+    expect(lines[0]).toContain("Hindsight ngân hàng chung (gắn thẻ project)");
+    expect(lines[0]).not.toContain("theo dự án");
+  });
+
+  it("derives the per-project bank slug from the project root, not a worktree", () => {
+    const lines = summarizeProjectPrefs(
+      pref({
+        rootPath: "/home/u/projects/TCI_CLM/",
+        memory: {
+          enabled: true,
+          hindsightEnabled: true,
+          hindsightBankMode: "per_project",
+          hindsightAllowBankInit: false,
+          graphifyEnabled: true,
+        },
+      }),
+    );
+    expect(lines[0]).toContain("Hindsight ngân hàng theo dự án (tci-clm)");
+  });
+
+  it("labels an unset bank mode as inherited from the global settings", () => {
+    const lines = summarizeProjectPrefs(
+      pref({
+        rootPath: "/home/u/projects/TCI_CLM",
+        memory: { enabled: true, hindsightEnabled: true, hindsightAllowBankInit: false, graphifyEnabled: true },
+      }),
+    );
+    expect(lines[0]).toContain("Hindsight ngân hàng theo cài đặt chung");
+    expect(lines[0]).not.toContain("theo dự án");
+    expect(lines[0]).not.toContain("ngân hàng chung");
   });
 });
 
@@ -811,6 +860,7 @@ describe("project config form helpers", () => {
     expect(input.execution?.gatePolicy).toBeNull();
     expect(input.docScan?.docMaxFiles).toBeNull();
     expect(input.memory?.hindsightUrl).toBeNull();
+    expect(input.memory?.hindsightBankMode).toBeNull();
     expect(input.memory?.hindsightBankUrl).toBeNull();
     expect(input.memory?.graphifyUrl).toBeNull();
     expect(input.memory?.scope).toBeNull();
@@ -838,6 +888,7 @@ describe("project config form helpers", () => {
         enabled: true,
         hindsightEnabled: true,
         hindsightUrl: "http://hs:8888/mcp",
+        hindsightBankMode: "shared",
         hindsightAllowBankInit: true,
         hindsightBankUrl: "http://bank:9999/mcp",
         graphifyEnabled: false,
@@ -860,6 +911,7 @@ describe("project config form helpers", () => {
     expect(form.agentPermissionMode).toBe("guarded");
     expect(form.deliveryMode).toBe("branch");
     expect(form.docMaxFiles).toBe("30");
+    expect(form.hindsightBankMode).toBe("shared");
     expect(form.hindsightAllowBankInit).toBe(true);
     expect(form.hindsightBankUrl).toBe("http://bank:9999/mcp");
     expect(form.graphifyEnabled).toBe(false);
@@ -886,6 +938,7 @@ describe("project config form helpers", () => {
     expect(input.docScan).toEqual({ docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 });
     expect(input.memory).toMatchObject({
       enabled: true,
+      hindsightBankMode: "shared",
       hindsightAllowBankInit: true,
       hindsightBankUrl: "http://bank:9999/mcp",
       graphifyEnabled: false,
@@ -996,5 +1049,43 @@ describe("kanban drag-and-drop drop plans", () => {
         position: "before",
       }),
     ).toEqual({ kind: "reorder", targetRunId: "c", position: "before" });
+  });
+});
+
+describe("graphify path mappings text helpers", () => {
+  it("round-trips mappings through the settings text format", () => {
+    const mappings = [
+      { hostPath: "~/projects", serverPath: "/workspace" },
+      { hostPath: "/data/repos", serverPath: "/repos" },
+    ];
+    const text = graphifyPathMappingsToText(mappings);
+    expect(text).toBe("~/projects=/workspace, /data/repos=/repos");
+    expect(parseGraphifyPathMappingsText(text)).toEqual({ mappings, invalid: [] });
+  });
+
+  it("parses comma- and newline-separated pairs and reports malformed entries", () => {
+    const res = parseGraphifyPathMappingsText(
+      "~/projects=/workspace\n/bad-entry, /x=/y=", // first-'=' split: serverPath keeps the rest
+    );
+    expect(res.mappings).toEqual([
+      { hostPath: "~/projects", serverPath: "/workspace" },
+      { hostPath: "/x", serverPath: "/y=" },
+    ]);
+    expect(res.invalid).toEqual(["/bad-entry"]);
+  });
+
+  it("handles empty input", () => {
+    expect(parseGraphifyPathMappingsText("")).toEqual({ mappings: [], invalid: [] });
+    expect(parseGraphifyPathMappingsText("  , ,")).toEqual({ mappings: [], invalid: [] });
+  });
+});
+
+describe("projectBankSlugForPath", () => {
+  it("slugs the last path segment like init-ai-project.sh", () => {
+    expect(projectBankSlugForPath("/home/u/projects/TCI_CLM")).toBe("tci-clm");
+    expect(projectBankSlugForPath("/home/u/projects/TCI_CLM/")).toBe("tci-clm");
+    expect(projectBankSlugForPath("C:\\work\\My Project.v2")).toBe("my-project-v2");
+    expect(projectBankSlugForPath("")).toBe("");
+    expect(projectBankSlugForPath("/")).toBe("");
   });
 });

@@ -26,6 +26,7 @@ import {
   roleSelectionPickerValue,
   type ProjectConfigFormState,
 } from "../lib/project-config-form";
+import { projectBankSlugForPath } from "../../shared/project-config";
 import {
   graphifyStatusMeta,
   hindsightBankCheckMeta,
@@ -70,6 +71,26 @@ const MEMORY_SCOPES: { value: "all_roles" | "debate_only" | "execution_only"; la
   { value: "debate_only", label: "Chỉ tranh luận" },
   { value: "execution_only", label: "Chỉ thực thi" },
 ];
+
+function bankModeOptions(slug: string): { value: "" | "per_project" | "shared"; label: string; hint: string }[] {
+  return [
+    {
+      value: "",
+      label: "Theo cài đặt chung",
+      hint: "Kế thừa chế độ ngân hàng từ cài đặt chung (mặc định: theo dự án).",
+    },
+    {
+      value: "per_project",
+      label: slug ? `Theo dự án (${slug})` : "Theo dự án",
+      hint: "Ngân hàng Hindsight theo dự án — suy từ thư mục gốc, cùng bank với phiên tương tác.",
+    },
+    {
+      value: "shared",
+      label: "Chung (gắn thẻ project)",
+      hint: "Mọi dự án dùng chung URL Hindsight ở trên, tách biệt bằng thẻ project:<id>.",
+    },
+  ];
+}
 
 // ---------------------------------------------------------------------------
 // Small building blocks (same visual language as QueueView / NewRunForm)
@@ -743,7 +764,7 @@ function ProjectConfigEditor({
       {/* Group 5 — memory (Hindsight + Graphify) */}
       <Panel
         title="5. Bộ nhớ: Hindsight + Graphify"
-        hint="Hindsight dùng ngân hàng chung với thẻ project:<id> để tách biệt dự án; Graphify chỉ báo trạng thái, không tự đăng ký."
+        hint="Mặc định mỗi dự án dùng ngân hàng Hindsight riêng suy từ thư mục gốc (giống phiên tương tác); chọn 'Chung' để quay lại bank dùng chung với thẻ project:<id>. Graphify chỉ báo trạng thái, không tự đăng ký."
         theme={theme}
       >
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
@@ -753,8 +774,8 @@ function ProjectConfigEditor({
         </View>
 
         <Field
-          label="URL Hindsight (ngân hàng chung)"
-          hint={memoryEcho ? `Ngân hàng hiệu lực: ${memoryEcho.bankUrl}${memoryEcho.sharedBank ? " (chung)" : " (riêng)"}` : "Mặc định kế thừa cài đặt chung; dự án được tách bằng thẻ project:" + projectId}
+          label="URL Hindsight (gốc)"
+          hint={memoryEcho ? `Ngân hàng hiệu lực: ${memoryEcho.bankUrl}${memoryEcho.sharedBank ? " (chung)" : " (riêng)"}` : "URL gốc để suy ra ngân hàng riêng của dự án; ở chế độ Chung, mọi dự án dùng trực tiếp URL này và tách bằng thẻ project:" + projectId}
           theme={theme}
         >
           <TextInput
@@ -785,13 +806,13 @@ function ProjectConfigEditor({
           />
           <Field
             label="URL ngân hàng Hindsight riêng (tùy chọn)"
-            hint="Chỉ dùng khi bạn chủ động nhập. Để trống = dùng ngân hàng chung ở trên."
+            hint="Chỉ dùng khi bạn chủ động nhập — thắng cả ngân hàng theo dự án lẫn ngân hàng chung. Để trống = theo chế độ ngân hàng đã chọn."
             theme={theme}
           >
             <TextInput
               value={form.hindsightBankUrl}
               onChangeText={(v) => set("hindsightBankUrl", v)}
-              placeholder="Để trống = ngân hàng chung"
+              placeholder="Để trống = theo chế độ ngân hàng"
               placeholderTextColor={theme.colors.foregroundMuted}
               style={inputStyle(theme)}
             />
@@ -808,7 +829,7 @@ function ProjectConfigEditor({
             >
               <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "600" }}>
                 Cảnh báo: URL ngân hàng riêng có thể tạo một bank mới phía server ở lần retain đầu
-                tiên và tách dự án này khỏi ngân hàng chung — các bộ nhớ hiện có sẽ không được dùng.
+                tiên và tách dự án này khỏi ngân hàng theo dự án/chung — các bộ nhớ hiện có sẽ không được dùng.
               </Text>
             </View>
           ) : null}
@@ -819,9 +840,17 @@ function ProjectConfigEditor({
             <TextInput
               value={form.graphifyUrl}
               onChangeText={(v) => set("graphifyUrl", v)}
-              placeholder="https://…/sse hoặc để trống"
+              placeholder="http://localhost:8889/mcp hoặc để trống"
               placeholderTextColor={theme.colors.foregroundMuted}
               style={inputStyle(theme)}
+            />
+          </Field>
+          <Field label="Chế độ ngân hàng Hindsight" theme={theme}>
+            <ChipRow
+              options={bankModeOptions(projectBankSlugForPath(rootPath))}
+              value={form.hindsightBankMode}
+              onChange={(v) => set("hindsightBankMode", v)}
+              theme={theme}
             />
           </Field>
           <Field label="Phạm vi bộ nhớ" theme={theme}>

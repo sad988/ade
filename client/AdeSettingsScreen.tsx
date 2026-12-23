@@ -22,6 +22,8 @@ import { StatusBadge, type BadgeTone } from "./components/StatusBadge";
 import { spacing } from "./lib/ui-tokens";
 import {
   type DocLimitErrors,
+  graphifyPathMappingsToText,
+  parseGraphifyPathMappingsText,
   validateAllDocLimits,
   validateDocLimitField,
 } from "./lib/ade-helpers";
@@ -155,6 +157,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const inboxRootsInputRef = useRef<SettingsInputHandle>(null);
   const [hindsightUrlDraft, setHindsightUrlDraft] = useState("");
   const [graphifyUrlDraft, setGraphifyUrlDraft] = useState("");
+  const [graphifyMappingsDraft, setGraphifyMappingsDraft] = useState("");
   const [docMaxFilesDraft, setDocMaxFilesDraft] = useState("25");
   const [docMaxCharsPerFileDraft, setDocMaxCharsPerFileDraft] = useState("12000");
   const [docTotalMaxCharsDraft, setDocTotalMaxCharsDraft] = useState("60000");
@@ -166,6 +169,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const knowledgeInputRef = useRef<SettingsInputHandle>(null);
   const hindsightUrlInputRef = useRef<SettingsInputHandle>(null);
   const graphifyUrlInputRef = useRef<SettingsInputHandle>(null);
+  const graphifyMappingsInputRef = useRef<SettingsInputHandle>(null);
   const docMaxFilesInputRef = useRef<SettingsInputHandle>(null);
   const docMaxCharsPerFileInputRef = useRef<SettingsInputHandle>(null);
   const docTotalMaxCharsInputRef = useRef<SettingsInputHandle>(null);
@@ -205,6 +209,13 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     if (!prev || prev.graphifyUrl !== readyValues.graphifyUrl) {
       setGraphifyUrlDraft(readyValues.graphifyUrl);
       graphifyUrlInputRef.current?.replaceText(readyValues.graphifyUrl);
+    }
+
+    const nextMappings = graphifyPathMappingsToText(readyValues.graphifyPathMappings);
+    const prevMappings = prev ? graphifyPathMappingsToText(prev.graphifyPathMappings) : null;
+    if (prevMappings !== nextMappings) {
+      setGraphifyMappingsDraft(nextMappings);
+      graphifyMappingsInputRef.current?.replaceText(nextMappings);
     }
 
     const nextFormal = formalTextFrom(readyValues);
@@ -324,6 +335,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       inboxRootsInputRef.current?.replaceText("");
       setHindsightUrlDraft(defaults.hindsightUrl);
       setGraphifyUrlDraft(defaults.graphifyUrl);
+      setGraphifyMappingsDraft(graphifyPathMappingsToText(defaults.graphifyPathMappings));
       setDocMaxFilesDraft(String(defaults.docMaxFiles));
       setDocMaxCharsPerFileDraft(String(defaults.docMaxCharsPerFile));
       setDocTotalMaxCharsDraft(String(defaults.docTotalMaxChars));
@@ -334,6 +346,9 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       knowledgeInputRef.current?.replaceText(nextKnowledge);
       hindsightUrlInputRef.current?.replaceText(defaults.hindsightUrl);
       graphifyUrlInputRef.current?.replaceText(defaults.graphifyUrl);
+      graphifyMappingsInputRef.current?.replaceText(
+        graphifyPathMappingsToText(defaults.graphifyPathMappings),
+      );
       docMaxFilesInputRef.current?.replaceText(String(defaults.docMaxFiles));
       docMaxCharsPerFileInputRef.current?.replaceText(String(defaults.docMaxCharsPerFile));
       docTotalMaxCharsInputRef.current?.replaceText(String(defaults.docTotalMaxChars));
@@ -353,6 +368,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       : draft.conformanceMode === "differential"
         ? "kiểm thử vi sai"
         : "đánh giá";
+  const graphifyMappingsParsed = parseGraphifyPathMappingsText(graphifyMappingsDraft);
 
   return (
     <View style={{ gap: 20 }}>
@@ -1296,6 +1312,23 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               void saveAll(next);
             }}
           />
+          <SettingsSelect
+            label="Ngân hàng Hindsight"
+            hint="Mặc định 'Theo dự án': mỗi dự án dùng ngân hàng riêng suy từ thư mục gốc (cùng bank với phiên tương tác). Chọn 'Chung' để mọi dự án dùng URL trên, tách biệt bằng thẻ project:<id>."
+            value={draft.hindsightBankMode}
+            options={[
+              { label: "Theo dự án (mặc định)", value: "per_project" },
+              { label: "Chung cho mọi dự án", value: "shared" },
+            ]}
+            onValueChange={(val) => {
+              const next = {
+                ...draft,
+                hindsightBankMode: val === "shared" ? ("shared" as const) : ("per_project" as const),
+              };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
           <SettingsSwitch
             label="Đồ thị tri thức Graphify"
             hint="Gắn máy chủ MCP graphify để agent có thể truy vấn đồ thị mã/tài liệu."
@@ -1310,10 +1343,10 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             key={`graphifyUrl-${inputScopeKey}`}
             ref={graphifyUrlInputRef}
             label="Graphify MCP URL"
-            hint="Endpoint MCP SSE cho graphify."
+            hint="Endpoint MCP cho graphify (Streamable HTTP; URL tuỳ chỉnh đuôi /sse vẫn dùng SSE)."
             initialValue={graphifyUrlDraft}
             onChangeText={setGraphifyUrlDraft}
-            placeholder="http://localhost:8889/sse"
+            placeholder="http://localhost:8889/mcp"
           />
           <SettingsAction
             label="Lưu URL graphify"
@@ -1321,6 +1354,35 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             disabled={settingsState.saving}
             onPress={() => {
               const next = { ...draft, graphifyUrl: graphifyUrlDraft.trim() };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsInput
+            key={`graphifyMappings-${inputScopeKey}`}
+            ref={graphifyMappingsInputRef}
+            label="Ánh xạ đường dẫn Graphify (host → phía server)"
+            hint="Mỗi cặp 'đường-dẫn-host=đường-dẫn-phía-server', cách nhau bởi dấu phẩy. Graphify server chạy trong container và nhìn thấy thư mục dự án trên host dưới một mount point khác; dùng để đổi thư mục gốc dự án (vd. ~/projects/TCI_CLM) sang đường dẫn phía server (vd. /workspace/TCI_CLM) khi gợi ý project_path cho agent."
+            initialValue={graphifyMappingsDraft}
+            onChangeText={setGraphifyMappingsDraft}
+            placeholder="~/projects=/workspace"
+          />
+          <SettingsAction
+            label="Lưu ánh xạ đường dẫn graphify"
+            hint={
+              graphifyMappingsParsed.invalid.length > 0
+                ? `${graphifyMappingsParsed.invalid.length} mục không đúng dạng 'host=server' — sửa trước khi lưu`
+                : undefined
+            }
+            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu ánh xạ"}
+            disabled={settingsState.saving}
+            onPress={() => {
+              const { mappings, invalid } = graphifyMappingsParsed;
+              if (invalid.length > 0) {
+                toast.error(`Chưa lưu: ${invalid.length} mục ánh xạ không đúng dạng 'host=server': ${invalid.slice(0, 3).join(", ")}`);
+                return;
+              }
+              const next = { ...draft, graphifyPathMappings: mappings };
               setDraft(next);
               void saveAll(next);
             }}
