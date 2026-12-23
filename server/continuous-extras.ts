@@ -140,6 +140,11 @@ export function isSecretPath(file: string): boolean {
   return SECRET_EXTENSIONS.some((ext) => base.endsWith(ext));
 }
 
+/** True when a `git status --porcelain -z` record is followed by the rename/copy source path. */
+function hasSourcePath(rec: string): boolean {
+  return rec[0] === "R" || rec[0] === "C" || rec[1] === "R" || rec[1] === "C";
+}
+
 /** Paths of `git status --porcelain -z --untracked-files=all` (a rename lists the new and the old path). */
 export function changedPathsFromStatusZ(out: string): string[] {
   const fields = out.split("\0");
@@ -148,13 +153,41 @@ export function changedPathsFromStatusZ(out: string): string[] {
     const rec = fields[i]!;
     if (rec.length < 4) continue;
     paths.push(rec.slice(3));
-    if (rec[0] === "R" || rec[0] === "C") {
+    if (hasSourcePath(rec)) {
       const from = fields[i + 1];
       if (from) paths.push(from);
       i++;
     }
   }
   return paths;
+}
+
+/**
+ * Paths that are already gone from both the index and the work tree: the old path of a staged
+ * rename ("R ") and a staged deletion ("D "). `git add` must not be given them: it fails with
+ * "pathspec did not match any files" (run ade-mxyo3lkr-0vwjr lost its commit this way), and the
+ * commit records the staged removal anyway. A path that another record lists again (re-created
+ * after `git rm`) still needs `git add`.
+ */
+export function stagedRemovalsFromStatusZ(out: string): Set<string> {
+  const fields = out.split("\0");
+  const removed = new Set<string>();
+  const listed = new Set<string>();
+  for (let i = 0; i < fields.length; i++) {
+    const rec = fields[i]!;
+    if (rec.length < 4) continue;
+    const file = rec.slice(3);
+    if (rec[0] === "D" && rec[1] === " ") removed.add(file);
+    else listed.add(file);
+    if (hasSourcePath(rec)) {
+      const from = fields[i + 1];
+      // Only an index rename removes the source from the index; a copy keeps it.
+      if (from && rec[0] === "R") removed.add(from);
+      i++;
+    }
+  }
+  for (const file of listed) removed.delete(file);
+  return removed;
 }
 
 /** Split changed files into those ADE commits and those it leaves out (secrets, too large). */
@@ -246,8 +279,11 @@ export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn =
       if (include.length > 0) {
         const message = commitMessage(run);
         // Stage only the chosen paths (never `git add -A` of everything): secrets stay out.
-        for (let i = 0; i < include.length; i += 100) {
-          await exec("git", ["add", "-A", "--", ...include.slice(i, i + 100)], { cwd, timeoutMs: 60_000 });
+        // Removals that are already staged need no `git add` (and would make it fail).
+        const removed = stagedRemovalsFromStatusZ(status);
+        const toStage = include.filter((file) => !removed.has(file));
+        for (let i = 0; i < toStage.length; i += 100) {
+          await exec("git", ["add", "-A", "--", ...toStage.slice(i, i + 100)], { cwd, timeoutMs: 60_000 });
         }
         await exec("git", ["commit", "-m", message], { cwd, timeoutMs: 60_000 });
         entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();

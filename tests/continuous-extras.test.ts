@@ -19,6 +19,7 @@ import {
   MAX_COMMIT_FILE_BYTES,
   pathsFromStatusLines,
   splitCommitPrefix,
+  stagedRemovalsFromStatusZ,
 } from "../server/continuous-extras";
 import { AdeDebateEngine, isRunGreen } from "../server/debate-engine";
 import { capGatePolicy, gatePolicyConfig, withoutGateFields } from "../server/scheduler";
@@ -242,6 +243,73 @@ describe("delivery safety", () => {
     expect(deliveryCwds(r)).toEqual(["/w/ok"]);
     const onlyFailed = run({ createdWorkspaceIds: ["wks_1"], executions: [exec("bad", [], { status: "failed" })] });
     expect(deliveryCwds(onlyFailed)).toEqual([]);
+  });
+
+  it("does not git-add removals that are already staged (rename source, git rm)", async () => {
+    // Worktree renames (intent-to-add files) also carry a source path.
+    expect(changedPathsFromStatusZ(" R new.ts\0old.ts\0 M a.ts\0")).toEqual(["new.ts", "old.ts", "a.ts"]);
+    const status =
+      "R  server/jobs/inbox.ts\0server/inbox.ts\0D  gone.ts\0D  back.ts\0?? back.ts\0 D wt.ts\0C  copy.ts\0src.ts\0 R ita.ts\0itb.ts\0M  a.ts\0";
+    expect([...stagedRemovalsFromStatusZ(status)].sort()).toEqual(["gone.ts", "server/inbox.ts"]);
+
+    const fake = (statusOut: string) => {
+      const calls: string[] = [];
+      const fn: ExecFn = async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/x-repo\n", stderr: "" };
+        if (args[0] === "status") return { stdout: statusOut, stderr: "" };
+        if (args[0] === "rev-parse") return { stdout: "abc1234\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      };
+      return { fn, calls };
+    };
+    const r = run({ createdWorkspaceIds: ["wks_1"], executions: [exec("t", [])] });
+
+    // Run ade-mxyo3lkr-0vwjr: moved files into server/jobs/, and `git add` of the old path failed.
+    const renamed = fake("R  server/jobs/inbox.ts\0server/inbox.ts\0 M a.ts\0");
+    const [c] = await deliverRun(r, "commit", renamed.fn);
+    expect(c).toMatchObject({ commit: "abc1234" });
+    expect(c!.error).toBeUndefined();
+    expect(renamed.calls).toContain("git add -A -- server/jobs/inbox.ts a.ts");
+    expect(renamed.calls.some((x) => x.startsWith("git add") && x.includes("server/inbox.ts"))).toBe(false);
+
+    // Only a staged deletion: nothing to add, the commit still records it.
+    const removed = fake("D  gone.ts\0");
+    const [d] = await deliverRun(r, "commit", removed.fn);
+    expect(d).toMatchObject({ commit: "abc1234" });
+    expect(removed.calls.some((x) => x.startsWith("git add"))).toBe(false);
+    expect(removed.calls.some((x) => x.startsWith("git commit"))).toBe(true);
+  });
+
+  it("commits a staged rename and a git rm with real git", async () => {
+    const cwd = await tmp();
+    const git = (...args: string[]) => execFileP("git", args, { cwd });
+    await git("init", "-q", "-b", "ade/x-repo");
+    await git("config", "user.email", "ade-test@example.invalid");
+    await git("config", "user.name", "ADE test");
+    await mkdir(path.join(cwd, "server"), { recursive: true });
+    await writeFile(path.join(cwd, "server", "inbox.ts"), "export const inbox = 1;\n");
+    await writeFile(path.join(cwd, "gone.ts"), "export const gone = 1;\n");
+    await writeFile(path.join(cwd, "a.ts"), "export const a = 1;\n");
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "base");
+    await mkdir(path.join(cwd, "server", "jobs"));
+    await git("mv", "server/inbox.ts", "server/jobs/inbox.ts");
+    await git("rm", "-q", "gone.ts");
+    await writeFile(path.join(cwd, "a.ts"), "export const a = 2;\n");
+    const r = run({
+      createdWorkspaceIds: ["wks_1"],
+      targets: [{ workspaceId: "wks_1", cwd, name: "a", projectName: "repo", isGit: true, targetRole: "full" }],
+      executions: [exec("t", [], { targetCwd: cwd })],
+    });
+    const [entry] = await deliverRun(r, "commit");
+    expect(entry!.error).toBeUndefined();
+    expect(entry!.commit).toBeTruthy();
+    const { stdout } = await git("show", "--name-status", "--format=", "HEAD");
+    expect(stdout).toMatch(/^R\d*\tserver\/inbox\.ts\tserver\/jobs\/inbox\.ts$/m);
+    expect(stdout).toMatch(/^D\tgone\.ts$/m);
+    expect(stdout).toMatch(/^M\ta\.ts$/m);
+    expect((await git("status", "--porcelain")).stdout).toBe("");
   });
 
   it("leaves secrets and oversized files out of the commit", async () => {
