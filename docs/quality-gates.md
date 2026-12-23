@@ -187,13 +187,13 @@ reviewer APPROVED → conformance → deslop → e2e → (all pass) APPROVED
   gate/task (`formatGateSummary`).
 
 Two proved models cover this: `proofs/src/Gate.antt` (ADE's own scheduler model,
-theorems **G12** green-with-gates parity and **G13** failed-gate-needs-human-to-commit)
+theorems **G15** green-with-gates parity and **G16** failed-gate-needs-human-to-commit)
 and the run model `formal/src/Lib.antt` (module `model`, **FP-1**
 green-with-gates, **FP-2** failed-gate-needs-human-to-commit, **FP-4**
 setup-classifier-token-safety, plus FP-3/FP-5/FP-6). The TypeScript side is checked
 by `tests/formal/quality-gates.formal.test.ts` (FP-1/FP-2/FP-4),
 `tests/formal/gate-setup.formal.test.ts` (FP-5) and `tests/proofs-model.test.ts`
-(G12/G13).
+(G15/G16).
 
 ## The AnTT spec gate (`formalSpecGate`)
 

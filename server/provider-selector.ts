@@ -236,7 +236,11 @@ export function suggestRoleModels(availableOptions: readonly ProviderOption[]): 
 export async function resolveRoleLaunches(
   paseo: PaseoApi,
   requested: Record<AgentRoleKind, string>,
-  options?: { permissionMode?: AgentPermissionMode },
+  options?: {
+    permissionMode?: AgentPermissionMode;
+    /** Called when an explicitly requested provider/model id is not on this daemon. */
+    onFallback?: (role: AgentRoleKind, requested: string) => void;
+  },
 ): Promise<Record<AgentRoleKind, ResolvedRoleLaunch>> {
   const permissionMode = options?.permissionMode ?? "autonomous";
   const snapshot = await paseo.providers.waitForReady({ timeoutMs: 8000 }).catch(() => paseo.providers.snapshot());
@@ -258,6 +262,7 @@ export async function resolveRoleLaunches(
         availableOptions.find((o) => o.id === req) ??
         availableOptions.find((o) => o.provider === req && o.isDefault) ??
         availableOptions.find((o) => o.provider === req);
+      if (!chosen) options?.onFallback?.(role, req);
     }
     if (!chosen) {
       const suggestedId = suggestionMap.get(role);

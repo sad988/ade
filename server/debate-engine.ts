@@ -10,9 +10,9 @@ import {
   type ApprovalGate,
   type DebateMessage,
   firstExecutionTarget,
-  type GatePolicy,
-  type GateResult,
   type IntakeSource,
+  isUnstartedQueuedRun,
+  type LoopPingResult,
   type QueueState,
   RUN_PRIORITY_DEFAULT,
   type RunIntake,
@@ -112,6 +112,8 @@ import {
   runTaskQualityGates,
   type TaskGateContext,
 } from "./gates/quality-gates";
+import { ensureProjectMemory } from "./memory-registry";
+import type { ProjectMemoryStatusStore } from "./memory-status-store";
 import { resolveRoleLaunches, type ResolvedRoleLaunch } from "./provider-selector";
 import type { ProjectPrefsStore } from "./project-prefs";
 import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJobs, writeInboxResult } from "./jobs/inbox";
@@ -126,8 +128,15 @@ import {
   localDateKey,
 } from "./continuous-extras";
 import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./jobs/job-import";
-import { type JobTemplateStore, mergeTemplateConfig } from "./jobs/job-templates";
-import { capGatePolicy, gatePolicyConfig, RunScheduler, withoutGateFields } from "./scheduler";
+import { type JobTemplateStore } from "./jobs/job-templates";
+import {
+  mergeProjectTemplateJobConfig,
+  projectPrefsGatePolicy,
+  projectPrefsToRunConfig,
+  resolveDocStrings,
+  resolveEffectiveGatePolicy,
+} from "./config-resolver";
+import { gatePolicyConfig, RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import type { WorkspaceProfileStore } from "./workspace-profiles";
 
@@ -542,6 +551,7 @@ export class AdeDebateEngine {
   private readonly notifications: PluginNotifications;
   private readonly workspaceProfiles: WorkspaceProfileStore | null;
   private readonly projectPrefs: ProjectPrefsStore | null;
+  private readonly memoryStatusStore: ProjectMemoryStatusStore | null;
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly resolveTimeoutMs: (minutes: number) => number;
@@ -574,6 +584,8 @@ export class AdeDebateEngine {
     notifications: PluginNotifications;
     workspaceProfiles?: WorkspaceProfileStore | null;
     projectPrefs?: ProjectPrefsStore | null;
+    /** Runtime Hindsight/Graphify probe status store (ade-project-memory-status.json). */
+    memoryStatus?: ProjectMemoryStatusStore | null;
     resolveTimeoutMs?: (minutes: number) => number;
     /** Initial scheduler limit before settings are read (start()). */
     maxActiveRuns?: number;
@@ -587,6 +599,7 @@ export class AdeDebateEngine {
     this.notifications = deps.notifications;
     this.workspaceProfiles = deps.workspaceProfiles ?? null;
     this.projectPrefs = deps.projectPrefs ?? null;
+    this.memoryStatusStore = deps.memoryStatus ?? null;
     this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
     this.jobTemplates = deps.jobTemplates ?? null;
     this.exec = deps.exec ?? defaultExec;
@@ -680,6 +693,24 @@ export class AdeDebateEngine {
 
   private publishQueue(): void {
     this.store.publish({ type: "queue_updated", queue: this.getQueueState() });
+  }
+
+  /**
+   * `ade.loop.ping` payload for the UI header and local scripts: live queue and
+   * circuit-breaker state. `engineStarted` reports bootstrap completion
+   * (`ready`), i.e. settings read and interrupted runs recovered.
+   */
+  loopPing(): LoopPingResult {
+    const q = this.getQueueState();
+    return {
+      engineStarted: this.ready,
+      paused: q.paused,
+      failureStreak: q.consecutiveFailures,
+      pauseQueueAfterFailures: this.pauseQueueAfterFailures,
+      activeCount: q.activeRunIds.length,
+      limit: q.maxActiveRuns,
+      waitingCount: q.waitingRunIds.length,
+    };
   }
 
   setQueuePaused(paused: boolean, reason?: string): QueueState {
@@ -1227,13 +1258,27 @@ export class AdeDebateEngine {
     if (input.template && !template) {
       throw new Error(`Job template "${input.template}" not found for project ${project.projectName}.`);
     }
-    const requestedPolicy: GatePolicy =
-      input.gatePolicy ?? template?.gatePolicy ?? s?.intakeDefaultGatePolicy ?? "review_plan";
-    // Jobs from agents, files and the inbox may not ask for more automation than the setting
-    // allows: an agent steered by text it read must not queue work that skips human approval.
-    const gatePolicy: GatePolicy =
-      input.source === "ui" ? requestedPolicy : capGatePolicy(requestedPolicy, s?.intakeMaxGatePolicy ?? "review_plan");
-    const saved = this.projectPrefs?.get(project.projectId) ?? null;
+    // Project prefs resolve by projectId first, then by rootPath (same fallback
+    // as resolveProjectMemoryContext) so jobs against path-only projects still
+    // inherit saved config.
+    const saved =
+      this.projectPrefs?.get(project.projectId) ??
+      this.projectPrefs?.findByRootPath(project.rootPath) ??
+      null;
+    // Five-layer resolution (proofs/src/Gate.antt jobConfigProj / pickPolicy / cap-rank):
+    // requested policy = job ?? template ?? project ?? intake default; every non-UI
+    // source is clamped to intakeMaxGatePolicy.
+    const gate = resolveEffectiveGatePolicy({
+      source: input.source,
+      job: input.gatePolicy ?? null,
+      template: template?.gatePolicy ?? null,
+      project: projectPrefsGatePolicy(saved) ?? null,
+      globalDefault: s?.intakeDefaultGatePolicy ?? null,
+      cap: s?.intakeMaxGatePolicy ?? null,
+    });
+    const requestedPolicy = gate.requested;
+    const gatePolicy = gate.effective;
+    const projectConfig = projectPrefsToRunConfig(saved);
     const commitType = input.commitType ?? template?.commitType;
 
     return {
@@ -1259,13 +1304,32 @@ export class AdeDebateEngine {
           targets: [],
           projectTargets: [{ ...project, targetRole: "full" }],
           primaryProjectId: project.projectId,
-          knowledgePaths: mergeUniqueStrings(saved?.knowledgePaths ?? [], template?.knowledgePaths ?? [], input.knowledgePaths),
-          referenceUrls: mergeUniqueStrings(saved?.referenceUrls ?? [], template?.referenceUrls ?? [], input.referenceUrls),
+          knowledgePaths: resolveDocStrings({
+            project: saved?.knowledgePaths ?? [],
+            template: template?.knowledgePaths ?? [],
+            job: input.knowledgePaths,
+          }),
+          referenceUrls: resolveDocStrings({
+            project: saved?.referenceUrls ?? [],
+            template: template?.referenceUrls ?? [],
+            job: input.referenceUrls,
+          }),
+          // Only the project layer is remembered on the project; template/job
+          // doc strings are per-run and must not leak into saved prefs.
+          persistDocStrings: {
+            knowledgePaths: saved?.knowledgePaths,
+            referenceUrls: saved?.referenceUrls,
+          },
           ...(input.specSeed ? { specSeed: input.specSeed } : {}),
-          // The gate policy owns the gate fields: template or job overrides cannot turn a
-          // "manual" job into one without gates (or add timeouts that auto-approve).
+          // The gate policy owns the gate fields: project, template or job overrides
+          // cannot turn a "manual" job into one without gates (or add timeouts that
+          // auto-approve). Non-gate fields resolve job > template > project > global.
           configOverrides: {
-            ...withoutGateFields(mergeTemplateConfig(template?.configOverrides ?? {}, input.configOverrides)),
+            ...mergeProjectTemplateJobConfig({
+              job: input.configOverrides,
+              template: template?.configOverrides,
+              project: projectConfig,
+            }),
             ...gatePolicyConfig(gatePolicy),
           },
           intake,
@@ -1330,6 +1394,13 @@ export class AdeDebateEngine {
     specSeed?: SpecSeed;
     configOverrides?: Partial<RunConfig>;
     intake?: RunIntake;
+    /**
+     * Doc strings remembered on the primary project's prefs. Defaults to the
+     * run's merged per-run lists (UI "remember for this project" behavior);
+     * job submissions pass only the project layer so template/job one-off
+     * paths never leak into saved project config. `undefined` fields are not persisted.
+     */
+    persistDocStrings?: { knowledgePaths?: string[]; referenceUrls?: string[] };
     /** Queue jobs: create the project worktree workspaces only when the run gets a slot. */
     deferWorkspaces?: boolean;
   }): Promise<AdeRun> {
@@ -1370,14 +1441,21 @@ export class AdeDebateEngine {
             )
           : undefined) ?? firstFullProject;
 
-      // Persist document paths/URLs per primary project for future runs
+      // Persist document paths/URLs per primary project for future runs. Only the
+      // caller-designated layer is stored — never template/job one-off strings.
       if (this.projectPrefs) {
+        const persistKnowledge = input.persistDocStrings
+          ? input.persistDocStrings.knowledgePaths
+          : perRunKnowledge;
+        const persistUrls = input.persistDocStrings
+          ? input.persistDocStrings.referenceUrls
+          : perRunUrls;
         this.projectPrefs.save({
           projectId: primaryProject.projectId,
           projectName: primaryProject.projectName,
           rootPath: primaryProject.rootPath,
-          knowledgePaths: perRunKnowledge,
-          referenceUrls: perRunUrls,
+          ...(persistKnowledge !== undefined ? { knowledgePaths: persistKnowledge } : {}),
+          ...(persistUrls !== undefined ? { referenceUrls: persistUrls } : {}),
         });
       }
 
@@ -1627,6 +1705,8 @@ export class AdeDebateEngine {
     runId: string;
     title?: string;
     goal?: string;
+    /** Queue priority (0–9); only honored on unstarted queued runs. */
+    priority?: number;
     targets?: WorkspaceTargetInput[];
     knowledgePaths?: string[];
     referenceUrls?: string[];
@@ -1637,11 +1717,66 @@ export class AdeDebateEngine {
     const settingsState = await this.settings.read();
     const s = settingsState.status === "ready" ? settingsState.values : null;
 
+    // Set inside the mutate callback when a queued ticket's priority changed, so the
+    // scheduler waiter can be re-ordered after the store write succeeds.
+    let queuedPriority: number | undefined;
+
     const updated = this.store.mutate(input.runId, (run) => {
-      if (run.status !== "completed" && run.status !== "failed" && run.status !== "canceled") {
-        throw new Error(
-          `Cannot update run ${run.id} while status is "${run.status}". Only completed, failed, or canceled runs can be edited.`,
-        );
+      if (!TERMINAL_RUN_STATUSES.has(run.status)) {
+        // Kanban TODO ticket: title/goal/priority edits are allowed only while the
+        // run is still a fresh queued ticket — never once it started, resumed,
+        // holds a gate decision, or accumulated any debate/execution state.
+        if (!isUnstartedQueuedRun(run, this.scheduler.isActive(run.id))) {
+          throw new Error(
+            `Cannot update run ${run.id} while status is "${run.status}". Only completed, failed, or canceled runs can be edited.`,
+          );
+        }
+        const blocked = (
+          [
+            "targets",
+            "knowledgePaths",
+            "referenceUrls",
+            "primaryWorkspaceId",
+            "spec",
+            "configOverrides",
+          ] as const
+        ).filter((key) => input[key] !== undefined);
+        if (blocked.length > 0) {
+          throw new Error(
+            `Run ${run.id} is still queued: only title, goal and priority can be edited before it starts.`,
+          );
+        }
+        const nextGoal = input.goal !== undefined ? input.goal : run.goal;
+        const validated = validateRunInputs({
+          goal: nextGoal,
+          targets: run.targets,
+          primaryWorkspaceId: run.primaryWorkspaceId,
+        });
+        run.goal = validated.goal;
+        if (input.title !== undefined) {
+          run.title =
+            input.title.trim() ||
+            validated.goal.split("\n")[0]?.slice(0, 64) ||
+            run.title;
+        }
+        if (input.priority !== undefined) {
+          run.intake = {
+            ...(run.intake ?? { source: "ui" as const, queuedAt: run.createdAt }),
+            priority: input.priority,
+          };
+          queuedPriority = input.priority;
+        }
+        run.logs.push({
+          id: makeId("log"),
+          timestamp: new Date().toISOString(),
+          level: "info",
+          message: `Updated queued ticket${input.priority !== undefined ? ` (priority ${input.priority})` : ""}.`,
+        });
+        return;
+      }
+
+      if (input.priority !== undefined) {
+        throw new Error("Priority can only be changed on an unstarted queued run.");
       }
 
       const nextGoal = input.goal !== undefined ? input.goal : run.goal;
@@ -1701,6 +1836,9 @@ export class AdeDebateEngine {
 
     if (!updated) {
       throw new Error(`Run not found: ${input.runId}`);
+    }
+    if (queuedPriority !== undefined) {
+      this.scheduler.reprioritize(input.runId, queuedPriority);
     }
     return updated;
   }
@@ -2214,7 +2352,15 @@ export class AdeDebateEngine {
               executor: initialRun.config.executorProvider,
               reviewer: initialRun.config.reviewerProvider,
             },
-            { permissionMode },
+            {
+              permissionMode,
+              onFallback: (role, requested) =>
+                this.store.appendLog(
+                  runId,
+                  "warn",
+                  `Configured provider model "${requested}" for role ${role} is not available on this daemon; falling back to automatic selection.`,
+                ),
+            },
           ),
         {
           attempts: PROVIDER_RESOLVE_ATTEMPTS,
@@ -2506,6 +2652,46 @@ export class AdeDebateEngine {
     effectiveSpecMode: "embedded" | "off",
     signal: AbortSignal,
   ): Promise<void> {
+    // Phase 2 memory lifecycle: probe/init the project's Hindsight bank (guarded
+    // update_bank) and Graphify before docs/debate. Non-fatal by contract
+    // (FP-3): every outcome degrades to a recorded status, never a failed run.
+    if (this.projectPrefs && this.memoryStatusStore) {
+      const projectId = this.memoryProjectId(initialRun);
+      const primaryTarget =
+        initialRun.targets.find((t) => t.workspaceId === initialRun.primaryWorkspaceId) ??
+        firstExecutionTarget(initialRun.targets);
+      try {
+        const result = await ensureProjectMemory(
+          { prefs: this.projectPrefs, statusStore: this.memoryStatusStore },
+          s,
+          {
+            ...(projectId ? { projectId } : {}),
+            ...(primaryTarget?.cwd ? { rootPath: primaryTarget.cwd } : {}),
+            rootDirs: initialRun.targets.map((t) => t.cwd),
+            // Job/template memory overrides live in run.config.memory; without
+            // this the probe would only see project prefs + global settings.
+            memoryOverride: initialRun.config.memory ?? null,
+          },
+          { signal },
+        );
+        if ("error" in result) {
+          this.store.appendLog(runId, "warn", `Project memory check skipped: ${result.error}`);
+        } else if (result.hindsight) {
+          this.store.appendLog(
+            runId,
+            result.hindsight.status === "unavailable" ? "warn" : "info",
+            `Project memory (Hindsight): ${result.hindsight.status}${result.hindsight.detail ? ` — ${result.hindsight.detail}` : ""}; Graphify: ${result.graphify.status}.`,
+          );
+        }
+      } catch (err) {
+        this.store.appendLog(
+          runId,
+          "warn",
+          `Project memory check failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     // 1. Read Documentation
     this.store.mutate(runId, (r) => {
       r.status = "reading_docs";
@@ -2567,7 +2753,10 @@ export class AdeDebateEngine {
         initialRun.goal,
         ...initialRun.targets.map((t) => `${t.projectName}/${t.name}`),
       ].join("\n");
-      const memorySection = await recallMemory(memoryCfg, recallQuery, { signal });
+      const memorySection = await recallMemory(memoryCfg, recallQuery, {
+        signal,
+        projectId: this.memoryProjectId(initialRun),
+      });
       if (memorySection) {
         this.store.mutate(runId, (r) => {
           r.docsContextSummary = `${r.docsContextSummary}\n\n${memorySection}`.trim();
@@ -2581,6 +2770,26 @@ export class AdeDebateEngine {
         );
       }
     }
+  }
+
+  /**
+   * Paseo project id used for `project:<id>` Hindsight tags: the deferred
+   * project target when the run was queued per-project, else a `proj:<id>`
+   * workspace id, else the project prefs record matching a target root.
+   */
+  private memoryProjectId(run: AdeRun): string | null {
+    const deferred = run.deferredProjects;
+    if (deferred?.primaryProjectId) return deferred.primaryProjectId;
+    const firstTarget = deferred?.projectTargets?.[0]?.projectId;
+    if (firstTarget) return firstTarget;
+    for (const t of run.targets) {
+      if (t.workspaceId.startsWith("proj:")) return t.workspaceId.slice("proj:".length);
+    }
+    for (const t of run.targets) {
+      const pref = this.projectPrefs?.findByRootPath(t.cwd);
+      if (pref) return pref.projectId;
+    }
+    return null;
   }
 
   /** Build config.mcpServers + ade/memory label extras for an ADE agent role. */
@@ -2635,6 +2844,7 @@ export class AdeDebateEngine {
     const ok = await retainMemory(memory, {
       content,
       context: "ade_run",
+      projectId: this.memoryProjectId(run),
       tags: ["ade", `run:${run.id}`, ...run.targets.map((t) => `ws:${t.workspaceId}`)],
       metadata: {
         runId: run.id,

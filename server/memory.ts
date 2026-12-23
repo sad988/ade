@@ -14,6 +14,18 @@ export interface ResolvedMemoryConfig {
   enabled: boolean;
   hindsightEnabled: boolean;
   hindsightUrl: string;
+  /**
+   * Explicit opt-in per-project bank URL override. When set it replaces
+   * `hindsightUrl` for this project's memory calls; using a new bank URL may
+   * create a new bank server-side on first `retain` and isolates the project
+   * from the shared bank. Never set implicitly.
+   */
+  hindsightBankUrl?: string;
+  /**
+   * Explicit opt-in: allow ADE to call the non-destructive `update_bank` only
+   * when `get_bank` confirms a valid response with an empty bank. Default false.
+   */
+  hindsightAllowBankInit?: boolean;
   graphifyEnabled: boolean;
   graphifyUrl: string;
   scope: MemoryScope;
@@ -155,6 +167,8 @@ export async function callMcpToolHttp(
 
     const msg = await parseMcpResponse(res, 2);
     if (!msg || msg.error || !isRecord(msg.result)) return null;
+    // MCP tool-level errors (isError: true) are failures, not content.
+    if (msg.result.isError === true) return null;
 
     const content = msg.result.content;
     if (!Array.isArray(content)) return null;
@@ -187,6 +201,8 @@ export function resolveMemoryConfig(
     enabled?: boolean;
     hindsightEnabled?: boolean;
     hindsightUrl?: string;
+    hindsightBankUrl?: string;
+    hindsightAllowBankInit?: boolean;
     graphifyEnabled?: boolean;
     graphifyUrl?: string;
     scope?: MemoryScope;
@@ -205,10 +221,52 @@ export function resolveMemoryConfig(
     enabled: runOverride.enabled ?? base.enabled,
     hindsightEnabled: runOverride.hindsightEnabled ?? base.hindsightEnabled,
     hindsightUrl: runOverride.hindsightUrl ?? base.hindsightUrl,
+    hindsightBankUrl: runOverride.hindsightBankUrl ?? base.hindsightBankUrl,
+    hindsightAllowBankInit: runOverride.hindsightAllowBankInit ?? base.hindsightAllowBankInit,
     graphifyEnabled: runOverride.graphifyEnabled ?? base.graphifyEnabled,
     graphifyUrl: runOverride.graphifyUrl ?? base.graphifyUrl,
     scope: runOverride.scope ?? base.scope,
   };
+}
+
+/**
+ * Effective Hindsight bank endpoint for a resolved memory config.
+ *
+ * By default this is the configured shared `hindsightUrl`, left completely
+ * unchanged so memories already stored in the shared bank stay usable; project
+ * isolation happens via `project:<projectId>` tags on recall/retain. A custom
+ * per-project `hindsightBankUrl` is honored only when the user explicitly
+ * configured it (documented opt-in; may create a new bank server-side).
+ */
+export function resolveHindsightBankUrl(memory: ResolvedMemoryConfig): string {
+  const override = memory.hindsightBankUrl?.trim();
+  return override || memory.hindsightUrl.trim();
+}
+
+/** True when the project uses an explicit per-project bank URL instead of the shared bank. */
+export function usesDedicatedHindsightBank(memory: ResolvedMemoryConfig): boolean {
+  const override = memory.hindsightBankUrl?.trim();
+  return !!override && override !== memory.hindsightUrl.trim();
+}
+
+/** Tag isolating a Paseo project's memories inside the shared Hindsight bank. */
+export function projectMemoryTag(projectId: string): string {
+  return `project:${projectId}`;
+}
+
+/**
+ * Merge the `project:<projectId>` isolation tag into a tag list (deduplicated,
+ * order-preserving). Used on both `recall` and `retain` so shared-bank memories
+ * stay attributable to their project.
+ */
+export function withProjectMemoryTags(
+  tags: readonly string[] | undefined,
+  projectId: string | null | undefined,
+): string[] {
+  const out = [...(tags ?? [])];
+  const tag = projectId?.trim() ? projectMemoryTag(projectId.trim()) : null;
+  if (tag && !out.includes(tag)) out.push(tag);
+  return out;
 }
 
 const DEBATE_ROLES = new Set<AgentMemoryRole>(["proposer", "critic", "synthesizer"]);
@@ -232,7 +290,7 @@ export function buildAgentMcpServers(
 
   const servers: AdeMcpServers = {};
   if (memory.hindsightEnabled && memory.hindsightUrl.trim()) {
-    servers.hindsight = { type: "http", url: memory.hindsightUrl.trim() };
+    servers.hindsight = { type: "http", url: resolveHindsightBankUrl(memory) };
   }
   if (memory.graphifyEnabled && memory.graphifyUrl.trim()) {
     servers.graphify = { type: "sse", url: memory.graphifyUrl.trim() };
@@ -265,16 +323,19 @@ export async function probeEndpoint(url: string, timeoutMs = 1500): Promise<bool
 export async function recallMemory(
   memory: ResolvedMemoryConfig,
   query: string,
-  options?: { signal?: AbortSignal; maxTokens?: number },
+  options?: { signal?: AbortSignal; maxTokens?: number; projectId?: string | null },
 ): Promise<string | null> {
   if (!memory.enabled || !memory.hindsightEnabled || !query.trim()) return null;
+  const projectId = options?.projectId?.trim();
   const text = await callMcpToolHttp(
-    memory.hindsightUrl,
+    resolveHindsightBankUrl(memory),
     "recall",
     {
       query: query.trim(),
       max_tokens: options?.maxTokens ?? 2048,
       budget: "mid",
+      // Isolate shared-bank recall to this project's tagged memories.
+      ...(projectId ? { tags: [projectMemoryTag(projectId)] } : {}),
     },
     { signal: options?.signal },
   );
@@ -292,21 +353,139 @@ export async function retainMemory(
     content: string;
     context?: string;
     tags?: string[];
+    /** Paseo project id; merged in as the `project:<id>` isolation tag. */
+    projectId?: string | null;
     metadata?: Record<string, unknown>;
   },
   options?: { signal?: AbortSignal },
 ): Promise<boolean> {
   if (!memory.enabled || !memory.hindsightEnabled || !payload.content.trim()) return false;
   const text = await callMcpToolHttp(
-    memory.hindsightUrl,
+    resolveHindsightBankUrl(memory),
     "retain",
     {
       content: payload.content.trim(),
       context: payload.context ?? "ade_run",
-      tags: payload.tags ?? [],
+      tags: withProjectMemoryTags(payload.tags, payload.projectId),
       metadata: payload.metadata ?? {},
     },
     { signal: options?.signal },
+  );
+  return text !== null;
+}
+
+// ---------------------------------------------------------------------------
+// Hindsight bank inspection & opt-in initialization
+// ---------------------------------------------------------------------------
+
+/**
+ * Strict classification of a `get_bank` probe:
+ * - `okWithMission`: valid bank response carrying a name or mission.
+ * - `okEmpty`:    valid bank response with empty `name` AND empty `mission`.
+ * - `error`:      the call failed (transport, MCP error, timeout).
+ * - `unknownShape`: a response arrived but is not a recognizable bank record.
+ */
+export type HindsightBankCheck = "okWithMission" | "okEmpty" | "error" | "unknownShape";
+
+export interface HindsightBankInspection {
+  outcome: HindsightBankCheck;
+  name?: string;
+  mission?: string;
+  /** Human-readable detail for status display (never contains secrets). */
+  detail?: string;
+}
+
+function bankRecordOf(parsed: unknown): Record<string, unknown> | null {
+  if (!isRecord(parsed)) return null;
+  for (const key of ["bank", "data", "result"] as const) {
+    const nested = parsed[key];
+    if (isRecord(nested)) return nested;
+  }
+  return parsed;
+}
+
+function bankStringField(record: Record<string, unknown>, key: string): string | null | undefined {
+  if (!(key in record)) return undefined;
+  const value = record[key];
+  return typeof value === "string" ? value : null;
+}
+
+/**
+ * Probe the Hindsight bank behind `url` with the MCP `get_bank` tool and
+ * classify the result strictly. This is read-only: it never calls
+ * `update_bank`, `delete_bank`, or `clear_memories`.
+ */
+export async function inspectHindsightBank(
+  url: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<HindsightBankInspection> {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return { outcome: "error", detail: "No Hindsight URL configured." };
+  }
+  const text = await callMcpToolHttp(trimmed, "get_bank", {}, {
+    signal: options?.signal,
+    timeoutMs: options?.timeoutMs,
+  });
+  if (text === null) {
+    return { outcome: "error", detail: "get_bank call failed or timed out." };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { outcome: "unknownShape", detail: "get_bank did not return JSON." };
+  }
+  const record = bankRecordOf(parsed);
+  if (!record) {
+    return { outcome: "unknownShape", detail: "get_bank returned a non-object payload." };
+  }
+
+  const name = bankStringField(record, "name");
+  const mission = bankStringField(record, "mission");
+  // Strict shape: a valid bank record carries BOTH `name` and `mission` as
+  // strings. Anything else (missing field, wrong type) is unknownShape so the
+  // ensure path never writes to a bank it cannot identify.
+  if (name === undefined || mission === undefined) {
+    return { outcome: "unknownShape", detail: "get_bank response is missing the name or mission field." };
+  }
+  if (name === null || mission === null) {
+    return { outcome: "unknownShape", detail: "get_bank name/mission fields have unexpected types." };
+  }
+
+  if (!name.trim() && !mission.trim()) {
+    return { outcome: "okEmpty", name, mission };
+  }
+  return { outcome: "okWithMission", name, mission };
+}
+
+/**
+ * Non-destructive bank initialization: calls `update_bank` to record the
+ * project's mission/description. Callers must gate this behind
+ * `hindsightAllowBankInit === true` AND an `okEmpty` `inspectHindsightBank`
+ * outcome — this function performs no checks of its own beyond a non-empty URL.
+ * It never calls `delete_bank` or `clear_memories`.
+ */
+export async function registerHindsightProject(
+  url: string,
+  project: { projectId: string; projectName?: string; mission?: string },
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<boolean> {
+  const trimmed = url.trim();
+  const projectId = project.projectId.trim();
+  if (!trimmed || !projectId) return false;
+
+  const label = project.projectName?.trim() || projectId;
+  const mission =
+    project.mission?.trim() ||
+    `ADE project "${label}" (id: ${projectId}). Memories for this project are tagged "${projectMemoryTag(projectId)}"; the shared bank stays usable for other projects.`;
+
+  const text = await callMcpToolHttp(
+    trimmed,
+    "update_bank",
+    { mission },
+    { signal: options?.signal, timeoutMs: options?.timeoutMs },
   );
   return text !== null;
 }

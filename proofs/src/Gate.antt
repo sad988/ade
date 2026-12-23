@@ -297,6 +297,53 @@ unfolding effPolicy rpcSource isUi capPolicy rank
 G11-rpc-default-source-is-capped = (refl, refl)
 
 -- ---------------------------------------------------------------------------
+-- Phase 2: the per-project config layer (shared/project-config.ts,
+-- server/config-resolver.ts, prepareJob). Non-gate fields resolve
+-- job > template > project > base; the requested policy is
+-- job ?? template ?? project ?? intakeDefault and non-UI sources are capped.
+pub jobConfigProj : Cfg → Policy → Ovr → Ovr → Ovr → Cfg
+jobConfigProj base p proj tmpl job =
+  mergeRunConfig base (spread (withoutGate (spread (spread proj tmpl) job)) (policyOvr p))
+
+-- G12. Whatever the project, template and job layers say, the gate fields of the
+-- resolved config are exactly the policy's; a non-gate field keeps
+-- job ?? template ?? project ?? base.
+pub G12-project-layer-cannot-override-gate-fields :
+  (base : Cfg) (p : Policy) (proj tmpl job : Ovr) →
+  (gateOf (jobConfigProj base p proj tmpl job) ≡ policyCfg p) ×
+  ((jobConfigProj base p proj tmpl job).other ≡
+    orElse (later (later proj.oOther tmpl.oOther) job.oOther) base.other)
+unfolding gateOf jobConfigProj mergeRunConfig spread withoutGate policyOvr noOvr policyCfg orElse later
+G12-project-layer-cannot-override-gate-fields base manual proj tmpl job = (refl, refl)
+G12-project-layer-cannot-override-gate-fields base review_plan proj tmpl job = (refl, refl)
+G12-project-layer-cannot-override-gate-fields base auto_if_green proj tmpl job = (refl, refl)
+G12-project-layer-cannot-override-gate-fields base full_auto proj tmpl job = (refl, refl)
+
+-- The requested gate policy, first defined of job, template, project, else the
+-- intake default (resolveRequestedGatePolicy in server/config-resolver.ts).
+pub pickPolicy : Policy → Option Policy → Option Policy → Option Policy → Policy
+pickPolicy d j t p = orElse j (orElse t (orElse p d))
+
+-- G13. The request order is job > template > project > default.
+pub G13-project-policy-request-order :
+  (d : Policy) (a : Policy) (t p : Option Policy) →
+  (pickPolicy d (some a) t p ≡ a) ×
+  (pickPolicy d none (some a) p ≡ a) ×
+  (pickPolicy d none none (some a) ≡ a) ×
+  (pickPolicy d none none none ≡ d)
+unfolding pickPolicy orElse
+G13-project-policy-request-order d a t p = (refl, refl, refl, refl)
+
+-- G14. A project (or template, or job) may request any policy, including
+-- full_auto, but a non-UI intake never exceeds the host cap.
+pub G14-non-ui-project-policy-capped :
+  (src : Source) (j t p : Option Policy) (def cap : Policy) → isUi src ≡ false →
+  leb (rank (effPolicy src (pickPolicy def j t p) cap)) (rank cap) ≡ true
+unfolding effPolicy
+G14-non-ui-project-policy-capped src j t p def cap h =
+  rw h (cap-rank (pickPolicy def j t p) cap)
+
+-- ---------------------------------------------------------------------------
 -- Gates. Plan gate (2212): none when requirePlanApproval is false.
 pub planWaits : GateCfg → Bool
 planWaits c = c.gPlan
@@ -585,13 +632,13 @@ gatesOkBool_true_of_disabled (g ∷ gs) (disabled-cons h t) =
   let rest = gatesOkBool_true_of_disabled gs t in
   rw (cond_false_true h) rest
 
--- G12. With every gate disabled the gates change nothing (gates-off parity); a green run
+-- G15. With every gate disabled the gates change nothing (gates-off parity); a green run
 -- with gates on has every enabled gate passed.
-pub G12-green-with-gates :
+pub G15-green-with-gates :
     (greenOld : Bool) (gates : List Gate) →
       (AllDisabled gates → greenWithGates greenOld gates ≡ greenOld) ×
       (So (greenWithGates greenOld gates) → greenOld ≡ true × GatesOk gates)
-G12-green-with-gates greenOld gates =
+G15-green-with-gates greenOld gates =
   (λ h. rw (gatesOkBool_true_of_disabled gates h) (and-true greenOld),
    λ e. let both = (and-eq-true_iff _ _).0 e in
           (both.0, gatesOk_of_bool gates both.1))
@@ -612,14 +659,14 @@ runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
   runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human &&
   (gatesOk || human)
 
--- G13. A commit implies gatesOk or a person's approval; with neither, no commit — a failed
+-- G16. A commit implies gatesOk or a person's approval; with neither, no commit — a failed
 -- gate with no human approval never reaches delivery.
-pub G13-failed-gate-needs-human-to-commit :
+pub G16-failed-gate-needs-human-to-commit :
     (finalGate allDone greenOld gatesOk autoIfGreen timedOut human : Bool) →
       (So (runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human) →
           So gatesOk ∨₁ So human) ×
       ((gatesOk ≡ false) → (human ≡ false) →
           runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human ≡ false)
-G13-failed-gate-needs-human-to-commit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+G16-failed-gate-needs-human-to-commit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
   (λ e. (or-eq-true_iff gatesOk human).0 ((and-eq-true_iff _ _).0 e).1,
    λ hg hh. rw (hg, hh) (and-false _))

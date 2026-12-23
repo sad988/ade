@@ -92,6 +92,42 @@ describe("ProjectPrefsStore", () => {
     expect(fetched?.referenceUrls).toEqual(["https://example.com/spec"]);
     expect(reloaded.findByRootPath("/Users/test/projects/ade")?.projectId).toBe("prj_ade");
   });
+
+  it("treats null leaves as clear-override and preserves untouched fields", async () => {
+    const dir = await makeTmpDir();
+    const store = new ProjectPrefsStore(path.join(dir, "prefs.json"));
+    await store.init();
+
+    store.save({
+      projectId: "prj_ade",
+      projectName: "ade",
+      rootPath: "/tmp/ade",
+      execution: {
+        gatePolicy: "full_auto",
+        autoGuardPermissions: false,
+        autoCreateWorktree: true,
+      },
+      memory: { hindsightUrl: "http://hs:1/mcp", hindsightBankUrl: "http://bank:2/mcp" },
+      debate: { maxDebateRounds: 5 },
+    });
+
+    // Partial save: null clears the named overrides, omitted keys are preserved.
+    const saved = store.save({
+      projectId: "prj_ade",
+      execution: { gatePolicy: null, autoCreateWorktree: false },
+      memory: { hindsightBankUrl: null },
+      debate: { specMode: "off" },
+    });
+
+    expect(saved.execution?.gatePolicy).toBeUndefined();
+    expect(saved.execution?.autoGuardPermissions).toBe(false); // untouched, preserved
+    expect(saved.execution?.autoCreateWorktree).toBe(false); // boolean always written
+    expect(saved.memory?.hindsightUrl).toBe("http://hs:1/mcp"); // untouched
+    expect(saved.memory?.hindsightBankUrl).toBeUndefined(); // cleared
+    expect(saved.debate?.maxDebateRounds).toBe(5); // untouched
+    expect(saved.debate?.specMode).toBe("off");
+    await store.flush();
+  });
 });
 
 describe("reconcileProjectTargetsAndPrimary", () => {

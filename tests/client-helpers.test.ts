@@ -344,3 +344,559 @@ describe("import box", () => {
     expect(COMMIT_TYPE_OPTIONS[0]).toEqual({ value: null, label: "Tự động" });
   });
 });
+
+import {
+  canEditTodo,
+  canEditTodoRun,
+  graphifyStatusMeta,
+  groupRunsByKanbanColumn,
+  HINDSIGHT_BANK_CHECK_META,
+  hindsightBankCheckMeta,
+  isCircuitBreakerPause,
+  KANBAN_LOOP_STATE_META,
+  kanbanBoardColumns,
+  loopState,
+  PRIORITY_OPTIONS,
+  priorityBadgeLabel,
+  priorityBadgeTone,
+  priorityTier,
+  priorityTierLabel,
+  runMatchesProject,
+  runProjectLabel,
+  sortKanbanRuns,
+  summarizeMemoryStatus,
+  summarizeProjectPrefs,
+  todoQueueBadges,
+} from "../client/lib/kanban-helpers";
+import type {
+  LoopPingResult,
+  ProjectMemoryStatus,
+  ProjectPrefs,
+  QueueState,
+  UnstartedQueuedRunProbe,
+} from "../shared/contracts";
+
+describe("kanban board helpers", () => {
+  const summary = (id: string, status: AdeRunSummary["status"], extra: Partial<AdeRunSummary> = {}): AdeRunSummary => ({
+    id,
+    title: id,
+    goal: id,
+    status,
+    createdAt: "2026-12-20T00:00:00.000Z",
+    updatedAt: "2026-12-20T00:00:00.000Z",
+    targetCount: 1,
+    targetNames: ["Demo/ws"],
+    currentRound: 0,
+    maxRounds: 3,
+    consensusReached: false,
+    taskCount: 0,
+    completedTaskCount: 0,
+    hasPendingGate: false,
+    ...extra,
+  });
+
+  const queue = (overrides: Partial<QueueState> = {}): QueueState => ({
+    paused: false,
+    consecutiveFailures: 0,
+    maxActiveRuns: 2,
+    activeRunIds: [],
+    waitingRunIds: [],
+    gateRunIds: [],
+    engineReady: true,
+    ...overrides,
+  });
+
+  const ping = (overrides: Partial<LoopPingResult> = {}): LoopPingResult => ({
+    engineStarted: true,
+    paused: false,
+    failureStreak: 0,
+    pauseQueueAfterFailures: 3,
+    activeCount: 0,
+    limit: 2,
+    waitingCount: 0,
+    ...overrides,
+  });
+
+  it("groups every status into its column and sorts TODO by priority then queue time", () => {
+    const runs = [
+      summary("low", "queued", { priority: 2, queuedAt: "2026-12-20T00:00:01.000Z" }),
+      summary("hi", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
+      summary("docs", "reading_docs", { startedAt: "2026-12-20T00:02:00.000Z" }),
+      summary("plan", "awaiting_plan_approval", { hasPendingGate: true }),
+      summary("exec", "executing"),
+      summary("done", "completed"),
+      summary("cxl", "canceled"),
+    ];
+    const grouped = groupRunsByKanbanColumn(runs);
+    expect(grouped.todo.map((r) => r.id)).toEqual(["hi", "low"]);
+    expect(grouped.reading_docs.map((r) => r.id)).toEqual(["docs"]);
+    expect(grouped.awaiting_approval.map((r) => r.id)).toEqual(["plan"]);
+    expect(grouped.executing.map((r) => r.id)).toEqual(["exec"]);
+    expect(grouped.done.map((r) => r.id)).toEqual(["done"]);
+    expect(grouped.failed.map((r) => r.id)).toEqual(["cxl"]);
+    expect(grouped.debating).toEqual([]);
+  });
+
+  it("honors the scheduler waiting order over priority in the TODO column", () => {
+    const runs = [
+      summary("a", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
+      summary("b", "queued", { priority: 1, queuedAt: "2026-12-20T00:00:01.000Z" }),
+      summary("c", "queued", { priority: 5, queuedAt: "2026-12-20T00:00:03.000Z" }),
+    ];
+    const grouped = groupRunsByKanbanColumn(runs, { waitingOrder: ["b", "a", "c"] });
+    expect(grouped.todo.map((r) => r.id)).toEqual(["b", "a", "c"]);
+    // Without the queue order, priority wins.
+    expect(groupRunsByKanbanColumn(runs).todo.map((r) => r.id)).toEqual(["a", "c", "b"]);
+  });
+
+  it("sorts working columns oldest-first and done/failed newest-first", () => {
+    const runs = [
+      summary("new", "executing", { startedAt: "2026-12-20T00:05:00.000Z" }),
+      summary("old", "executing", { startedAt: "2026-12-20T00:01:00.000Z" }),
+      summary("d1", "completed", { updatedAt: "2026-12-20T00:10:00.000Z" }),
+      summary("d2", "completed", { updatedAt: "2026-12-20T00:20:00.000Z" }),
+    ];
+    const grouped = groupRunsByKanbanColumn(runs);
+    expect(grouped.executing.map((r) => r.id)).toEqual(["old", "new"]);
+    expect(grouped.done.map((r) => r.id)).toEqual(["d2", "d1"]);
+  });
+
+  it("kanbanBoardColumns toggles the failed column and filters by project", () => {
+    const runs = [
+      summary("a", "queued", { targetNames: ["Alpha/api"] }),
+      summary("b", "failed", { targetNames: ["Beta/web"] }),
+      summary("c", "completed", { targetNames: ["Alpha/batch"] }),
+    ];
+    const all = kanbanBoardColumns(runs);
+    expect(all.map((c) => c.id)).toEqual([
+      "todo",
+      "reading_docs",
+      "debating",
+      "awaiting_approval",
+      "executing",
+      "done",
+      "failed",
+    ]);
+    expect(all.find((c) => c.id === "failed")?.runs.map((r) => r.id)).toEqual(["b"]);
+
+    const noFailed = kanbanBoardColumns(runs, { includeFailed: false });
+    expect(noFailed.some((c) => c.id === "failed")).toBe(false);
+
+    const alpha = kanbanBoardColumns(runs, { projectName: "Alpha" });
+    expect(alpha.flatMap((c) => c.runs.map((r) => r.id)).sort()).toEqual(["a", "c"]);
+  });
+
+  it("sortKanbanRuns is a pure copy (does not mutate input)", () => {
+    const runs = [summary("b", "queued", { priority: 1 }), summary("a", "queued", { priority: 9 })];
+    const out = sortKanbanRuns("todo", runs);
+    expect(out.map((r) => r.id)).toEqual(["a", "b"]);
+    expect(runs.map((r) => r.id)).toEqual(["b", "a"]);
+  });
+
+  it("derives project labels and matches runs to a project filter", () => {
+    expect(runProjectLabel(summary("x", "queued", { targetNames: ["My App/web"] }))).toBe("My App");
+    expect(runProjectLabel(summary("x", "queued", { targetNames: [] }))).toBe("");
+    expect(runMatchesProject(summary("x", "queued", { targetNames: ["Alpha/api"] }), "Alpha")).toBe(true);
+    expect(runMatchesProject(summary("x", "queued", { targetNames: ["Alpha/api"] }), "Beta")).toBe(false);
+    expect(runMatchesProject(summary("x", "queued"), null)).toBe(true);
+    expect(runMatchesProject(summary("x", "queued"), "  ")).toBe(true);
+  });
+});
+
+describe("priority badges", () => {
+  it("maps priorities 0–9 to Vietnamese tiers", () => {
+    expect(priorityTier(9)).toBe("critical");
+    expect(priorityTier(8)).toBe("high");
+    expect(priorityTier(7)).toBe("high");
+    expect(priorityTier(5)).toBe("normal");
+    expect(priorityTier(4)).toBe("normal");
+    expect(priorityTier(3)).toBe("low");
+    expect(priorityTier(0)).toBe("minimal");
+    expect(priorityTierLabel(9)).toBe("Khẩn cấp");
+    expect(priorityBadgeLabel(7)).toBe("P7 · Cao");
+    expect(priorityBadgeLabel(undefined)).toBe("P5 · Bình thường");
+    expect(priorityBadgeTone(9)).toBe("danger");
+    expect(priorityBadgeTone(5)).toBe("accent");
+    expect(priorityBadgeTone(1)).toBe("neutral");
+    expect(PRIORITY_OPTIONS).toHaveLength(10);
+    expect(PRIORITY_OPTIONS[9]).toEqual({ value: 9, label: "9 — Khẩn cấp" });
+    expect(PRIORITY_OPTIONS[0]).toEqual({ value: 0, label: "0 — Rất thấp" });
+  });
+});
+
+describe("24/7 loop status & TODO markers", () => {
+  const queue = (overrides: Partial<QueueState> = {}): QueueState => ({
+    paused: false,
+    consecutiveFailures: 0,
+    maxActiveRuns: 2,
+    activeRunIds: [],
+    waitingRunIds: [],
+    gateRunIds: [],
+    engineReady: true,
+    ...overrides,
+  });
+  const ping = (overrides: Partial<LoopPingResult> = {}): LoopPingResult => ({
+    engineStarted: true,
+    paused: false,
+    failureStreak: 0,
+    pauseQueueAfterFailures: 3,
+    activeCount: 0,
+    limit: 2,
+    waitingCount: 0,
+    ...overrides,
+  });
+
+  it("reports waiting until the engine is ready", () => {
+    expect(loopState(null)).toBe("waiting");
+    expect(loopState(queue({ engineReady: false }))).toBe("waiting");
+    expect(KANBAN_LOOP_STATE_META.waiting.label).toBe("Chờ kích hoạt đầu tiên");
+  });
+
+  it("reports active / paused / breaker states", () => {
+    expect(loopState(queue())).toBe("active");
+    expect(KANBAN_LOOP_STATE_META.active.label).toBe("Đang hoạt động 24/7");
+
+    expect(loopState(queue({ paused: true, pausedReason: "Paused by user." }))).toBe("paused");
+    expect(todoQueueBadges(queue({ paused: true, pausedReason: "Paused by user." }))).toEqual([
+      { label: "Tạm dừng", tone: "warning" },
+    ]);
+
+    const breakerReason = "3 runs failed in a row; queue paused automatically. Check provider status.";
+    expect(loopState(queue({ paused: true, pausedReason: breakerReason }))).toBe("breaker");
+    expect(todoQueueBadges(queue({ paused: true, pausedReason: breakerReason }))).toEqual([
+      { label: "Ngắt mạch lỗi", tone: "danger" },
+    ]);
+    expect(isCircuitBreakerPause(queue({ paused: true, pausedReason: breakerReason }))).toBe(true);
+
+    // Ping fallback: failure streak at the threshold marks a breaker pause
+    // even without the auto-pause reason text.
+    const manualPause = queue({ paused: true, pausedReason: "maintenance" });
+    expect(loopState(manualPause, ping({ failureStreak: 3, pauseQueueAfterFailures: 3 }))).toBe("breaker");
+    expect(loopState(manualPause, ping({ failureStreak: 1, pauseQueueAfterFailures: 3 }))).toBe("paused");
+    expect(loopState(manualPause)).toBe("paused");
+    expect(isCircuitBreakerPause(queue({ paused: false }), ping({ failureStreak: 9 }))).toBe(false);
+
+    // No badges while running.
+    expect(todoQueueBadges(queue())).toEqual([]);
+    expect(todoQueueBadges(null)).toEqual([]);
+  });
+});
+
+describe("canEditTodo", () => {
+  const fresh: UnstartedQueuedRunProbe & { id: string } = {
+    id: "ade-1",
+    status: "queued",
+    startedAt: undefined,
+    interruptedAt: undefined,
+    decidedGate: undefined,
+    activeRevision: undefined,
+    currentRound: 0,
+    debateMessages: [],
+    forum: { threads: [], posts: [] },
+    spec: null,
+    executions: [],
+    pendingGate: null,
+    gateHistory: [],
+  };
+  const queue = (activeRunIds: string[] = []): QueueState => ({
+    paused: false,
+    consecutiveFailures: 0,
+    maxActiveRuns: 2,
+    activeRunIds,
+    waitingRunIds: [],
+    gateRunIds: [],
+    engineReady: true,
+  });
+
+  it("allows editing only fresh unstarted queued runs without a slot", () => {
+    expect(canEditTodo(fresh, false)).toBe(true);
+    expect(canEditTodo(fresh, true)).toBe(false);
+    expect(canEditTodo(null, false)).toBe(false);
+    expect(canEditTodo(undefined, false)).toBe(false);
+    expect(canEditTodo({ ...fresh, startedAt: "2026-01-01T00:00:00Z" }, false)).toBe(false);
+    expect(canEditTodo({ ...fresh, status: "executing" }, false)).toBe(false);
+    expect(canEditTodo({ ...fresh, status: "debating" }, false)).toBe(false);
+  });
+
+  it("canEditTodoRun resolves scheduler activity from the queue", () => {
+    expect(canEditTodoRun(fresh, queue())).toBe(true);
+    expect(canEditTodoRun(fresh, queue(["ade-1"]))).toBe(false);
+    expect(canEditTodoRun(fresh, null)).toBe(true);
+    expect(canEditTodoRun(null, queue())).toBe(false);
+  });
+});
+
+describe("project config summaries", () => {
+  const pref = (overrides: Partial<ProjectPrefs> = {}): ProjectPrefs => ({
+    projectId: "prj_1",
+    projectName: "Demo",
+    rootPath: "/tmp/demo",
+    knowledgePaths: [],
+    referenceUrls: [],
+    updatedAt: "2026-12-20T00:00:00.000Z",
+    ...overrides,
+  });
+
+  it("returns no lines for missing or empty prefs", () => {
+    expect(summarizeProjectPrefs(null)).toEqual([]);
+    expect(summarizeProjectPrefs(undefined)).toEqual([]);
+    expect(summarizeProjectPrefs(pref())).toEqual([]);
+  });
+
+  it("summarizes every configured group in Vietnamese", () => {
+    const lines = summarizeProjectPrefs(
+      pref({
+        knowledgePaths: ["/docs"],
+        referenceUrls: ["https://example.com/spec"],
+        debate: { maxDebateRounds: 4, specMode: "embedded" },
+        execution: {
+          gatePolicy: "review_plan",
+          maxReviewCycles: 2,
+          scalingMode: "auto",
+          maxAutoConcurrency: 6,
+          autoCreateWorktree: true,
+          deliveryMode: "commit",
+          agentPermissionMode: "autonomous",
+        },
+        docScan: { docMaxFiles: 40, docMaxCharsPerFile: 12000, docTotalMaxChars: 60000 },
+        memory: {
+          enabled: true,
+          hindsightEnabled: true,
+          hindsightAllowBankInit: false,
+          graphifyEnabled: false,
+          scope: "debate_only",
+        },
+        models: {
+          proposer: { providerId: "p1", provider: "prov", model: "m1" },
+          critic: "auto",
+          executor: "legacy/model",
+        },
+      }),
+    );
+    expect(lines).toEqual([
+      "Tài liệu: 1 đường dẫn, 1 URL",
+      "Tranh luận: tối đa 4 vòng tranh luận, có đặc tả",
+      "Thực thi & cổng: chính sách Duyệt kế hoạch; 2 vòng duyệt, song song tự động ≤6, tạo worktree, commit cục bộ, quyền autonomous",
+      "Quét tài liệu: ≤40 file, ≤12000 ký tự/file, tổng ≤60000 ký tự",
+      "Bộ nhớ: bật, Hindsight ngân hàng chung (gắn thẻ project), Graphify tắt, phạm vi debate_only",
+      "Mô hình riêng: 2/5 vai trò",
+    ]);
+  });
+
+  it("only emits lines for groups that have saved values", () => {
+    const lines = summarizeProjectPrefs(
+      pref({
+        memory: { enabled: false, hindsightAllowBankInit: false },
+        models: { reviewer: "auto" },
+      }),
+    );
+    expect(lines).toEqual(["Bộ nhớ: tắt"]);
+  });
+
+  it("flags the opt-in bank init and dedicated bank URL", () => {
+    const lines = summarizeProjectPrefs(
+      pref({
+        memory: {
+          enabled: true,
+          hindsightEnabled: true,
+          hindsightBankUrl: "http://bank:8888/mcp",
+          hindsightAllowBankInit: true,
+          graphifyEnabled: true,
+        },
+      }),
+    );
+    expect(lines[0]).toContain("Hindsight ngân hàng riêng");
+    expect(lines[0]).toContain("cho phép khởi tạo ngân hàng trống");
+    expect(lines[0]).toContain("Graphify bật");
+  });
+});
+
+describe("memory status presentation", () => {
+  it("maps graphify statuses to Vietnamese badges", () => {
+    expect(graphifyStatusMeta("ready")).toEqual({ label: "Sẵn sàng", tone: "success" });
+    expect(graphifyStatusMeta("missing")).toEqual({ label: "Chưa có", tone: "neutral" });
+    expect(graphifyStatusMeta("unavailable")).toEqual({ label: "Không khả dụng", tone: "warning" });
+    expect(graphifyStatusMeta(undefined)).toEqual({ label: "Chưa kiểm tra", tone: "neutral" });
+  });
+
+  it("maps hindsight bank checks and summarizes stored status", () => {
+    expect(hindsightBankCheckMeta("okEmpty")).toEqual({ label: "Ngân hàng trống", tone: "warning" });
+    expect(hindsightBankCheckMeta(undefined)).toBeNull();
+    expect(HINDSIGHT_BANK_CHECK_META.error.tone).toBe("danger");
+
+    const status: ProjectMemoryStatus = {
+      projectId: "prj_1",
+      hindsight: { bankCheck: "okWithMission", sharedBank: true },
+      graphify: { status: "ready" },
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+    expect(summarizeMemoryStatus(status)).toBe("Hindsight: ngân hàng sẵn sàng · Graphify: sẵn sàng");
+    expect(summarizeMemoryStatus(null)).toBeNull();
+  });
+});
+
+import {
+  configLinesToList,
+  emptyProjectConfigForm,
+  parseConfigInt,
+  pickerValueToRoleSelection,
+  projectConfigFormFromPrefs,
+  projectConfigFormIssues,
+  projectConfigFormToSaveInput,
+  roleSelectionPickerValue,
+} from "../client/lib/project-config-form";
+
+describe("project config form helpers", () => {
+  const pref = (overrides: Partial<ProjectPrefs> = {}): ProjectPrefs => ({
+    projectId: "prj_1",
+    projectName: "Demo",
+    rootPath: "/tmp/demo",
+    knowledgePaths: [],
+    referenceUrls: [],
+    updatedAt: "2026-12-20T00:00:00.000Z",
+    ...overrides,
+  });
+  const ids = { projectId: "prj_1", projectName: "Demo", rootPath: "/tmp/demo" };
+
+  it("empty form defaults booleans to global defaults and clears optionals with null", () => {
+    const input = projectConfigFormToSaveInput(emptyProjectConfigForm(), ids);
+    expect(input.projectId).toBe("prj_1");
+    expect(input.knowledgePaths).toEqual([]);
+    // Global defaults (shared/settings.ts): safety features stay ON.
+    expect(input.execution?.autoCreateWorktree).toBe(true);
+    expect(input.execution?.autoApprovePermissions).toBe(true);
+    expect(input.execution?.autoGuardPermissions).toBe(true);
+    expect(input.memory?.enabled).toBe(true);
+    expect(input.memory?.hindsightEnabled).toBe(true);
+    expect(input.memory?.graphifyEnabled).toBe(true);
+    expect(input.memory?.hindsightAllowBankInit).toBe(false);
+    // Empty optional fields → null = clear any saved override.
+    expect(input.debate).toEqual({ maxDebateRounds: null, specMode: null });
+    expect(input.execution?.gatePolicy).toBeNull();
+    expect(input.docScan?.docMaxFiles).toBeNull();
+    expect(input.memory?.hindsightUrl).toBeNull();
+    expect(input.memory?.hindsightBankUrl).toBeNull();
+    expect(input.memory?.graphifyUrl).toBeNull();
+    expect(input.memory?.scope).toBeNull();
+    expect(input.models).toBeUndefined();
+  });
+
+  it("round-trips a fully populated prefs record through the form", () => {
+    const stored = pref({
+      knowledgePaths: ["/docs", "/more"],
+      referenceUrls: ["https://ex.com"],
+      debate: { maxDebateRounds: 4, specMode: "off" },
+      execution: {
+        gatePolicy: "full_auto",
+        maxReviewCycles: 1,
+        scalingMode: "auto",
+        maxAutoConcurrency: 8,
+        autoCreateWorktree: true,
+        agentPermissionMode: "guarded",
+        autoApprovePermissions: true,
+        autoGuardPermissions: false,
+        deliveryMode: "branch",
+      },
+      docScan: { docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 },
+      memory: {
+        enabled: true,
+        hindsightEnabled: true,
+        hindsightUrl: "http://hs:8888/mcp",
+        hindsightAllowBankInit: true,
+        hindsightBankUrl: "http://bank:9999/mcp",
+        graphifyEnabled: false,
+        graphifyUrl: "http://g:9000/sse",
+        scope: "execution_only",
+      },
+      models: {
+        proposer: { providerId: "prov/m1", provider: "prov", model: "m1" },
+        critic: "auto",
+        executor: "legacy/model",
+      },
+    });
+
+    const form = projectConfigFormFromPrefs(stored);
+    expect(form.maxDebateRounds).toBe("4");
+    expect(form.specMode).toBe("off");
+    expect(form.gatePolicy).toBe("full_auto");
+    expect(form.scalingMode).toBe("auto");
+    expect(form.autoCreateWorktree).toBe(true);
+    expect(form.agentPermissionMode).toBe("guarded");
+    expect(form.deliveryMode).toBe("branch");
+    expect(form.docMaxFiles).toBe("30");
+    expect(form.hindsightAllowBankInit).toBe(true);
+    expect(form.hindsightBankUrl).toBe("http://bank:9999/mcp");
+    expect(form.graphifyEnabled).toBe(false);
+    expect(form.memoryScope).toBe("execution_only");
+    expect(form.models.proposer).toEqual({ providerId: "prov/m1", provider: "prov", model: "m1" });
+    expect(form.models.critic).toBe("auto");
+    expect(form.models.executor).toBe("legacy/model");
+    expect(form.models.reviewer).toBeUndefined();
+
+    const input = projectConfigFormToSaveInput(form, ids);
+    expect(input.knowledgePaths).toEqual(["/docs", "/more"]);
+    expect(input.referenceUrls).toEqual(["https://ex.com"]);
+    expect(input.debate).toEqual({ maxDebateRounds: 4, specMode: "off" });
+    expect(input.execution).toMatchObject({
+      gatePolicy: "full_auto",
+      maxReviewCycles: 1,
+      scalingMode: "auto",
+      maxAutoConcurrency: 8,
+      autoCreateWorktree: true,
+      autoApprovePermissions: true,
+      autoGuardPermissions: false,
+      deliveryMode: "branch",
+    });
+    expect(input.docScan).toEqual({ docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 });
+    expect(input.memory).toMatchObject({
+      enabled: true,
+      hindsightAllowBankInit: true,
+      hindsightBankUrl: "http://bank:9999/mcp",
+      graphifyEnabled: false,
+      scope: "execution_only",
+    });
+    expect(input.models?.proposer).toEqual({ providerId: "prov/m1", provider: "prov", model: "m1" });
+    expect(input.models?.critic).toBe("auto");
+    expect(input.models?.executor).toBe("legacy/model");
+    expect(input.models?.reviewer).toBeUndefined();
+  });
+
+  it("clears emptied fields with null and rejects malformed numbers", () => {
+    const form = emptyProjectConfigForm();
+    form.maxDebateRounds = "  ";
+    form.docMaxFiles = "abc"; // unparseable → null on save + reported as an issue
+    form.hindsightUrl = "   ";
+    const input = projectConfigFormToSaveInput(form, ids);
+    expect(input.debate?.maxDebateRounds).toBeNull();
+    expect(input.docScan?.docMaxFiles).toBeNull();
+    expect(input.memory?.hindsightUrl).toBeNull();
+    expect(projectConfigFormIssues(form)).toEqual(['Số file tối đa ("abc")']);
+    expect(parseConfigInt("12.9")).toBeUndefined(); // decimals rejected, not truncated
+    expect(parseConfigInt("12 files")).toBeUndefined();
+    expect(parseConfigInt("-3")).toBeUndefined();
+    expect(parseConfigInt("007")).toBe(7);
+    expect(parseConfigInt("")).toBeUndefined();
+    // Lists split on newlines only — commas inside paths/URLs are preserved.
+    expect(configLinesToList(" /a \n/b, /c \n\n")).toEqual(["/a", "/b, /c"]);
+  });
+
+  it("maps role selections to picker values and back", () => {
+    const providers = [
+      { id: "prov/m1", provider: "prov", model: "m1", label: "M1", isDefault: false },
+      { id: "prov/m2", provider: "prov", model: "m2", label: "M2", isDefault: true },
+    ];
+    expect(roleSelectionPickerValue(undefined)).toBe("auto");
+    expect(roleSelectionPickerValue("auto")).toBe("auto");
+    expect(roleSelectionPickerValue("prov/m1")).toBe("prov/m1");
+    expect(roleSelectionPickerValue({ providerId: "prov/m2", provider: "prov", model: "m2" })).toBe("prov/m2");
+
+    expect(pickerValueToRoleSelection("auto", providers)).toBe("auto");
+    expect(pickerValueToRoleSelection("prov/m1", providers)).toEqual({
+      providerId: "prov/m1",
+      provider: "prov",
+      model: "m1",
+    });
+    // Unknown id stays a legacy string so nothing is lost.
+    expect(pickerValueToRoleSelection("other/x", providers)).toBe("other/x");
+  });
+});

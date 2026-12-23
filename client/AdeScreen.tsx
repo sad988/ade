@@ -1,6 +1,6 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -23,6 +23,8 @@ import {
   type UiTone,
 } from "./components/ui-primitives";
 import { NewRunForm } from "./components/NewRunForm";
+import { KanbanBoard } from "./components/KanbanBoard";
+import { ProjectConfigPanel } from "./components/ProjectConfigPanel";
 import { QueueCard, QueueView, useQueueState } from "./components/QueueView";
 import { RunDetailView } from "./components/RunDetailView";
 import { runStatusMeta, StatusBadge } from "./components/StatusBadge";
@@ -46,6 +48,20 @@ const LANE_TONE: Record<RunLane, UiTone> = {
   stopped: "danger",
 };
 
+type AdeView = "kanban" | "runs" | "queue" | "config";
+
+const ADE_VIEWS: { id: AdeView; label: string }[] = [
+  { id: "kanban", label: "Kanban" },
+  { id: "runs", label: "Lượt chạy" },
+  { id: "queue", label: "Hàng đợi" },
+  { id: "config", label: "Cấu hình" },
+];
+
+function parseAdeView(raw: string | undefined): AdeView {
+  if (raw === "runs" || raw === "queue" || raw === "config") return raw;
+  return "kanban";
+}
+
 export function AdeScreen(props: PluginScreenProps) {
   const { theme, host, layout, params } = props;
   const queryClient = useQueryClient();
@@ -56,7 +72,10 @@ export function AdeScreen(props: PluginScreenProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(params.runId ?? null);
   const [composing, setComposing] = useState<boolean>(params.compose === "1");
   const [editingRun, setEditingRun] = useState<AdeRun | null>(null);
-  const [showQueue, setShowQueue] = useState<boolean>(params.view === "queue");
+  const [view, setView] = useState<AdeView>(() => {
+    if (params.runId || params.compose === "1") return "runs";
+    return parseAdeView(params.view);
+  });
   // Component-local board/search state: resets on remount by design.
   const [search, setSearch] = useState("");
   const [lane, setLane] = useState<RunLane | "all">("all");
@@ -66,19 +85,18 @@ export function AdeScreen(props: PluginScreenProps) {
 
   useEffect(() => {
     if (params.runId) {
+      setView("runs");
       setSelectedRunId(params.runId);
       setComposing(false);
       setEditingRun(null);
-      setShowQueue(false);
       setBoardMode(false);
     } else if (params.compose === "1") {
+      setView("runs");
       setComposing(true);
       setEditingRun(null);
-      setShowQueue(false);
       setBoardMode(false);
-    } else if (params.view === "queue") {
-      setShowQueue(true);
-      setBoardMode(false);
+    } else if (params.view) {
+      setView(parseAdeView(params.view));
     }
   }, [params.runId, params.compose, params.view]);
 
@@ -90,7 +108,7 @@ export function AdeScreen(props: PluginScreenProps) {
   const detailQuery = useQuery({
     queryKey: ["ade", "run", host.id, selectedRunId],
     queryFn: () => getRun({ runId: selectedRunId! }),
-    enabled: Boolean(selectedRunId) && !isFormActive && !showQueue,
+    enabled: Boolean(selectedRunId) && !isFormActive && view === "runs",
   });
 
   const profilesQuery = useQuery({
@@ -116,10 +134,10 @@ export function AdeScreen(props: PluginScreenProps) {
   const baseSize = theme.fontSize?.base ?? 14;
 
   useEffect(() => {
-    if (!isFormActive && !showQueue && !selectedRunId && runs.length > 0 && !layout.compact) {
+    if (view === "runs" && !isFormActive && !selectedRunId && runs.length > 0 && !layout.compact) {
       setSelectedRunId(runs[0]!.id);
     }
-  }, [isFormActive, showQueue, selectedRunId, runs, layout.compact]);
+  }, [view, isFormActive, selectedRunId, runs, layout.compact]);
 
   const queuedCount = runs.filter((r) => r.status === "queued").length;
   const waitingPosition = new Map((queue?.waitingRunIds ?? []).map((id, i) => [id, i + 1]));
@@ -132,27 +150,18 @@ export function AdeScreen(props: PluginScreenProps) {
   const laneColor = (runLane: RunLane) => toneColors(theme, LANE_TONE[runLane]).fg;
 
   const openRun = (runId: string) => {
+    setView("runs");
     setEditingRun(null);
     setComposing(false);
-    setShowQueue(false);
     setBoardMode(false);
     setSelectedRunId(runId);
   };
 
   const startNewRun = () => {
     setEditingRun(null);
-    setShowQueue(false);
     setBoardMode(false);
     setComposing(true);
     setSelectedRunId(null);
-  };
-
-  const openQueue = () => {
-    setEditingRun(null);
-    setComposing(false);
-    setSelectedRunId(null);
-    setShowQueue(true);
-    setBoardMode(false);
   };
 
   /** Wrapped badge cluster shared by list rows and board cards. The ∀ badge stays
@@ -254,9 +263,8 @@ export function AdeScreen(props: PluginScreenProps) {
                 accessibilityState={{ selected: active }}
                 onPress={() => {
                   if (m.id === "board") {
-                    // Entering the board exits any queue/form/detail surface so
+                    // Entering the board exits any form/detail surface so
                     // the toggle state always matches what is rendered.
-                    setShowQueue(false);
                     setComposing(false);
                     setEditingRun(null);
                   }
@@ -287,7 +295,7 @@ export function AdeScreen(props: PluginScreenProps) {
   );
 
   const renderRunCard = (item: AdeRunSummary) => {
-    const isSelected = !isFormActive && !showQueue && selectedRunId === item.id;
+    const isSelected = !isFormActive && selectedRunId === item.id;
     const runLane = runLaneOf(item.status);
     return (
       <Pressable
@@ -506,9 +514,9 @@ export function AdeScreen(props: PluginScreenProps) {
         <QueueCard
           queue={queue}
           waitingCount={queuedCount}
-          selected={showQueue && !isFormActive}
+          selected={false}
           theme={theme}
-          onPress={openQueue}
+          onPress={() => setView("queue")}
         />
         {runsQuery.isLoading ? <Loading /> : null}
         {!runsQuery.isLoading && runs.length === 0 ? (
@@ -583,9 +591,6 @@ export function AdeScreen(props: PluginScreenProps) {
   );
 
   const renderDetail = () => {
-    if (showQueue && !isFormActive) {
-      return <QueueView theme={theme} host={host} runs={runs} queue={queue} onOpenRun={openRun} />;
-    }
     if (boardMode && !layout.compact && !isFormActive) {
       return renderBoard();
     }
@@ -689,32 +694,95 @@ export function AdeScreen(props: PluginScreenProps) {
     );
   };
 
-  if (layout.compact) {
-    if (showQueue && !isFormActive) {
-      return (
-        <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+  const renderTabBar = () => (
+    <View
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        gap: 6,
+        padding: 10,
+        borderBottomWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+      }}
+    >
+      {ADE_VIEWS.map((v) => {
+        const on = view === v.id;
+        return (
           <Pressable
+            key={v.id}
             accessibilityRole="button"
-            onPress={() => setShowQueue(false)}
-            style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 12 }}
+            accessibilityState={{ selected: on }}
+            onPress={() => setView(v.id)}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: on ? theme.colors.accent : theme.colors.border,
+              backgroundColor: on ? theme.colors.surface2 : theme.colors.surface1,
+            }}
           >
-            <Icon name="ChevronLeft" size={16} color={theme.colors.foreground} />
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>Lượt chạy</Text>
+            <Text
+              style={{
+                color: on ? theme.colors.accent : theme.colors.foreground,
+                fontSize: smSize,
+                fontWeight: "700",
+              }}
+            >
+              {v.label}
+            </Text>
           </Pressable>
-          {renderDetail()}
-        </View>
-      );
+        );
+      })}
+    </View>
+  );
+
+  const renderRunsView = () => {
+    if (layout.compact) {
+      if (isFormActive || selectedRunId) {
+        return <View style={{ flex: 1 }}>{renderDetail()}</View>;
+      }
+      return renderSidebar();
     }
-    if (isFormActive || selectedRunId) {
-      return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>{renderDetail()}</View>;
+    return (
+      <View style={{ flex: 1, flexDirection: "row" }}>
+        {renderSidebar()}
+        <View style={{ flex: 1 }}>{renderDetail()}</View>
+      </View>
+    );
+  };
+
+  const renderViewContent = () => {
+    switch (view) {
+      case "kanban":
+        return (
+          <View style={{ flex: 1, padding: layout.compact ? 10 : 14 }}>
+            <KanbanBoard
+              theme={theme}
+              host={host}
+              compact={layout.compact}
+              onOpenRun={openRun}
+            />
+          </View>
+        );
+      case "queue":
+        return (
+          <View style={{ flex: 1, padding: layout.compact ? 10 : 14 }}>
+            <QueueView theme={theme} host={host} runs={runs} queue={queue} onOpenRun={openRun} />
+          </View>
+        );
+      case "config":
+        return <ProjectConfigPanel theme={theme} host={host} compact={layout.compact} />;
+      case "runs":
+        return renderRunsView();
     }
-    return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>{renderSidebar()}</View>;
-  }
+  };
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }}>
-      {renderSidebar()}
-      <View style={{ flex: 1 }}>{renderDetail()}</View>
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {renderTabBar()}
+      <View style={{ flex: 1 }}>{renderViewContent()}</View>
     </View>
   );
 }

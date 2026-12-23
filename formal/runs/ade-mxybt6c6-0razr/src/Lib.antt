@@ -1,0 +1,280 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from native.Bool use leb
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ADE Phase 2 gate model. Gate fields are owned by the resolved gate policy;
+-- project/template/job layers may choose a non-gate value and may request a
+-- policy, but they cannot rewrite the policy-owned gate fields.
+
+pub data TimeoutAction : Type 0 where
+  wait cancel approve : TimeoutAction
+
+pub data GatePolicy : Type 0 where
+  manual review-plan auto-if-green full-auto : GatePolicy
+
+pub record GateFields : Type 0 where
+  pub require_plan_approval : Bool
+  pub require_final_approval : Bool
+  pub approval_timeout_minutes : ℕ
+  pub on_plan_timeout : TimeoutAction
+  pub on_final_timeout : TimeoutAction
+  pub final_auto_approve_if_green : Bool
+
+pub policyCfg : GatePolicy → GateFields
+policyCfg manual =
+  record {
+    require_plan_approval = true;
+    require_final_approval = true;
+    approval_timeout_minutes = 0;
+    on_plan_timeout = cancel;
+    on_final_timeout = cancel;
+    final_auto_approve_if_green = false;
+  }
+policyCfg review-plan =
+  record {
+    require_plan_approval = true;
+    require_final_approval = true;
+    approval_timeout_minutes = 60;
+    on_plan_timeout = wait;
+    on_final_timeout = wait;
+    final_auto_approve_if_green = false;
+  }
+policyCfg auto-if-green =
+  record {
+    require_plan_approval = false;
+    require_final_approval = true;
+    approval_timeout_minutes = 30;
+    on_plan_timeout = approve;
+    on_final_timeout = wait;
+    final_auto_approve_if_green = true;
+  }
+policyCfg full-auto =
+  record {
+    require_plan_approval = false;
+    require_final_approval = false;
+    approval_timeout_minutes = 0;
+    on_plan_timeout = approve;
+    on_final_timeout = approve;
+    final_auto_approve_if_green = true;
+  }
+
+pub record NonGate : Type 0 where
+  pub max_debate_rounds : Option ℕ
+  pub max_review_cycles : Option ℕ
+  pub doc_max_files : Option ℕ
+
+pub record ConfigLayer : Type 0 where
+  pub gate_policy : Option GatePolicy
+  pub non_gate : NonGate
+
+pub record BaseConfig : Type 0 where
+  pub non_gate : NonGate
+  pub default_gate_policy : GatePolicy
+  pub max_gate_policy : GatePolicy
+
+pub record ResolvedRunConfig : Type 0 where
+  pub gate : GateFields
+  pub non_gate : NonGate
+
+pub pick : {A : Type 0} → Option A → Option A → Option A → Option A → Option A
+pick (some x) _ _ _ = some x
+pick none (some x) _ _ = some x
+pick none none (some x) _ = some x
+pick none none none x = x
+
+pub pickValue : {A : Type 0} → A → Option A → Option A → Option A → A
+pickValue _ (some x) _ _ = x
+pickValue d none (some x) _ = x
+pickValue d none none (some x) = x
+pickValue d none none none = d
+
+pub resolveNonGate : NonGate → NonGate → NonGate → NonGate → NonGate
+resolveNonGate job template project base =
+  record {
+    max_debate_rounds =
+      pick job.max_debate_rounds template.max_debate_rounds project.max_debate_rounds base.max_debate_rounds;
+    max_review_cycles =
+      pick job.max_review_cycles template.max_review_cycles project.max_review_cycles base.max_review_cycles;
+    doc_max_files =
+      pick job.doc_max_files template.doc_max_files project.doc_max_files base.doc_max_files;
+  }
+
+pub jobConfig : BaseConfig → GatePolicy → ConfigLayer → ConfigLayer → ConfigLayer → ResolvedRunConfig
+jobConfig base p project template job =
+  record {
+    gate = policyCfg p;
+    non_gate = resolveNonGate job.non_gate template.non_gate project.non_gate base.non_gate;
+  }
+
+-- FP-1: the policy-owned gate fields cannot be changed by any override layer;
+-- the non-gate fields use job > template > project > base precedence.
+pub G6-project-layer-cannot-override-gate-fields :
+    (base : BaseConfig) → (p : GatePolicy) → (project template job : ConfigLayer) →
+    (jobConfig base p project template job).gate ≡ policyCfg p ×
+    (jobConfig base p project template job).non_gate.max_debate_rounds ≡
+      pick job.non_gate.max_debate_rounds template.non_gate.max_debate_rounds
+        project.non_gate.max_debate_rounds base.non_gate.max_debate_rounds ×
+    (jobConfig base p project template job).non_gate.max_review_cycles ≡
+      pick job.non_gate.max_review_cycles template.non_gate.max_review_cycles
+        project.non_gate.max_review_cycles base.non_gate.max_review_cycles ×
+    (jobConfig base p project template job).non_gate.doc_max_files ≡
+      pick job.non_gate.doc_max_files template.non_gate.doc_max_files
+        project.non_gate.doc_max_files base.non_gate.doc_max_files
+unfolding jobConfig resolveNonGate
+G6-project-layer-cannot-override-gate-fields base p project template job = (refl, refl, refl, refl)
+
+pub automationRank : GatePolicy → ℕ
+automationRank manual = 0
+automationRank review-plan = 1
+automationRank auto-if-green = 2
+automationRank full-auto = 3
+
+-- The requested policy is the first present job/template/project override,
+-- falling back to the intake default. Non-UI intake is then capped by the host
+-- ceiling; UI intake is handled by the caller without this cap.
+pub resolveRequestedGatePolicy :
+    GatePolicy → ConfigLayer → ConfigLayer → ConfigLayer → GatePolicy
+resolveRequestedGatePolicy defaultPolicy project template job =
+  pickValue defaultPolicy job.gate_policy template.gate_policy project.gate_policy
+
+pub capPolicy : GatePolicy → GatePolicy → GatePolicy
+capPolicy cap requested = cond (leb (automationRank requested) (automationRank cap)) requested cap
+
+pub data NonUiSource : Type 0 where
+  agent inbox rpc : NonUiSource
+
+pub resolveNonUiGatePolicy :
+    GatePolicy → GatePolicy → ConfigLayer → ConfigLayer → ConfigLayer → NonUiSource → GatePolicy
+resolveNonUiGatePolicy cap defaultPolicy project template job source =
+  capPolicy cap (resolveRequestedGatePolicy defaultPolicy project template job)
+
+pub cap-rank : (cap requested : GatePolicy) → automationRank (capPolicy cap requested) ≤ automationRank cap
+unfolding automationRank capPolicy
+cap-rank manual manual = omega
+cap-rank manual review-plan = omega
+cap-rank manual auto-if-green = omega
+cap-rank manual full-auto = omega
+cap-rank review-plan manual = omega
+cap-rank review-plan review-plan = omega
+cap-rank review-plan auto-if-green = omega
+cap-rank review-plan full-auto = omega
+cap-rank auto-if-green manual = omega
+cap-rank auto-if-green review-plan = omega
+cap-rank auto-if-green auto-if-green = omega
+cap-rank auto-if-green full-auto = omega
+cap-rank full-auto manual = omega
+cap-rank full-auto review-plan = omega
+cap-rank full-auto auto-if-green = omega
+cap-rank full-auto full-auto = omega
+
+-- FP-2: agent, inbox, and RPC intakes can request any layer policy, including
+-- full-auto or auto-if-green, but the effective policy never exceeds the host cap.
+pub G7-non-ui-project-policy-capped :
+    (cap defaultPolicy : GatePolicy) → (project template job : ConfigLayer) → (source : NonUiSource) →
+    automationRank (resolveNonUiGatePolicy cap defaultPolicy project template job source) ≤ automationRank cap
+unfolding resolveNonUiGatePolicy resolveRequestedGatePolicy capPolicy pickValue
+G7-non-ui-project-policy-capped cap defaultPolicy project template job source =
+  cap-rank cap (pickValue defaultPolicy job.gate_policy template.gate_policy project.gate_policy)
+
+-- FP-3: the Hindsight ensure sequence always starts with get_bank, decides from
+-- its outcome, and may call update_bank only for a confirmed-empty bank when
+-- bank initialization was explicitly allowed. It never deletes or clears.
+pub data BankCheck : Type 0 where
+  ok_with_mission ok_empty bank_error unknown_shape : BankCheck
+
+pub data HindsightStatus : Type 0 where
+  ready registered skipped unavailable : HindsightStatus
+
+pub record EnsureResult : Type 0 where
+  pub get_bank : Bool
+  pub update_bank : Bool
+  pub retain : Bool
+  pub delete_bank : Bool
+  pub clear_memories : Bool
+  pub status : HindsightStatus
+  pub ticket_failed : Bool
+
+pub is_ok_empty : BankCheck → Bool
+is_ok_empty ok_empty = true
+is_ok_empty _ = false
+
+pub is_non_blocking : HindsightStatus → Bool
+is_non_blocking ready = true
+is_non_blocking registered = true
+is_non_blocking skipped = true
+is_non_blocking unavailable = true
+
+pub ensureHindsight : Bool → BankCheck → EnsureResult
+ensureHindsight allow ok_with_mission =
+  record {
+    get_bank = true;
+    update_bank = false;
+    retain = true;
+    delete_bank = false;
+    clear_memories = false;
+    status = ready;
+    ticket_failed = false;
+  }
+ensureHindsight true ok_empty =
+  record {
+    get_bank = true;
+    update_bank = true;
+    retain = true;
+    delete_bank = false;
+    clear_memories = false;
+    status = registered;
+    ticket_failed = false;
+  }
+ensureHindsight false ok_empty =
+  record {
+    get_bank = true;
+    update_bank = false;
+    retain = false;
+    delete_bank = false;
+    clear_memories = false;
+    status = skipped;
+    ticket_failed = false;
+  }
+ensureHindsight _ bank_error =
+  record {
+    get_bank = true;
+    update_bank = false;
+    retain = false;
+    delete_bank = false;
+    clear_memories = false;
+    status = unavailable;
+    ticket_failed = false;
+  }
+ensureHindsight _ unknown_shape =
+  record {
+    get_bank = true;
+    update_bank = false;
+    retain = false;
+    delete_bank = false;
+    clear_memories = false;
+    status = unavailable;
+    ticket_failed = false;
+  }
+
+-- FP-3: update_bank iff allowBankInit && get_bank = ok_empty; delete_bank and
+-- clear_memories are never emitted; every outcome ends non-blocking and keeps
+-- the ticket alive.
+pub hindsight-ensure-call-order-safe-nonblocking :
+    (allow : Bool) → (check : BankCheck) →
+    (ensureHindsight allow check).get_bank ≡ true ×
+    (ensureHindsight allow check).update_bank ≡ (allow && is_ok_empty check) ×
+    (ensureHindsight allow check).delete_bank ≡ false ×
+    (ensureHindsight allow check).clear_memories ≡ false ×
+    (ensureHindsight allow check).ticket_failed ≡ false ×
+    is_non_blocking (ensureHindsight allow check).status ≡ true
+unfolding ensureHindsight is_ok_empty is_non_blocking
+hindsight-ensure-call-order-safe-nonblocking true ok_with_mission = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking false ok_with_mission = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking true ok_empty = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking false ok_empty = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking true bank_error = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking false bank_error = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking true unknown_shape = (refl, refl, refl, refl, refl, refl)
+hindsight-ensure-call-order-safe-nonblocking false unknown_shape = (refl, refl, refl, refl, refl, refl)
