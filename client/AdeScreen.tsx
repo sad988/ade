@@ -1,6 +1,6 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Loading, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -29,6 +29,7 @@ import { QueueCard, QueueView, useQueueState } from "./components/QueueView";
 import { RunDetailView } from "./components/RunDetailView";
 import { runStatusMeta, StatusBadge } from "./components/StatusBadge";
 import { relativeTime } from "./lib/queue-helpers";
+import { bestContrastColor, gateBadgeCount, MOBILE_NAV_ITEMS, showBottomNav } from "./lib/mobile-helpers";
 import {
   countRunsByLane,
   filterRuns,
@@ -215,14 +216,18 @@ export function AdeScreen(props: PluginScreenProps) {
         onChangeText={setSearch}
         placeholder="Tìm theo tên, mục tiêu hoặc mã lượt chạy…"
         theme={theme}
+        touch={layout.compact}
       />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
+      {/* Compact chips grow to 44 px via vertical hitSlop — rows need 8 px
+          so adjacent hit areas never overlap (prototype .chip::after). */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: layout.compact ? spacing.sm : spacing.xs }}>
         <FilterChip
           label="Tất cả"
           count={searchedRuns.length}
           active={lane === "all"}
           onPress={() => setLane("all")}
           theme={theme}
+          touch={layout.compact}
         />
         {RUN_LANES.map((l) => (
           <FilterChip
@@ -233,6 +238,7 @@ export function AdeScreen(props: PluginScreenProps) {
             onPress={() => setLane(l)}
             theme={theme}
             tone={LANE_TONE[l]}
+            touch={layout.compact}
           />
         ))}
       </View>
@@ -503,6 +509,7 @@ export function AdeScreen(props: PluginScreenProps) {
           theme={theme}
           variant="primary"
           compact
+          touch={layout.compact}
         />
       </View>
 
@@ -694,6 +701,108 @@ export function AdeScreen(props: PluginScreenProps) {
     );
   };
 
+  // Compact bottom nav: hidden while a run detail or the run form is the
+  // active surface (prototype `.nav` only exists on top-level views).
+  const detailOrFormOpen =
+    view === "runs" && (isFormActive || selectedRunId !== null);
+  const bottomNavVisible = showBottomNav({ compact: layout.compact, detailOrFormOpen });
+
+  /** Compact bottom navigation (prototype `.nav`): 4 destinations, 58 px,
+   *  accent pill behind the active icon, warning badge = pending gates. */
+  const renderBottomNav = () => {
+    const gateCount = gateBadgeCount(runs, queue);
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        }}
+      >
+        {MOBILE_NAV_ITEMS.map((item) => {
+          const on = view === item.id;
+          const badge = item.id === "queue" ? gateCount : 0;
+          return (
+            <Pressable
+              key={item.id}
+              accessibilityRole="button"
+              accessibilityLabel={item.label}
+              accessibilityState={{ selected: on }}
+              onPress={() => setView(item.id)}
+              style={{
+                flex: 1,
+                height: 58,
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 3,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingHorizontal: 16,
+                  paddingVertical: 3,
+                  borderRadius: 999,
+                  backgroundColor: on ? theme.colors.accent : "transparent",
+                }}
+              >
+                <Icon
+                  name={item.icon}
+                  size={20}
+                  color={on ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+                />
+                {badge > 0 ? (
+                  // Prototype .bd: solid warning pill, dark text. The theme
+                  // has no on-warning token, so pick the best-contrast theme
+                  // color (surface0 in dark themes, foreground in light).
+                  <View
+                    style={{
+                      position: "absolute",
+                      top: -3,
+                      right: 4,
+                      minWidth: 17,
+                      height: 17,
+                      borderRadius: 999,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      paddingHorizontal: 4,
+                      backgroundColor: theme.colors.statusWarning,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: bestContrastColor(theme.colors.statusWarning, [
+                          theme.colors.surface0,
+                          theme.colors.foreground,
+                          theme.colors.accentForeground,
+                        ]),
+                        fontSize: 11,
+                        fontWeight: "700",
+                      }}
+                    >
+                      {badge}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text
+                style={{
+                  color: on ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: on ? "600" : "400",
+                }}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  };
+
   const renderTabBar = () => (
     <View
       style={{
@@ -781,8 +890,9 @@ export function AdeScreen(props: PluginScreenProps) {
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {renderTabBar()}
+      {layout.compact ? null : renderTabBar()}
       <View style={{ flex: 1 }}>{renderViewContent()}</View>
+      {bottomNavVisible ? renderBottomNav() : null}
     </View>
   );
 }
