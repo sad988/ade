@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AdeDebateEngine, isRunGreen, resumePointFor } from "../server/debate-engine";
-import { registerAdeHooks, unattendedPermissionReply } from "../server/hooks";
+import { memoryHintForRun, registerAdeHooks, unattendedPermissionReply } from "../server/hooks";
 import { resolveJobDependencies } from "../server/job-deps";
 import { inboxJobFromText, parseInboxMarkdown } from "../server/jobs/inbox";
 import { AGING_PASSES, gatePolicyConfig, RunScheduler } from "../server/scheduler";
@@ -2308,4 +2309,667 @@ describe("in-run task dependencies", () => {
     expect(execTitles.some((t) => t.includes("Task A") || t.includes("Task B"))).toBe(false);
     expect(execTitles.some((t) => t.includes("Task C"))).toBe(true);
   }, 45000);
+});
+
+describe("MEM-1 memory wiring", () => {
+  it("persists memoryContext with the project bank, slug and project-root graph", async () => {
+    const dir = await makeTmpDir();
+    const projectRoot = path.join(dir, "TCI_CLM");
+    const wtDir = path.join(projectRoot, ".ade-wt");
+    await mkdir(path.join(projectRoot, "graphify-out"), { recursive: true });
+    await writeFile(path.join(projectRoot, "graphify-out", "graph.json"), "{}", "utf8");
+    await mkdir(wtDir, { recursive: true });
+    await writeFile(path.join(wtDir, "README.md"), "# wt", "utf8");
+
+    const { engine, store } = await setup({
+      settings: {
+        memoryEnabled: true,
+        hindsightEnabled: true,
+        graphifyEnabled: true,
+        graphifyPathMappings: [{ hostPath: dir, serverPath: "/workspace" }],
+      },
+      projects: [
+        {
+          projectId: "prj_tci",
+          projectDisplayName: "TCI",
+          projectRootPath: projectRoot,
+          projectKind: "git",
+        },
+      ],
+    });
+    const wtTarget: WorkspaceTargetInput = {
+      workspaceId: "wks_wt",
+      cwd: wtDir,
+      name: "wt",
+      projectName: "TCI_CLM",
+      isGit: true,
+      targetRole: "full",
+    };
+    const run = await engine.startRun({
+      goal: "wire memory",
+      targets: [wtTarget],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(
+      () => {
+        const r = store.get(run.id);
+        return r && (r.status === "completed" || r.status === "failed") ? r : null;
+      },
+      15000,
+      "run finished",
+    );
+    expect(done.status).toBe("completed");
+    expect(done.memoryContext?.bankSource).toBe("project");
+    expect(done.memoryContext?.bankUrl).toBe("http://localhost:8888/mcp/tci-clm/");
+    expect(done.memoryContext?.projectSlug).toBe("tci-clm");
+    expect(done.memoryContext?.projectRootPath).toBe(projectRoot);
+    expect(done.memoryContext?.graphPresent).toBe(true);
+    expect(done.memoryContext?.graphifyProjectPath).toBe("/workspace/TCI_CLM");
+    expect(
+      done.logs.some((l) =>
+        l.message.includes("Hindsight bank http://localhost:8888/mcp/tci-clm/ (project)"),
+      ),
+    ).toBe(true);
+    expect(done.docsContextSummary ?? "").toContain("graphify knowledge graph — project root");
+    expect(done.docsContextSummary ?? "").toContain("base branch");
+  }, 30000);
+
+  it("falls back to the shared bank when no project root is known", async () => {
+    const { engine, store, wsDir } = await setup({
+      settings: { memoryEnabled: true, hindsightEnabled: true, graphifyEnabled: true },
+      projects: [],
+    });
+    const run = await engine.startRun({
+      goal: "shared bank",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(
+      () => {
+        const r = store.get(run.id);
+        return r && (r.status === "completed" || r.status === "failed") ? r : null;
+      },
+      15000,
+      "run finished",
+    );
+    expect(done.memoryContext?.bankSource).toBe("shared");
+    expect(done.memoryContext?.bankUrl).toBe("http://localhost:8888/mcp/memory/");
+    expect(done.memoryContext?.projectRootPath).toBeUndefined();
+  }, 30000);
+
+  it("resolves the project root from a real git worktree outside the project root", async () => {
+    // Production layout: the target is a linked worktree under
+    // ~/.paseo/worktrees, not inside the project checkout. With no Paseo
+    // project, pref or deferred root, the git common-dir fallback must find
+    // the main checkout — never the worktree directory name.
+    const dir = await makeTmpDir();
+    const projectRoot = path.join(dir, "TCI_CLM");
+    const wtDir = path.join(dir, "paseo-worktrees", "ade-mx123");
+    await mkdir(projectRoot, { recursive: true });
+    await mkdir(path.join(projectRoot, "graphify-out"), { recursive: true });
+    await writeFile(path.join(projectRoot, "graphify-out", "graph.json"), "{}", "utf8");
+    await writeFile(path.join(projectRoot, "app.ts"), "export {};\n", "utf8");
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd: projectRoot, encoding: "utf8" });
+    git(["init", "-q"]);
+    git(["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"]);
+    git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+    await mkdir(path.dirname(wtDir), { recursive: true });
+    git(["worktree", "add", "-q", wtDir, "-b", "ade/test-wt"]);
+
+    const { engine, store } = await setup({
+      settings: {
+        memoryEnabled: true,
+        hindsightEnabled: true,
+        graphifyEnabled: true,
+        deliveryMode: "branch",
+        graphifyPathMappings: [{ hostPath: dir, serverPath: "/workspace" }],
+      },
+      projects: [],
+    });
+    const run = await engine.startRun({
+      goal: "worktree outside root",
+      targets: [
+        {
+          workspaceId: "wks_paseo_wt",
+          cwd: wtDir,
+          name: "ade-mx123",
+          projectName: "TCI_CLM",
+          isGit: true,
+          targetRole: "full",
+        },
+      ],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(
+      () => {
+        const r = store.get(run.id);
+        return r && (r.status === "completed" || r.status === "failed") ? r : null;
+      },
+      30000,
+      "run finished",
+    );
+    expect(done.status).toBe("completed");
+    // git may report the common dir through a symlink-resolved path.
+    const expectedRoot = await realpath(projectRoot);
+    expect([projectRoot, expectedRoot]).toContain(done.memoryContext?.projectRootPath);
+    expect(done.memoryContext?.bankSource).toBe("project");
+    expect(done.memoryContext?.bankUrl).toBe("http://localhost:8888/mcp/tci-clm/");
+    expect(done.memoryContext?.projectSlug).toBe("tci-clm");
+    expect(done.memoryContext?.graphPresent).toBe(true);
+    expect(done.memoryContext?.graphifyProjectPath).toBe("/workspace/TCI_CLM");
+    expect(
+      done.logs.some((l) =>
+        l.message.includes("Hindsight bank http://localhost:8888/mcp/tci-clm/ (project)"),
+      ),
+    ).toBe(true);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// MEM-1 retain timing: honest accept, non-blocking after deliverySettledAt,
+// at most one retain per run. Fake Streamable HTTP MCP server on an ephemeral
+// port (the live-memory guard only blocks 8888/8889).
+// ---------------------------------------------------------------------------
+
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+
+type FakeToolReply =
+  | { kind: "json"; value: unknown }
+  | { kind: "toolError"; text?: string }
+  | { kind: "delay"; ms: number; then: FakeToolReply };
+
+interface FakeMcpServer {
+  url: (bank?: string) => string;
+  calls: { path: string; name: string; args: Record<string, unknown> }[];
+  replies: Record<string, FakeToolReply>;
+  close: () => Promise<void>;
+}
+
+async function startFakeMcp(): Promise<FakeMcpServer> {
+  const calls: FakeMcpServer["calls"] = [];
+  const replies: Record<string, FakeToolReply> = {};
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body: {
+        id?: number | string | null;
+        method?: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
+      const reply = (result: unknown) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? null, result }));
+      };
+      if (body.method === "initialize") {
+        reply({ protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "fake", version: "0" } });
+        return;
+      }
+      if (typeof body.method === "string" && body.method.startsWith("notifications/")) {
+        res.writeHead(202).end();
+        return;
+      }
+      if (body.method === "tools/call") {
+        const name = body.params?.name ?? "";
+        calls.push({ path: req.url ?? "", name, args: body.params?.arguments ?? {} });
+        const respond = (r: FakeToolReply): void => {
+          if (r.kind === "delay") {
+            setTimeout(() => respond(r.then), r.ms);
+            return;
+          }
+          if (r.kind === "toolError") {
+            reply({ isError: true, content: [{ type: "text", text: r.text ?? "tool failed" }] });
+            return;
+          }
+          reply({ content: [{ type: "text", text: JSON.stringify(r.value) }] });
+        };
+        respond(replies[name] ?? { kind: "json", value: {} });
+        return;
+      }
+      reply({});
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: (bank = "memory") => `http://127.0.0.1:${port}/mcp/${bank}/`,
+    calls,
+    replies,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+describe("MEM-1 retain timing", () => {
+  const fakeServers: FakeMcpServer[] = [];
+  afterEach(async () => {
+    await Promise.all(fakeServers.splice(0).map((s) => s.close()));
+  });
+
+  it("completed run: deliverySettledAt stamps without waiting for a slow retain; exactly one retain", async () => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    fake.replies.recall = { kind: "json", value: { results: [] } };
+    fake.replies.retain = {
+      kind: "delay",
+      ms: 3000,
+      then: { kind: "json", value: { status: "accepted", operation_id: "op-1", message: "queued" } },
+    };
+    const { engine, store, wsDir } = await setup({
+      settings: {
+        memoryEnabled: true,
+        hindsightEnabled: true,
+        graphifyEnabled: false,
+        hindsightUrl: fake.url("memory"),
+        deliveryMode: "branch",
+      },
+    });
+    const run = await engine.startRun({
+      goal: "retain timing",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    // The retain request reached the server while the run was already settled:
+    // deliverySettledAt is stamped and memoryRetain not yet recorded (reply pending).
+    await waitFor(
+      () =>
+        fake.calls.some((c) => c.name === "retain") &&
+        Boolean(store.get(run.id)?.deliverySettledAt),
+      8000,
+      "retain in flight after settle",
+    );
+    expect(store.get(run.id)?.memoryRetain).toBeUndefined();
+
+    const done = await waitFor(
+      () => {
+        const r = store.get(run.id);
+        return r?.memoryRetain ? r : null;
+      },
+      8000,
+      "memoryRetain recorded",
+    );
+    expect(done.memoryRetain).toMatchObject({ status: "accepted", operationId: "op-1" });
+    expect(
+      done.logs.some((l) => l.message.includes("operation op-1") && l.message.includes("asynchronous")),
+    ).toBe(true);
+    const retainCalls = fake.calls.filter((c) => c.name === "retain");
+    expect(retainCalls).toHaveLength(1);
+    // Metadata is strings-only and carries run_id/status/project (+commit/branch when known).
+    const meta = retainCalls[0]!.args.metadata as Record<string, unknown>;
+    expect(meta.run_id).toBe(run.id);
+    expect(meta.status).toBe("completed");
+    for (const v of Object.values(meta)) expect(typeof v).toBe("string");
+    expect(retainCalls[0]!.args.document_id).toBe(`ade-run:${run.id}`);
+
+    // A second settleDelivery (or a resume hitting the same path) sends no second retain.
+    await engine.settleDelivery(run.id);
+    await engine.settleDelivery(run.id);
+    expect(fake.calls.filter((c) => c.name === "retain")).toHaveLength(1);
+  }, 30000);
+
+  it("failed run with completed tasks retains once, without a commit", async () => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    fake.replies.recall = { kind: "json", value: { results: [] } };
+    fake.replies.retain = {
+      kind: "json",
+      value: { status: "accepted", operation_id: "op-fail", message: "queued" },
+    };
+    const { engine, store, wsDir, turns } = await setup({
+      settings: {
+        memoryEnabled: true,
+        hindsightEnabled: true,
+        graphifyEnabled: false,
+        hindsightUrl: fake.url("memory"),
+        deliveryMode: "branch",
+      },
+      tasks: [
+        { id: "t1", title: "Good task" },
+        { id: "t2", title: "Bad task" },
+      ],
+      onExec: (title) => {
+        if (title.includes("Bad task")) throw new Error("executor exploded");
+        return "Executed cleanly.";
+      },
+    });
+    const run = await engine.startRun({
+      goal: "partial failure",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(
+      () => {
+        const r = store.get(run.id);
+        return r?.status === "failed" && r.memoryRetain ? r : null;
+      },
+      15000,
+      "failed run retained",
+    );
+    expect(done.status).toBe("failed");
+    expect(done.memoryRetain).toMatchObject({ status: "accepted", operationId: "op-fail" });
+    const retainCalls = fake.calls.filter((c) => c.name === "retain");
+    expect(retainCalls).toHaveLength(1);
+    const meta = retainCalls[0]!.args.metadata as Record<string, unknown>;
+    expect(meta.status).toBe("failed");
+    expect(meta.commit).toBeUndefined();
+    expect(meta.branch).toBeUndefined();
+    expect(turns.some((t) => t.title.includes("Exec"))).toBe(true);
+  }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// MEM-1 agent hint: the system-prompt memory hint names the resolved bank and
+// only carries the Graphify project_path (with the base-branch caveat) when a
+// graph was actually detected under the project root.
+// ---------------------------------------------------------------------------
+
+describe("agent memory hint", () => {
+  function openHooks(store: AdeRunStore) {
+    const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+    registerAdeHooks(
+      {
+        addHook(name: string, handler: (payload: unknown, ctx: unknown) => Promise<unknown>) {
+          hooks.set(name, handler);
+          return () => {};
+        },
+      } as never,
+      { store, settings: settingsWith() as never },
+    );
+    return hooks.get("agent.open.before")!;
+  }
+
+  const adeRequest = (runId: string, memory = true) => ({
+    request: {
+      purpose: "interactive",
+      labels: {
+        "ade/tools": "true",
+        "ade/role": "executor",
+        "ade/run": runId,
+        ...(memory ? { "ade/memory": "true" } : {}),
+      },
+      tools: [],
+      capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [] },
+    },
+  });
+
+  const promptText = (res: unknown): string =>
+    ((res as { appendSystemPrompt?: string[] }).appendSystemPrompt ?? []).join("\n");
+
+  it("names the run's bank and passes project_path only when a project graph exists", async () => {
+    const dir = await makeTmpDir();
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
+    await store.init();
+    const wsDir = path.join(dir, "ws");
+    store.upsert(
+      persistedRun(wsDir, {
+        id: "run_mem_graph",
+        memoryContext: {
+          bankUrl: "http://localhost:8888/mcp/tci-clm/",
+          bankSource: "project",
+          projectSlug: "tci-clm",
+          projectRootPath: "/home/u/projects/TCI_CLM",
+          graphifyProjectPath: "/workspace/TCI_CLM",
+          graphPresent: true,
+        },
+      }),
+    );
+    store.upsert(
+      persistedRun(wsDir, {
+        id: "run_mem_nograph",
+        memoryContext: {
+          bankUrl: "http://localhost:8888/mcp/memory/",
+          bankSource: "shared",
+          graphPresent: false,
+        },
+      }),
+    );
+    store.upsert(persistedRun(wsDir, { id: "run_mem_legacy" }));
+    const open = openHooks(store);
+
+    const withGraph = promptText(await open(adeRequest("run_mem_graph"), { paseo: "P" }));
+    expect(withGraph).toContain("hindsight bank http://localhost:8888/mcp/tci-clm/");
+    expect(withGraph).toContain('project_path="/workspace/TCI_CLM"');
+    expect(withGraph).toContain("base branch");
+    expect(withGraph).toContain("not this worktree");
+
+    const noGraph = promptText(await open(adeRequest("run_mem_nograph"), { paseo: "P" }));
+    expect(noGraph).toContain("hindsight bank http://localhost:8888/mcp/memory/");
+    expect(noGraph).not.toContain("project_path=");
+    expect(noGraph).toContain("No graphify knowledge graph is available for this project");
+
+    const legacy = promptText(await open(adeRequest("run_mem_legacy"), { paseo: "P" }));
+    expect(legacy).toContain("Memory tools are attached");
+    expect(legacy).toContain("when a graphify-out graph exists");
+    expect(legacy).not.toContain("project_path=");
+
+    const noMemory = promptText(await open(adeRequest("run_mem_graph", false), { paseo: "P" }));
+    expect(noMemory).not.toContain("Memory tools are attached");
+    expect(noMemory).not.toContain("hindsight bank");
+    expect(noMemory).not.toContain("No graphify knowledge graph is available");
+  });
+
+  it("memoryHintForRun: project_path requires both graphPresent and a mapped path", () => {
+    const base = { bankUrl: "http://x/mcp/memory/", bankSource: "shared" as const, graphPresent: false };
+    expect(memoryHintForRun(undefined)).toContain("when a graphify-out graph exists");
+    const noGraphHint = memoryHintForRun(base);
+    expect(noGraphHint).not.toContain("project_path=");
+    expect(noGraphHint).toContain("No graphify knowledge graph is available for this project");
+    expect(
+      memoryHintForRun({ ...base, graphPresent: true, graphifyProjectPath: "/workspace/P" }),
+    ).toContain('project_path="/workspace/P"');
+    // Path without a detected graph, or a graph without a mapped path: unavailable note.
+    for (const m of [
+      { ...base, graphifyProjectPath: "/workspace/P" },
+      { ...base, graphPresent: true },
+      { ...base, graphPresent: true, graphifyProjectPath: "  " },
+    ]) {
+      const h = memoryHintForRun(m);
+      expect(h).not.toContain("project_path=");
+      expect(h).toContain("No graphify knowledge graph is available for this project");
+    }
+    expect(memoryHintForRun({ ...base, bankSource: "project", bankUrl: "http://x/mcp/tci-clm/" })).toContain(
+      "http://x/mcp/tci-clm/",
+    );
+  });
+});
+
+describe("MEM-1 retain rejection is honest", () => {
+  const fakeServers: FakeMcpServer[] = [];
+  afterEach(async () => {
+    await Promise.all(fakeServers.splice(0).map((s) => s.close()));
+  });
+
+  it.each([
+    ["status error reply", { kind: "json", value: { status: "error", message: "schema rejected metadata" } } as FakeToolReply],
+    ["tool isError reply", { kind: "toolError", text: "retain backend exploded" } as FakeToolReply],
+    ["missing operation_id", { kind: "json", value: { status: "accepted" } } as FakeToolReply],
+  ])("a rejected retain (%s) records memoryRetain failed, warns, and never logs success", async (_label, retainReply) => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    fake.replies.recall = { kind: "json", value: { results: [] } };
+    fake.replies.retain = retainReply;
+    const { engine, store, wsDir } = await setup({
+      settings: {
+        memoryEnabled: true,
+        hindsightEnabled: true,
+        graphifyEnabled: false,
+        hindsightUrl: fake.url("memory"),
+        deliveryMode: "branch",
+      },
+    });
+    const run = await engine.startRun({
+      goal: "retain rejected",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(
+      () => {
+        const r = store.get(run.id);
+        return r?.memoryRetain ? r : null;
+      },
+      15000,
+      "memoryRetain recorded",
+    );
+    expect(done.memoryRetain?.status).toBe("failed");
+    expect(done.memoryRetain?.reason?.length).toBeGreaterThan(0);
+    expect(done.logs.some((l) => l.message.includes("accepted the run summary"))).toBe(false);
+    expect(
+      done.logs.some((l) => l.level === "warn" && l.message.startsWith("Hindsight retain not accepted:")),
+    ).toBe(true);
+  }, 30000);
+});
+
+describe("MEM-1 recall logs, retain dedupe guard and commit metadata", () => {
+  const fakeServers: FakeMcpServer[] = [];
+  afterEach(async () => {
+    await Promise.all(fakeServers.splice(0).map((s) => s.close()));
+  });
+
+  const memSettings = (fake: FakeMcpServer, extra: Record<string, unknown> = {}) => ({
+    memoryEnabled: true,
+    hindsightEnabled: true,
+    graphifyEnabled: false,
+    hindsightUrl: fake.url("memory"),
+    deliveryMode: "branch" as const,
+    ...extra,
+  });
+
+  it("recall returning 0 results logs '0 results' and never a 'Recalled' success line", async () => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    fake.replies.recall = { kind: "json", value: { results: [] } };
+    fake.replies.retain = { kind: "json", value: { status: "accepted", operation_id: "op-r" } };
+    const { engine, store, wsDir } = await setup({ settings: memSettings(fake) });
+    const run = await engine.startRun({
+      goal: "empty recall",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(() => {
+      const r = store.get(run.id);
+      return r?.status === "completed" ? r : null;
+    }, 15000, "completed");
+    expect(done.logs.some((l) => l.message.includes("0 results"))).toBe(true);
+    expect(done.logs.some((l) => l.message.startsWith("Recalled"))).toBe(false);
+  }, 30000);
+
+  it("recall tool error logs 'Hindsight recall failed: <reason>' and the run still completes", async () => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    fake.replies.recall = { kind: "toolError", text: "recall backend down" };
+    fake.replies.retain = { kind: "json", value: { status: "accepted", operation_id: "op-r2" } };
+    const { engine, store, wsDir } = await setup({ settings: memSettings(fake) });
+    const run = await engine.startRun({
+      goal: "recall fails",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      referenceUrls: [],
+      configOverrides: noGates,
+    });
+    const done = await waitFor(() => {
+      const r = store.get(run.id);
+      return r?.status === "completed" ? r : null;
+    }, 15000, "completed despite recall failure");
+    const recallLog = done.logs.find((l) => l.message.startsWith("Hindsight recall failed:"));
+    expect(recallLog?.level).toBe("warn");
+    expect(recallLog?.message).toContain("recall backend down");
+    expect(done.logs.some((l) => l.message.startsWith("Recalled"))).toBe(false);
+  }, 30000);
+
+  it("settleDelivery on a completed run that already has memoryRetain exercises the dedupe guard — zero retain calls", async () => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    const wsDir = path.join(await makeTmpDir(), "ws");
+    await mkdir(wsDir, { recursive: true });
+    const run = persistedRun(wsDir, {
+      status: "completed",
+      memoryRetain: { status: "accepted", operationId: "op-prev", at: "2026-12-23T00:00:01.000Z" },
+    });
+    const { engine, store } = await restartWith(run, { settings: memSettings(fake) });
+    await engine.settleDelivery("run_resume");
+    // Give the fire-and-forget retain a beat to (not) happen.
+    await new Promise((r) => setTimeout(r, 300));
+    const settled = store.get("run_resume")!;
+    // deliverySettledAt was absent, so settleDeliveryInner ran and DID reach
+    // retainRunMemory — the memoryRetain guard stopped the second retain.
+    expect(settled.deliverySettledAt).toBeTruthy();
+    expect(fake.calls.filter((c) => c.name === "retain")).toHaveLength(0);
+    expect(settled.memoryRetain?.operationId).toBe("op-prev");
+  }, 30000);
+
+  it("deliveryMode commit: retain metadata carries commit and branch as strings", async () => {
+    const fake = await startFakeMcp();
+    fakeServers.push(fake);
+    fake.replies.recall = { kind: "json", value: { results: [] } };
+    fake.replies.retain = { kind: "json", value: { status: "accepted", operation_id: "op-c" } };
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const exec: ExecFn = async (_cmd, args) => {
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/task-1\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") {
+        return { stdout: "abc1234def5678901234567890abcdef12345678\n", stderr: "" };
+      }
+      if (args[0] === "rev-list") return { stdout: "1\n", stderr: "" };
+      return { stdout: "", stderr: "" }; // git status --porcelain → clean tree
+    };
+    const now = "2026-12-23T00:00:00.000Z";
+    const run = persistedRun(wsDir, {
+      status: "completed",
+      executions: [
+        {
+          taskId: "t1",
+          title: "Task",
+          description: "Do it",
+          targetCwd: wsDir,
+          isWorktree: true,
+          executionCwd: wsDir,
+          status: "completed",
+          reviewCycles: 0,
+          lastExecutorOutput: "done",
+          updatedAt: now,
+        },
+      ],
+    });
+    const { engine, store } = await restartWith(run, {
+      settings: memSettings(fake, { deliveryMode: "commit" }),
+      exec,
+    });
+    await engine.settleDelivery("run_resume");
+    const done = await waitFor(() => {
+      const r = store.get("run_resume");
+      return r?.memoryRetain ? r : null;
+    }, 8000, "memoryRetain after commit delivery");
+    expect(done.memoryRetain?.status).toBe("accepted");
+    const retainCall = fake.calls.find((c) => c.name === "retain")!;
+    const meta = retainCall.args.metadata as Record<string, unknown>;
+    expect(typeof meta.commit).toBe("string");
+    expect(meta.commit).toBe("abc1234def5678901234567890abcdef12345678");
+    expect(typeof meta.branch).toBe("string");
+    expect(meta.branch).toBe("ade/task-1");
+    expect(meta.run_id).toBe("run_resume");
+    expect(meta.status).toBe("completed");
+  }, 30000);
 });

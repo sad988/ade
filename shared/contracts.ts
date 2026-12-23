@@ -298,8 +298,17 @@ export const MemoryRunConfigSchema = z.object({
   enabled: z.boolean().optional(),
   hindsightEnabled: z.boolean().optional(),
   hindsightUrl: z.string().optional(),
-  /** Explicit opt-in per-project bank URL; replaces hindsightUrl when set. */
+  /**
+   * Explicit per-project bank URL; wins over every other bank source when set
+   * (and different from hindsightUrl). May create a new bank on first retain.
+   */
   hindsightBankUrl: z.string().optional(),
+  /**
+   * Bank selection: "per_project" (default) uses each Paseo project's own bank
+   * derived from the project root; "shared" keeps every project on
+   * hindsightUrl isolated by project:<id> tags only.
+   */
+  hindsightBankMode: z.enum(["per_project", "shared"]).optional(),
   /** Explicit opt-in: allow non-destructive update_bank on a confirmed-empty bank. */
   hindsightAllowBankInit: z.boolean().optional(),
   graphifyEnabled: z.boolean().optional(),
@@ -526,6 +535,30 @@ export const AdeRunSchema = z.object({
   resumeCount: z.number().int().nonnegative().optional(),
   /** Provider/model each role was switched to by quota fallback (role → providerModel id). */
   roleOverrides: z.record(z.string(), z.string()).optional(),
+  /**
+   * MEM-1: the memory wiring resolved for this run — the Paseo project root
+   * (never a worktree), the Hindsight bank actually used and its source, the
+   * bank slug, the Graphify server-side path and whether a graph exists there.
+   */
+  memoryContext: z
+    .object({
+      bankUrl: z.string(),
+      bankSource: z.enum(["user", "project", "shared"]),
+      projectSlug: z.string().optional(),
+      projectRootPath: z.string().optional(),
+      graphifyProjectPath: z.string().optional(),
+      graphPresent: z.boolean(),
+    })
+    .optional(),
+  /** MEM-1: outcome of the run-summary retain (at most one per run). */
+  memoryRetain: z
+    .object({
+      status: z.enum(["accepted", "failed"]),
+      operationId: z.string().optional(),
+      reason: z.string().optional(),
+      at: z.string(),
+    })
+    .optional(),
   error: z.string().optional(),
 });
 export type AdeRun = z.infer<typeof AdeRunSchema>;

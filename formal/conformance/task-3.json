@@ -1,0 +1,31 @@
+{
+  "testCommand": [
+    "npx",
+    "vitest",
+    "run",
+    "tests/formal/memory-wiring.formal.test.ts"
+  ],
+  "properties": {
+    "FP-1": {
+      "codeRefs": [
+        "server/memory.ts#normalizeGraphifyUrl",
+        "server/memory.ts#graphifyTransportFor",
+        "shared/settings.ts#adeSettings.migrate"
+      ],
+      "propertyTests": [
+        "tests/formal/memory-wiring.formal.test.ts > FP-1 graphify-normalize-sound > normalize is idempotent and returns the new default exactly for legacy URLs",
+        "tests/formal/memory-wiring.formal.test.ts > FP-1 graphify-normalize-sound > settings migrate applies the same normalization for fromVersion < 10"
+      ]
+    },
+    "FP-2": {
+      "codeRefs": [
+        "server/memory.ts#resolveHindsightBank",
+        "server/memory.ts#recallMemory"
+      ],
+      "propertyTests": [
+        "tests/formal/memory-wiring.formal.test.ts > FP-2 recall-tags-iff-shared-and-project > source = user if userUrlSet; project if per_project+root+derivable; else shared",
+        "tests/formal/memory-wiring.formal.test.ts > FP-2 recall-tags-iff-shared-and-project > recallMemory sends tags iff source is shared and a projectId exists"
+      ]
+    }
+  }
+}

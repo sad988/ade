@@ -1,6 +1,32 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
+/**
+ * Graphify serves Streamable HTTP at `/mcp`; the old default pointed at `/sse`,
+ * which the server answers with 404. A stored `/sse` URL on the default
+ * endpoint (localhost or 127.0.0.1, port 8889, optional trailing slash) is the
+ * legacy default and migrates to `http://localhost:8889/mcp`; every other URL —
+ * including a custom `/sse` endpoint — is returned unchanged. Unparseable input
+ * is returned unchanged as well.
+ */
+export function normalizeGraphifyUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, "");
+    if (
+      (host === "localhost" || host === "127.0.0.1") &&
+      parsed.port === "8889" &&
+      path === "/sse"
+    ) {
+      return "http://localhost:8889/mcp";
+    }
+  } catch {
+    // Not a parseable URL: keep the stored value untouched.
+  }
+  return url;
+}
+
 export const adeSettingsSchema = z.object({
   knowledgePaths: z.array(z.string()).default([]),
   defaultMaxDebateRounds: z.number().int().min(1).max(6).default(3),
@@ -24,8 +50,33 @@ export const adeSettingsSchema = z.object({
   hindsightEnabled: z.boolean().default(true),
   hindsightUrl: z.string().default("http://localhost:8888/mcp/memory/"),
   graphifyEnabled: z.boolean().default(true),
-  graphifyUrl: z.string().default("http://localhost:8889/sse"),
+  graphifyUrl: z.string().default("http://localhost:8889/mcp"),
   memoryScope: z.enum(["all_roles", "debate_only", "execution_only"]).default("all_roles"),
+  /**
+   * Which Hindsight bank ADE reads and writes (ade-config v10):
+   * - "per_project" (default): each Paseo project's own bank, derived from the
+   *   project root with the init-ai-project.sh slug rule — the same bank the
+   *   interactive session uses. An explicit `hindsightBankUrl` still wins.
+   * - "shared": the configured `hindsightUrl` bank for every project, isolated
+   *   only by `project:<id>` tags (the pre-v10 behaviour).
+   */
+  hindsightBankMode: z.enum(["per_project", "shared"]).default("per_project"),
+  /**
+   * Host→server path mappings used to translate a project root path into the
+   * path Graphify knows on its own filesystem (ade-config v10). The Graphify
+   * server runs in a container that sees the host's project directory under a
+   * different mount point (e.g. the host's `~/projects` is `/workspace`
+   * inside), while ADE agents run on the host in worktrees; the longest
+   * matching whole-segment prefix wins.
+   */
+  graphifyPathMappings: z
+    .array(
+      z.object({
+        hostPath: z.string().min(1),
+        serverPath: z.string().min(1),
+      }),
+    )
+    .default([{ hostPath: "~/projects", serverPath: "/workspace" }]),
   defaultMaxConcurrentTasks: z.number().int().min(1).max(8).default(3),
   defaultScalingMode: z.enum(["fixed", "auto"]).default("auto"),
   defaultMaxAutoConcurrency: z.number().int().min(1).max(16).default(6),
@@ -131,7 +182,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 9,
+  version: 10,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
@@ -146,6 +197,12 @@ export const adeSettings = defineSettings({
     // old default, so it is raised too; every other stored value is kept.
     if (fromVersion < 9 && raw.maxActiveRuns === 2) {
       raw.maxActiveRuns = 6;
+    }
+    // v10: Graphify moved from the (404) /sse endpoint to Streamable HTTP /mcp.
+    // Only the legacy default URL shape is rewritten; custom endpoints —
+    // including a deliberate /sse transport — are kept as stored.
+    if (fromVersion < 10 && typeof raw.graphifyUrl === "string") {
+      raw.graphifyUrl = normalizeGraphifyUrl(raw.graphifyUrl);
     }
     return adeSettingsSchema.parse(raw);
   },

@@ -97,12 +97,19 @@ export type ProjectDocScanConfigPatch = z.infer<typeof ProjectDocScanConfigPatch
 export const ProjectMemoryConfigSchema = z.object({
   enabled: z.boolean().optional(),
   hindsightEnabled: z.boolean().optional(),
-  /** Shared Hindsight bank endpoint (untouched by default; projects are isolated by tags). */
+  /** Shared Hindsight bank endpoint (the fallback bank; per-project banks derive from it). */
   hindsightUrl: z.string().optional(),
   /**
-   * Explicit opt-in override: a per-project bank URL. Using a new bank URL may
-   * create a new bank server-side on first `retain` and isolates the project
-   * from the shared bank — the UI must warn before enabling it.
+   * Bank selection: "per_project" (default) reads/writes each project's own
+   * bank — the same one the interactive session uses, derived from the Paseo
+   * project root. "shared" keeps every project on `hindsightUrl` isolated by
+   * `project:<id>` tags only.
+   */
+  hindsightBankMode: z.enum(["per_project", "shared"]).optional(),
+  /**
+   * Explicit per-project bank URL override; wins over the per-project bank and
+   * the shared bank. Using a new bank URL may create a new bank server-side on
+   * first `retain` — the UI must warn before enabling it.
    */
   hindsightBankUrl: z.string().optional(),
   /**
@@ -124,6 +131,7 @@ export const ProjectMemoryConfigPatchSchema = z.object({
   enabled: z.boolean().optional(),
   hindsightEnabled: z.boolean().optional(),
   hindsightUrl: z.string().nullable().optional(),
+  hindsightBankMode: z.enum(["per_project", "shared"]).nullable().optional(),
   hindsightBankUrl: z.string().nullable().optional(),
   hindsightAllowBankInit: z.boolean().optional(),
   graphifyEnabled: z.boolean().optional(),
@@ -179,6 +187,34 @@ export const ProjectRoleModelsPatchSchema = z.object({
   reviewer: RoleProviderSelectionSchema.nullable().optional(),
 });
 export type ProjectRoleModelsPatch = z.infer<typeof ProjectRoleModelsPatchSchema>;
+
+// ---------------------------------------------------------------------------
+// Per-project Hindsight bank slug (shared by server and client)
+// ---------------------------------------------------------------------------
+
+/**
+ * Bank slug for a project, identical to `init-ai-project.sh`:
+ * lowercase, every run of characters outside `[a-z0-9-]` becomes a single `-`,
+ * and `-` is trimmed from both ends. May return "" for names with no usable
+ * characters.
+ */
+export function projectBankSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Slug of the last segment of a project root path — the value the per-project
+ * bank derivation uses. Both `/` and `\` separators are handled so host and
+ * container paths behave the same. Returns "" for empty input.
+ */
+export function projectBankSlugForPath(rootPath: string): string {
+  const trimmed = rootPath.trim().replace(/[\\/]+$/, "");
+  const base = trimmed.split(/[\\/]/).pop() ?? "";
+  return projectBankSlug(base);
+}
 
 // ---------------------------------------------------------------------------
 // The stored record (ade-project-prefs.json)

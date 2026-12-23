@@ -359,6 +359,28 @@ export function describeRunForAgent(
   return lines.join("\n");
 }
 
+/**
+ * MEM-1: agent-facing memory hint appended to ADE agent system prompts. Names
+ * the Hindsight bank the run actually resolved to and, only when a graphify
+ * graph was detected under the project root, the Graphify-server `project_path` to
+ * pass to the graphify tools plus the base-branch caveat — the graph does not
+ * see this run's uncommitted worktree changes. Runs without a persisted
+ * memoryContext (older runs, memory resolved differently) get the generic hint.
+ */
+export function memoryHintForRun(memory: AdeRun["memoryContext"] | undefined): string {
+  if (!memory) {
+    return " Memory tools are attached: call hindsight recall before starting if prior context would help, prefer graphify query/path/explain tools for code-structure questions when a graphify-out graph exists, and retain key outcomes/decisions to hindsight when you finish.";
+  }
+  let hint = ` Memory tools are attached. This run uses the hindsight bank ${memory.bankUrl}: call hindsight recall before starting if prior context would help, and retain key outcomes/decisions to hindsight when you finish.`;
+  const graphPath = memory.graphifyProjectPath?.trim();
+  if (memory.graphPresent && graphPath) {
+    hint += ` A graphify knowledge graph exists for this project; pass project_path="${graphPath}" to the graphify query/path/explain tools for code-structure questions. The graph reflects the project base branch, not this worktree's changes.`;
+  } else {
+    hint += " No graphify knowledge graph is available for this project; do not pass project_path.";
+  }
+  return hint;
+}
+
 export function registerAdeHooks(
   server: PluginServerContext,
   deps: {
@@ -873,9 +895,7 @@ export function registerAdeHooks(
     const runForAgent = runId !== "unknown" ? store.get(runId) : null;
     const formalRoot = runForAgent?.formal?.root;
 
-    const memoryHint = hasMemory
-      ? " Memory tools are attached: call hindsight recall before starting if prior context would help, prefer graphify query/path/explain tools for code-structure questions when a graphify-out graph exists, and retain key outcomes/decisions to hindsight when you finish."
-      : "";
+    const memoryHint = hasMemory ? memoryHintForRun(runForAgent?.memoryContext) : "";
 
     const isFormalizer = role === "formalizer";
     const isInstaller = role === "installer" || setupSessionId !== undefined;

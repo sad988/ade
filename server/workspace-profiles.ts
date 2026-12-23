@@ -122,16 +122,24 @@ export class WorkspaceProfileStore {
 
   /**
    * Record/refresh a workspace profile after a run starts. Probes memory
-   * endpoints and detects instruction files + graphify graph presence.
+   * endpoints and detects instruction files + graphify graph presence. ADE
+   * worktrees carry no `graphify-out`; when `projectRootPath` (the Paseo
+   * project root) is given, its graph counts too.
    */
   async recordRun(
     target: WorkspaceTargetInput,
     memory: { hindsightUrl: string; graphifyUrl: string } | null,
     runId: string,
+    projectRootPath?: string,
   ): Promise<WorkspaceProfile> {
     const signals = await detectWorkspaceSignals(target.cwd).catch(
       () => ({ instructionFiles: [], graphifyGraphPath: undefined }) as WorkspaceSignals,
     );
+    let graphifyGraphPath = signals.graphifyGraphPath;
+    if (!graphifyGraphPath && projectRootPath?.trim()) {
+      const projectSignals = await detectWorkspaceSignals(projectRootPath).catch(() => null);
+      graphifyGraphPath = projectSignals?.graphifyGraphPath;
+    }
 
     const [hindsight, graphify] = memory
       ? await Promise.all([
@@ -149,8 +157,8 @@ export class WorkspaceProfileStore {
       name: target.name,
       isGit: target.isGit,
       instructionFiles: signals.instructionFiles,
-      hasGraphifyGraph: Boolean(signals.graphifyGraphPath),
-      graphifyGraphPath: signals.graphifyGraphPath,
+      hasGraphifyGraph: Boolean(graphifyGraphPath),
+      graphifyGraphPath,
       memoryEndpoints: { hindsight, graphify },
       runCount: (existing?.runCount ?? 0) + 1,
       lastRunAt: now,

@@ -94,7 +94,11 @@ import {
 } from "./formal";
 import {
   buildAgentMcpServers,
+  mapToGraphifyPath,
+  projectBankSlug,
   recallMemory,
+  resolveHindsightBank,
+  resolveHindsightBankUrl,
   resolveMemoryConfig,
   retainMemory,
   type AgentMemoryRole,
@@ -152,7 +156,7 @@ import {
 } from "./config-resolver";
 import { gatePolicyConfig, RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
-import type { WorkspaceProfileStore } from "./workspace-profiles";
+import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
 
 const execFileAsync = promisify(execFile);
 const AGENT_TURN_TIMEOUT_MS = 10 * 60_000;
@@ -645,6 +649,8 @@ export class AdeDebateEngine {
   >();
   /** Delivery settlements in flight, so a run's delivery step runs at most once. */
   private readonly settlingDeliveries = new Map<string, Promise<void>>();
+  /** Runs with a retain call in flight; `memoryRetain` is only written after the reply. */
+  private readonly retainingRuns = new Set<string>();
   /** Runs parked in waitForRunDependencies, woken when a predecessor's state may have changed. */
   private readonly dependencyWaiters = new Map<string, Set<() => void>>();
   /** Last delivery-settle attempt per run (throttles lazy retries from dependent waits). */
@@ -1216,6 +1222,12 @@ export class AdeDebateEngine {
     this.store.mutate(runId, (r) => {
       r.deliverySettledAt = new Date().toISOString();
     });
+    // MEM-1: retain runs only after delivery settled (commit/branch known).
+    // Fire-and-forget: a slow or down Hindsight never delays delivery or
+    // linked jobs; retainRunMemory records run.memoryRetain at most once.
+    void this.retainRunMemory(runId).catch((err) =>
+      console.error(`[ADE] retainRunMemory failed for ${runId}:`, err),
+    );
   }
 
   /** Live run first, then the archive folder (getArchived caches hits, so repeats are cheap). */
@@ -3206,6 +3218,50 @@ export class AdeDebateEngine {
       // Resolve memory integration (hindsight + graphify)
       const memoryCfg = resolveMemoryConfig(s, initialRun.config.memory);
 
+      // MEM-1: resolve the Paseo project root (never a worktree name) so the
+      // per-project Hindsight bank and the Graphify project_path match the
+      // interactive session. Persisted as run.memoryContext for retain rebuilds.
+      if (memoryCfg.enabled) {
+        const memProject = await this.resolveMemoryProject(initialRun);
+        if (memProject.projectRootPath) memoryCfg.projectRootPath = memProject.projectRootPath;
+        const bank = resolveHindsightBank(memoryCfg);
+        const root = memoryCfg.projectRootPath;
+        const signals =
+          root && memoryCfg.graphifyEnabled
+            ? await detectWorkspaceSignals(root).catch(() => null)
+            : null;
+        const graphifyProjectPath = root
+          ? (mapToGraphifyPath(root, memoryCfg.graphifyPathMappings) ?? undefined)
+          : undefined;
+        const memoryContext: NonNullable<AdeRun["memoryContext"]> = {
+          bankUrl: bank.url,
+          bankSource: bank.source,
+          ...(bank.source === "project" && root
+            ? { projectSlug: projectBankSlug(path.basename(root)) }
+            : {}),
+          ...(root ? { projectRootPath: root } : {}),
+          ...(graphifyProjectPath ? { graphifyProjectPath } : {}),
+          graphPresent: Boolean(signals?.graphifyGraphPath),
+        };
+        const prev = initialRun.memoryContext;
+        const changed =
+          !prev ||
+          prev.bankUrl !== memoryContext.bankUrl ||
+          prev.bankSource !== memoryContext.bankSource ||
+          prev.projectRootPath !== memoryContext.projectRootPath ||
+          prev.graphPresent !== memoryContext.graphPresent;
+        this.store.mutate(runId, (r) => {
+          r.memoryContext = memoryContext;
+        });
+        if (changed) {
+          this.store.appendLog(
+            runId,
+            "info",
+            `Memory project root: ${root ?? "(unknown)"}; Hindsight bank ${bank.url} (${bank.source}).`,
+          );
+        }
+      }
+
       if (resumeFrom === "start") {
         await this.prepareRunContext(runId, initialRun, s, memoryCfg, effectiveSpecMode, signal);
       }
@@ -3404,8 +3460,15 @@ export class AdeDebateEngine {
                   : `${total - completedCount} of ${total} task(s) did not complete (${failedCount} failed); without a final approval gate a partial result is not accepted or committed.`;
             }
           });
-          if (postExecRun.executions.some((e) => e.status === "completed")) {
-            await this.maybeRetainMemory(runId, memoryCfg);
+          if (!allDone && postExecRun.executions.some((e) => e.status === "completed")) {
+            // Failed run with finished tasks: retain once, without a commit
+            // (delivery never ran). Completed runs retain via settleDelivery.
+            // A memory-side exception must not mask the run's failure reason.
+            await this.retainRunMemory(runId).catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.store.appendLog(runId, "warn", `Hindsight retain skipped: ${msg}`);
+              console.error(`[ADE] retainRunMemory failed for ${runId}:`, err);
+            });
           }
           break;
         }
@@ -3457,7 +3520,6 @@ export class AdeDebateEngine {
               key: `ade-done-${runId}`,
             })
             .catch(() => {});
-          await this.maybeRetainMemory(runId, memoryCfg);
           break;
         }
 
@@ -3484,7 +3546,6 @@ export class AdeDebateEngine {
           r.status = "completed";
         });
         this.store.appendLog(runId, "info", "Run approved and completed.");
-        await this.maybeRetainMemory(runId, memoryCfg);
         break;
       }
     } catch (error) {
@@ -3548,8 +3609,15 @@ export class AdeDebateEngine {
           s,
           {
             ...(projectId ? { projectId } : {}),
-            ...(primaryTarget?.cwd ? { rootPath: primaryTarget.cwd } : {}),
-            rootDirs: initialRun.targets.map((t) => t.cwd),
+            // The Paseo project root (never the worktree) drives bank lookup
+            // and graph probing; the worktree cwd is only a fallback, and is
+            // flagged as such so it cannot seed a per-project bank slug.
+            rootPath: memoryCfg.projectRootPath ?? primaryTarget?.cwd,
+            rootIsProjectRoot: memoryCfg.projectRootPath !== undefined,
+            rootDirs: [
+              memoryCfg.projectRootPath,
+              ...initialRun.targets.map((t) => t.cwd),
+            ].filter((d): d is string => Boolean(d)),
             // Job/template memory overrides live in run.config.memory; without
             // this the probe would only see project prefs + global settings.
             memoryOverride: initialRun.config.memory ?? null,
@@ -3588,6 +3656,7 @@ export class AdeDebateEngine {
     const scanResult = await scanDocumentation({
       targets: initialRun.targets,
       primaryWorkspaceId: initialRun.primaryWorkspaceId,
+      projectRootPath: memoryCfg.projectRootPath,
       knowledgePaths: effectiveKnowledgePaths,
       referenceUrls: initialRun.referenceUrls,
       maxFiles: initialRun.config.docMaxFiles ?? s?.docMaxFiles ?? 25,
@@ -3624,6 +3693,7 @@ export class AdeDebateEngine {
               ? { hindsightUrl: memoryCfg.hindsightUrl, graphifyUrl: memoryCfg.graphifyUrl }
               : null,
             runId,
+            memoryCfg.projectRootPath,
           )
           .catch(() => {});
       }
@@ -3635,21 +3705,24 @@ export class AdeDebateEngine {
         initialRun.goal,
         ...initialRun.targets.map((t) => `${t.projectName}/${t.name}`),
       ].join("\n");
-      const memorySection = await recallMemory(memoryCfg, recallQuery, {
+      const recall = await recallMemory(memoryCfg, recallQuery, {
         signal,
         projectId: this.memoryProjectId(initialRun),
       });
-      if (memorySection) {
+      const bankUrl = resolveHindsightBankUrl(memoryCfg);
+      if (recall.kind === "ok") {
         this.store.mutate(runId, (r) => {
-          r.docsContextSummary = `${r.docsContextSummary}\n\n${memorySection}`.trim();
+          r.docsContextSummary = `${r.docsContextSummary}\n\n${recall.section}`.trim();
         });
-        this.store.appendLog(runId, "info", "Recalled hindsight memories into debate context.");
-      } else {
         this.store.appendLog(
           runId,
-          "warn",
-          "Hindsight recall unavailable or returned nothing; continuing without memory context.",
+          "info",
+          `Recalled ${recall.count} hindsight memories from ${bankUrl}.`,
         );
+      } else if (recall.kind === "empty") {
+        this.store.appendLog(runId, "info", `Hindsight recall returned 0 results from ${bankUrl}.`);
+      } else {
+        this.store.appendLog(runId, "warn", `Hindsight recall failed: ${recall.reason}`);
       }
     }
   }
@@ -3674,6 +3747,92 @@ export class AdeDebateEngine {
     return null;
   }
 
+  /**
+   * MEM-1: resolve the Paseo project this run belongs to and its root on the
+   * host — never a worktree name. Fallback order: the deferred project
+   * target's `rootPath` (captured from `paseo.projects.list` at intake), then
+   * a fresh `projects.list` match (by project id, else deepest root containing
+   * the primary target), then the project prefs `rootPath`, then the parent of
+   * `git rev-parse --git-common-dir` on the primary target (a worktree's
+   * common dir is the main repo's `.git`). Returns `{projectId, projectRootPath?}`;
+   * `projectRootPath` stays undefined when no source knows the project.
+   */
+  async resolveMemoryProject(run: AdeRun): Promise<{
+    projectId: string | null;
+    projectRootPath?: string;
+  }> {
+    const projectId = this.memoryProjectId(run);
+    const primary =
+      run.targets.find((t) => t.workspaceId === run.primaryWorkspaceId) ??
+      firstExecutionTarget(run.targets);
+    let root: string | undefined;
+
+    const deferred = run.deferredProjects?.projectTargets ?? [];
+    root =
+      (projectId ? deferred.find((pt) => pt.projectId === projectId)?.rootPath : undefined) ??
+      deferred[0]?.rootPath;
+
+    if (!root) {
+      try {
+        const res = await this.paseo.projects.list();
+        const projects = res.projects ?? [];
+        const byId = projectId
+          ? projects.find((p) => p.projectId === projectId)
+          : undefined;
+        const targetCwd = primary?.cwd;
+        const byPath = targetCwd
+          ? projects
+              .filter((p) => {
+                const r = path.resolve(p.projectRootPath);
+                const t = path.resolve(targetCwd);
+                return t === r || t.startsWith(`${r}${path.sep}`);
+              })
+              .sort((a, b) => b.projectRootPath.length - a.projectRootPath.length)[0]
+          : undefined;
+        root = (byId ?? byPath)?.projectRootPath;
+      } catch {
+        // Paseo unavailable: fall through to prefs/git.
+      }
+    }
+
+    if (!root && this.projectPrefs) {
+      const byId = projectId ? this.projectPrefs.get(projectId) : null;
+      // findByRootPath is exact-match; a worktree cwd sits inside the project
+      // root, so also accept the deepest pref root containing a target cwd.
+      const containing = run.targets
+        .map((t) => {
+          const cwd = path.resolve(t.cwd);
+          return this.projectPrefs
+            ?.list()
+            .filter((p) => {
+              const r = path.resolve(p.rootPath);
+              return cwd === r || cwd.startsWith(`${r}${path.sep}`);
+            })
+            .sort((a, b) => b.rootPath.length - a.rootPath.length)[0];
+        })
+        .find((p): p is NonNullable<typeof p> => Boolean(p));
+      root = byId?.rootPath ?? containing?.rootPath;
+    }
+
+    if (!root && primary?.cwd && primary.isGit) {
+      try {
+        const res = await this.exec("git", ["-C", primary.cwd, "rev-parse", "--git-common-dir"], {
+          cwd: primary.cwd,
+          timeoutMs: 15_000,
+        });
+        const common = res.stdout.trim();
+        if (common) {
+          const abs = path.resolve(primary.cwd, common);
+          root = path.basename(abs) === ".git" ? path.dirname(abs) : abs;
+        }
+      } catch {
+        // Not a git repository (or git missing): no project root.
+      }
+    }
+
+    return { projectId, ...(root?.trim() ? { projectRootPath: root.trim() } : {}) };
+  }
+
   /** Build config.mcpServers + ade/memory label extras for an ADE agent role. */
   private memoryAgentExtras(
     runId: string,
@@ -3694,11 +3853,41 @@ export class AdeDebateEngine {
     };
   }
 
-  /** Retain the run outcome into hindsight long-term memory (best-effort). */
-  private async maybeRetainMemory(runId: string, memory: ResolvedMemoryConfig): Promise<void> {
-    if (!memory.enabled || !memory.hindsightEnabled) return;
+  /**
+   * MEM-1: retain the run outcome into the resolved Hindsight bank, at most
+   * once per run. `run.memoryRetain` is the durable dedupe and
+   * `retainingRuns` covers the in-flight window before it is written.
+   * At-most-once includes failed attempts: a retain Hindsight rejected, or a
+   * run retained as "failed" and later resumed to completion, is never
+   * re-retained — `document_id` (`ade-run:<runId>`) is stable, so a future
+   * single retry on status change or earlier failure would be safe.
+   * The memory config is rebuilt from current settings + `run.config.memory`,
+   * then re-anchored to `run.memoryContext` (project root, explicit user bank)
+   * so the retain lands in the same bank recall used. Completed runs call this
+   * fire-and-forget after `deliverySettledAt` (commit/branch then known);
+   * failed runs with finished tasks call it directly without a commit.
+   */
+  async retainRunMemory(runId: string): Promise<void> {
     const run = this.store.get(runId);
-    if (!run) return;
+    if (!run || run.memoryRetain || this.retainingRuns.has(runId)) return;
+    this.retainingRuns.add(runId);
+    try {
+      await this.retainRunMemoryInner(runId, run);
+    } finally {
+      this.retainingRuns.delete(runId);
+    }
+  }
+
+  private async retainRunMemoryInner(runId: string, run: AdeRun): Promise<void> {
+    const values = await readSettingsValues(this.settings);
+    const memory = resolveMemoryConfig(values, run.config.memory);
+    if (run.memoryContext?.projectRootPath) {
+      memory.projectRootPath = run.memoryContext.projectRootPath;
+    }
+    if (run.memoryContext?.bankSource === "user") {
+      memory.hindsightBankUrl = run.memoryContext.bankUrl;
+    }
+    if (!memory.enabled || !memory.hindsightEnabled) return;
 
     const effectiveSpecMode = run.config.specMode ?? "embedded";
     const specBlock =
@@ -3707,7 +3896,7 @@ export class AdeDebateEngine {
         : "";
 
     const content = [
-      `ADE run "${run.title}" (${run.id}) completed.`,
+      `ADE run "${run.title}" (${run.id}) ${run.status}.`,
       `Status: ${run.status}. Consensus: ${run.consensusReached}.`,
       `Goal: ${run.goal}`,
       `Agreed plan: ${run.agreedPlanSummary || "(none)"}`,
@@ -3723,26 +3912,40 @@ export class AdeDebateEngine {
       .join("\n")
       .slice(0, 8000);
 
-    const ok = await retainMemory(memory, {
+    const projectId = this.memoryProjectId(run);
+    // Commit/branch of the delivered result come from the first delivery entry
+    // that recorded one (deliveryMode "branch" and failed runs record neither).
+    const delivered = run.delivery?.find((d) => d.commitSha || d.commit);
+    const commit = delivered?.commitSha ?? delivered?.commit;
+    const branch = delivered?.branch;
+
+    const result = await retainMemory(memory, {
       content,
       context: "ade_run",
-      projectId: this.memoryProjectId(run),
+      projectId,
+      documentId: `ade-run:${run.id}`,
       tags: ["ade", `run:${run.id}`, ...run.targets.map((t) => `ws:${t.workspaceId}`)],
       metadata: {
-        runId: run.id,
+        run_id: run.id,
         status: run.status,
-        taskCount: run.tasksPlan.length,
-        targets: run.targets.map((t) => t.cwd),
-        ...(effectiveSpecMode !== "off" && run.spec ? { specTitle: run.spec.title, specVersion: run.spec.version } : {}),
+        project: projectId ?? run.targets[0]?.projectName ?? "",
+        ...(commit ? { commit } : {}),
+        ...(branch ? { branch } : {}),
       },
     });
 
+    const at = new Date().toISOString();
+    this.store.mutate(runId, (r) => {
+      r.memoryRetain = result.ok
+        ? { status: "accepted", operationId: result.operationId, at }
+        : { status: "failed", reason: result.reason, at };
+    });
     this.store.appendLog(
       runId,
-      ok ? "info" : "warn",
-      ok
-        ? "Retained run summary to hindsight memory."
-        : "Hindsight retain failed or unavailable; memory not stored.",
+      result.ok ? "info" : "warn",
+      result.ok
+        ? `Hindsight accepted the run summary (operation ${result.operationId}); processing is asynchronous.`
+        : `Hindsight retain not accepted: ${result.reason}`,
     );
   }
 

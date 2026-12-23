@@ -486,7 +486,7 @@ describe("resolveProjectMemoryContext / ensureProjectMemory", () => {
     if ("error" in ctx) return;
     expect(ctx.memory.hindsightUrl).toBe("http://proj-hs/mcp/");
     expect(ctx.memory.hindsightAllowBankInit).toBe(true);
-    expect(ctx.memory.graphifyUrl).toBe("http://localhost:8889/sse");
+    expect(ctx.memory.graphifyUrl).toBe("http://localhost:8889/mcp");
     const echo = memoryConfigEcho(ctx.memory);
     expect(echo.sharedBank).toBe(true);
     expect(echo.bankUrl).toBe("http://proj-hs/mcp/");

@@ -16,6 +16,7 @@ import {
   RUN_PRIORITY_DEFAULT,
   type UnstartedQueuedRunProbe,
 } from "../../shared/contracts";
+import { projectBankSlugForPath } from "../../shared/project-config";
 import type { BadgeTone } from "../components/StatusBadge";
 import { GATE_POLICY_OPTIONS } from "./queue-helpers";
 
@@ -430,7 +431,21 @@ export function summarizeProjectPrefs(pref: ProjectPrefs | null | undefined): st
       bits.push("bật");
       if (mem.hindsightEnabled === false) bits.push("Hindsight tắt");
       else {
-        bits.push(mem.hindsightBankUrl ? "Hindsight ngân hàng riêng" : "Hindsight ngân hàng chung (gắn thẻ project)");
+        if (mem.hindsightBankUrl) {
+          bits.push("Hindsight ngân hàng riêng");
+        } else if (mem.hindsightBankMode === "shared") {
+          bits.push("Hindsight ngân hàng chung (gắn thẻ project)");
+        } else if (mem.hindsightBankMode === "per_project") {
+          const slug = projectBankSlugForPath(pref.rootPath);
+          bits.push(
+            slug
+              ? `Hindsight ngân hàng theo dự án (${slug})`
+              : "Hindsight ngân hàng theo dự án",
+          );
+        } else {
+          // No project-level mode: the run inherits the global setting.
+          bits.push("Hindsight ngân hàng theo cài đặt chung");
+        }
         if (mem.hindsightAllowBankInit === true) bits.push("cho phép khởi tạo ngân hàng trống");
       }
       if (mem.graphifyEnabled === false) bits.push("Graphify tắt");
