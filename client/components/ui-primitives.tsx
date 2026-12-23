@@ -2,6 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { MOBILE_CHIP_HEIGHT, MOBILE_MIN_TOUCH, hitSlopFor } from "../lib/mobile-helpers";
 import { radius, spacing, withAlpha } from "../lib/ui-tokens";
 
 /** Semantic tone shared by badges, chips, dots and pills. */
@@ -50,6 +51,7 @@ export function ActionButton({
   variant = "secondary",
   disabled,
   compact,
+  touch,
   accessibilityLabel,
 }: {
   label?: string;
@@ -59,6 +61,11 @@ export function ActionButton({
   variant?: "primary" | "secondary" | "ghost" | "danger";
   disabled?: boolean;
   compact?: boolean;
+  /**
+   * Compact-screen mode: the button grows to a 44 px touch target.
+   * (`compact` means "small button" — do not confuse the two.)
+   */
+  touch?: boolean;
   /** Required for icon-only buttons; falls back to label, then icon name. */
   accessibilityLabel?: string;
 }) {
@@ -79,6 +86,9 @@ export function ActionButton({
         gap: spacing.xs,
         paddingHorizontal: compact ? spacing.md : spacing.lg,
         paddingVertical: compact ? spacing.xs + 1 : spacing.sm + 2,
+        minHeight: touch ? MOBILE_MIN_TOUCH : undefined,
+        minWidth: touch && !label ? MOBILE_MIN_TOUCH : undefined,
+        justifyContent: touch ? "center" : undefined,
         borderRadius: radius.md,
         borderWidth: variant === "ghost" ? 0 : 1,
         borderColor: primary || danger ? accent : theme.colors.border,
@@ -168,12 +178,18 @@ export function SearchBar({
   placeholder,
   theme,
   autoFocus,
+  touch,
 }: {
   value: string;
   onChangeText: (text: string) => void;
   placeholder?: string;
   theme: PluginTheme;
   autoFocus?: boolean;
+  /**
+   * Compact-screen mode: 44 px tall and 16 px input text (iOS zooms inputs
+   * under 16 px on focus).
+   */
+  touch?: boolean;
 }) {
   return (
     <View
@@ -182,6 +198,7 @@ export function SearchBar({
         alignItems: "center",
         gap: spacing.xs,
         paddingHorizontal: spacing.md,
+        minHeight: touch ? MOBILE_MIN_TOUCH : undefined,
         borderRadius: radius.md,
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -200,8 +217,9 @@ export function SearchBar({
         style={{
           flex: 1,
           color: theme.colors.foreground,
-          fontSize: theme.fontSize?.sm ?? 12,
-          paddingVertical: spacing.sm,
+          // 16 px on compact so iOS Safari does not auto-zoom on focus.
+          fontSize: touch ? 16 : theme.fontSize?.sm ?? 12,
+          paddingVertical: touch ? 0 : spacing.sm,
         }}
       />
       {value ? (
@@ -209,7 +227,13 @@ export function SearchBar({
           accessibilityRole="button"
           accessibilityLabel="Xóa tìm kiếm"
           onPress={() => onChangeText("")}
-          hitSlop={6}
+          // Touch mode already renders a 44x44 button — no slop needed.
+          hitSlop={touch ? undefined : 6}
+          style={
+            touch
+              ? { width: MOBILE_MIN_TOUCH, height: MOBILE_MIN_TOUCH, alignItems: "center", justifyContent: "center" }
+              : undefined
+          }
         >
           <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
         </Pressable>
@@ -225,6 +249,7 @@ export function FilterChip({
   onPress,
   theme,
   tone = "accent",
+  touch,
 }: {
   label: string;
   count?: number;
@@ -232,29 +257,55 @@ export function FilterChip({
   onPress: () => void;
   theme: PluginTheme;
   tone?: UiTone;
+  /**
+   * Compact-screen mode: 36 px visual pill + hitSlop to a 44 px touch
+   * target, and the selected state switches to an accent background with
+   * `accentForeground` text (accent-colored text on surface fails contrast).
+   * Keep >= 8 px between adjacent chips so hit areas never overlap.
+   */
+  touch?: boolean;
 }) {
-  const colors = toneColors(theme, active ? tone : "neutral");
+  const colors = toneColors(theme, active && !touch ? tone : "neutral");
+  // Vertical-only slop (prototype .chip::after inset -4px 0): horizontal
+  // neighbors sit closer than 8 px, so horizontal slop would overlap them.
+  const chipSlop = touch ? hitSlopFor(MOBILE_CHIP_HEIGHT) : 0;
+  const selected = Boolean(active);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityState={{ selected: Boolean(active) }}
+      accessibilityState={{ selected }}
       onPress={onPress}
+      hitSlop={touch ? { top: chipSlop, bottom: chipSlop } : 0}
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
+        justifyContent: touch ? "center" : undefined,
         gap: spacing.xs,
+        height: touch ? MOBILE_CHIP_HEIGHT : undefined,
         paddingHorizontal: spacing.md,
-        paddingVertical: spacing.xs + 1,
+        paddingVertical: touch ? 0 : spacing.xs + 1,
         borderRadius: radius.pill,
         borderWidth: 1,
-        borderColor: active ? colors.border : theme.colors.border,
-        backgroundColor: active ? colors.bg : theme.colors.surface1,
+        borderColor: selected
+          ? touch
+            ? theme.colors.accent
+            : colors.border
+          : theme.colors.border,
+        backgroundColor: selected
+          ? touch
+            ? theme.colors.accent
+            : colors.bg
+          : theme.colors.surface1,
         opacity: pressed ? 0.75 : 1,
       })}
     >
       <Text
         style={{
-          color: active ? colors.fg : theme.colors.foregroundMuted,
+          color: selected
+            ? touch
+              ? theme.colors.accentForeground
+              : colors.fg
+            : theme.colors.foregroundMuted,
           fontSize: theme.fontSize?.sm ?? 12,
           fontWeight: active ? "700" : "600",
         }}
@@ -266,10 +317,24 @@ export function FilterChip({
           style={{
             paddingHorizontal: spacing.xs,
             borderRadius: radius.pill,
-            backgroundColor: active ? withAlpha(colors.fg, 0.16) : theme.colors.surface2,
+            backgroundColor: selected
+              ? touch
+                ? withAlpha(theme.colors.accentForeground, 0.22)
+                : withAlpha(colors.fg, 0.16)
+              : theme.colors.surface2,
           }}
         >
-          <Text style={{ color: active ? colors.fg : theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700" }}>
+          <Text
+            style={{
+              color: selected
+                ? touch
+                  ? theme.colors.accentForeground
+                  : colors.fg
+                : theme.colors.foregroundMuted,
+              fontSize: 10,
+              fontWeight: "700",
+            }}
+          >
             {count}
           </Text>
         </View>

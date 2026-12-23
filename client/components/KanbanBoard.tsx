@@ -48,11 +48,13 @@ function ProjectFilterChip({
   selected,
   onSelect,
   theme,
+  compact = false,
 }: {
   projectRef: ProjectRef;
   selected: boolean;
   onSelect: (id: string, name: string) => void;
   theme: Theme;
+  compact?: boolean;
 }) {
   const snap = useProject(projectRef, (p) => ({ id: p.ref.id, name: p.displayName }));
   if (!snap) return null;
@@ -68,12 +70,20 @@ function ProjectFilterChip({
         borderRadius: 999,
         borderWidth: 1,
         borderColor: selected ? theme.colors.accent : theme.colors.border,
-        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+        backgroundColor: selected
+          ? compact
+            ? theme.colors.accent
+            : theme.colors.surface2
+          : theme.colors.surface0,
       }}
     >
       <Text
         style={{
-          color: selected ? theme.colors.accent : theme.colors.foreground,
+          color: selected
+            ? compact
+              ? theme.colors.accentForeground
+              : theme.colors.accent
+            : theme.colors.foreground,
           fontSize: smSize,
           fontWeight: "600",
         }}
@@ -843,12 +853,22 @@ export function KanbanBoard({
             borderRadius: 999,
             borderWidth: 1,
             borderColor: projectFilter === null ? theme.colors.accent : theme.colors.border,
-            backgroundColor: projectFilter === null ? theme.colors.surface2 : theme.colors.surface0,
+            backgroundColor:
+              projectFilter === null
+                ? compact
+                  ? theme.colors.accent
+                  : theme.colors.surface2
+                : theme.colors.surface0,
           }}
         >
           <Text
             style={{
-              color: projectFilter === null ? theme.colors.accent : theme.colors.foreground,
+              color:
+                projectFilter === null
+                  ? compact
+                    ? theme.colors.accentForeground
+                    : theme.colors.accent
+                  : theme.colors.foreground,
               fontSize: smSize,
               fontWeight: "600",
             }}
@@ -861,6 +881,7 @@ export function KanbanBoard({
             key={ref.key}
             projectRef={ref}
             theme={theme}
+            compact={compact}
             selected={projectFilter?.id === ref.id}
             onSelect={(id, name) => setProjectFilter({ id, name })}
           />
@@ -875,19 +896,33 @@ export function KanbanBoard({
             paddingVertical: 4,
             borderRadius: 999,
             borderWidth: 1,
-            borderColor: includeFailed ? theme.colors.border : theme.colors.border,
-            backgroundColor: includeFailed ? theme.colors.surface2 : "transparent",
+            borderColor: theme.colors.border,
+            backgroundColor: includeFailed
+              ? compact
+                ? theme.colors.accent
+                : theme.colors.surface2
+              : "transparent",
           }}
         >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+          <Text
+            style={{
+              color: includeFailed
+                ? compact
+                  ? theme.colors.accentForeground
+                  : theme.colors.foregroundMuted
+                : theme.colors.foregroundMuted,
+              fontSize: smSize,
+            }}
+          >
             {includeFailed ? "Ẩn Lỗi/Hủy" : "Hiện Lỗi/Hủy"}
           </Text>
         </Pressable>
       </View>
 
-      {/* Compact: column tabs */}
+      {/* Compact: column tabs — flexGrow: 0 keeps the strip at content height
+          inside the column flex parent (same fix as RunDetailView's tab strip). */}
       {compact ? (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
           <View style={{ flexDirection: "row", gap: 6 }}>
             {columns.map((col) => {
               const on = col.id === activeTab;
@@ -902,13 +937,15 @@ export function KanbanBoard({
                     paddingVertical: 5,
                     borderRadius: 999,
                     borderWidth: 1,
+                    // Compact: accent text on surface fails contrast — the
+                    // selected tab gets the accent background instead.
                     borderColor: on ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: on ? theme.colors.surface2 : theme.colors.surface0,
+                    backgroundColor: on ? theme.colors.accent : theme.colors.surface0,
                   }}
                 >
                   <Text
                     style={{
-                      color: on ? theme.colors.accent : theme.colors.foreground,
+                      color: on ? theme.colors.accentForeground : theme.colors.foreground,
                       fontSize: smSize,
                       fontWeight: "600",
                     }}
