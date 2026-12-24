@@ -17,6 +17,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "lint": "deslop-please --allow deslop.allow",
+    "lint:update-allow": "deslop-please --update-allow deslop.allow",
+    "check": "npm run typecheck && npm run lint && npm test",
     "test:proofs": "vitest run tests/proofs.antt.test.ts tests/proofs-model.test.ts"
   },
   "devDependencies": {

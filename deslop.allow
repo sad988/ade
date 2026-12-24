@@ -1,0 +1,31 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+module-cycle ade/client/components,ade/client/lib
+shallow-module ade/client/lib
+shallow-module ade/shared
+wide-directory client/components/
+wide-directory server/
+wide-directory tests/
+long-file server/debate-engine.ts
+long-file tests/continuous.test.ts
+time-in-test ade/tests/continuous-extras.test/waitFor
+time-in-test ade/tests/continuous.test/makeFakePaseo
+time-in-test ade/tests/continuous.test/startFakeMcp
+time-in-test ade/tests/continuous.test/waitFor
+time-in-test ade/tests/formal.test/runLifecycle
+time-in-test ade/tests/formal.test/waitForTerminal
+time-in-test ade/tests/formal/task-2.formal.test/waitFor
+time-in-test ade/tests/forum.test/sleep
+time-in-test ade/tests/kanban.test/waitFor
+time-in-test ade/tests/memory-wiring.test/startFakeMcp
+time-in-test ade/tests/provider-fallback-engine.test/waitFor
+time-in-test ade/tests/spec-debate.test/waitForTerminalRun
+time-in-test tests/ade.test.ts
+time-in-test tests/continuous-extras.test.ts
+time-in-test tests/continuous.test.ts
+time-in-test tests/formal/task-2.formal.test.ts
+time-in-test tests/foundation.test.ts
+time-in-test tests/kanban.test.ts
+time-in-test tests/provider-fallback-engine.test.ts
+time-in-test tests/provider-fallback.test.ts
+time-in-test tests/spec-debate.test.ts
