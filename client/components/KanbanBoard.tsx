@@ -7,7 +7,6 @@ import { PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import {
   type AdeRun,
   type AdeRunSummary,
-  type KanbanColumn,
   type QueueState,
   cancelRunRpc,
   getRunRpc,
@@ -20,6 +19,7 @@ import {
 } from "../../shared/contracts";
 import {
   canEditTodoRun,
+  dropTargetForInsertIndex,
   kanbanBoardColumns,
   kanbanDropAction,
   KANBAN_LOOP_STATE_META,
@@ -34,6 +34,7 @@ import {
 } from "../lib/kanban-helpers";
 import { relativeTime } from "../lib/queue-helpers";
 import { CreateTicketModal } from "./CreateTicketModal";
+import { MobileKanban } from "./mobile-kanban";
 import { useQueueState } from "./QueueView";
 import { StatusBadge, type BadgeTone } from "./StatusBadge";
 
@@ -48,13 +49,11 @@ function ProjectFilterChip({
   selected,
   onSelect,
   theme,
-  compact = false,
 }: {
   projectRef: ProjectRef;
   selected: boolean;
   onSelect: (id: string, name: string) => void;
   theme: Theme;
-  compact?: boolean;
 }) {
   const snap = useProject(projectRef, (p) => ({ id: p.ref.id, name: p.displayName }));
   if (!snap) return null;
@@ -70,20 +69,12 @@ function ProjectFilterChip({
         borderRadius: 999,
         borderWidth: 1,
         borderColor: selected ? theme.colors.accent : theme.colors.border,
-        backgroundColor: selected
-          ? compact
-            ? theme.colors.accent
-            : theme.colors.surface2
-          : theme.colors.surface0,
+        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
       }}
     >
       <Text
         style={{
-          color: selected
-            ? compact
-              ? theme.colors.accentForeground
-              : theme.colors.accent
-            : theme.colors.foreground,
+          color: selected ? theme.colors.accent : theme.colors.foreground,
           fontSize: smSize,
           fontWeight: "600",
         }}
@@ -501,12 +492,18 @@ export function KanbanBoard({
   host,
   compact = false,
   onOpenRun,
+  onImportFile,
+  onOpenFullForm,
 }: {
   theme: Theme;
   host: PluginHostProps["host"];
   /** 400 px layout: column tabs on top, one column at a time. */
   compact?: boolean;
   onOpenRun: (runId: string) => void;
+  /** Compact only: "Nhập việc từ file" row target (e.g. the Queue view). */
+  onImportFile?: () => void;
+  /** Compact only: "Mở form đầy đủ" row target (e.g. the compose flow). */
+  onOpenFullForm?: () => void;
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -533,7 +530,6 @@ export function KanbanBoard({
 
   const [includeFailed, setIncludeFailed] = useState(true);
   const [projectFilter, setProjectFilter] = useState<{ id: string; name: string } | null>(null);
-  const [activeTab, setActiveTab] = useState<KanbanColumn>("todo");
   const [modal, setModal] = useState<
     { mode: "create" } | { mode: "edit"; runId: string } | null
   >(null);
@@ -619,15 +615,7 @@ export function KanbanBoard({
 
   const applyDrop = (runId: string, insertIndex: number) => {
     const others = todoOrder.filter((id) => id !== runId);
-    let hoverRunId: string | null = null;
-    let position: "before" | "after" | null = null;
-    if (insertIndex < others.length) {
-      hoverRunId = others[insertIndex]!;
-      position = "before";
-    } else if (others.length > 0) {
-      hoverRunId = others[others.length - 1]!;
-      position = "after";
-    }
+    const { hoverRunId, position } = dropTargetForInsertIndex(others, insertIndex);
     const plan: KanbanDropPlan | null = kanbanDropAction({
       dragRunId: runId,
       fromColumn: "todo",
@@ -644,6 +632,34 @@ export function KanbanBoard({
     reorderMutation.mutate({ runId, targetRunId: plan.targetRunId, position: plan.position });
   };
   dropRef.current = applyDrop;
+
+  // Compact layout: hand off to the mobile board. Every hook above already ran,
+  // so the compact/desktop split never changes hook order.
+  if (compact) {
+    return (
+      <MobileKanban
+        theme={theme}
+        host={host}
+        runs={runs}
+        queue={queue}
+        ping={ping}
+        columns={columns}
+        projectRefs={projectRefs}
+        projectFilter={projectFilter}
+        onProjectFilter={setProjectFilter}
+        includeFailed={includeFailed}
+        onIncludeFailed={setIncludeFailed}
+        onTogglePause={() => pauseMutation.mutate(!queue?.paused)}
+        pausePending={pauseMutation.isPending}
+        waitingPosition={waitingPosition}
+        todoDetailById={todoDetailById}
+        todoOrder={todoOrder}
+        onOpenRun={onOpenRun}
+        onImportFile={onImportFile}
+        onOpenFullForm={onOpenFullForm}
+      />
+    );
+  }
 
   /** ↑/↓ fallback: swap the ticket one slot up or down the TODO order. */
   const moveTodo = (runId: string, dir: -1 | 1) => {
@@ -730,7 +746,7 @@ export function KanbanBoard({
       <View
         key={col.id}
         style={{
-          width: compact ? ("100%" as const) : 240,
+          width: 240,
           flexShrink: 0,
           gap: 8,
         }}
@@ -767,9 +783,6 @@ export function KanbanBoard({
       </View>
     );
   };
-
-  const activeColumn = columns.find((c) => c.id === activeTab) ?? columns[0];
-  const visibleColumns = compact && activeColumn ? [activeColumn] : columns;
 
   return (
     <View style={{ flex: 1, gap: 10 }}>
@@ -854,21 +867,12 @@ export function KanbanBoard({
             borderWidth: 1,
             borderColor: projectFilter === null ? theme.colors.accent : theme.colors.border,
             backgroundColor:
-              projectFilter === null
-                ? compact
-                  ? theme.colors.accent
-                  : theme.colors.surface2
-                : theme.colors.surface0,
+              projectFilter === null ? theme.colors.surface2 : theme.colors.surface0,
           }}
         >
           <Text
             style={{
-              color:
-                projectFilter === null
-                  ? compact
-                    ? theme.colors.accentForeground
-                    : theme.colors.accent
-                  : theme.colors.foreground,
+              color: projectFilter === null ? theme.colors.accent : theme.colors.foreground,
               fontSize: smSize,
               fontWeight: "600",
             }}
@@ -881,7 +885,6 @@ export function KanbanBoard({
             key={ref.key}
             projectRef={ref}
             theme={theme}
-            compact={compact}
             selected={projectFilter?.id === ref.id}
             onSelect={(id, name) => setProjectFilter({ id, name })}
           />
@@ -897,20 +900,12 @@ export function KanbanBoard({
             borderRadius: 999,
             borderWidth: 1,
             borderColor: theme.colors.border,
-            backgroundColor: includeFailed
-              ? compact
-                ? theme.colors.accent
-                : theme.colors.surface2
-              : "transparent",
+            backgroundColor: includeFailed ? theme.colors.surface2 : "transparent",
           }}
         >
           <Text
             style={{
-              color: includeFailed
-                ? compact
-                  ? theme.colors.accentForeground
-                  : theme.colors.foregroundMuted
-                : theme.colors.foregroundMuted,
+              color: theme.colors.foregroundMuted,
               fontSize: smSize,
             }}
           >
@@ -919,60 +914,14 @@ export function KanbanBoard({
         </Pressable>
       </View>
 
-      {/* Compact: column tabs — flexGrow: 0 keeps the strip at content height
-          inside the column flex parent (same fix as RunDetailView's tab strip). */}
-      {compact ? (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            {columns.map((col) => {
-              const on = col.id === activeTab;
-              return (
-                <Pressable
-                  key={col.id}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: on }}
-                  onPress={() => setActiveTab(col.id)}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    // Compact: accent text on surface fails contrast — the
-                    // selected tab gets the accent background instead.
-                    borderColor: on ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: on ? theme.colors.accent : theme.colors.surface0,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: on ? theme.colors.accentForeground : theme.colors.foreground,
-                      fontSize: smSize,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {col.label} ({col.runs.length})
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </ScrollView>
-      ) : null}
-
       {/* Columns */}
-      {compact ? (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 8, paddingBottom: 16 }}>
-          {visibleColumns.map(renderColumn)}
-        </ScrollView>
-      ) : (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator
-          contentContainerStyle={{ gap: 12, paddingBottom: 8 }}
-        >
-          {visibleColumns.map(renderColumn)}
-        </ScrollView>
-      )}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator
+        contentContainerStyle={{ gap: 12, paddingBottom: 8 }}
+      >
+        {columns.map(renderColumn)}
+      </ScrollView>
 
       {modal ? (
         <CreateTicketModal

@@ -872,6 +872,11 @@ export function AdeScreen(props: PluginScreenProps) {
               host={host}
               compact={layout.compact}
               onOpenRun={openRun}
+              onImportFile={() => setView("queue")}
+              onOpenFullForm={() => {
+                setView("runs");
+                startNewRun();
+              }}
             />
           </View>
         );
