@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AdeRun,
+  type AdeRunSummary,
   type ProjectPrefs,
   getProjectConfigRpc,
   getQueueRpc,
@@ -16,6 +17,7 @@ import {
 } from "../../shared/contracts";
 import { deriveTicketTitle } from "../../shared/kanban";
 import { canEditTodoRun, PRIORITY_OPTIONS, summarizeProjectPrefs } from "../lib/kanban-helpers";
+import { MobileCreateJobSheet } from "./mobile-create-job";
 
 type Theme = PluginHostProps["theme"];
 
@@ -65,7 +67,7 @@ function ProjectChip({
 }
 
 /** Inherited project-config summary box shown when a project is selected. */
-function InheritedConfigSummary({
+export function InheritedConfigSummary({
   theme,
   host,
   projectRef,
@@ -129,7 +131,7 @@ function InheritedConfigSummary({
  * the server re-checks `isUnstartedQueuedRun`, and the modal mirrors that guard
  * with `canEditTodoRun` so started/resumed tickets cannot be edited.
  */
-export function CreateTicketModal({
+function DesktopCreateTicketModal({
   theme,
   host,
   editRunId = null,
@@ -446,4 +448,45 @@ export function CreateTicketModal({
       </Modal.Content>
     </Modal>
   );
+}
+
+/**
+ * Create/edit ticket surface. `compact` renders the mobile sheet
+ * (MobileCreateJobSheet); every other caller gets the unchanged desktop modal.
+ * All new props are optional so existing callers (Queue, Runs via MOB-4) keep
+ * working: `runs` feeds the "Chạy sau việc khác" picker and is fetched with the
+ * shared runs query when absent.
+ */
+export function CreateTicketModal({
+  compact = false,
+  onImportFile,
+  onOpenFullForm,
+  runs,
+  ...rest
+}: {
+  theme: Theme;
+  host: PluginHostProps["host"];
+  editRunId?: string | null;
+  defaultProjectId?: string | null;
+  onClose: () => void;
+  onSaved?: (run: AdeRun) => void;
+  /** Compact only: offer "Nhập việc từ file" (shown only when provided). */
+  onImportFile?: () => void;
+  /** Compact only: offer "Mở form đầy đủ" (shown only when provided). */
+  onOpenFullForm?: () => void;
+  /** Compact only: run list for the dependsOn picker. */
+  runs?: AdeRunSummary[];
+  compact?: boolean;
+}) {
+  if (compact) {
+    return (
+      <MobileCreateJobSheet
+        {...rest}
+        onImportFile={onImportFile}
+        onOpenFullForm={onOpenFullForm}
+        runs={runs}
+      />
+    );
+  }
+  return <DesktopCreateTicketModal {...rest} />;
 }

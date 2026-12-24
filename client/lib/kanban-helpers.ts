@@ -330,6 +330,26 @@ export function todoDropPlan(
 }
 
 /**
+ * Convert an insertion slot among `others` (the TODO ids minus the dragged run)
+ * into the (hoverRunId, position) pair `kanbanDropAction` expects: before the
+ * card at the slot, or after the last card when appending. Empty `others`
+ * yields a null target (nothing to reorder against).
+ */
+export function dropTargetForInsertIndex(
+  others: readonly string[],
+  insertIndex: number,
+): { hoverRunId: string | null; position: "before" | "after" | null } {
+  const i = Math.max(0, Math.min(others.length, insertIndex));
+  if (i < others.length) {
+    return { hoverRunId: others[i]!, position: "before" };
+  }
+  if (others.length > 0) {
+    return { hoverRunId: others[others.length - 1]!, position: "after" };
+  }
+  return { hoverRunId: null, position: null };
+}
+
+/**
  * Decide what a drag released over `columnId` should do. Cards are only draggable
  * from TODO; releasing anywhere else is rejected with a human-readable reason.
  */
