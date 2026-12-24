@@ -33,7 +33,7 @@ export interface HindsightEnsureResult {
   bankCheck?: HindsightBankCheck;
   /** True iff `hindsightAllowBankInit === true` AND get_bank returned okEmpty. */
   updateBank: boolean;
-  /** Whether retain/recall may proceed for this project (non-blocking either way). */
+  /** Whether the bank is usable for this project (non-blocking either way). */
   retain: boolean;
   /** Hard guarantees: ADE never deletes or clears bank contents. */
   deleteBank: false;

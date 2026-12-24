@@ -369,9 +369,11 @@ export function describeRunForAgent(
  */
 export function memoryHintForRun(memory: AdeRun["memoryContext"] | undefined): string {
   if (!memory) {
-    return " Memory tools are attached: call hindsight recall before starting if prior context would help, prefer graphify query/path/explain tools for code-structure questions when a graphify-out graph exists, and retain key outcomes/decisions to hindsight when you finish.";
+    return " Memory tools are attached: call hindsight recall before starting if prior context would help, prefer graphify query/path/explain tools for code-structure questions when a graphify-out graph exists. Hindsight is read-only here: do not try to store anything in it.";
   }
-  let hint = ` Memory tools are attached. This run uses the hindsight bank ${memory.bankUrl}: call hindsight recall before starting if prior context would help, and retain key outcomes/decisions to hindsight when you finish.`;
+  let hint = memory.bankUrl
+    ? ` Memory tools are attached. This run uses the hindsight bank ${memory.bankUrl}: call hindsight recall before starting if prior context would help. Hindsight is read-only here: do not try to store anything in it.`
+    : " This project has no hindsight bank.";
   const graphPath = memory.graphifyProjectPath?.trim();
   if (memory.graphPresent && graphPath) {
     hint += ` A graphify knowledge graph exists for this project; pass project_path="${graphPath}" to the graphify query/path/explain tools for code-structure questions. The graph reflects the project base branch, not this worktree's changes.`;

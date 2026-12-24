@@ -550,7 +550,7 @@ export const AdeRunSchema = z.object({
       graphPresent: z.boolean(),
     })
     .optional(),
-  /** MEM-1: outcome of the run-summary retain (at most one per run). */
+  /** Outcome of the run-summary retain on runs from before it was removed; no longer written. */
   memoryRetain: z
     .object({
       status: z.enum(["accepted", "failed"]),

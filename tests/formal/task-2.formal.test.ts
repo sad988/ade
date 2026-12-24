@@ -7,25 +7,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdeRun, WorkspaceTargetInput } from "../../shared/contracts";
 import { adeSettingsSchema } from "../../shared/settings";
 import { AdeDebateEngine } from "../../server/debate-engine";
-import { recallMemory, resolveMemoryConfig, retainMemory, type ResolvedMemoryConfig } from "../../server/memory";
+import { recallMemory, resolveMemoryConfig, type ResolvedMemoryConfig } from "../../server/memory";
 import { AdeRunStore } from "../../server/store";
 
 /**
- * Property tests for the proved AnTT model in `formal/src/Lib.antt`
- * (conformance/task-2.json):
- * - FP-3 `retain-success-iff-accepted`: retainMemory accepts iff the reply was
- *   received without isError, carried status "accepted" and a non-empty
- *   operation_id; success is never inferred from transport alone.
+ * Property tests for the AnTT model archived in
+ * `formal/runs/ade-mxzjy5gg-vuu6k` (conformance/task-2.json):
  * - FP-4 `recall-ok-implies-nonempty`: recallMemory classifies a failed call or
  *   unusable reply as error, a valid reply whose items format to zero lines as
  *   empty, and any with formatted lines as ok — ok implies a successful call
  *   and count equals the number of lines injected into the brief.
- * - FP-5 `retain-at-most-once-after-enable`: across repeated settleDelivery
- *   calls and direct retainRunMemory calls on a failed-terminal run (the
- *   settle/resume/retainAttempt/failTerminal events of the model) a run
- *   retains at most once and only once retention is enabled — after
- *   deliverySettledAt for completed runs, or after the failed-terminal retain
- *   path; run.memoryRetain is the durable dedupe.
+ * - FP-3 and FP-5 described the run-summary retain. ADE no longer writes to
+ *   Hindsight, so both are replaced by the stronger property that no lifecycle
+ *   event ever produces a retain call.
  */
 
 function memoryWith(patch: Partial<ResolvedMemoryConfig>): ResolvedMemoryConfig {
@@ -56,103 +50,6 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 80
     await new Promise((r) => setTimeout(r, 15));
   }
 }
-
-// ---------------------------------------------------------------------------
-// FP-3 retain-success-iff-accepted
-// ---------------------------------------------------------------------------
-
-describe("FP-3 retain-success-iff-accepted", () => {
-  type ReplyCase = {
-    label: string;
-    /** HTTP/RPC layer delivered a result envelope (model: received). */
-    received: boolean;
-    /** MCP result carried isError (model: isError). */
-    isError: boolean;
-    /** Parsed reply status field (model: statusAccepted = status === "accepted"). */
-    status: string | null;
-    /** Parsed reply operation_id (model: hasOperationId = non-empty string). */
-    operationId: string | null;
-    /** Non-JSON-RPC failure (HTTP error / rpc error) — received=false. */
-    rpcError?: boolean;
-    /** Tool text payload that is not the expected JSON object. */
-    rawText?: string;
-  };
-
-  const cases: ReplyCase[] = [];
-  for (const received of [true, false]) {
-    for (const isError of [true, false]) {
-      for (const status of ["accepted", "error", "queued", null] as const) {
-        for (const operationId of ["op-1", "  ", null] as const) {
-          cases.push({
-            label: `received=${received} isError=${isError} status=${status} opId=${JSON.stringify(operationId)}`,
-            received,
-            isError,
-            status,
-            operationId,
-          });
-        }
-      }
-    }
-  }
-  cases.push(
-    { label: "rpc error", received: false, isError: false, status: null, operationId: null, rpcError: true },
-    { label: "non-JSON reply", received: true, isError: false, status: null, operationId: null, rawText: "OK-ish" },
-    { label: "JSON array reply", received: true, isError: false, status: null, operationId: null, rawText: "[1,2]" },
-    { label: "accepted but whitespace opId", received: true, isError: false, status: "accepted", operationId: "   " },
-  );
-
-  it("retainMemory ok iff received && !isError && status accepted && operation_id present", async () => {
-    for (const c of cases) {
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-          const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string; id?: number };
-          const rpc = (result: unknown) =>
-            new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 2, result }), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            });
-          if (body.method === "initialize") {
-            return rpc({ protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "f", version: "0" } });
-          }
-          if (c.rpcError) {
-            return new Response(
-              JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 2, error: { code: -32000, message: "boom" } }),
-              { status: 200, headers: { "Content-Type": "application/json" } },
-            );
-          }
-          if (!c.received) return new Response("oops", { status: 500 });
-          if (c.isError) {
-            return rpc({
-              isError: true,
-              content: [{ type: "text", text: JSON.stringify({ status: c.status, operation_id: c.operationId }) }],
-            });
-          }
-          const text =
-            c.rawText ??
-            JSON.stringify({ status: c.status, operation_id: c.operationId, message: "m" });
-          return rpc({ content: [{ type: "text", text }] });
-        }),
-      );
-
-      const result = await retainMemory(memoryWith({ hindsightUrl: "http://bank:1/mcp/memory/" }), {
-        content: "run summary",
-        documentId: "ade-run:r1",
-      });
-
-      const statusAccepted = c.status === "accepted";
-      const hasOperationId = typeof c.operationId === "string" && c.operationId.trim().length > 0;
-      const expectedOk = c.received && !c.isError && statusAccepted && hasOperationId;
-      expect(result.ok, c.label).toBe(expectedOk);
-      if (result.ok) {
-        // retainOutcomeAccepted → retainSuccessLogged: ok carries the operation id.
-        expect(result.operationId.length).toBeGreaterThan(0);
-      } else {
-        expect(result.reason.length).toBeGreaterThan(0);
-      }
-    }
-  });
-});
 
 // ---------------------------------------------------------------------------
 // FP-4 recall-ok-implies-nonempty
@@ -275,7 +172,7 @@ describe("FP-4 recall-ok-implies-nonempty", () => {
 });
 
 // ---------------------------------------------------------------------------
-// FP-5 retain-at-most-once-after-settle
+// No lifecycle event writes to Hindsight (replaces FP-3 and FP-5)
 // ---------------------------------------------------------------------------
 
 interface FakeMcp {
@@ -378,8 +275,8 @@ function fpRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
   };
 }
 
-describe("FP-5 retain-at-most-once-after-enable", () => {
-  it("settle/resume/retainAttempt/failTerminal events retain at most once, only once enabled", async () => {
+describe("ADE never writes to Hindsight", () => {
+  it("settling completed, failed and running runs sends no retain call", async () => {
     const fake = await startFakeMcp();
     fakeMcpServers.push(fake);
     const dir = await makeTmpDir();
@@ -410,19 +307,18 @@ describe("FP-5 retain-at-most-once-after-enable", () => {
     });
     engines.push(engine);
 
-    // run A: completed, unsettled — the settle event fires retain once.
+    // run A: completed, unsettled.
     store.upsert(fpRun(wsDir, { id: "run_a" }));
-    // run B: completed with memoryRetain already recorded — retainAttempt is a no-op.
+    // run B: completed, with the retain record of an older ADE version.
     store.upsert(
       fpRun(wsDir, {
         id: "run_b",
         memoryRetain: { status: "accepted", operationId: "op-prev", at: "2026-12-23T00:00:01.000Z" },
       }),
     );
-    // run C: still executing — no settle, no retain.
+    // run C: still executing.
     store.upsert(fpRun(wsDir, { id: "run_c", status: "executing" }));
-    // run D: failed terminally with one completed task — the failed-run path
-    // (evFailTerminal) enables retain without deliverySettledAt.
+    // run D: failed terminally with one completed task.
     store.upsert(
       fpRun(wsDir, {
         id: "run_d",
@@ -443,51 +339,17 @@ describe("FP-5 retain-at-most-once-after-enable", () => {
       }),
     );
 
-    // Event sequence: settle, then resume-like repeated settles/retain attempts.
-    await engine.settleDelivery("run_a");
-    await waitFor(() => store.get("run_a")?.memoryRetain, 8000, "run_a retained");
-    for (let i = 0; i < 5; i++) {
-      await engine.settleDelivery("run_a");
-      await engine.settleDelivery("run_b");
-      await engine.settleDelivery("run_c");
+    for (let i = 0; i < 3; i++) {
+      for (const id of ["run_a", "run_b", "run_c", "run_d"]) await engine.settleDelivery(id);
     }
+    // Let any fire-and-forget request reach the server.
+    await new Promise((r) => setTimeout(r, 300));
 
-    // failTerminal event: the failed-run path retains directly (the lifecycle
-    // awaits retainRunMemory); repeated attempts are deduped.
-    await engine.retainRunMemory("run_d");
-    await engine.retainRunMemory("run_d");
-    await engine.retainRunMemory("run_d");
-    await waitFor(() => store.get("run_d")?.memoryRetain, 8000, "run_d retained");
-
-    const a = store.get("run_a")!;
-    const b = store.get("run_b")!;
-    const c = store.get("run_c")!;
-    const d = store.get("run_d")!;
-
-    // retainCalls ≤ 1 per run; run_a retained once via settle, run_d once via
-    // the failed-terminal path — two retain calls total.
-    expect(fake.retainCalls).toHaveLength(2);
-    expect(a.memoryRetain).toMatchObject({ status: "accepted", operationId: "op-fp5" });
-    // retainCalls = 1 ⇒ enabled: the retain stamp is not before the enabling
-    // event — deliverySettledAt for the completed run, the failed-terminal
-    // retain itself for run_d (which never settles).
-    expect(a.deliverySettledAt).toBeTruthy();
-    expect(a.memoryRetain!.at >= a.deliverySettledAt!).toBe(true);
-    expect(d.memoryRetain).toMatchObject({ status: "accepted", operationId: "op-fp5" });
-    expect(d.deliverySettledAt).toBeUndefined();
-    // The failed-run retain carries status "failed" and no commit/branch.
-    const dRetain = fake.retainCalls.find((c) => (c.metadata as Record<string, unknown>)?.run_id === "run_d");
-    expect(dRetain).toBeTruthy();
-    expect((dRetain!.metadata as Record<string, unknown>).status).toBe("failed");
-    expect((dRetain!.metadata as Record<string, unknown>).commit).toBeUndefined();
-    // The accepted outcome produced the success log (retainSuccessLogged).
-    expect(a.logs.some((l) => l.message.includes("accepted the run summary"))).toBe(true);
-
-    // Dedupe: run_b settled but its recorded retain blocked a second call.
-    expect(b.deliverySettledAt).toBeTruthy();
-    expect(b.memoryRetain?.operationId).toBe("op-prev");
-    // run_c never settled → never retained.
-    expect(c.deliverySettledAt).toBeUndefined();
-    expect(c.memoryRetain).toBeUndefined();
+    expect(fake.retainCalls).toHaveLength(0);
+    expect(store.get("run_a")!.deliverySettledAt).toBeTruthy();
+    expect(store.get("run_a")!.memoryRetain).toBeUndefined();
+    expect(store.get("run_b")!.memoryRetain?.operationId).toBe("op-prev");
+    expect(store.get("run_c")!.deliverySettledAt).toBeUndefined();
+    expect(store.get("run_d")!.memoryRetain).toBeUndefined();
   }, 30000);
 });

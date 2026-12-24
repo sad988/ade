@@ -828,8 +828,7 @@ function ProjectConfigEditor({
               }}
             >
               <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "600" }}>
-                Cảnh báo: URL ngân hàng riêng có thể tạo một bank mới phía server ở lần retain đầu
-                tiên và tách dự án này khỏi ngân hàng theo dự án/chung — các bộ nhớ hiện có sẽ không được dùng.
+                Cảnh báo: URL ngân hàng riêng tách dự án này khỏi ngân hàng theo dự án/chung — các bộ nhớ hiện có sẽ không được dùng.
               </Text>
             </View>
           ) : null}

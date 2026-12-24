@@ -2553,21 +2553,16 @@ async function startFakeMcp(): Promise<FakeMcpServer> {
   };
 }
 
-describe("MEM-1 retain timing", () => {
+describe("ADE never retains run summaries", () => {
   const fakeServers: FakeMcpServer[] = [];
   afterEach(async () => {
     await Promise.all(fakeServers.splice(0).map((s) => s.close()));
   });
 
-  it("completed run: deliverySettledAt stamps without waiting for a slow retain; exactly one retain", async () => {
+  it("completed run: recalls, settles, and never calls retain", async () => {
     const fake = await startFakeMcp();
     fakeServers.push(fake);
     fake.replies.recall = { kind: "json", value: { results: [] } };
-    fake.replies.retain = {
-      kind: "delay",
-      ms: 3000,
-      then: { kind: "json", value: { status: "accepted", operation_id: "op-1", message: "queued" } },
-    };
     const { engine, store, wsDir } = await setup({
       settings: {
         memoryEnabled: true,
@@ -2578,58 +2573,24 @@ describe("MEM-1 retain timing", () => {
       },
     });
     const run = await engine.startRun({
-      goal: "retain timing",
+      goal: "no retain",
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
       configOverrides: noGates,
     });
-    // The retain request reached the server while the run was already settled:
-    // deliverySettledAt is stamped and memoryRetain not yet recorded (reply pending).
-    await waitFor(
-      () =>
-        fake.calls.some((c) => c.name === "retain") &&
-        Boolean(store.get(run.id)?.deliverySettledAt),
-      8000,
-      "retain in flight after settle",
-    );
+    await waitFor(() => store.get(run.id)?.deliverySettledAt, 8000, "delivery settled");
+    await engine.settleDelivery(run.id);
+    // Let any fire-and-forget request reach the server.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(fake.calls.map((c) => c.name)).toEqual(["recall"]);
     expect(store.get(run.id)?.memoryRetain).toBeUndefined();
-
-    const done = await waitFor(
-      () => {
-        const r = store.get(run.id);
-        return r?.memoryRetain ? r : null;
-      },
-      8000,
-      "memoryRetain recorded",
-    );
-    expect(done.memoryRetain).toMatchObject({ status: "accepted", operationId: "op-1" });
-    expect(
-      done.logs.some((l) => l.message.includes("operation op-1") && l.message.includes("asynchronous")),
-    ).toBe(true);
-    const retainCalls = fake.calls.filter((c) => c.name === "retain");
-    expect(retainCalls).toHaveLength(1);
-    // Metadata is strings-only and carries run_id/status/project (+commit/branch when known).
-    const meta = retainCalls[0]!.args.metadata as Record<string, unknown>;
-    expect(meta.run_id).toBe(run.id);
-    expect(meta.status).toBe("completed");
-    for (const v of Object.values(meta)) expect(typeof v).toBe("string");
-    expect(retainCalls[0]!.args.document_id).toBe(`ade-run:${run.id}`);
-
-    // A second settleDelivery (or a resume hitting the same path) sends no second retain.
-    await engine.settleDelivery(run.id);
-    await engine.settleDelivery(run.id);
-    expect(fake.calls.filter((c) => c.name === "retain")).toHaveLength(1);
   }, 30000);
 
-  it("failed run with completed tasks retains once, without a commit", async () => {
+  it("failed run with completed tasks: never calls retain", async () => {
     const fake = await startFakeMcp();
     fakeServers.push(fake);
     fake.replies.recall = { kind: "json", value: { results: [] } };
-    fake.replies.retain = {
-      kind: "json",
-      value: { status: "accepted", operation_id: "op-fail", message: "queued" },
-    };
     const { engine, store, wsDir, turns } = await setup({
       settings: {
         memoryEnabled: true,
@@ -2654,22 +2615,10 @@ describe("MEM-1 retain timing", () => {
       referenceUrls: [],
       configOverrides: noGates,
     });
-    const done = await waitFor(
-      () => {
-        const r = store.get(run.id);
-        return r?.status === "failed" && r.memoryRetain ? r : null;
-      },
-      15000,
-      "failed run retained",
-    );
-    expect(done.status).toBe("failed");
-    expect(done.memoryRetain).toMatchObject({ status: "accepted", operationId: "op-fail" });
-    const retainCalls = fake.calls.filter((c) => c.name === "retain");
-    expect(retainCalls).toHaveLength(1);
-    const meta = retainCalls[0]!.args.metadata as Record<string, unknown>;
-    expect(meta.status).toBe("failed");
-    expect(meta.commit).toBeUndefined();
-    expect(meta.branch).toBeUndefined();
+    await waitFor(() => store.get(run.id)?.status === "failed", 15000, "failed run");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(fake.calls.map((c) => c.name)).toEqual(["recall"]);
+    expect(store.get(run.id)?.memoryRetain).toBeUndefined();
     expect(turns.some((t) => t.title.includes("Exec"))).toBe(true);
   }, 30000);
 });
@@ -2775,6 +2724,14 @@ describe("agent memory hint", () => {
       memoryHintForRun({ ...base, graphPresent: true, graphifyProjectPath: "/workspace/P" }),
     ).toContain('project_path="/workspace/P"');
     // Path without a detected graph, or a graph without a mapped path: unavailable note.
+    // Hindsight is read-only for agents, and a project outside the table has no bank to name.
+    for (const h of [memoryHintForRun(undefined), noGraphHint]) {
+      expect(h).toContain("Hindsight is read-only");
+      expect(h).not.toMatch(/\bretain\b/);
+    }
+    const noBank = memoryHintForRun({ ...base, bankSource: "project", bankUrl: "" });
+    expect(noBank).toContain("no hindsight bank");
+    expect(noBank).not.toContain("recall");
     for (const m of [
       { ...base, graphifyProjectPath: "/workspace/P" },
       { ...base, graphPresent: true },
@@ -2790,55 +2747,7 @@ describe("agent memory hint", () => {
   });
 });
 
-describe("MEM-1 retain rejection is honest", () => {
-  const fakeServers: FakeMcpServer[] = [];
-  afterEach(async () => {
-    await Promise.all(fakeServers.splice(0).map((s) => s.close()));
-  });
-
-  it.each([
-    ["status error reply", { kind: "json", value: { status: "error", message: "schema rejected metadata" } } as FakeToolReply],
-    ["tool isError reply", { kind: "toolError", text: "retain backend exploded" } as FakeToolReply],
-    ["missing operation_id", { kind: "json", value: { status: "accepted" } } as FakeToolReply],
-  ])("a rejected retain (%s) records memoryRetain failed, warns, and never logs success", async (_label, retainReply) => {
-    const fake = await startFakeMcp();
-    fakeServers.push(fake);
-    fake.replies.recall = { kind: "json", value: { results: [] } };
-    fake.replies.retain = retainReply;
-    const { engine, store, wsDir } = await setup({
-      settings: {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        graphifyEnabled: false,
-        hindsightUrl: fake.url("memory"),
-        deliveryMode: "branch",
-      },
-    });
-    const run = await engine.startRun({
-      goal: "retain rejected",
-      targets: [target(wsDir)],
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
-    });
-    const done = await waitFor(
-      () => {
-        const r = store.get(run.id);
-        return r?.memoryRetain ? r : null;
-      },
-      15000,
-      "memoryRetain recorded",
-    );
-    expect(done.memoryRetain?.status).toBe("failed");
-    expect(done.memoryRetain?.reason?.length).toBeGreaterThan(0);
-    expect(done.logs.some((l) => l.message.includes("accepted the run summary"))).toBe(false);
-    expect(
-      done.logs.some((l) => l.level === "warn" && l.message.startsWith("Hindsight retain not accepted:")),
-    ).toBe(true);
-  }, 30000);
-});
-
-describe("MEM-1 recall logs, retain dedupe guard and commit metadata", () => {
+describe("MEM-1 recall logs", () => {
   const fakeServers: FakeMcpServer[] = [];
   afterEach(async () => {
     await Promise.all(fakeServers.splice(0).map((s) => s.close()));
@@ -2857,7 +2766,6 @@ describe("MEM-1 recall logs, retain dedupe guard and commit metadata", () => {
     const fake = await startFakeMcp();
     fakeServers.push(fake);
     fake.replies.recall = { kind: "json", value: { results: [] } };
-    fake.replies.retain = { kind: "json", value: { status: "accepted", operation_id: "op-r" } };
     const { engine, store, wsDir } = await setup({ settings: memSettings(fake) });
     const run = await engine.startRun({
       goal: "empty recall",
@@ -2878,7 +2786,6 @@ describe("MEM-1 recall logs, retain dedupe guard and commit metadata", () => {
     const fake = await startFakeMcp();
     fakeServers.push(fake);
     fake.replies.recall = { kind: "toolError", text: "recall backend down" };
-    fake.replies.retain = { kind: "json", value: { status: "accepted", operation_id: "op-r2" } };
     const { engine, store, wsDir } = await setup({ settings: memSettings(fake) });
     const run = await engine.startRun({
       goal: "recall fails",
@@ -2895,81 +2802,5 @@ describe("MEM-1 recall logs, retain dedupe guard and commit metadata", () => {
     expect(recallLog?.level).toBe("warn");
     expect(recallLog?.message).toContain("recall backend down");
     expect(done.logs.some((l) => l.message.startsWith("Recalled"))).toBe(false);
-  }, 30000);
-
-  it("settleDelivery on a completed run that already has memoryRetain exercises the dedupe guard — zero retain calls", async () => {
-    const fake = await startFakeMcp();
-    fakeServers.push(fake);
-    const wsDir = path.join(await makeTmpDir(), "ws");
-    await mkdir(wsDir, { recursive: true });
-    const run = persistedRun(wsDir, {
-      status: "completed",
-      memoryRetain: { status: "accepted", operationId: "op-prev", at: "2026-12-23T00:00:01.000Z" },
-    });
-    const { engine, store } = await restartWith(run, { settings: memSettings(fake) });
-    await engine.settleDelivery("run_resume");
-    // Give the fire-and-forget retain a beat to (not) happen.
-    await new Promise((r) => setTimeout(r, 300));
-    const settled = store.get("run_resume")!;
-    // deliverySettledAt was absent, so settleDeliveryInner ran and DID reach
-    // retainRunMemory — the memoryRetain guard stopped the second retain.
-    expect(settled.deliverySettledAt).toBeTruthy();
-    expect(fake.calls.filter((c) => c.name === "retain")).toHaveLength(0);
-    expect(settled.memoryRetain?.operationId).toBe("op-prev");
-  }, 30000);
-
-  it("deliveryMode commit: retain metadata carries commit and branch as strings", async () => {
-    const fake = await startFakeMcp();
-    fakeServers.push(fake);
-    fake.replies.recall = { kind: "json", value: { results: [] } };
-    fake.replies.retain = { kind: "json", value: { status: "accepted", operation_id: "op-c" } };
-    const dir = await makeTmpDir();
-    const wsDir = path.join(dir, "ws");
-    await mkdir(wsDir, { recursive: true });
-    const exec: ExecFn = async (_cmd, args) => {
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/task-1\n", stderr: "" };
-      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", stderr: "" };
-      if (args[0] === "rev-parse" && args[1] === "HEAD") {
-        return { stdout: "abc1234def5678901234567890abcdef12345678\n", stderr: "" };
-      }
-      if (args[0] === "rev-list") return { stdout: "1\n", stderr: "" };
-      return { stdout: "", stderr: "" }; // git status --porcelain → clean tree
-    };
-    const now = "2026-12-23T00:00:00.000Z";
-    const run = persistedRun(wsDir, {
-      status: "completed",
-      executions: [
-        {
-          taskId: "t1",
-          title: "Task",
-          description: "Do it",
-          targetCwd: wsDir,
-          isWorktree: true,
-          executionCwd: wsDir,
-          status: "completed",
-          reviewCycles: 0,
-          lastExecutorOutput: "done",
-          updatedAt: now,
-        },
-      ],
-    });
-    const { engine, store } = await restartWith(run, {
-      settings: memSettings(fake, { deliveryMode: "commit" }),
-      exec,
-    });
-    await engine.settleDelivery("run_resume");
-    const done = await waitFor(() => {
-      const r = store.get("run_resume");
-      return r?.memoryRetain ? r : null;
-    }, 8000, "memoryRetain after commit delivery");
-    expect(done.memoryRetain?.status).toBe("accepted");
-    const retainCall = fake.calls.find((c) => c.name === "retain")!;
-    const meta = retainCall.args.metadata as Record<string, unknown>;
-    expect(typeof meta.commit).toBe("string");
-    expect(meta.commit).toBe("abc1234def5678901234567890abcdef12345678");
-    expect(typeof meta.branch).toBe("string");
-    expect(meta.branch).toBe("ade/task-1");
-    expect(meta.run_id).toBe("run_resume");
-    expect(meta.status).toBe("completed");
   }, 30000);
 });

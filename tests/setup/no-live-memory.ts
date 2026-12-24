@@ -31,3 +31,6 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   return originalFetch(input, init);
 }) as typeof fetch;
+
+// The host's real project → bank table must not decide test results.
+process.env.MEM_REGISTRY = "/nonexistent/mem/projects.json";

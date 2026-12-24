@@ -188,21 +188,18 @@ degrades to a recorded status and `ticketFailed` is always `false`.
 ### Hindsight — per-project bank by default, shared bank opt-in
 
 - Bank resolution (`resolveHindsightBank`) picks, in order: an explicit user
-  `hindsightBankUrl` → the **per-project bank** derived from the Paseo project
-  root (never a worktree name) with the same slug rule as `init-ai-project.sh`
-  (lowercase, runs of characters outside `[a-z0-9-]` become `-`, `-` trimmed —
-  e.g. `TCI_CLM` → `http://localhost:8888/mcp/tci-clm/`) when
+  `hindsightBankUrl` → the **per-project bank** listed for the Paseo project
+  root (never a worktree name) in `~/.config/mem/projects.json` — e.g.
+  `TCI_CLM` → `http://localhost:8888/mcp/tci-clm/` — when
   `hindsightBankMode === "per_project"` → the shared `hindsightUrl`. Setting
   `hindsightBankMode: "shared"` is the opt-out that keeps every project on the
   shared bank.
-- The `project:<projectId>` isolation tag is merged into `recall`/`retain` tag
+- The `project:<projectId>` isolation tag is merged into `recall` tag
   lists **only on the shared bank** — a per-project or user bank already
   isolates by endpoint, so tags are never sent there.
-- **Lazy bank creation**: a derived per-project bank that does not exist yet is
-  created by Hindsight on the first `retain` (`_ensure_bank_exists`, the same
-  lazy auto-create interactive sessions rely on). ADE accepts this; a recall
-  error on a not-yet-created bank is logged with its reason and the run
-  continues.
+- **No guessed banks**: a project missing from the table runs without Hindsight
+  (logged once per run). Only a host without the table falls back to the
+  directory slug (`TCI_CLM` → `tci-clm`).
 - `inspectHindsightBank` calls the read-only `get_bank` tool and classifies strictly:
   `okWithMission` (valid bank record with name/mission), `okEmpty` (valid record, both empty),
   `error` (transport/MCP failure/timeout), `unknownShape` (unrecognized payload — never
@@ -212,14 +209,13 @@ degrades to a recorded status and `ticketFailed` is always `false`.
   on `error`, `unknownShape`, or `okWithMission`. `delete_bank`/`clear_memories` are never
   called (the result type pins `deleteBank: false`, `clearMemories: false`).
 - **Optional dedicated bank**: `hindsightBankUrl` is honored only when the user explicitly
-  sets it — it wins over the per-project derivation, the UI warns that a new bank URL may
-  create a new bank server-side on first `retain`, and the project is isolated from both
+  sets it — it wins over the per-project derivation, and the project is isolated from both
   the shared and the derived per-project bank.
 - Ensure statuses: `ready` (existing bank untouched), `registered` (empty bank initialized),
   `skipped` (disabled / init not allowed), `unavailable` (probe or init failed — run
   continues).
 
-### Recall & retain at run time (honest logging)
+### Recall at run time (honest logging)
 
 - **Recall** (`recallMemory`) sends `{query, max_tokens: 1500, budget: "low",
   prefer_observations: true}` plus `tags: ["project:<id>"]` only when the
@@ -229,19 +225,9 @@ degrades to a recorded status and `ticketFailed` is always `false`.
   against the code — raw JSON never reaches the brief. A recall returning 0
   results logs "0 results", and a tool/validation error logs a short reason;
   neither is logged as a success.
-- **Retain** (`retainMemory`) sends string-only `metadata`
-  (`run_id`, `status`, `project`, optional `commit`/`branch`), lowercase
-  deduplicated tags (`ade`, `run:<id>`, `ws:<id>`, plus `project:<id>` only on
-  the shared bank) and a stable `document_id` `ade-run:<runId>` so a re-run
-  cannot duplicate the document. It fires **without blocking** right after the
-  delivery-settled stamp for completed runs (failed runs with finished work
-  retain without a commit), at most once per run.
-- **Success is confirmed, not assumed**: the log says the summary was "accepted"
-  (with the `operation_id`, noting processing is asynchronous) only when the
-  reply parses to `status: "accepted"` plus a non-empty `operation_id`. Any
-  other reply — including MCP `isError` text or a JSON-RPC error — is logged as
-  a warning with a short reason. The outcome is stored on the run as
-  `memoryRetain {status, operationId?, reason?, at}`.
+- **No retain**: ADE does not write to Hindsight. Long-term memories go through
+  `mem promote`, after the change is merged and the user approves. Runs from
+  older versions may still carry a `memoryRetain` record.
 
 ### Graphify — honest status, status + hint only
 

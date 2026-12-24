@@ -472,7 +472,7 @@ describe("debate-parser prompt builders (embedded vs off, specSeed, caps)", () =
 });
 
 describe("AdeDebateEngine spec-driven debate loop end to end", () => {
-  it("persists run.spec on consensus, includes spec in plan-gate/executor/reviewer/hindsight, and excludes docs_only targets from tasks", async () => {
+  it("persists run.spec on consensus, includes spec in plan-gate/executor/reviewer, and excludes docs_only targets from tasks", async () => {
     const tmpDir = await makeTmpDir();
     const docsDir = path.join(tmpDir, "docs-only");
     const appDir = path.join(tmpDir, "app-full");
@@ -625,12 +625,10 @@ describe("AdeDebateEngine spec-driven debate loop end to end", () => {
       expect(revPrompt).toContain("## Specification (Service Spec)");
       expect(revPrompt).toContain("REQ-1: Add /ping handler");
 
-      // Hindsight retain includes spec summary (runs right after status transitions to completed)
-      await vi.waitFor(() => {
-        expect(retainedPayloads).toHaveLength(1);
-      });
-      expect(String(retainedPayloads[0]?.content ?? "")).toContain("Spec: Service Spec");
-      expect(String(retainedPayloads[0]?.content ?? "")).toContain("REQ-1: Add /ping handler");
+      // ADE never writes the run back to Hindsight.
+      await vi.waitFor(() => expect(store.get(finished.id)?.deliverySettledAt).toBeTruthy());
+      await new Promise((r) => setTimeout(r, 300));
+      expect(retainedPayloads).toHaveLength(0);
     } finally {
       engine.dispose();
       await store.flush();

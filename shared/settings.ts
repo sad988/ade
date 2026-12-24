@@ -53,10 +53,10 @@ export const adeSettingsSchema = z.object({
   graphifyUrl: z.string().default("http://localhost:8889/mcp"),
   memoryScope: z.enum(["all_roles", "debate_only", "execution_only"]).default("all_roles"),
   /**
-   * Which Hindsight bank ADE reads and writes (ade-config v10):
-   * - "per_project" (default): each Paseo project's own bank, derived from the
-   *   project root with the init-ai-project.sh slug rule — the same bank the
-   *   interactive session uses. An explicit `hindsightBankUrl` still wins.
+   * Which Hindsight bank ADE reads (ade-config v10):
+   * - "per_project" (default): each Paseo project's own bank, taken from
+   *   the host's project table (`~/.config/mem/projects.json`) — the same bank
+   *   the interactive session uses; the directory slug only without a table. An explicit `hindsightBankUrl` still wins.
    * - "shared": the configured `hindsightUrl` bank for every project, isolated
    *   only by `project:<id>` tags (the pre-v10 behaviour).
    */

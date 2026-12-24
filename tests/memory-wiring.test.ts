@@ -4,12 +4,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   recallMemory,
   resolveMemoryConfig,
-  retainMemory,
   type ResolvedMemoryConfig,
 } from "../server/memory";
 
 /**
- * MEM-1 engine wiring: recall/retain against a fake Streamable HTTP MCP
+ * MEM-1 engine wiring: recall against a fake Streamable HTTP MCP
  * server (node:http on an ephemeral port — never the live 8888/8889
  * endpoints, which tests/setup/no-live-memory.ts also blocks). The server
  * records every tools/call and answers with a configurable reply per tool.
@@ -54,7 +53,6 @@ const RECALL_RESULTS = {
   ],
 };
 
-const RETAIN_ACCEPTED = { status: "accepted", message: "queued", operation_id: "op-1" };
 
 async function startFakeMcp(): Promise<FakeMcp> {
   const calls: RecordedCall[] = [];
@@ -214,71 +212,5 @@ describe("recallMemory", () => {
     const toolErr = await recallMemory(sharedMemory(fake), "q");
     expect(toolErr.kind).toBe("error");
     if (toolErr.kind === "error") expect(toolErr.reason).toContain("bank does not exist");
-  });
-});
-
-describe("retainMemory", () => {
-  const payload = {
-    content: "run summary",
-    context: "ade_run",
-    tags: ["ADE", "Run:R1", "ade"],
-    projectId: "Proj-1",
-    documentId: "ade-run:r1",
-    metadata: { run_id: "r1", status: "completed", project: "Proj-1" },
-  };
-
-  it("sends string metadata, document_id and lowercased deduped tags; project tag only on shared", async () => {
-    const fake = await fakeMcp();
-    fake.replies.retain = { kind: "json", value: RETAIN_ACCEPTED };
-
-    // Shared bank: project:<id> tag included (lowercased).
-    const shared = await retainMemory(sharedMemory(fake), payload);
-    expect(shared).toEqual({ ok: true, operationId: "op-1" });
-    let call = fake.calls.find((c) => c.name === "retain");
-    expect(call!.args.document_id).toBe("ade-run:r1");
-    expect(call!.args.tags).toEqual(["ade", "run:r1", "project:proj-1"]);
-    expect(call!.args.metadata).toEqual({
-      run_id: "r1",
-      status: "completed",
-      project: "Proj-1",
-    });
-    for (const value of Object.values(call!.args.metadata as Record<string, unknown>)) {
-      expect(typeof value).toBe("string");
-    }
-
-    // Per-project bank: no project tag — the endpoint isolates the project.
-    fake.calls.length = 0;
-    const project = await retainMemory(projectMemory(fake), payload);
-    expect(project.ok).toBe(true);
-    call = fake.calls.find((c) => c.name === "retain");
-    expect(call!.args.tags).toEqual(["ade", "run:r1"]);
-    expect(call!.path).toBe("/mcp/tci-clm/");
-  });
-
-  it("does not report success for {status:'error'}, isError, or missing operation_id", async () => {
-    const fake = await fakeMcp();
-
-    fake.replies.retain = {
-      kind: "json",
-      value: { status: "error", message: "metadata.taskCount must be a string" },
-    };
-    const errStatus = await retainMemory(sharedMemory(fake), payload);
-    expect(errStatus.ok).toBe(false);
-    if (!errStatus.ok) expect(errStatus.reason).toContain("metadata.taskCount");
-
-    fake.replies.retain = { kind: "isError", text: "Invalid arguments for tool 'retain'" };
-    const isErr = await retainMemory(sharedMemory(fake), payload);
-    expect(isErr.ok).toBe(false);
-    if (!isErr.ok) expect(isErr.reason).toContain("Invalid arguments");
-
-    fake.replies.retain = { kind: "json", value: { status: "accepted", message: "queued" } };
-    const noOp = await retainMemory(sharedMemory(fake), payload);
-    expect(noOp.ok).toBe(false);
-    if (!noOp.ok) expect(noOp.reason).toContain("operation_id");
-
-    fake.replies.retain = { kind: "text", text: "handler exploded" };
-    const plain = await retainMemory(sharedMemory(fake), payload);
-    expect(plain.ok).toBe(false);
-    if (!plain.ok) expect(plain.reason).toContain("handler exploded");
   });
 });

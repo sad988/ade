@@ -3,6 +3,7 @@ import path from "node:path";
 import type { PaseoAgentConfig } from "@getpaseo/client";
 import { projectBankSlug } from "../shared/project-config";
 import { normalizeGraphifyUrl } from "../shared/settings";
+import { lookupProjectBank } from "./bank-table";
 
 export { normalizeGraphifyUrl };
 export { projectBankSlug };
@@ -23,7 +24,7 @@ export interface GraphifyPathMapping {
   serverPath: string;
 }
 
-/** Which Hindsight bank a resolved memory config reads and writes. */
+/** Which Hindsight bank a resolved memory config reads. ADE never writes to Hindsight. */
 export type HindsightBankSource = "user" | "project" | "shared";
 export type HindsightBankMode = "per_project" | "shared";
 
@@ -37,8 +38,7 @@ export interface ResolvedMemoryConfig {
   hindsightUrl: string;
   /**
    * Explicit per-project bank URL override. When set (and different from the
-   * shared `hindsightUrl`) it wins over every other bank source; using a new
-   * bank URL may create a new bank server-side on first `retain`.
+   * shared `hindsightUrl`) it wins over every other bank source.
    */
   hindsightBankUrl?: string;
   /**
@@ -346,7 +346,10 @@ export function deriveProjectBankUrl(hindsightUrl: string, slug: string): string
  * 1. `hindsightBankUrl` — explicit user opt-in (ignored when identical to the
  *    shared URL, matching the previous `usesDedicatedHindsightBank` rule);
  * 2. per-project bank — `hindsightBankMode === "per_project"` with a known
- *    `projectRootPath`, a non-empty slug and a derivable `/mcp/<bank>/` URL;
+ *    `projectRootPath` and a derivable `/mcp/<bank>/` URL. The bank name comes
+ *    from the host's project table; a project missing from that table has no
+ *    bank (empty URL, which every caller treats as "Hindsight off"). Only a
+ *    host without a table falls back to the directory slug;
  * 3. the shared `hindsightUrl`.
  */
 export function resolveHindsightBank(
@@ -359,9 +362,11 @@ export function resolveHindsightBank(
   if (memory.hindsightBankMode === "per_project") {
     const root = memory.projectRootPath?.trim();
     if (root) {
-      const slug = projectBankSlug(path.basename(root));
-      if (slug) {
-        const url = deriveProjectBankUrl(sharedUrl, slug);
+      const found = lookupProjectBank(root);
+      if (found.kind === "unlisted") return { url: "", source: "project" };
+      const bank = found.kind === "bank" ? found.bank : projectBankSlug(path.basename(root));
+      if (bank) {
+        const url = deriveProjectBankUrl(sharedUrl, bank);
         if (url) return { url, source: "project" };
       }
     }
@@ -491,8 +496,8 @@ export function projectMemoryTag(projectId: string): string {
 
 /**
  * Merge the `project:<projectId>` isolation tag into a tag list (deduplicated,
- * order-preserving). Used on both `recall` and `retain` so shared-bank memories
- * stay attributable to their project.
+ * order-preserving). Used on `recall` so shared-bank memories stay
+ * attributable to their project.
  */
 export function withProjectMemoryTags(
   tags: readonly string[] | undefined,
@@ -633,6 +638,7 @@ export async function recallMemory(
     return { kind: "empty" };
   }
   const bank = resolveHindsightBank(memory);
+  if (!bank.url) return { kind: "empty" };
   const projectId = options?.projectId?.trim() || null;
   const sharedBank = bank.source === "shared";
   const tags = normalizeMemoryTags(undefined, projectId, sharedBank && projectId !== null);
@@ -665,96 +671,6 @@ export async function recallMemory(
   if (lines.length === 0) return { kind: "empty" };
   const section = `## Recalled Memory (hindsight)\n\n_${RECALL_STALE_WARNING}_\n\n${lines.join("\n")}`;
   return { kind: "ok", count: lines.length, section };
-}
-
-/** Outcome of a Hindsight `retain`: accepted with its operation id, or a failure reason. */
-export type RetainMemoryResult =
-  | { ok: true; operationId: string }
-  | { ok: false; reason: string };
-
-function truncateReason(text: string, max = 200): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
-}
-
-/**
- * Classify a `retain` reply. Hindsight confirms an asynchronous accept with
- * `{status:"accepted", operation_id}`; every other shape — including
- * `{status:"error"}` handler replies and tool `isError` text — is a failure
- * carrying a short reason. Success is never inferred from transport alone.
- */
-function retainOutcomeOf(text: string): RetainMemoryResult {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, reason: `unexpected retain reply: ${truncateReason(text) || "empty"}` };
-  }
-  if (!isRecord(parsed)) {
-    return { ok: false, reason: "unexpected retain reply: not a JSON object" };
-  }
-  const status = typeof parsed.status === "string" ? parsed.status : null;
-  const operationId =
-    typeof parsed.operation_id === "string" && parsed.operation_id.trim()
-      ? parsed.operation_id.trim()
-      : null;
-  if (status === "accepted" && operationId) return { ok: true, operationId };
-  if (status === "accepted") {
-    return { ok: false, reason: "retain reply missing operation_id" };
-  }
-  const detail =
-    typeof parsed.message === "string" && parsed.message.trim()
-      ? parsed.message.trim()
-      : status
-        ? `status ${status}`
-        : "missing status/operation_id";
-  return { ok: false, reason: `retain not accepted: ${truncateReason(detail)}` };
-}
-
-/**
- * Retain a run summary into the resolved Hindsight bank. `metadata` must be
- * `Record<string, string>` — the server schema rejects non-string values.
- * `documentId` maps to the MCP `document_id` argument so a retried retain of
- * the same run updates one document instead of duplicating it. Returns
- * `{ok:true, operationId}` only when Hindsight confirms `status:"accepted"`
- * with an `operation_id`; retain is asynchronous, so acceptance means the
- * operation was queued, not that the memory is already stored.
- */
-export async function retainMemory(
-  memory: ResolvedMemoryConfig,
-  payload: {
-    content: string;
-    context?: string;
-    tags?: string[];
-    /** Paseo project id; merged in as the `project:<id>` tag on the shared bank only. */
-    projectId?: string | null;
-    /** Stable document id (e.g. `ade-run:<runId>`) so retries do not duplicate. */
-    documentId?: string;
-    /** String→string metadata only; the Hindsight schema rejects other types. */
-    metadata?: Record<string, string>;
-  },
-  options?: { signal?: AbortSignal },
-): Promise<RetainMemoryResult> {
-  if (!memory.enabled || !memory.hindsightEnabled || !payload.content.trim()) {
-    return { ok: false, reason: "memory disabled or empty content" };
-  }
-  const bank = resolveHindsightBank(memory);
-  const sharedBank = bank.source === "shared";
-  const tags = normalizeMemoryTags(payload.tags, payload.projectId, sharedBank);
-  const call = await callMcpToolDetailed(
-    bank.url,
-    "retain",
-    {
-      content: payload.content.trim(),
-      context: payload.context ?? "ade_run",
-      tags,
-      metadata: payload.metadata ?? {},
-      ...(payload.documentId ? { document_id: payload.documentId } : {}),
-    },
-    { signal: options?.signal },
-  );
-  if (!call.ok) return { ok: false, reason: call.reason };
-  return retainOutcomeOf(call.text);
 }
 
 // ---------------------------------------------------------------------------

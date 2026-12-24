@@ -1275,7 +1275,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSwitch
             label="Bật tích hợp bộ nhớ"
-            hint="Gắn máy chủ MCP hindsight (recall/retain) và graphify vào các agent ADE, đồng thời đưa bộ nhớ truy hồi được vào ngữ cảnh tranh luận."
+            hint="Gắn máy chủ MCP hindsight (chỉ đọc) và graphify vào các agent ADE, đồng thời đưa bộ nhớ truy hồi được vào ngữ cảnh tranh luận."
             value={draft.memoryEnabled}
             onValueChange={(memoryEnabled) => {
               const next = { ...draft, memoryEnabled };
@@ -1284,8 +1284,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Bộ nhớ Hindsight (recall/retain)"
-            hint="Gọi hindsight recall trước khi tranh luận và lưu (retain) kết quả lượt chạy khi hoàn tất."
+            label="Bộ nhớ Hindsight (chỉ đọc)"
+            hint="Gọi hindsight recall trước khi tranh luận. ADE không ghi vào Hindsight; ghi nhớ lâu dài đi qua mem promote."
             value={draft.hindsightEnabled}
             onValueChange={(hindsightEnabled) => {
               const next = { ...draft, hindsightEnabled };

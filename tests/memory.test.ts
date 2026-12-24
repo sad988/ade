@@ -16,7 +16,6 @@ import {
   resolveHindsightBank,
   resolveHindsightBankUrl,
   resolveMemoryConfig,
-  retainMemory,
   usesDedicatedHindsightBank,
 } from "../server/memory";
 import { detectWorkspaceSignals } from "../server/workspace-profiles";
@@ -154,9 +153,7 @@ describe("hindsight MCP calls", () => {
                 },
               ],
             })
-          : toolName === "retain"
-            ? JSON.stringify({ status: "accepted", operation_id: "op-1", message: "queued" })
-            : "memory-result-text";
+          : "memory-result-text";
       const result =
         body.method === "tools/call"
           ? {
@@ -185,26 +182,7 @@ describe("hindsight MCP calls", () => {
     expect((toolCall?.body.params as { name?: string })?.name).toBe("recall");
   });
 
-  it("retainMemory returns the operation id on accepted and sends retain args", async () => {
-    const captured = { calls: [] as { url: string; body: Record<string, unknown> }[] };
-    vi.stubGlobal("fetch", mockMcpFetch(captured));
-    const result = await retainMemory(baseMemory, {
-      content: "run summary",
-      tags: ["ade"],
-      metadata: { run_id: "r1" },
-      documentId: "ade-run:r1",
-    });
-    expect(result).toEqual({ ok: true, operationId: "op-1" });
-    const toolCall = captured.calls.find((c) => c.body.method === "tools/call");
-    const params = toolCall?.body.params as { name?: string; arguments?: Record<string, unknown> };
-    expect(params?.name).toBe("retain");
-    expect(params?.arguments?.content).toBe("run summary");
-    expect(params?.arguments?.context).toBe("ade_run");
-    expect(params?.arguments?.document_id).toBe("ade-run:r1");
-    expect(params?.arguments?.metadata).toEqual({ run_id: "r1" });
-  });
-
-  it("recall/retain report an error reason when the endpoint is unreachable", async () => {
+  it("recall reports an error reason when the endpoint is unreachable", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
@@ -214,9 +192,6 @@ describe("hindsight MCP calls", () => {
     const recall = await recallMemory(baseMemory, "q");
     expect(recall.kind).toBe("error");
     if (recall.kind === "error") expect(recall.reason).toContain("network error");
-    const retain = await retainMemory(baseMemory, { content: "x" });
-    expect(retain.ok).toBe(false);
-    if (!retain.ok) expect(retain.reason).toContain("network error");
   });
 
   it("REQ-3: recall sends project tags only on the shared bank", async () => {

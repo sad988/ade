@@ -108,8 +108,7 @@ export const ProjectMemoryConfigSchema = z.object({
   hindsightBankMode: z.enum(["per_project", "shared"]).optional(),
   /**
    * Explicit per-project bank URL override; wins over the per-project bank and
-   * the shared bank. Using a new bank URL may create a new bank server-side on
-   * first `retain` — the UI must warn before enabling it.
+   * the shared bank. ADE only reads from it.
    */
   hindsightBankUrl: z.string().optional(),
   /**
