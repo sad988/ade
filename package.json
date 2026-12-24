@@ -1,10 +1,11 @@
 {
   "name": "ade",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "CHANGELOG.md",
     "OVERVIEW.*.md",
     "index.client.ts",
     "index.client.tsx",
