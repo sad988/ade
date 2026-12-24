@@ -121,6 +121,18 @@ describe("detectQuotaExhaustion — error status", () => {
     }
   });
 
+  it("detects Claude's named windows and parses the reset time", () => {
+    const now = new Date("2026-12-23T18:15:00").getTime();
+    const text = "You've hit your 5-hour limit · resets 10:30pm (Asia/Bangkok)";
+    const expected = { resetMs: 4.25 * 3_600_000 };
+    expect(detectQuotaExhaustion({ status: "error", error: text, now })).toEqual(expected);
+    expect(detectQuotaExhaustion({ status: "idle", text, now })).toEqual(expected);
+    for (const error of ["You've hit your weekly limit", "You've reached your Opus weekly limit", "You've hit your session limit"]) {
+      expect(detectQuotaExhaustion({ status: "error", error }), error).not.toBeNull();
+      expect(detectQuotaExhaustion({ status: "idle", text: error }), error).not.toBeNull();
+    }
+  });
+
   it("does not detect 'prompt is too long'", () => {
     expect(
       detectQuotaExhaustion({ status: "error", error: "prompt is too long" }),
