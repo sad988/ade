@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ADE — Continuous Mode Queue (v1)</title>
+<style>
+  :root {
+    --bg: #111317; --s1: #181b21; --s2: #20242c; --border: #2c313b; --fg: #e8eaee; --muted: #9aa1ad;
+    --accent: #6d8cff; --accent-fg: #0b0d12; --ok: #3fb67a; --warn: #e0a43a; --err: #e05a5a;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 14px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); }
+  .app { display: flex; height: 100vh; }
+  .sidebar { width: 300px; border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  .sidebar header { padding: 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  .list { padding: 10px; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+  .card { background: var(--s1); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 5px; cursor: pointer; }
+  .card.sel { border-color: var(--accent); background: var(--s2); }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .between { justify-content: space-between; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .title { font-weight: 600; }
+  .badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 10px; border: 1px solid currentColor; }
+  .b-ok { color: var(--ok); } .b-warn { color: var(--warn); } .b-err { color: var(--err); } .b-acc { color: var(--accent); } .b-mut { color: var(--muted); }
+  button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--border); background: var(--s2); color: var(--fg); padding: 6px 10px; font-size: 12px; font-weight: 700; }
+  button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  button.ghost { background: transparent; }
+  button.sm { padding: 3px 7px; }
+  .main { flex: 1; overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; }
+  h2 { margin: 0; font-size: 18px; } h3 { margin: 0; font-size: 13px; text-transform: uppercase; color: var(--muted); letter-spacing: .04em; }
+  .panel { background: var(--s1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  textarea, select { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 8px; font: inherit; }
+  textarea { min-height: 80px; resize: vertical; }
+  .seg { display: flex; gap: 6px; flex-wrap: wrap; }
+  .seg button.on { border-color: var(--accent); color: var(--accent); }
+  .job { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .job .grow { flex: 1; min-width: 0; }
+  .prio { display: flex; align-items: center; gap: 4px; }
+  .prio b { width: 18px; text-align: center; }
+  .stat { display: flex; gap: 18px; flex-wrap: wrap; }
+  .stat div b { display: block; font-size: 20px; }
+  .banner { border: 1px solid var(--warn); color: var(--warn); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+  code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  pre { background: var(--bg); padding: 10px; border-radius: 8px; font-size: 12px; margin: 0; overflow: auto; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="app" data-screen="ADE main — Continuous Mode">
+  <aside class="sidebar">
+    <header>
+      <b>Debate Runs (6)</b>
+      <button class="primary" data-part="new-run">+ New Run</button>
+    </header>
+    <div class="list">
+      <div class="card sel" id="queueCard" data-part="queue-card" onclick="show('queue')">
+        <div class="row between">
+          <span class="badge b-ok" id="qBadge">QUEUE RUNNING</span>
+          <span class="muted" id="qSlots">2/2 working</span>
+        </div>
+        <div class="muted" id="qLine">3 waiting · 1 at gate</div>
+      </div>
+
+      <div class="card" data-part="run-item" onclick="show('run')">
+        <div class="row between"><span class="badge b-acc">EXECUTING</span><span class="muted">R2/3</span></div>
+        <div class="title">Add health endpoint</div>
+        <div class="muted">repo/ade-x1 · 1/3 tasks</div>
+      </div>
+      <div class="card" data-part="run-item" onclick="show('run')">
+        <div class="row between"><span class="badge b-acc">DEBATING</span><span class="muted">R1/3</span></div>
+        <div class="title">Refactor auth middleware</div>
+        <div class="muted">api/ade-k2 · 0/0 tasks</div>
+      </div>
+      <div class="card" data-part="run-item">
+        <div class="row between"><span class="badge b-warn">AWAITING PLAN</span><span class="muted">R2/3</span></div>
+        <div class="title">Migrate settings to v6</div>
+        <div class="muted">ade · 0/4 tasks</div>
+      </div>
+      <div class="card" data-part="run-item-queued">
+        <div class="row between"><span class="badge b-mut">QUEUED #1</span><span class="badge b-mut">P8 · inbox</span></div>
+        <div class="title">Write API docs</div>
+        <div class="muted">docs · waiting for a slot</div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main" id="queueView" data-screen="Queue">
+    <div class="row between">
+      <h2>Work Queue</h2>
+      <div class="row">
+        <button id="pauseBtn" data-part="pause-toggle" onclick="togglePause()">⏸ Pause queue</button>
+      </div>
+    </div>
+
+    <div class="banner hidden" id="pausedBanner" data-part="paused-banner">
+      Queue paused: <span id="pausedReason">Paused by user.</span> Runs already working continue; new jobs wait.
+    </div>
+
+    <div class="panel" data-part="queue-stats">
+      <div class="stat">
+        <div><b id="sActive">2/2</b><span class="muted">working</span></div>
+        <div><b id="sWaiting">3</b><span class="muted">waiting</span></div>
+        <div><b>1</b><span class="muted">at approval gates</span></div>
+        <div><b>0</b><span class="muted">failures in a row</span></div>
+      </div>
+    </div>
+
+    <div class="panel" data-part="quick-add">
+      <h3>Quick add job</h3>
+      <textarea id="goal" placeholder="Describe the work for ADE…" data-part="goal-input"></textarea>
+      <div class="row" style="gap:12px; flex-wrap: wrap">
+        <div style="flex:1; min-width:200px">
+          <div class="muted">Project</div>
+          <select data-part="project-select"><option>repo</option><option>api</option><option>docs</option></select>
+        </div>
+        <div>
+          <div class="muted">Priority</div>
+          <div class="prio" data-part="priority-stepper">
+            <button class="sm" onclick="stepP(-1)">−</button><b id="newP">5</b><button class="sm" onclick="stepP(1)">+</button>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="muted" style="margin-bottom:4px">Gate policy</div>
+        <div class="seg" id="seg" data-part="gate-policy">
+          <button data-v="manual">Manual</button>
+          <button data-v="review_plan" class="on">Review plan</button>
+          <button data-v="auto_if_green">Auto if green</button>
+          <button data-v="full_auto">Full auto</button>
+        </div>
+        <div class="muted" id="policyHint" style="margin-top:6px">You approve the plan; the result is auto-approved when every review passes.</div>
+      </div>
+      <div class="row" style="justify-content:flex-end">
+        <button class="primary" data-part="queue-submit" onclick="addJob()">Queue job</button>
+      </div>
+    </div>
+
+    <div class="panel" data-part="working-list">
+      <h3>Working now</h3>
+      <div class="job"><span class="badge b-acc">EXECUTING</span><div class="grow"><div class="title">Add health endpoint</div><div class="muted">repo · started 12m ago · 1/3 tasks</div></div><button class="ghost sm">Open</button></div>
+      <div class="job"><span class="badge b-acc">DEBATING</span><div class="grow"><div class="title">Refactor auth middleware</div><div class="muted">api · started 3m ago · round 1/3</div></div><button class="ghost sm">Open</button></div>
+    </div>
+
+    <div class="panel" data-part="waiting-list">
+      <h3>Waiting for a slot</h3>
+      <div id="waiting"></div>
+    </div>
+
+    <div class="panel" data-part="gate-list">
+      <h3>Waiting for you</h3>
+      <div class="job"><span class="badge b-warn">PLAN</span><div class="grow"><div class="title">Migrate settings to v6</div><div class="muted">ade · 4 tasks · no timeout (review_plan)</div></div><button class="primary sm">Review</button></div>
+    </div>
+
+    <div class="panel" data-part="intake-help">
+      <h3>Other ways to add work</h3>
+      <div class="muted">• Ask any Paseo agent: “give this to ADE …”. It uses the <code>ade_submit_job</code> tool and can check progress with <code>ade_job_status</code>.</div>
+      <div class="muted">• Drop a Markdown file into <code>&lt;project&gt;/.ade/inbox/</code>:</div>
+      <pre>---
+title: Fix flaky login test
+priority: 7
+gate: review_plan
+---
+The login e2e test fails 1 in 5 runs…</pre>
+    </div>
+  </main>
+
+  <main class="main hidden" id="runView" data-screen="Run detail (unchanged)">
+    <div class="row between"><h2>Add health endpoint</h2><button class="ghost" onclick="show('queue')">← Queue</button></div>
+    <div class="panel"><div class="muted">Existing run detail view (Forum / Debate / Execution tabs). Adds an “Intake” line: source, submitted by, priority, gate policy, resumed N× after restart.</div></div>
+  </main>
+</div>
+
+<script>
+  let paused = false, newP = 5, policy = "review_plan";
+  const hints = {
+    manual: "You approve both the plan and the result. No timeouts.",
+    review_plan: "You approve the plan; the result is auto-approved when every review passes.",
+    auto_if_green: "No plan approval; the result is auto-approved when every review passes, otherwise it waits for you.",
+    full_auto: "No gates at all. Use for low-risk chores.",
+  };
+  let waiting = [
+    { t: "Write API docs", p: 8, src: "inbox", proj: "docs" },
+    { t: "Bump dependencies", p: 5, src: "agent", proj: "repo" },
+    { t: "Clean up logs", p: 2, src: "ui", proj: "api" },
+  ];
+  function renderWaiting() {
+    waiting.sort((a, b) => b.p - a.p);
+    const el = document.getElementById("waiting");
+    el.innerHTML = waiting.map((j, i) => `
+      <div class="job" data-part="waiting-item">
+        <span class="badge b-mut">#${i + 1}</span>
+        <div class="grow"><div class="title">${j.t}</div><div class="muted">${j.proj} · from ${j.src}</div></div>
+        <div class="prio" data-part="waiting-priority"><button class="sm" onclick="bump(${i},-1)">−</button><b>P${j.p}</b><button class="sm" onclick="bump(${i},1)">+</button></div>
+        <button class="ghost sm" data-part="waiting-cancel" onclick="cancelJob(${i})">Cancel</button>
+      </div>`).join("") || '<div class="muted">Nothing waiting.</div>';
+    document.getElementById("sWaiting").textContent = waiting.length;
+    document.getElementById("qLine").textContent = `${waiting.length} waiting · 1 at gate`;
+  }
+  function bump(i, d) { waiting[i].p = Math.max(0, Math.min(9, waiting[i].p + d)); renderWaiting(); }
+  function cancelJob(i) { waiting.splice(i, 1); renderWaiting(); }
+  function stepP(d) { newP = Math.max(0, Math.min(9, newP + d)); document.getElementById("newP").textContent = newP; }
+  function addJob() {
+    const g = document.getElementById("goal");
+    if (!g.value.trim()) { g.focus(); return; }
+    waiting.push({ t: g.value.trim().split("\n")[0].slice(0, 60), p: newP, src: "ui", proj: "repo" });
+    g.value = ""; renderWaiting();
+  }
+  function togglePause() {
+    paused = !paused;
+    document.getElementById("pauseBtn").textContent = paused ? "▶ Resume queue" : "⏸ Pause queue";
+    document.getElementById("pausedBanner").classList.toggle("hidden", !paused);
+    const b = document.getElementById("qBadge");
+    b.textContent = paused ? "QUEUE PAUSED" : "QUEUE RUNNING";
+    b.className = "badge " + (paused ? "b-warn" : "b-ok");
+  }
+  document.querySelectorAll("#seg button").forEach((btn) => btn.addEventListener("click", () => {
+    document.querySelectorAll("#seg button").forEach((b) => b.classList.remove("on"));
+    btn.classList.add("on"); policy = btn.dataset.v;
+    document.getElementById("policyHint").textContent = hints[policy];
+  }));
+  function show(v) {
+    document.getElementById("queueView").classList.toggle("hidden", v !== "queue");
+    document.getElementById("runView").classList.toggle("hidden", v !== "run");
+    document.getElementById("queueCard").classList.toggle("sel", v === "queue");
+  }
+  renderWaiting();
+</script>
+</body>
+</html>
