@@ -524,6 +524,56 @@ describe("quota fallback — engine", () => {
     ).rejects.toThrow(/All models for executor are out of quota/);
   }, 20000);
 
+  for (const { name, status, sends, outcome } of [
+    { name: "keeps waiting for an agent that is still working instead of re-sending the prompt", status: "running", sends: 1, outcome: "done" },
+    { name: "re-sends the prompt and then fails when the agent is no longer alive", status: "error", sends: 3, outcome: "timed out" },
+  ]) {
+    it(`turn wait timeout: ${name}`, async () => {
+      const { wsDir, store, engine } = await setup();
+      store.upsert(persistedRun(wsDir, "run_slow_turn"));
+      let runs = 0;
+      let waits = 0;
+      const agent = {
+        id: "agt_slow",
+        async run() {
+          runs += 1;
+          return { status: "timeout", final: null, error: null, lastMessage: null };
+        },
+        async waitForFinish() {
+          waits += 1;
+          return waits < 3
+            ? { status: "timeout", final: null, error: null, lastMessage: null }
+            : { status: "idle", final: null, error: null, lastMessage: "done" };
+        },
+        subscribe: () => () => {},
+        refresh: async () => ({ agent: { status, pendingPermissions: [] } }),
+        timeline: { refetch: async () => ({ entries: [] }) },
+      };
+      vi.useFakeTimers();
+      try {
+        const result = (
+          engine as unknown as {
+            runRoleTurnWithFallback(runId: string, slot: unknown, opts: Record<string, unknown>): Promise<{ text: string }>;
+          }
+        )
+          .runRoleTurnWithFallback("run_slow_turn", { agent, providerModel: "solo/m1" }, {
+            role: "executor",
+            workspace: {},
+            recreate: async () => agent,
+            signal: new AbortController().signal,
+            prompt: "do the thing",
+            onPermissionPause: () => {},
+          })
+          .then((r) => r.text, (e: Error) => e.message);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(await result).toContain(outcome);
+        expect(runs).toBe(sends);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
+
   it("quotaFallbackEnabled=false keeps the old retry behaviour for transient rate limits", async () => {
     let calls = 0;
     const { engine, store, wsDir, paseo } = await setup({

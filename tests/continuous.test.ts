@@ -925,6 +925,47 @@ describe("restart recovery", () => {
     expect(store.get("run_resume")?.activeRevision).toBeUndefined();
   });
 
+  for (const restarted of [false, true]) {
+    it(`a final-gate revision runs unfinished tasks with their full assignment${restarted ? " after a restart" : ""}`, async () => {
+      const dir = await makeTmpDir();
+      const wsDir = path.join(dir, "ws");
+      await mkdir(wsDir, { recursive: true });
+      const now = "2026-12-20T00:00:00.000Z";
+      const task = (id: string, dependsOn: string[]) => ({
+        id, title: `Title ${id}`, description: `Do ${id} fully`, targetCwd: wsDir, useWorktree: false, acceptanceCriteria: ["ok"], dependsOn,
+      });
+      const exec = (id: string, extra: object) => ({
+        taskId: id, title: `Title ${id}`, description: `Do ${id} fully`, targetCwd: wsDir, isWorktree: false, reviewCycles: 0, updatedAt: now, ...extra,
+      });
+      const { engine, store, turns } = await restartWith(
+        persistedRun(wsDir, {
+          config: { ...persistedRun(wsDir, {}).config, requireFinalApproval: true },
+          ...(restarted
+            ? { status: "executing" as const, activeRevision: { kind: "final" as const, note: "Finish everything" } }
+            : { status: "awaiting_final_approval" as const, pendingGate: { kind: "final" as const, requestedAt: now, summary: "1/3" } }),
+          tasksPlan: [task("t1", []), task("t2", ["t1"]), task("t3", ["t2"])],
+          executions: [
+            exec("t1", { status: "completed", executorAgentId: "agt_1" }),
+            exec("t2", { status: "failed", executorAgentId: "agt_2", error: "Agent turn timed out." }),
+            exec("t3", { status: "skipped", error: "dependency t2 did not complete" }),
+          ] as AdeRun["executions"],
+        }),
+      );
+      await engine.start();
+      if (!restarted) engine.resolveApproval({ runId: "run_resume", decision: "revise", note: "Finish everything" });
+      await waitFor(() => store.get("run_resume")?.executions.every((e) => e.status === "completed"), 4000, "all tasks completed");
+      const prompts = turns.filter((t) => t.title.includes("Exec")).map((t) => t.prompt);
+      expect(prompts).toHaveLength(3);
+      for (const prompt of prompts) expect(prompt).toContain("Finish everything");
+      if (!restarted) expect(prompts[0]).not.toContain("Do t1 fully");
+      expect(prompts[1]).toContain("Do t2 fully");
+      expect(prompts[1]).toContain("An earlier attempt at this task may not have finished");
+      expect(prompts[2]).toContain("Do t3 fully");
+      expect(prompts[2]).not.toContain("An earlier attempt");
+      engine.cancelRun("run_resume");
+    });
+  }
+
   it("drops an early decision made on a gate that does not come back", async () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");

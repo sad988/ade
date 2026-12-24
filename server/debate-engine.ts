@@ -157,7 +157,10 @@ import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
 
 const execFileAsync = promisify(execFile);
+/** One wait slice for an agent turn; an agent still running after it keeps its turn. */
 const AGENT_TURN_TIMEOUT_MS = 10 * 60_000;
+/** Longest a single turn may keep running before it counts as timed out. */
+const MAX_AGENT_TURN_MS = 60 * 60_000;
 const MAX_TURN_ATTEMPTS = 3;
 const TURN_RETRY_DELAY_MS = 2_000;
 const PROVIDER_RESOLVE_ATTEMPTS = 4;
@@ -502,57 +505,68 @@ async function runTurnWithPermissionWait(
     }
     try {
       let result = await agent.run(prompt, { timeoutMs: AGENT_TURN_TIMEOUT_MS });
-      while (result.status === "permission" && !signal.aborted) {
-        onPermissionPause();
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const done = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            unsub();
-            signal.removeEventListener("abort", done);
-            resolve();
-          };
-          const unsub = agent.subscribe((update) => {
-            if (update.kind === "remove") {
-              done();
-              return;
-            }
-            if (
-              update.agent.pendingPermissions.length === 0 &&
-              update.agent.status !== "running"
-            ) {
-              done();
-            }
+      let waitedMs = AGENT_TURN_TIMEOUT_MS;
+      for (;;) {
+        while (result.status === "permission" && !signal.aborted) {
+          onPermissionPause();
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              unsub();
+              signal.removeEventListener("abort", done);
+              resolve();
+            };
+            const unsub = agent.subscribe((update) => {
+              if (update.kind === "remove") {
+                done();
+                return;
+              }
+              if (
+                update.agent.pendingPermissions.length === 0 &&
+                update.agent.status !== "running"
+              ) {
+                done();
+              }
+            });
+            const timer = setTimeout(done, 5000);
+            signal.addEventListener("abort", done, { once: true });
           });
-          const timer = setTimeout(done, 5000);
-          signal.addEventListener("abort", done, { once: true });
-        });
 
-        if (signal.aborted) break;
-        const refreshed = await agent.refresh().catch(() => null);
-        if (refreshed && refreshed.agent.status === "idle" && refreshed.agent.pendingPermissions.length === 0) {
-          const text = await extractAssistantText(agent, result);
-          const quota = detectQuotaExhaustion({ status: "idle", text });
-          if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
-          return { text, result: { ...result, status: "idle" } };
+          if (signal.aborted) break;
+          const refreshed = await agent.refresh().catch(() => null);
+          if (refreshed && refreshed.agent.status === "idle" && refreshed.agent.pendingPermissions.length === 0) {
+            const text = await extractAssistantText(agent, result);
+            const quota = detectQuotaExhaustion({ status: "idle", text });
+            if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
+            return { text, result: { ...result, status: "idle" } };
+          }
+          result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
         }
-        result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
-      }
 
-      if (signal.aborted) {
-        throw new Error("Run canceled.");
+        if (signal.aborted) {
+          throw new Error("Run canceled.");
+        }
+
+        if (result.status !== "timeout") break;
+        // The wait ran out, not necessarily the turn: long builds and test suites take more than
+        // one slice. Sending the prompt again would interrupt that work, so keep waiting while
+        // the agent is alive (idle = it finished just now) and only then give up.
+        const snapshot = await agent.refresh().catch(() => null);
+        const status = snapshot?.agent.status;
+        if ((status !== "running" && status !== "idle") || waitedMs >= MAX_AGENT_TURN_MS) {
+          throw new Error("Agent turn timed out.");
+        }
+        waitedMs += AGENT_TURN_TIMEOUT_MS;
+        result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
       }
       if (result.status === "error") {
         const quota = detectQuotaExhaustion({ status: "error", error: result.error ?? "" });
         if (quota) throw new QuotaExhaustedError(result.error ?? "Provider quota exhausted.", quota);
         throw new Error(result.error ?? "Agent turn failed.");
       }
-      if (result.status === "timeout") {
-        throw new Error("Agent turn timed out.");
-      }
-
       const text = await extractAssistantText(agent, result);
       const quota = detectQuotaExhaustion({ status: result.status, text });
       if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
@@ -1067,10 +1081,11 @@ export class AdeDebateEngine {
       if (point === "execute") {
         delete r.decidedGate;
         // An interrupted final-gate revision applies to every task, including ones the first
-        // pass completed; otherwise only unfinished tasks run again.
+        // pass completed or skipped (a skip is decided again from the new dependency results);
+        // otherwise only unfinished tasks run again.
         const revising = r.activeRevision?.kind === "final";
         for (const ex of r.executions) {
-          if (revising ? ex.status !== "skipped" : ex.status !== "completed" && ex.status !== "skipped") {
+          if (revising || (ex.status !== "completed" && ex.status !== "skipped")) {
             ex.status = "pending";
             ex.updatedAt = now;
           }
@@ -5798,7 +5813,11 @@ export class AdeDebateEngine {
           })
         : "";
 
-      const corePrompt = revisionNote
+      // A final-gate revision also reaches tasks that never finished (failed, or skipped behind a
+      // failed one). They need their whole assignment, not only the reviewer's note.
+      const revisingFinishedTask = Boolean(revisionNote) && existingExec?.status === "completed";
+      const neverStarted = !existingExec?.executorAgentId;
+      const corePrompt = revisingFinishedTask
         ? [
             `Human reviewer requested the following revisions:\n\n${revisionNote}`,
             activeSpec
@@ -5818,11 +5837,18 @@ export class AdeDebateEngine {
             dependencyOutputs,
             spec: activeSpec,
             e2eGate: Boolean(gateContext?.e2e),
-          }) + (resumeNote ? `\n\n## Resumed After A Restart\n${resumeNote}` : "");
+          }) + (resumeNote ? `\n\n## Resumed After A Restart\n${resumeNote}` : "") +
+          (revisionNote
+            ? `\n\n## Human Reviewer Note\n${revisionNote}${
+                neverStarted
+                  ? ""
+                  : "\n\nAn earlier attempt at this task may not have finished. Inspect `git status` / `git diff` first, keep work that is correct, and complete everything that is still missing."
+              }`
+            : "");
       const basePrompt = formalExecSection ? `${corePrompt}\n\n${formalExecSection}` : corePrompt;
 
-      // Revisions run as a single part; otherwise execute the planned parts in order.
-      const parts = revisionNote
+      // Revisions of started tasks run as a single part; otherwise execute the planned parts in order.
+      const parts = revisionNote && !neverStarted
         ? [{ id: "revision", title: "Revision", description: revisionNote }]
         : resolveTaskParts(task);
       const reviewsEnabled = run.config.maxReviewCycles > 0;
