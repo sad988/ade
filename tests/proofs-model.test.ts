@@ -135,7 +135,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
       maxDebateRounds: 1,
     };
     for (const p of P) {
-      // the expression prepareJob uses (server/debate-engine.ts)
+      // the expression prepareJob uses (server/engine/job-intake.ts)
       const cfg = { ...withoutGateFields(mergeTemplateConfig(evil as never, { requireFinalApproval: true } as never)), ...gatePolicyConfig(p) };
       expect(cfg).toEqual({ maxDebateRounds: 1, ...gatePolicyConfig(p) });
     }
@@ -165,7 +165,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
     const template = { ...evilGate, maxDebateRounds: 4, specMode: "off" } as Partial<RunConfig>;
     const job = { ...evilGate, maxReviewCycles: 3 } as Partial<RunConfig>;
     for (const p of P) {
-      // the expression prepareJob now uses (server/debate-engine.ts via config-resolver)
+      // the expression prepareJob now uses (server/engine/job-intake.ts via config-resolver)
       const overrides = {
         ...mergeProjectTemplateJobConfig({ job, template, project }),
         ...gatePolicyConfig(p),

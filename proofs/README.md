@@ -5,7 +5,7 @@ A model of ADE's run scheduler, gate policy, circuit breaker and commit types, w
 | Module | Models | Code |
 |---|---|---|
 | `src/Scheduler.antt` | `RunScheduler`: slots, waiting order (score = priority + 10 if resumed + passes/2, then queue time, then arrival), pause, abort, forget; also the order of the breaker's pause and the slot release | `server/scheduler.ts`, `server/debate-engine.ts` (`recordOutcome`, `forget`) |
-| `src/Gate.antt` | gate policies, how a job's config is built (`prepareJob`), the cap for non-UI jobs, "green" (including quality gates), the final status without a final gate, delivery needing green gates or a person's approval | `server/scheduler.ts` (`gatePolicyConfig`, `capGatePolicy`, `withoutGateFields`), `server/debate-engine.ts` (`prepareJob`, `isRunGreen`, lifecycle), `server/gates/quality-gates.ts` (`gatesOk`, `deliveryAllowed`) |
+| `src/Gate.antt` | gate policies, how a job's config is built (`prepareJob`), the cap for non-UI jobs, "green" (including quality gates), the final status without a final gate, delivery needing green gates or a person's approval | `server/scheduler.ts` (`gatePolicyConfig`, `capGatePolicy`, `withoutGateFields`), `server/engine/job-intake.ts` (`prepareJob`), `server/debate-engine.ts` (`isRunGreen`, lifecycle), `server/gates/quality-gates.ts` (`gatesOk`, `deliveryAllowed`) |
 | `src/Breaker.antt` | the consecutive-failure counter | `server/debate-engine.ts` (`recordOutcome`) |
 | `src/CommitType.antt` | `normalizeCommitType`, the title prefix | `shared/contracts.ts`, `server/continuous-extras.ts` |
 

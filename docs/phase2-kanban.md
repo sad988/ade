@@ -143,7 +143,7 @@ never fails the caller).
 ## Five-layer precedence in `prepareJob`
 
 `server/config-resolver.ts` resolves every job's effective config inside
-`AdeDebateEngine.prepareJob` (`server/debate-engine.ts`). This mirrors the proved AnTT model
+`JobIntake.prepareJob` (`server/engine/job-intake.ts`). This mirrors the proved AnTT model
 in `proofs/src/Gate.antt` (`jobConfigProj`, `pickPolicy`, `cap-rank`; theorems G12/G13/G14)
 and the locked formal model `formal/src/Lib.antt`.
 
@@ -285,8 +285,8 @@ scheduled agent on `ade_job_status` so the hooks (not just a status read) fire.
 
 - Server: `server/config-resolver.ts` (5-layer merge), `server/project-prefs.ts`,
   `server/memory-status-store.ts`, `server/memory-registry.ts`, `server/memory.ts`,
-  `server/scheduler.ts`, `server/debate-engine.ts` (`prepareJob`, `updateRun`,
-  `prepareRunContext`).
+  `server/scheduler.ts`, `server/engine/job-intake.ts` (`prepareJob`),
+  `server/debate-engine.ts` (`updateRun`, `prepareRunContext`).
 - Shared: `shared/kanban.ts` (columns, `isUnstartedQueuedRun`),
   `shared/project-config.ts` (schemas), `shared/contracts.ts` (RPCs).
 - Client: `client/components/KanbanBoard.tsx`, `CreateTicketModal.tsx`,

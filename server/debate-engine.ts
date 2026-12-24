@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PaseoAgentHandle, PaseoAgentRunResult, PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
@@ -10,19 +10,13 @@ import {
   type ApprovalGate,
   type DebateMessage,
   firstExecutionTarget,
-  type IntakeSource,
   isUnstartedQueuedRun,
   type LoopPingResult,
   type QueueState,
   RUN_PRIORITY_DEFAULT,
-  type RunIntake,
-  type JobFileFormat,
-  type SubmitJobInput,
   isExecutionTarget,
-  type ProjectTargetInput,
   type RunConfig,
   type SpecDocument,
-  type SpecSeed,
   type WorkspaceTargetInput,
   type WorkspaceTaskExecution,
   type WorkspaceTaskPlan,
@@ -106,7 +100,6 @@ import {
 import { runProcess } from "./process-runner";
 import {
   buildTaskGateContexts,
-  deliveryAllowed,
   formatGateSummary,
   gateCycleBound,
   gatesOk,
@@ -124,72 +117,40 @@ import {
   type ResolvedRoleLaunch,
 } from "./provider-selector";
 import {
-  detectQuotaExhaustion,
   ExhaustedModels,
   exhaustedUntilMs,
   pickFallbackModel,
   QuotaExhaustedError,
 } from "./provider-fallback";
 import type { ProjectPrefsStore } from "./project-prefs";
-import { inboxDestination, listInboxFiles, moveInboxFileTo, readInboxJobs, writeInboxResult } from "./jobs/inbox";
+import { writeInboxResult } from "./jobs/inbox";
 import {
   buildDigest,
   defaultExec,
-  deliverRun,
-  deliveryCwds,
   type ExecFn,
   findFileConflicts,
   formatConflicts,
   localDateKey,
 } from "./continuous-extras";
-import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "./jobs/job-import";
-import { type JobDependencyItem, resolveJobDependencies } from "./job-deps";
 import { type JobTemplateStore } from "./jobs/job-templates";
-import {
-  mergeProjectTemplateJobConfig,
-  projectPrefsGatePolicy,
-  projectPrefsToRunConfig,
-  resolveDocStrings,
-  resolveEffectiveGatePolicy,
-} from "./config-resolver";
-import { gatePolicyConfig, RunScheduler } from "./scheduler";
+import { RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
+import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/agent-turn";
+import { InboxPoller } from "./engine/inbox-poller";
+import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
+import { mergeRunConfig, readSettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
+import { RunDelivery } from "./engine/run-delivery";
+import { RunDependencies } from "./engine/run-dependencies";
+import { makeId, runShortId } from "./engine/run-ids";
+import { RunWorkspaces } from "./engine/run-workspaces";
 
 const execFileAsync = promisify(execFile);
-/** One wait slice for an agent turn; an agent still running after it keeps its turn. */
-const AGENT_TURN_TIMEOUT_MS = 10 * 60_000;
-/** Longest a single turn may keep running before it counts as timed out. */
-const MAX_AGENT_TURN_MS = 60 * 60_000;
-const MAX_TURN_ATTEMPTS = 3;
-const TURN_RETRY_DELAY_MS = 2_000;
 const PROVIDER_RESOLVE_ATTEMPTS = 4;
 const PROVIDER_RESOLVE_DELAY_MS = 15_000;
-/** How often a dependency-parked run re-checks its predecessors (also drives settle retries). */
-const DEPENDENCY_RECHECK_MS = 30_000;
-/** Minimum gap between lazy delivery-settle retries triggered by waiting dependents. */
-const SETTLE_RETRY_MS = 30_000;
-/** Consecutive dependent-driven settle failures after which dependents are canceled. */
-const MAX_DEP_SETTLE_FAILURES = 5;
 /** A quota wait never exceeds 10 minutes; longer resets fail the turn instead. */
 const MAX_QUOTA_WAIT_MS = 10 * 60_000;
 type RoleLaunches = Record<"proposer" | "critic" | "synthesizer" | "executor" | "reviewer", ResolvedRoleLaunch>;
-
-/** Run `fn`, retrying failures with linear backoff (abort-aware). */
-async function withRetry<T>(
-  fn: () => Promise<T>,
-  opts: { attempts: number; delayMs: number; signal: AbortSignal; onRetry?: (attempt: number, message: string) => void },
-): Promise<T> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (opts.signal.aborted || attempt >= opts.attempts) throw error;
-      opts.onRetry?.(attempt, error instanceof Error ? error.message : String(error));
-      await sleepWithAbort(opts.delayMs * attempt, opts.signal);
-    }
-  }
-}
 
 /** Where a run's lifecycle (re)starts. */
 export type ResumePoint = "start" | "plan_gate" | "execute" | "final_gate";
@@ -228,12 +189,6 @@ export function resumePointFor(run: AdeRun): ResumePoint {
  * APPROVED (when reviews are on), every formal property proved, and every recorded quality
  * gate green (an empty gate list is green, so gate-off runs behave as before).
  */
-/** Short, branch-safe suffix of a run id ("ade-mxxna0pw-60gv6" → "60gv6"). */
-export function runShortId(runId: string): string {
-  const tail = runId.split("-").filter(Boolean).pop() ?? runId;
-  return (tail.length >= 4 ? tail : runId.replace(/[^a-zA-Z0-9]/g, "")).slice(-6);
-}
-
 export function isRunGreen(run: AdeRun): boolean {
   if (run.executions.length === 0) return false;
   for (const ex of run.executions) {
@@ -268,13 +223,6 @@ export function mayStartTask(depStates: readonly TaskDependencyState[]): boolean
   return depStates.every((d) => d.status === "completed" || (d.status === "failed" && d.formal === true));
 }
 
-type SettingsValues = (typeof adeSettingsSchema)["_output"];
-
-async function readSettingsValues(settings: PluginSettings<typeof adeSettingsSchema>): Promise<SettingsValues | null> {
-  const state = await settings.read();
-  return state.status === "ready" ? state.values : null;
-}
-
 /** Debate state rebuilt from stored messages (resuming at the plan gate after a restart). */
 function debateStateFromHistory(run: AdeRun): { latestProposalText: string; latestCriticFeedback: string } {
   const last = (role: DebateMessage["role"]) =>
@@ -292,136 +240,6 @@ interface PendingApproval {
     selectedTaskIds?: string[];
   }) => void;
   cleanup: () => void;
-}
-
-function makeId(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function validateRunInputs(input: {
-  goal: string;
-  targets: WorkspaceTargetInput[];
-  primaryWorkspaceId?: string | null;
-}): {
-  goal: string;
-  firstExec: WorkspaceTargetInput;
-  primaryWorkspaceId?: string;
-  debateWorkspaceId: string;
-} {
-  const trimmedGoal = input.goal.trim();
-  if (!trimmedGoal) {
-    throw new Error("Run goal must not be empty.");
-  }
-  if (input.targets.length === 0) {
-    throw new Error("At least one target workspace is required.");
-  }
-  const firstExec = firstExecutionTarget(input.targets);
-  if (!firstExec) {
-    throw new Error('At least one execution-eligible ("full") target workspace is required.');
-  }
-
-  if (input.primaryWorkspaceId !== undefined && input.primaryWorkspaceId !== null) {
-    const candidateId = input.primaryWorkspaceId.trim();
-    const primaryTarget = candidateId
-      ? input.targets.find((t) => t.workspaceId === candidateId)
-      : undefined;
-    if (!primaryTarget) {
-      throw new Error(`primaryWorkspaceId "${input.primaryWorkspaceId}" must be present in targets.`);
-    }
-    if (!isExecutionTarget(primaryTarget)) {
-      throw new Error(`primaryWorkspaceId "${candidateId}" must have targetRole "full".`);
-    }
-    return {
-      goal: trimmedGoal,
-      firstExec,
-      primaryWorkspaceId: candidateId,
-      debateWorkspaceId: candidateId,
-    };
-  }
-
-  return {
-    goal: trimmedGoal,
-    firstExec,
-    primaryWorkspaceId: undefined,
-    debateWorkspaceId: firstExec.workspaceId,
-  };
-}
-
-function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>): RunConfig {
-  if (!overrides) return structuredClone(base);
-  const mergedMemory =
-    overrides.memory !== undefined
-      ? { ...(base.memory ?? {}), ...overrides.memory }
-      : base.memory
-        ? { ...base.memory }
-        : undefined;
-
-  return {
-    maxDebateRounds: overrides.maxDebateRounds ?? base.maxDebateRounds,
-    maxReviewCycles: overrides.maxReviewCycles ?? base.maxReviewCycles,
-    requirePlanApproval: overrides.requirePlanApproval ?? base.requirePlanApproval,
-    requireFinalApproval: overrides.requireFinalApproval ?? base.requireFinalApproval,
-    approvalTimeoutMinutes: overrides.approvalTimeoutMinutes ?? base.approvalTimeoutMinutes,
-    onPlanTimeout: overrides.onPlanTimeout ?? base.onPlanTimeout,
-    onFinalTimeout: overrides.onFinalTimeout ?? base.onFinalTimeout,
-    autoCreateWorktree: overrides.autoCreateWorktree ?? base.autoCreateWorktree,
-    proposerProvider: overrides.proposerProvider ?? base.proposerProvider,
-    criticProvider: overrides.criticProvider ?? base.criticProvider,
-    synthesizerProvider: overrides.synthesizerProvider ?? base.synthesizerProvider,
-    executorProvider: overrides.executorProvider ?? base.executorProvider,
-    reviewerProvider: overrides.reviewerProvider ?? base.reviewerProvider,
-    ...(overrides.docMaxFiles !== undefined
-      ? { docMaxFiles: overrides.docMaxFiles }
-      : base.docMaxFiles !== undefined
-        ? { docMaxFiles: base.docMaxFiles }
-        : {}),
-    ...(overrides.docMaxCharsPerFile !== undefined
-      ? { docMaxCharsPerFile: overrides.docMaxCharsPerFile }
-      : base.docMaxCharsPerFile !== undefined
-        ? { docMaxCharsPerFile: base.docMaxCharsPerFile }
-        : {}),
-    ...(overrides.docTotalMaxChars !== undefined
-      ? { docTotalMaxChars: overrides.docTotalMaxChars }
-      : base.docTotalMaxChars !== undefined
-        ? { docTotalMaxChars: base.docTotalMaxChars }
-        : {}),
-    ...(overrides.maxConcurrentTasks !== undefined
-      ? { maxConcurrentTasks: overrides.maxConcurrentTasks }
-      : base.maxConcurrentTasks !== undefined
-        ? { maxConcurrentTasks: base.maxConcurrentTasks }
-        : {}),
-    ...(overrides.scalingMode !== undefined
-      ? { scalingMode: overrides.scalingMode }
-      : base.scalingMode !== undefined
-        ? { scalingMode: base.scalingMode }
-        : {}),
-    ...(overrides.maxAutoConcurrency !== undefined
-      ? { maxAutoConcurrency: overrides.maxAutoConcurrency }
-      : base.maxAutoConcurrency !== undefined
-        ? { maxAutoConcurrency: base.maxAutoConcurrency }
-        : {}),
-    ...(overrides.specMode !== undefined
-      ? { specMode: overrides.specMode }
-      : base.specMode !== undefined
-        ? { specMode: base.specMode }
-        : {}),
-    ...(overrides.agentPermissionMode !== undefined
-      ? { agentPermissionMode: overrides.agentPermissionMode }
-      : base.agentPermissionMode !== undefined
-        ? { agentPermissionMode: base.agentPermissionMode }
-        : {}),
-    ...(mergedMemory !== undefined ? { memory: mergedMemory } : {}),
-    ...(overrides.finalAutoApproveIfGreen !== undefined
-      ? { finalAutoApproveIfGreen: overrides.finalAutoApproveIfGreen }
-      : base.finalAutoApproveIfGreen !== undefined
-        ? { finalAutoApproveIfGreen: base.finalAutoApproveIfGreen }
-        : {}),
-    ...(overrides.verification !== undefined
-      ? { verification: { ...(base.verification ?? {}), ...overrides.verification } }
-      : base.verification !== undefined
-        ? { verification: { ...base.verification } }
-        : {}),
-  };
 }
 
 async function collectGitDiff(cwd: string): Promise<{ diffStat: string; diffFiles: string[] }> {
@@ -447,146 +265,6 @@ async function collectGitDiff(cwd: string): Promise<{ diffStat: string; diffFile
   }
 }
 
-async function extractAssistantText(
-  agent: PaseoAgentHandle,
-  result: PaseoAgentRunResult,
-): Promise<string> {
-  if (result.lastMessage && result.lastMessage.trim()) {
-    return result.lastMessage.trim();
-  }
-  try {
-    const page = await agent.timeline.refetch({
-      direction: "tail",
-      limit: 1,
-      wholeTurns: true,
-    });
-    const texts: string[] = [];
-    for (const entry of page.entries) {
-      if (entry.item.type === "assistant_message" && entry.item.text.trim()) {
-        texts.push(entry.item.text.trim());
-      }
-    }
-    return texts.join("\n\n").trim();
-  } catch {
-    return "";
-  }
-}
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-async function runTurnWithPermissionWait(
-  agent: PaseoAgentHandle,
-  prompt: string,
-  signal: AbortSignal,
-  onPermissionPause: () => void,
-  onRetry?: (attempt: number, maxAttempts: number, error: string) => void,
-  /** Treat detected quota exhaustion as an ordinary retryable failure (pre-fallback behaviour). */
-  quotaAsOrdinaryError = false,
-): Promise<{ text: string; result: PaseoAgentRunResult }> {
-  for (let attempt = 1; attempt <= MAX_TURN_ATTEMPTS; attempt += 1) {
-    if (signal.aborted) {
-      throw new Error("Run canceled.");
-    }
-    try {
-      let result = await agent.run(prompt, { timeoutMs: AGENT_TURN_TIMEOUT_MS });
-      let waitedMs = AGENT_TURN_TIMEOUT_MS;
-      for (;;) {
-        while (result.status === "permission" && !signal.aborted) {
-          onPermissionPause();
-          await new Promise<void>((resolve) => {
-            let settled = false;
-            const done = () => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              unsub();
-              signal.removeEventListener("abort", done);
-              resolve();
-            };
-            const unsub = agent.subscribe((update) => {
-              if (update.kind === "remove") {
-                done();
-                return;
-              }
-              if (
-                update.agent.pendingPermissions.length === 0 &&
-                update.agent.status !== "running"
-              ) {
-                done();
-              }
-            });
-            const timer = setTimeout(done, 5000);
-            signal.addEventListener("abort", done, { once: true });
-          });
-
-          if (signal.aborted) break;
-          const refreshed = await agent.refresh().catch(() => null);
-          if (refreshed && refreshed.agent.status === "idle" && refreshed.agent.pendingPermissions.length === 0) {
-            const text = await extractAssistantText(agent, result);
-            const quota = detectQuotaExhaustion({ status: "idle", text });
-            if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
-            return { text, result: { ...result, status: "idle" } };
-          }
-          result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
-        }
-
-        if (signal.aborted) {
-          throw new Error("Run canceled.");
-        }
-
-        if (result.status !== "timeout") break;
-        // The wait ran out, not necessarily the turn: long builds and test suites take more than
-        // one slice. Sending the prompt again would interrupt that work, so keep waiting while
-        // the agent is alive (idle = it finished just now) and only then give up.
-        const snapshot = await agent.refresh().catch(() => null);
-        const status = snapshot?.agent.status;
-        if ((status !== "running" && status !== "idle") || waitedMs >= MAX_AGENT_TURN_MS) {
-          throw new Error("Agent turn timed out.");
-        }
-        waitedMs += AGENT_TURN_TIMEOUT_MS;
-        result = await agent.waitForFinish(AGENT_TURN_TIMEOUT_MS);
-      }
-      if (result.status === "error") {
-        const quota = detectQuotaExhaustion({ status: "error", error: result.error ?? "" });
-        if (quota) throw new QuotaExhaustedError(result.error ?? "Provider quota exhausted.", quota);
-        throw new Error(result.error ?? "Agent turn failed.");
-      }
-      const text = await extractAssistantText(agent, result);
-      const quota = detectQuotaExhaustion({ status: result.status, text });
-      if (quota) throw new QuotaExhaustedError("Provider quota exhausted.", quota, text);
-      return { text, result };
-    } catch (error) {
-      // Quota exhaustion is not a transient failure: it escapes the retry budget so the
-      // fallback wrapper can switch models instead of retrying the same exhausted one.
-      // When the wrapper asks for the legacy behaviour it is retried like any other error.
-      if (error instanceof QuotaExhaustedError && !quotaAsOrdinaryError) throw error;
-      if (signal.aborted || attempt >= MAX_TURN_ATTEMPTS) {
-        throw error;
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      onRetry?.(attempt, MAX_TURN_ATTEMPTS, message);
-      await sleepWithAbort(TURN_RETRY_DELAY_MS * attempt, signal);
-    }
-  }
-  throw new Error("Agent turn failed.");
-}
-
 const TERMINAL_STATUSES = new Set<AdeRun["status"]>(["completed", "failed", "canceled"]);
 
 function summarizeForForum(text: string, max = 280): string {
@@ -598,46 +276,6 @@ function summarizeForForum(text: string, max = 280): string {
 function formatHumanReplies(replies: readonly ForumPost[]): string {
   if (replies.length === 0) return "";
   return `### Replies From The Human On The Forum\n${replies.map((r) => `- ${r.body}`).join("\n")}`;
-}
-
-function sanitizeBranchSlug(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 24) || "run"
-  );
-}
-
-/** A job as the intake channels hand it to the engine. */
-export type JobSubmission = SubmitJobInput & { source: IntakeSource; inboxFile?: string; externalUrl?: string };
-
-/** The dependency-resolution view of one submitted job. */
-function jobDependencyItem(input: JobSubmission, label: string): JobDependencyItem {
-  return {
-    ...(input.dependsOn ? { dependsOn: input.dependsOn } : {}),
-    ...(input.externalUrl ? { externalId: input.externalUrl } : {}),
-    ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
-    label,
-  };
-}
-
-/**
- * Creation order for a batch: every row comes after the rows it depends on (in-batch edges only;
- * cycles were already rejected by resolveJobDependencies).
- */
-function dependencyCreateOrder(rowDeps: readonly number[][]): number[] {
-  const order: number[] = [];
-  const state = new Array<number>(rowDeps.length).fill(0); // 0 unvisited, 1 done
-  const visit = (i: number) => {
-    if (state[i] === 1) return;
-    state[i] = 1;
-    for (const j of rowDeps[i] ?? []) visit(j);
-    order.push(i);
-  };
-  for (let i = 0; i < rowDeps.length; i++) visit(i);
-  return order;
 }
 
 export class AdeDebateEngine {
@@ -659,16 +297,6 @@ export class AdeDebateEngine {
     string,
     GateDecisionInput & { gateKind: "plan" | "final"; gateRequestedAt: string }
   >();
-  /** Delivery settlements in flight, so a run's delivery step runs at most once. */
-  private readonly settlingDeliveries = new Map<string, Promise<void>>();
-  /** Runs parked in waitForRunDependencies, woken when a predecessor's state may have changed. */
-  private readonly dependencyWaiters = new Map<string, Set<() => void>>();
-  /** Last delivery-settle attempt per run (throttles lazy retries from dependent waits). */
-  private readonly settleAttempts = new Map<string, number>();
-  /** Consecutive delivery-settle failures per run, counted on attempts driven by dependent waits. */
-  private readonly settleFailures = new Map<string, number>();
-  /** Dependency ids whose archive lookup was already attempted for queue display (sync path). */
-  private readonly depArchiveProbes = new Set<string>();
   private readonly intervals: ReturnType<typeof setInterval>[] = [];
   private settingsUnsub: (() => void) | null = null;
   private started = false;
@@ -683,12 +311,13 @@ export class AdeDebateEngine {
   private quotaFallbackEnabled = true;
   private maxModelFallbacks = 3;
   private quotaCooldownMinutes = 30;
-  private inboxPolling = false;
-  private readonly jobTemplates: JobTemplateStore | null;
   private readonly exec: ExecFn;
+  private readonly workspaces: RunWorkspaces;
+  private readonly delivery: RunDelivery;
+  private readonly dependencies: RunDependencies;
+  private readonly intake: JobIntake;
+  private readonly inbox: InboxPoller;
   private lastWorktreeSweepMs = 0;
-  private pollTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollWake: (() => void) | null = null;
 
   constructor(deps: {
     paseo: PaseoApi;
@@ -714,8 +343,38 @@ export class AdeDebateEngine {
     this.projectPrefs = deps.projectPrefs ?? null;
     this.memoryStatusStore = deps.memoryStatus ?? null;
     this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
-    this.jobTemplates = deps.jobTemplates ?? null;
     this.exec = deps.exec ?? defaultExec;
+    this.workspaces = new RunWorkspaces({ paseo: this.paseo, store: this.store });
+    this.delivery = new RunDelivery({
+      store: this.store,
+      settings: this.settings,
+      notifications: this.notifications,
+      exec: this.exec,
+      onSettled: (runId) => this.dependencies.wakeDependencyWaiters(runId),
+    });
+    this.dependencies = new RunDependencies({
+      store: this.store,
+      exec: this.exec,
+      delivery: this.delivery,
+      publishQueue: () => this.publishQueue(),
+      ensureBaseThreads: (runId) => this.ensureBaseThreads(runId),
+    });
+    this.intake = new JobIntake({
+      paseo: this.paseo,
+      store: this.store,
+      settings: this.settings,
+      projectPrefs: this.projectPrefs,
+      jobTemplates: deps.jobTemplates ?? null,
+      startRun: (input) => this.startRun(input),
+    });
+    this.inbox = new InboxPoller({
+      paseo: this.paseo,
+      store: this.store,
+      settings: this.settings,
+      notifications: this.notifications,
+      projectPrefs: this.projectPrefs,
+      intake: this.intake,
+    });
     const meta = this.store.getQueueMeta();
     this.scheduler = new RunScheduler({
       limit: deps.maxActiveRuns ?? 6,
@@ -746,7 +405,7 @@ export class AdeDebateEngine {
     // of ordered linked jobs wait for.
     for (const run of this.store.listRuns()) {
       if (run.status === "completed" && !run.deliverySettledAt) {
-        void this.settleDelivery(run.id).catch((err) =>
+        void this.delivery.settleDelivery(run.id).catch((err) =>
           console.error(`[ADE] Delivery settle failed for ${run.id}:`, err),
         );
       }
@@ -760,7 +419,7 @@ export class AdeDebateEngine {
         void this.maintenanceTick().catch((err) => console.error("[ADE] Maintenance error:", err));
       }, 60_000),
     );
-    void this.pollInboxLoop();
+    void this.inbox.pollInboxLoop();
   }
 
   dispose(): void {
@@ -768,10 +427,7 @@ export class AdeDebateEngine {
     this.disposing = true;
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals.length = 0;
-    if (this.pollTimer !== null) clearTimeout(this.pollTimer);
-    this.pollTimer = null;
-    this.pollWake?.();
-    this.pollWake = null;
+    this.inbox.dispose();
     this.settingsUnsub?.();
     this.settingsUnsub = null;
     for (const controller of this.activeAbortControllers.values()) {
@@ -813,53 +469,9 @@ export class AdeDebateEngine {
       activeRunIds: snap.activeRunIds,
       waitingRunIds: snap.waitingRunIds,
       gateRunIds: Array.from(this.gateRunIds),
-      waitingOnDependencyRunIds: this.dependencyWaits(),
+      waitingOnDependencyRunIds: this.dependencies.dependencyWaits(),
       engineReady: this.ready,
     };
-  }
-
-  /** Queued runs held back by ordered linked jobs, with the run ids each one waits for. */
-  private dependencyWaits(): { runId: string; waitingOnRunIds: string[] }[] {
-    const out: { runId: string; waitingOnRunIds: string[] }[] = [];
-    this.store.forEachRun((run) => {
-      if (TERMINAL_RUN_STATUSES.has(run.status)) return;
-      const waitingOn = run.dependencyWait?.runIds ?? this.unsettledDependencyIds(run);
-      if (waitingOn.length > 0) {
-        out.push({ runId: run.id, waitingOnRunIds: waitingOn });
-      }
-    });
-    return out;
-  }
-
-  /**
-   * Declared dependencies of a queued run that are not satisfied yet (the run has not been
-   * evaluated by waitForRunDependencies, or is parked before its first check). A dependency is
-   * satisfied once its run completed AND its delivery settled.
-   */
-  private unsettledDependencyIds(run: AdeRun): string[] {
-    if (run.status !== "queued") return [];
-    const ids = run.intake?.dependsOnRunIds;
-    if (!ids || ids.length === 0) return [];
-    return ids.filter((id) => {
-      // Same satisfaction rule as waitForRunDependencies, best-effort synchronous version:
-      // live run, else the archived copy when the archive cache already holds it.
-      const live = this.store.get(id);
-      const dep = live ?? this.store.peekArchived(id);
-      const archived = live === null && dep !== null;
-      if (dep?.status === "completed" && (archived || dep.deliverySettledAt !== undefined)) {
-        return false;
-      }
-      if (!dep && !this.depArchiveProbes.has(id)) {
-        // Not live and not cached: warm the archive cache once so the next queue publish can
-        // apply the archived rule. The authoritative check in waitForRunDependencies reads
-        // the archive directly, so a late-archived run is still handled correctly.
-        this.depArchiveProbes.add(id);
-        void this.store.getArchived(id).then((archived) => {
-          if (archived) this.publishQueue();
-        });
-      }
-      return true;
-    });
   }
 
   private publishQueue(): void {
@@ -1160,7 +772,7 @@ export class AdeDebateEngine {
     let run = this.store.get(runId);
     if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return;
     if (run.status === "completed") {
-      await this.settleDelivery(runId).catch((err) => {
+      await this.delivery.settleDelivery(runId).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.store.appendLog(runId, "warn", `Delivery settle failed: ${msg}`);
         console.error(`[ADE] Delivery settle failed for ${runId}:`, err);
@@ -1168,7 +780,7 @@ export class AdeDebateEngine {
       run = this.store.get(runId) ?? run;
     }
     // Terminal state reached: parked dependents re-check their wait (satisfied, or cascade-cancel).
-    this.wakeDependencyWaiters(runId);
+    this.dependencies.wakeDependencyWaiters(runId);
     if (!run.intake) return;
     if (run.status === "failed") {
       void this.notifications
@@ -1200,490 +812,41 @@ export class AdeDebateEngine {
     }
   }
 
-  /**
-   * Settle a completed run's delivery exactly once: run the deliveryMode step (commit mode commits
-   * the result locally; other modes are a no-op) and stamp `deliverySettledAt`. Ordered linked
-   * jobs wait for this signal before their dependents may start. Single-flight per run.
-   */
-  async settleDelivery(runId: string): Promise<void> {
-    const inFlight = this.settlingDeliveries.get(runId);
-    if (inFlight) return inFlight;
-    const pending = (async () => {
-      try {
-        await this.settleDeliveryInner(runId);
-      } finally {
-        this.settlingDeliveries.delete(runId);
-        // Dependents may start once the delivery signal landed (or failed to).
-        this.wakeDependencyWaiters(runId);
-      }
-    })();
-    this.settlingDeliveries.set(runId, pending);
-    return pending;
+  /** Commit a completed run's result locally (commit mode), at most once. See {@link RunDelivery}. */
+  settleDelivery(runId: string): Promise<void> {
+    return this.delivery.settleDelivery(runId);
   }
 
-  private async settleDeliveryInner(runId: string): Promise<void> {
-    const run = this.store.get(runId);
-    if (!run || run.status !== "completed" || run.deliverySettledAt) return;
-    const values = await readSettingsValues(this.settings);
-    const mode = values?.deliveryMode ?? "commit";
-    // `delivery` already recorded (a previous settle or a legacy run) means the step ran: only stamp.
-    if (mode === "commit" && run.delivery === undefined) {
-      await this.deliver(runId);
-    }
-    this.store.mutate(runId, (r) => {
-      r.deliverySettledAt = new Date().toISOString();
-    });
+  /** Pick up every ready job file now. See {@link InboxPoller}. */
+  pollInboxOnce(): Promise<{ queued: string[]; failed: string[] }> {
+    return this.inbox.pollInboxOnce();
   }
 
-  /** Live run first, then the archive folder (getArchived caches hits, so repeats are cheap). */
-  private async lookupRunAnywhere(runId: string): Promise<{ dep: AdeRun | null; archived: boolean }> {
-    const live = this.store.get(runId);
-    if (live) return { dep: live, archived: false };
-    const archived = await this.store.getArchived(runId);
-    return { dep: archived, archived: archived !== null };
+  /** Queue one job. See {@link JobIntake}. */
+  submitJob(input: JobSubmission): Promise<{ run: AdeRun; deduplicated: boolean }> {
+    return this.intake.submitJob(input);
   }
 
-  /**
-   * Park a dependent run until every intake.dependsOnRunIds predecessor completed AND its
-   * delivery settled. A predecessor evicted to the archive counts too: archived completed is
-   * satisfied (its delivery long predates the signal and can no longer be settled), archived
-   * failed/canceled cancels the dependent like a live one. Records run.dependencyWait while
-   * waiting (shown in the queue), clears it once satisfied. Returns false when a predecessor
-   * ended without completing — the dependent is then canceled itself (the cancel cascades to
-   * its own dependents) and the lifecycle must stop. Throws "Run canceled." when the
-   * lifecycle's signal aborts.
-   */
-  private async waitForRunDependencies(runId: string, signal: AbortSignal): Promise<boolean> {
-    const depIds = this.store.get(runId)?.intake?.dependsOnRunIds ?? [];
-    if (depIds.length === 0) return true;
-    // Satisfied: completed, and either live with its delivery settled or archived (an archived
-    // run's settle can never run again, so its stamp is not required).
-    const satisfied = (d: { dep: AdeRun | null; archived: boolean }) =>
-      d.dep?.status === "completed" && (d.archived || d.dep.deliverySettledAt !== undefined);
-    const cancelDependent = (msg: string): false => {
-      this.store.mutate(runId, (r) => {
-        r.status = "canceled";
-        r.pendingGate = null;
-        r.error = msg;
-        delete r.dependencyWait;
-      });
-      this.store.appendLog(runId, "warn", msg);
-      this.publishQueue();
-      return false;
-    };
-    for (;;) {
-      if (signal.aborted) throw new Error("Run canceled.");
-      const run = this.store.get(runId);
-      if (!run || TERMINAL_RUN_STATUSES.has(run.status)) return false;
-      const deps = await Promise.all(depIds.map((id) => this.lookupRunAnywhere(id)));
-      // Only a predecessor that ended without completing blocks the dependent. A completed run
-      // whose delivery has not settled yet (e.g. a crash cut it short) keeps the dependent
-      // waiting — never canceled.
-      const blockedAt = deps.findIndex(
-        (d) => !d.dep || (d.dep.status !== "completed" && TERMINAL_RUN_STATUSES.has(d.dep.status)),
-      );
-      if (blockedAt >= 0) {
-        const depId = depIds[blockedAt]!;
-        const dep = deps[blockedAt]!.dep;
-        return cancelDependent(`Canceled: dependency "${dep?.title ?? depId}" ${dep ? dep.status : "missing"}.`);
-      }
-      // A live completed predecessor whose delivery never settled owes the step. Dependents
-      // await settleDelivery themselves (single-flight); after MAX_DEP_SETTLE_FAILURES
-      // consecutive failures the wait is bounded and the dependent is canceled with a reason.
-      const undeliverableAt = deps.findIndex(
-        (d, i) =>
-          !d.archived &&
-          d.dep?.status === "completed" &&
-          d.dep.deliverySettledAt === undefined &&
-          (this.settleFailures.get(depIds[i]!) ?? 0) >= MAX_DEP_SETTLE_FAILURES,
-      );
-      if (undeliverableAt >= 0) {
-        return cancelDependent(`Canceled: dependency "${deps[undeliverableAt]!.dep!.title}" could not settle its delivery.`);
-      }
-      const waitingOn = depIds.filter((_, i) => !satisfied(deps[i]));
-      if (waitingOn.length === 0) {
-        this.store.mutate(runId, (r) => {
-          delete r.dependencyWait;
-        });
-        return true;
-      }
-      const current = run.dependencyWait?.runIds ?? [];
-      if (current.length !== waitingOn.length || current.some((id, i) => id !== waitingOn[i])) {
-        this.store.mutate(runId, (r) => {
-          r.dependencyWait = { runIds: waitingOn, since: r.dependencyWait?.since ?? new Date().toISOString() };
-        });
-        this.publishQueue();
-      }
-      // Drive owed settles inline (spec: the dependent awaits settleDelivery). Throttled per
-      // predecessor; a successful settle is re-checked immediately instead of sleeping.
-      let attempted = false;
-      for (const [i, d] of deps.entries()) {
-        if (!d.archived && d.dep?.status === "completed" && d.dep.deliverySettledAt === undefined) {
-          if (await this.trySettleDependency(depIds[i]!, signal)) attempted = true;
-        }
-      }
-      if (attempted) continue;
-      await this.waitForDependencyChange(depIds, signal);
-    }
+  /** Queue several jobs, all or nothing. */
+  submitJobs(
+    inputs: readonly (JobSubmission & { label?: string })[],
+    opts: { sequential?: boolean } = {},
+  ): Promise<{ runs: AdeRun[]; deduplicated: number }> {
+    return this.intake.submitJobs(inputs, opts);
   }
 
-  /**
-   * Await a predecessor's delivery settle on behalf of a waiting dependent. settleDelivery is
-   * single-flight, so concurrent dependents share one attempt; an attempt already in flight is
-   * awaited without counting as a new try. Returns true when a settle attempt ran to
-   * completion (success or failure — the caller re-checks state), false when the per-run
-   * throttle skipped it. Failures started here are counted toward MAX_DEP_SETTLE_FAILURES.
-   */
-  private async trySettleDependency(predId: string, signal: AbortSignal): Promise<boolean> {
-    const inFlight = this.settlingDeliveries.has(predId);
-    const last = this.settleAttempts.get(predId) ?? 0;
-    const started = !inFlight && Date.now() - last >= SETTLE_RETRY_MS;
-    if (!inFlight && !started) return false;
-    if (started) this.settleAttempts.set(predId, Date.now());
-    let onAbort: (() => void) | undefined;
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error("Run canceled."));
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    });
-    try {
-      await Promise.race([this.settleDelivery(predId), aborted]);
-      this.settleFailures.delete(predId);
-    } catch (err) {
-      if (signal.aborted) throw new Error("Run canceled.");
-      if (started) {
-        this.settleFailures.set(predId, (this.settleFailures.get(predId) ?? 0) + 1);
-        const msg = err instanceof Error ? err.message : String(err);
-        this.store.appendLog(predId, "warn", `Delivery settle failed: ${msg}`);
-        console.error(`[ADE] Delivery settle failed for ${predId}:`, err);
-      }
-    } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
-    }
-    return true;
+  /** ade.jobs.import: queue every job of a JSON / CSV / Markdown job list. */
+  importJobs(input: ImportJobsInput): Promise<{ runs: AdeRun[]; deduplicated: number }> {
+    return this.intake.importJobs(input);
   }
 
-  /** Resolve on the next wake-up for any of these run ids, a recheck timeout, or signal abort. */
-  private waitForDependencyChange(depIds: readonly string[], signal: AbortSignal): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const wake = () => {
-        cleanup();
-        resolve();
-      };
-      const onAbort = () => {
-        cleanup();
-        reject(new Error("Run canceled."));
-      };
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-        for (const id of depIds) {
-          const set = this.dependencyWaiters.get(id);
-          set?.delete(wake);
-          if (set && set.size === 0) this.dependencyWaiters.delete(id);
-        }
-      };
-      // Periodic recheck: covers a missed wake and drives the throttled settle retry.
-      const timer = setTimeout(wake, DEPENDENCY_RECHECK_MS);
-      signal.addEventListener("abort", onAbort, { once: true });
-      for (const id of depIds) {
-        let set = this.dependencyWaiters.get(id);
-        if (!set) this.dependencyWaiters.set(id, (set = new Set()));
-        set.add(wake);
-      }
-    });
-  }
-
-  /** Wake every run parked on this run id (its state may now satisfy or block them). */
-  private wakeDependencyWaiters(runId: string): void {
-    const set = this.dependencyWaiters.get(runId);
-    if (!set) return;
-    this.dependencyWaiters.delete(runId);
-    for (const wake of [...set]) wake();
-  }
-
-  /** Current branch of a git worktree, or null when it cannot be determined. */
-  private async currentGitBranch(cwd: string): Promise<string | null> {
-    try {
-      const res = await this.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeoutMs: 15_000 });
-      return res.stdout.trim() || null;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Ordered linked jobs: this run's workspaces branched off the project root, so merge every
-   * settled predecessor's delivered commit (delivery[].commitSha, per project) into each git
-   * target — but only into ADE-created worktrees (ade/* branches). A directory fallback or a
-   * user-picked workspace sits on the user's own branch: merging there would rewrite their
-   * checkout, so it is skipped with a warning instead. Every skipped merge (failed merge,
-   * missing commitSha, unmapped project, non-ADE target) is logged and posted to the forum;
-   * the run continues from the project HEAD rather than failing.
-   */
-  private async mergeDependencyCommits(runId: string, signal: AbortSignal): Promise<void> {
-    const run = this.store.get(runId);
-    const depIds = run?.intake?.dependsOnRunIds ?? [];
-    if (!run || depIds.length === 0 || signal.aborted) return;
-    const problems: string[] = [];
-    const warn = (msg: string) => {
-      problems.push(msg);
-      this.store.appendLog(runId, "warn", msg);
-    };
-
-    // Resolve each predecessor's delivered commits first (live run or archive).
-    const depInfos: { depId: string; label: string; shasByProject: Map<string, Set<string>> }[] = [];
-    for (const depId of depIds) {
-      if (signal.aborted) return;
-      // The predecessor may have been evicted to the archive: its delivery record (and the
-      // commit shas) survive there, so an archived predecessor's work still merges.
-      const dep = (await this.lookupRunAnywhere(depId)).dep;
-      const label = dep ? `"${dep.title}" (${depId})` : depId;
-      const withSha = (dep?.delivery ?? []).filter((e) => e.commitSha);
-      if (!dep || withSha.length === 0) {
-        warn(
-          `Predecessor ${label} has no delivered commit to merge (${
-            !dep
-              ? "run not found"
-              : dep.delivery?.length
-                ? "delivery without commitSha (branch mode, skipped or errored)"
-                : "no delivery record"
-          }); this run starts from the project HEAD.`,
-        );
-        continue;
-      }
-      // Which project each delivered worktree belongs to: its target cwd, or an execution cwd
-      // under one (task worktrees). Entries whose project is unknown are not merged anywhere.
-      const projectByCwd = new Map<string, string>();
-      for (const t of dep.targets) projectByCwd.set(t.cwd, t.projectName);
-      for (const ex of dep.executions) {
-        if (ex.executionCwd && ex.targetCwd && !projectByCwd.has(ex.executionCwd)) {
-          const owner = dep.targets.find((t) => t.cwd === ex.targetCwd)?.projectName;
-          if (owner) projectByCwd.set(ex.executionCwd, owner);
-        }
-      }
-      const shasByProject = new Map<string, Set<string>>();
-      for (const entry of withSha) {
-        const project = projectByCwd.get(entry.cwd);
-        if (!project) {
-          warn(`Predecessor ${label} commit ${entry.commitSha} maps to no known project; it is not merged.`);
-          continue;
-        }
-        const set = shasByProject.get(project) ?? new Set<string>();
-        set.add(entry.commitSha!);
-        shasByProject.set(project, set);
-      }
-      if (shasByProject.size > 0) depInfos.push({ depId, label, shasByProject });
-    }
-
-    // Merge targets: only ADE-created worktrees. materializeProjectTargets falls back to a
-    // directory workspace at the project root when worktree creation fails (and non-queue
-    // runs can target the user's own checkout): those are on the user's branch, never merged.
-    const cwdsByProject = new Map<string, string[]>();
-    for (const t of run.targets) {
-      if (!isExecutionTarget(t) || !t.isGit) continue;
-      if (signal.aborted) return;
-      const branch = await this.currentGitBranch(t.cwd);
-      if (branch?.startsWith("ade/")) {
-        const list = cwdsByProject.get(t.projectName) ?? [];
-        list.push(t.cwd);
-        cwdsByProject.set(t.projectName, list);
-      } else {
-        warn(
-          `Skipped dependency merge into ${t.cwd}: not an ADE worktree (branch ${branch ?? "unknown"}); it starts from the project HEAD.`,
-        );
-      }
-    }
-
-    for (const info of depInfos) {
-      for (const [project, cwds] of cwdsByProject) {
-        const shas = info.shasByProject.get(project);
-        if (!shas) {
-          warn(`No delivered commit of ${info.label} maps to project "${project}"; those targets start from the project HEAD.`);
-          continue;
-        }
-        for (const cwd of cwds) {
-          for (const sha of shas) {
-            if (signal.aborted) return;
-            try {
-              await this.exec("git", ["merge", "--no-edit", sha], { cwd, timeoutMs: 120_000 });
-              this.store.appendLog(runId, "info", `Merged predecessor ${info.depId} commit ${sha} into ${cwd}.`);
-            } catch (error) {
-              const msg = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-              await this.exec("git", ["merge", "--abort"], { cwd, timeoutMs: 30_000 }).catch(() => {});
-              warn(`Could not merge predecessor ${info.label} commit ${sha} into ${cwd}: ${msg}. Continuing without it.`);
-            }
-          }
-        }
-      }
-    }
-
-    if (problems.length > 0) {
-      this.ensureBaseThreads(runId);
-      this.store.addForumPost(runId, {
-        threadId: GENERAL_THREAD_ID,
-        authorRole: "system",
-        agentId: null,
-        kind: "status",
-        summary: `Dependency merge incomplete (${problems.length} issue${problems.length === 1 ? "" : "s"})`,
-        body: problems.join("\n"),
-      });
-    }
-  }
-
-  /** deliveryMode commit: commit the result locally (Conventional Commits) in the run's ADE worktrees. Never pushes. */
-  private async deliver(runId: string): Promise<void> {
-    const values = await readSettingsValues(this.settings);
-    const mode = values?.deliveryMode ?? "commit";
-    if (mode !== "commit") return;
-    const run = this.store.get(runId);
-    if (!run || run.status !== "completed") return;
-    // A failed quality gate is committed only when a person approved the final gate
-    // (decision "approved"); auto-approvals never count.
-    if (!deliveryAllowed(run)) {
-      const entries = deliveryCwds(run).map((cwd) => ({
-        cwd,
-        skipped: "quality gate failed and no person approved the final gate",
-      }));
-      this.store.mutate(runId, (r) => {
-        r.delivery = entries;
-      });
-      this.store.appendLog(
-        runId,
-        "warn",
-        "Local commit skipped: a quality gate failed and no person approved the final gate.",
-      );
-      return;
-    }
-    const entries = await deliverRun(run, mode, this.exec);
-    this.store.mutate(runId, (r) => {
-      r.delivery = entries;
-    });
-    const errors = entries.filter((e) => e.error);
-    const commits = entries.filter((e) => e.commit && !e.skipped);
-    this.store.appendLog(
-      runId,
-      errors.length > 0 ? "warn" : "info",
-      entries.length === 0
-        ? "Local commit: no ADE worktree to commit."
-        : `Local commit${commits[0]?.message ? ` "${commits[0].message}"` : ""}: ${entries
-            .map(
-              (e) =>
-                `${e.branch ?? e.cwd}: ${e.error ? `error — ${e.error}` : e.skipped ? e.skipped : (e.commit ?? "")}${
-                  e.excluded?.length ? ` (left out: ${e.excluded.slice(0, 10).join(", ")}${e.excluded.length > 10 ? ", …" : ""})` : ""
-                }`,
-            )
-            .join("; ")}. Not pushed.`,
-    );
-    if (errors.length > 0 || commits.length > 0) {
-      void this.notifications
-        .send({
-          title: errors.length > 0 ? "ADE: commit gặp lỗi" : "ADE đã commit kết quả tại máy",
-          body: `${run.title}: ${errors.length > 0 ? errors[0]!.error! : commits.map((c) => `${c.branch} ${c.commit}`).join(", ")}`.slice(0, 300),
-          key: `ade-delivery-${runId}`,
-        })
-        .catch(() => {});
-    }
-  }
-
-  /** Poll inbox folders until the engine stops. */
-  private async pollInboxLoop(): Promise<void> {
-    while (!this.disposing) {
-      const values = await readSettingsValues(this.settings).catch(() => null);
-      if (values?.inboxFolderEnabled !== false) {
-        await this.pollInboxOnce().catch((err) => console.error("[ADE] Inbox poll error:", err));
-      }
-      const seconds = values?.inboxPollSeconds ?? 30;
-      await new Promise<void>((resolve) => {
-        this.pollTimer = setTimeout(() => {
-          this.pollTimer = null;
-          this.pollWake = null;
-          resolve();
-        }, seconds * 1000);
-        this.pollWake = resolve;
-      });
-    }
-  }
-
-  /** Pick up every ready file in `<project>/.ade/inbox/` of each Paseo project (and extra roots). */
-  async pollInboxOnce(): Promise<{ queued: string[]; failed: string[] }> {
-    const queued: string[] = [];
-    const failed: string[] = [];
-    if (this.inboxPolling) return { queued, failed };
-    this.inboxPolling = true;
-    try {
-      const values = await readSettingsValues(this.settings);
-      const roots = new Set<string>(values?.inboxProjectRoots.map((r) => resolveUserPath(r)) ?? []);
-      for (const pref of this.projectPrefs?.list() ?? []) roots.add(pref.rootPath);
-      try {
-        const res = await this.paseo.projects.list();
-        for (const p of res.projects) roots.add(p.projectRootPath);
-      } catch {
-        // Paseo unavailable: poll the roots we know.
-      }
-      const entries = await listInboxFiles(Array.from(roots));
-      for (const entry of entries) {
-        if (this.disposing) break;
-        let queuedRuns: AdeRun[];
-        let deduplicated: number;
-        // Where the file will live once picked up; recorded on the runs before the move so a
-        // fast-failing run still finds it for its result file.
-        const dest = inboxDestination(entry.file, "processed");
-        try {
-          const jobs = await readInboxJobs(entry);
-          ({ runs: queuedRuns, deduplicated } = await this.submitJobs(
-            jobs.map((job) => ({
-              label: `row ${job.row}`,
-              ...(job.title ? { title: job.title } : {}),
-              goal: job.goal,
-              projectPath: job.projectPath,
-              ...(job.priority !== undefined ? { priority: job.priority } : {}),
-              ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
-              ...(job.commitType ? { commitType: job.commitType } : {}),
-              ...(job.template ? { template: job.template } : {}),
-              knowledgePaths: [],
-              referenceUrls: job.referenceUrls,
-              submittedBy: job.submittedBy ?? "inbox folder",
-              dedupeKey: job.dedupeKey,
-              ...(job.ref ? { externalUrl: job.ref } : {}),
-              ...(job.dependsOn?.length ? { dependsOn: job.dependsOn } : {}),
-              source: "inbox_folder" as const,
-              inboxFile: dest,
-            })),
-          ));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          failed.push(entry.file);
-          await moveInboxFileTo(entry.file, inboxDestination(entry.file, "failed"), `not queued: ${message}`).catch(() => {});
-          void this.notifications
-            .send({ title: "ADE: file inbox bị từ chối", body: `${entry.file}: ${message}`.slice(0, 200), key: `ade-inbox-${entry.file}` })
-            .catch(() => {});
-          continue;
-        }
-        // The job must be on disk before its file leaves the inbox (a crash in between would lose it).
-        await this.store.flush();
-        queued.push(...queuedRuns.map((r) => r.id));
-        try {
-          await moveInboxFileTo(
-            entry.file,
-            dest,
-            `queued ${queuedRuns.length} job(s): ${queuedRuns.map((r) => r.id).join(", ")}${deduplicated ? ` (${deduplicated} already queued)` : ""}`,
-          );
-        } catch (error) {
-          // Queued, but the file stayed in the inbox: the next poll dedupes it while the runs are unfinished.
-          for (const r of queuedRuns) {
-            this.store.appendLog(
-              r.id,
-              "warn",
-              `Queued from ${entry.file} but could not move the file to processed/: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-        }
-      }
-    } finally {
-      this.inboxPolling = false;
-    }
-    return { queued, failed };
+  /** Archive the worktrees ADE created for a run. */
+  cleanupWorktrees(
+    runId: string,
+    force = false,
+    options: { includeCreatedWorkspaces?: boolean } = {},
+  ): Promise<{ archivedWorkspaceIds: string[]; errors: string[] }> {
+    return this.workspaces.cleanupWorktrees(runId, force, options);
   }
 
   /** Retention: archive ADE-created worktrees of runs finished more than N days ago. */
@@ -1742,303 +905,7 @@ export class AdeDebateEngine {
     return true;
   }
 
-  /**
-   * Accept a job into the queue: resolve its Paseo project, apply the gate policy, and create a
-   * queued run. The run's worktree workspace is created when it gets a scheduler slot.
-   */
-  async submitJob(input: JobSubmission): Promise<{
-    run: AdeRun;
-    deduplicated: boolean;
-  }> {
-    const prepared = await this.prepareJob(input);
-    if (prepared.existing) return { run: prepared.existing, deduplicated: true };
-    const deps = await resolveJobDependencies([jobDependencyItem(input, "job")], this.store);
-    return { run: await prepared.create(deps[0]!.runIds), deduplicated: false };
-  }
-
-  /**
-   * Queue several jobs at once (a job file). Every job is validated first; if any is invalid
-   * nothing is queued and the error names each failing job.
-   */
-  async submitJobs(
-    inputs: readonly (JobSubmission & { label?: string })[],
-    opts: { sequential?: boolean } = {},
-  ): Promise<{ runs: AdeRun[]; deduplicated: number }> {
-    if (inputs.length === 0) throw new Error("No jobs to queue.");
-    const prepared: Awaited<ReturnType<AdeDebateEngine["prepareJob"]>>[] = [];
-    const errors: string[] = [];
-    for (const [i, input] of inputs.entries()) {
-      try {
-        prepared.push(await this.prepareJob(input));
-      } catch (error) {
-        errors.push(`${input.label ?? `job ${i + 1}`}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    if (errors.length > 0) {
-      throw new Error(errors.slice(0, 10).join("; ") + (errors.length > 10 ? ` (+${errors.length - 10} more)` : ""));
-    }
-    // Ordered linked jobs: every dependsOn reference is resolved before anything is queued;
-    // one bad reference rejects the whole batch.
-    const resolved = await resolveJobDependencies(
-      inputs.map((input, i) => jobDependencyItem(input, input.label ?? `job ${i + 1}`)),
-      this.store,
-      { sequential: opts.sequential === true },
-    );
-    // Create in dependency order so a row's in-batch predecessors already have run ids
-    // (deduplicated rows resolve to the existing run).
-    const order = dependencyCreateOrder(resolved.map((r) => r.rowDeps));
-    const runIdByRow = new Array<string | undefined>(inputs.length);
-    const runsByRow = new Array<AdeRun | undefined>(inputs.length);
-    let deduplicated = 0;
-    for (const i of order) {
-      const p = prepared[i]!;
-      let run: AdeRun;
-      if (p.existing) {
-        deduplicated += 1;
-        run = p.existing;
-      } else {
-        const depRunIds = [
-          ...resolved[i]!.runIds,
-          ...resolved[i]!.rowDeps.map((j) => runIdByRow[j]!),
-        ].filter((id, k, all) => all.indexOf(id) === k);
-        run = await p.create(depRunIds.length > 0 ? depRunIds : undefined);
-      }
-      runIdByRow[i] = run.id;
-      runsByRow[i] = run;
-    }
-    return { runs: runsByRow.map((r) => r!), deduplicated };
-  }
-
-  /**
-   * ade.jobs.import: queue every job of a JSON / CSV / Markdown job list, given as a file path on
-   * this host or as content. Rows without their own `project` go to `projectId` / `projectPath`, or
-   * to the project that contains the file.
-   */
-  async importJobs(input: {
-    path?: string;
-    content?: string;
-    format?: JobFileFormat;
-    projectId?: string;
-    projectPath?: string;
-    submittedBy?: string;
-    sequential?: boolean;
-  }): Promise<{ runs: AdeRun[]; deduplicated: number }> {
-    let content = input.content ?? "";
-    let filePath: string | undefined;
-    if (input.path?.trim()) {
-      filePath = path.resolve(resolveUserPath(input.path.trim()));
-      const st = await stat(filePath).catch(() => null);
-      if (!st?.isFile()) throw new Error(`Job file not found: ${filePath}`);
-      if (st.size > MAX_JOB_FILE_BYTES) throw new Error(`Job file is larger than ${MAX_JOB_FILE_BYTES} bytes.`);
-      content = await readFile(filePath, "utf8");
-    }
-    const format = input.format ?? detectJobFormat(filePath, content);
-    const parsed = parseJobFile(content, format);
-    if (parsed.errors.length > 0) {
-      throw new Error(`Not imported (${format}): ${parsed.errors.slice(0, 10).join("; ")}`);
-    }
-    const base = input.projectPath?.trim() || (filePath ? path.dirname(filePath) : undefined);
-    if (!input.projectId && !base && parsed.jobs.some((j) => !j.project)) {
-      throw new Error("Choose a project for the imported jobs (projectId or projectPath).");
-    }
-    const project = input.projectId ? await this.resolveProject({ projectId: input.projectId }) : null;
-    const baseDir = project?.rootPath ?? (base ? resolveUserPath(base) : undefined);
-    const sourceKey = filePath ?? project?.rootPath ?? baseDir ?? "content";
-    return this.submitJobs(
-      parsed.jobs.map((job) => {
-        const projectPath = job.project ? path.resolve(baseDir ?? process.cwd(), resolveUserPath(job.project)) : undefined;
-        return {
-          label: `row ${job.row}`,
-          ...(job.title ? { title: job.title } : {}),
-          goal: job.goal,
-          ...(projectPath ? { projectPath } : project ? { projectId: project.projectId } : { projectPath: baseDir! }),
-          ...(job.priority !== undefined ? { priority: job.priority } : {}),
-          ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
-          ...(job.commitType ? { commitType: job.commitType } : {}),
-          ...(job.template ? { template: job.template } : {}),
-          knowledgePaths: [],
-          referenceUrls: job.referenceUrls,
-          submittedBy: job.submittedBy ?? input.submittedBy ?? (filePath ? path.basename(filePath) : "file import"),
-          ...(job.id ? { dedupeKey: `job:${sourceKey}:${job.id}`, externalUrl: job.id } : {}),
-          ...(job.dependsOn?.length ? { dependsOn: job.dependsOn } : {}),
-          source: "file_import" as const,
-        };
-      }),
-      { sequential: input.sequential === true },
-    );
-  }
-
-  /** Validate a job and resolve everything it needs; `create()` then queues it. */
-  private async prepareJob(input: JobSubmission): Promise<
-    { existing: AdeRun; create?: undefined } | { existing?: undefined; create: (dependsOnRunIds?: string[]) => Promise<AdeRun> }
-  > {
-    const goal = input.goal.trim();
-    if (!goal) throw new Error("Job goal must not be empty.");
-    if (input.dedupeKey) {
-      const existing = this.store
-        .listUnfinished()
-        .find((r) => r.intake?.dedupeKey === input.dedupeKey);
-      if (existing) return { existing };
-    }
-
-    const project = await this.resolveProject({
-      ...(input.projectId ? { projectId: input.projectId } : {}),
-      ...(input.projectPath ? { projectPath: input.projectPath } : {}),
-    });
-
-    const settingsState = await this.settings.read();
-    const s = settingsState.status === "ready" ? settingsState.values : null;
-    const template = input.template ? (this.jobTemplates?.resolve(input.template, project.projectId) ?? null) : null;
-    if (input.template && !template) {
-      throw new Error(`Job template "${input.template}" not found for project ${project.projectName}.`);
-    }
-    // Project prefs resolve by projectId first, then by rootPath (same fallback
-    // as resolveProjectMemoryContext) so jobs against path-only projects still
-    // inherit saved config.
-    const saved =
-      this.projectPrefs?.get(project.projectId) ??
-      this.projectPrefs?.findByRootPath(project.rootPath) ??
-      null;
-    // Five-layer resolution (proofs/src/Gate.antt jobConfigProj / pickPolicy / cap-rank):
-    // requested policy = job ?? template ?? project ?? intake default; every non-UI
-    // source is clamped to intakeMaxGatePolicy.
-    const gate = resolveEffectiveGatePolicy({
-      source: input.source,
-      job: input.gatePolicy ?? null,
-      template: template?.gatePolicy ?? null,
-      project: projectPrefsGatePolicy(saved) ?? null,
-      globalDefault: s?.intakeDefaultGatePolicy ?? null,
-      cap: s?.intakeMaxGatePolicy ?? null,
-    });
-    const requestedPolicy = gate.requested;
-    const gatePolicy = gate.effective;
-    const projectConfig = projectPrefsToRunConfig(saved);
-    const commitType = input.commitType ?? template?.commitType;
-
-    return {
-      create: async (dependsOnRunIds?: string[]) => {
-        const intake: RunIntake = {
-          source: input.source,
-          ...(input.submittedBy ? { submittedBy: input.submittedBy } : {}),
-          priority: input.priority ?? template?.priority ?? RUN_PRIORITY_DEFAULT,
-          gatePolicy,
-          ...(template ? { templateId: template.id, templateName: template.name } : {}),
-          ...(input.externalUrl ? { externalUrl: input.externalUrl } : {}),
-          ...(commitType ? { commitType } : {}),
-          queuedAt: new Date().toISOString(),
-          ...(input.inboxFile ? { inboxFile: input.inboxFile } : {}),
-          ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
-          ...(dependsOnRunIds && dependsOnRunIds.length > 0 ? { dependsOnRunIds } : {}),
-        };
-        const fullGoal = template?.instructions.trim()
-          ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
-          : goal;
-        const run = await this.startRun({
-          ...(input.title ? { title: input.title } : {}),
-          goal: fullGoal,
-          targets: [],
-          projectTargets: [{ ...project, targetRole: "full" }],
-          primaryProjectId: project.projectId,
-          knowledgePaths: resolveDocStrings({
-            project: saved?.knowledgePaths ?? [],
-            template: template?.knowledgePaths ?? [],
-            job: input.knowledgePaths,
-          }),
-          referenceUrls: resolveDocStrings({
-            project: saved?.referenceUrls ?? [],
-            template: template?.referenceUrls ?? [],
-            job: input.referenceUrls,
-          }),
-          // Only the project layer is remembered on the project; template/job
-          // doc strings are per-run and must not leak into saved prefs.
-          persistDocStrings: {
-            knowledgePaths: saved?.knowledgePaths,
-            referenceUrls: saved?.referenceUrls,
-          },
-          ...(input.specSeed ? { specSeed: input.specSeed } : {}),
-          // The gate policy owns the gate fields: project, template or job overrides
-          // cannot turn a "manual" job into one without gates (or add timeouts that
-          // auto-approve). Non-gate fields resolve job > template > project > global.
-          configOverrides: {
-            ...mergeProjectTemplateJobConfig({
-              job: input.configOverrides,
-              template: template?.configOverrides,
-              project: projectConfig,
-            }),
-            ...gatePolicyConfig(gatePolicy),
-          },
-          intake,
-          deferWorkspaces: true,
-        });
-        if (gatePolicy !== requestedPolicy) {
-          this.store.appendLog(
-            run.id,
-            "warn",
-            `Gate policy lowered from ${requestedPolicy} to ${gatePolicy}: jobs from ${input.source.replace(/_/g, " ")} are limited by the "most automatic gate policy for agent/file jobs" setting.`,
-          );
-        }
-        return run;
-      },
-    };
-  }
-
-  /** Find the Paseo project by id, or the one whose root contains the given path (deepest root wins). */
-  private async resolveProject(input: { projectId?: string; projectPath?: string }): Promise<ProjectTargetInput> {
-    if (!input.projectId && !input.projectPath) {
-      throw new Error("A job needs projectId or projectPath.");
-    }
-    const res = await this.paseo.projects.list();
-    const projects = res.projects;
-    let match: (typeof projects)[number] | undefined;
-    if (input.projectId) {
-      match = projects.find((p) => p.projectId === input.projectId);
-    } else if (input.projectPath) {
-      const target = path.resolve(resolveUserPath(input.projectPath));
-      match = projects
-        .filter((p) => {
-          const root = path.resolve(p.projectRootPath);
-          return target === root || target.startsWith(`${root}${path.sep}`);
-        })
-        .sort((a, b) => b.projectRootPath.length - a.projectRootPath.length)[0];
-    }
-    if (!match) {
-      throw new Error(
-        input.projectId
-          ? `Paseo project ${input.projectId} not found.`
-          : `No Paseo project contains ${input.projectPath}. Add the project in Paseo first.`,
-      );
-    }
-    return {
-      projectId: match.projectId,
-      projectName: match.projectCustomName || match.projectDisplayName,
-      rootPath: match.projectRootPath,
-      isGit: match.projectKind === "git",
-    };
-  }
-
-  async startRun(input: {
-    title?: string;
-    goal: string;
-    targets: WorkspaceTargetInput[];
-    projectTargets?: ProjectTargetInput[];
-    knowledgePaths: string[];
-    referenceUrls: string[];
-    primaryWorkspaceId?: string;
-    primaryProjectId?: string;
-    sourceRunId?: string;
-    specSeed?: SpecSeed;
-    configOverrides?: Partial<RunConfig>;
-    intake?: RunIntake;
-    /**
-     * Doc strings remembered on the primary project's prefs. Defaults to the
-     * run's merged per-run lists (UI "remember for this project" behavior);
-     * job submissions pass only the project layer so template/job one-off
-     * paths never leak into saved project config. `undefined` fields are not persisted.
-     */
-    persistDocStrings?: { knowledgePaths?: string[]; referenceUrls?: string[] };
-    /** Queue jobs: create the project worktree workspaces only when the run gets a slot. */
-    deferWorkspaces?: boolean;
-  }): Promise<AdeRun> {
+  async startRun(input: StartRunInput): Promise<AdeRun> {
     if (this.disposing) throw new Error("ADE is stopping; try again in a moment.");
     const now = new Date().toISOString();
     const runId = makeId("ade");
@@ -2108,7 +975,7 @@ export class AdeDebateEngine {
         resolvedPrimaryWorkspaceId = `proj:${primaryProject.projectId}`;
         deferredProjects = { projectTargets: input.projectTargets, primaryProjectId: primaryProject.projectId };
       } else {
-        const materialized = await this.materializeProjectTargets(
+        const materialized = await this.workspaces.materializeProjectTargets(
           runId,
           derivedTitle,
           input.projectTargets,
@@ -2234,106 +1101,6 @@ export class AdeDebateEngine {
 
     void this.executeRunLifecycle(runId, controller.signal);
     return saved;
-  }
-
-  /** Create one Paseo workspace per execution project (worktree on git, else directory). */
-  private async materializeProjectTargets(
-    runId: string,
-    derivedTitle: string,
-    projectTargets: ProjectTargetInput[],
-    primaryProjectId: string,
-  ): Promise<{ targets: WorkspaceTargetInput[]; primaryWorkspaceId?: string; logs: AdeRun["logs"] }> {
-    const logs: AdeRun["logs"] = [];
-    const createdTargets: WorkspaceTargetInput[] = [];
-    let mappedPrimaryWsId: string | undefined;
-    const log = (level: "info" | "warn", message: string) =>
-      logs.push({ id: makeId("log"), timestamp: new Date().toISOString(), level, message });
-
-    for (const pt of projectTargets) {
-      if (!isExecutionTarget(pt)) {
-        createdTargets.push({
-          workspaceId: `proj:${pt.projectId}`,
-          cwd: pt.rootPath,
-          name: pt.projectName,
-          projectName: pt.projectName,
-          isGit: pt.isGit,
-          targetRole: "docs_only",
-        });
-        continue;
-      }
-
-      const wsTitle = `[ADE] ${derivedTitle.slice(0, 42)}`;
-      const branchName = `ade/${runShortId(runId)}-${sanitizeBranchSlug(pt.projectName)}`;
-      let ws: PaseoWorkspaceHandle | null = null;
-      if (pt.isGit) {
-        try {
-          ws = await this.paseo.workspaces.create({
-            title: wsTitle,
-            source: {
-              kind: "worktree",
-              projectId: pt.projectId,
-              cwd: pt.rootPath,
-              action: "branch-off",
-              branchName,
-            },
-          });
-          log("info", `Created new worktree workspace "${ws.name ?? ws.id}" (branch: ${branchName}) for project "${pt.projectName}".`);
-        } catch (err) {
-          log(
-            "warn",
-            `Worktree workspace creation failed for "${pt.projectName}" (${err instanceof Error ? err.message : String(err)}); falling back to directory workspace.`,
-          );
-        }
-      }
-      if (!ws) {
-        ws = await this.paseo.workspaces.create({
-          title: wsTitle,
-          source: {
-            kind: "directory",
-            path: pt.rootPath,
-            projectId: pt.projectId,
-          },
-        });
-        log("info", `Created new workspace "${ws.name ?? ws.id}" for project "${pt.projectName}".`);
-      }
-
-      createdTargets.push({
-        workspaceId: ws.id,
-        cwd: ws.directory ?? pt.rootPath,
-        name: ws.name ?? `${pt.projectName} (${runShortId(runId)})`,
-        projectName: pt.projectName,
-        isGit: pt.isGit,
-        targetRole: "full",
-      });
-      if (pt.projectId === primaryProjectId) {
-        mappedPrimaryWsId = ws.id;
-      }
-    }
-    return { targets: createdTargets, ...(mappedPrimaryWsId ? { primaryWorkspaceId: mappedPrimaryWsId } : {}), logs };
-  }
-
-  /** Queue jobs: replace placeholder project targets with real workspaces once the run has a slot. */
-  private async materializeDeferredTargets(runId: string): Promise<void> {
-    const run = this.store.get(runId);
-    if (!run?.deferredProjects) return;
-    const { projectTargets, primaryProjectId } = run.deferredProjects;
-    const materialized = await this.materializeProjectTargets(runId, run.title, projectTargets, primaryProjectId);
-    const validated = validateRunInputs({
-      goal: run.goal,
-      targets: materialized.targets,
-      ...(materialized.primaryWorkspaceId ? { primaryWorkspaceId: materialized.primaryWorkspaceId } : {}),
-    });
-    this.store.mutate(runId, (r) => {
-      r.targets = materialized.targets;
-      r.createdWorkspaceIds = materialized.targets
-        .filter((t) => isExecutionTarget(t) && !t.workspaceId.startsWith("proj:"))
-        .map((t) => t.workspaceId);
-      if (validated.primaryWorkspaceId) r.primaryWorkspaceId = validated.primaryWorkspaceId;
-      else delete r.primaryWorkspaceId;
-      r.debateWorkspaceId = validated.debateWorkspaceId;
-      delete r.deferredProjects;
-      r.logs.push(...materialized.logs);
-    });
   }
 
   async updateRun(input: {
@@ -2851,61 +1618,6 @@ export class AdeDebateEngine {
     });
   }
 
-  async cleanupWorktrees(
-    runId: string,
-    force = false,
-    options: { includeCreatedWorkspaces?: boolean } = {},
-  ): Promise<{ archivedWorkspaceIds: string[]; errors: string[] }> {
-    const run = this.store.get(runId);
-    if (!run) throw new Error(`Run not found: ${runId}`);
-
-    const archivedWorkspaceIds: string[] = [];
-    const errors: string[] = [];
-
-    const uniqueWorktreeIds = Array.from(
-      new Set(
-        run.executions
-          .filter((ex) => ex.isWorktree && ex.executionWorkspaceId)
-          .map((ex) => ex.executionWorkspaceId!)
-          .concat(options.includeCreatedWorkspaces ? (run.createdWorkspaceIds ?? []) : []),
-      ),
-    );
-
-    for (const workspaceId of uniqueWorktreeIds) {
-      try {
-        const ws = this.paseo.workspaces.ref(workspaceId);
-        // Archive ADE-owned agents in this worktree first when force=true
-        if (force) {
-          const agents = await this.paseo.agents.list({
-            filter: { workspaceId, includeArchived: false },
-            page: { limit: 50 },
-          });
-          for (const entry of agents.entries) {
-            if (entry.agent.labels["ade/run"] === runId) {
-              await this.paseo.agents.ref(entry.agent.id).archive().catch(() => {});
-            }
-          }
-        }
-        const res = await ws.archive();
-        if (res.archivedAt) {
-          archivedWorkspaceIds.push(workspaceId);
-        } else {
-          errors.push(res.error ?? `Workspace ${workspaceId} could not be archived.`);
-        }
-      } catch (error) {
-        errors.push(error instanceof Error ? error.message : String(error));
-      }
-    }
-
-    this.store.appendLog(
-      runId,
-      errors.length > 0 ? "warn" : "info",
-      `Worktree cleanup archived ${archivedWorkspaceIds.length} workspace(s)${errors.length > 0 ? ` with ${errors.length} error(s)` : ""}.`,
-    );
-
-    return { archivedWorkspaceIds, errors };
-  }
-
   /**
    * Pause at an approval gate. The run gives its scheduler slot back while it waits and asks for
    * one again (ahead of fresh runs) after an approve/revise decision. `resumeGate` re-opens a gate
@@ -3165,7 +1877,7 @@ export class AdeDebateEngine {
 
       // 0. Ordered linked jobs: a dependent holds no slot and does no work until every
       // predecessor completed and its delivery settled (or it is canceled by the cascade).
-      if ((resumeFrom === "start" || resumeFrom === "execute") && !(await this.waitForRunDependencies(runId, signal))) {
+      if ((resumeFrom === "start" || resumeFrom === "execute") && !(await this.dependencies.waitForRunDependencies(runId, signal))) {
         return;
       }
 
@@ -3206,12 +1918,12 @@ export class AdeDebateEngine {
           r.intake = { ...r.intake, queueOrder: undefined };
         }
       });
-      await this.materializeDeferredTargets(runId);
+      await this.workspaces.materializeDeferredTargets(runId);
       // Ordered linked jobs: the workspaces above branched off the project root; pull each
       // settled predecessor's delivered commit in before any work starts (first start only —
       // resumes and gate returns must not re-merge into a dirty tree).
       if (resumeFrom === "start") {
-        await this.mergeDependencyCommits(runId, signal);
+        await this.dependencies.mergeDependencyCommits(runId, signal);
       }
 
       const initialRun = this.store.get(runId);

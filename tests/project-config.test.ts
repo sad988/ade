@@ -3,7 +3,7 @@
  * serialized writes, the 5-layer resolver, gate caps, and the FP-1/FP-2
  * conformance properties of the locked formal model (formal/src/Lib.antt),
  * exercised against the real code in server/config-resolver.ts and the
- * prepareJob expression in server/debate-engine.ts.
+ * prepareJob expression in server/engine/job-intake.ts.
  */
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
