@@ -38,7 +38,7 @@ Settings schema: v14.
 
 - Flows no longer wait for each other in a circle: a coded flow whose base has no code yet puts its code aside when it holds a
   file others need or breaks their tests. Before, the same contract tests ran again and again.
-- Two idle flows that hold the same file no longer stop the job: one of them goes first.
+- Two flows that hold the same file no longer stop the job: one that is back in its debate or waits to be coded lets the other go on.
 - A merge the setup left open is committed before the code of a flow is committed or put aside. Before, Git refused and ADE
   stopped releasing files for the rest of the job.
 - A flow is no longer sent back because its read-only AnTT model was listed among the files to change.

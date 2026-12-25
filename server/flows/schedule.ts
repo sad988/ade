@@ -7,6 +7,8 @@ export type Plans = ReadonlyMap<string, WorkspaceTaskPlan>;
 
 const LOCKED: readonly FlowPhase[] = ["ready", "coding", "queued", "testing", "passed"];
 const CODED: readonly FlowPhase[] = ["queued", "testing", "passed"];
+/** Its files are being changed or tested. */
+const IN_CODE: readonly FlowPhase[] = ["coding", "queued", "testing"];
 
 /** Others may build on its contract. */
 export const isLocked = (flow: FlowState): boolean => LOCKED.includes(flow.phase) && !flow.recall;
@@ -73,8 +75,9 @@ export function flowsToCode(board: FlowBoard, plans: Plans): FlowState[] {
   const ready = board.flows.filter((flow) => flow.phase === "ready").sort((a, b) => waiting(b) - waiting(a));
   for (const flow of ready) {
     if (!mayStartCode(flow, board, plans)) continue;
-    // Two idle flows can hold the same file when code cannot be put aside. One of them has to go first.
-    const idle = (other: FlowState) => flow.holdsFiles && other.phase === "ready";
+    // Two flows can hold the same file when code cannot be put aside. One that is back in its debate, or waits to be coded, does not
+    // keep the other from going on.
+    const idle = (other: FlowState) => flow.holdsFiles && !IN_CODE.includes(other.phase);
     const others = [...busy.filter((other) => !idle(other)), ...chosen].filter((other) => other.id !== flow.id);
     if (others.some((other) => tasksConflict(ownerOf(flow, plans), ownerOf(other, plans)))) continue;
     chosen.push(flow);

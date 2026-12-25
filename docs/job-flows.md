@@ -63,7 +63,7 @@ Cố định cho mọi job, không có ô cài đặt:
 | Lỗi biên dịch trong lượt test chung | Cất code của luồng gây lỗi, chạy lại các luồng còn lại |
 | Không rõ luồng nào gây lỗi | Chạy lại từng luồng một |
 | Luồng đã code giữ file mà luồng khác cần, trong khi luồng nó dựa vào chưa code | Cất code của nó, làm tiếp khi luồng kia code xong |
-| Hai luồng đang chờ code cùng giữ một file | Một luồng code trước, luồng kia đợi nó test đạt |
+| Hai luồng cùng giữ một file | Luồng đang tranh luận hoặc chờ code không chặn luồng kia. Cùng chờ code thì một luồng làm trước |
 | Bước chuẩn bị để lại merge chưa commit | Commit merge đó ở máy, rồi mới commit hoặc cất code của luồng |
 | Luồng bị trả về quá số lần theo độ khó | Hỏi bạn, kèm log. Luồng khác vẫn chạy |
 | Contract đổi sau khi đã khoá | Chỉ test lại các luồng dùng contract đó |
