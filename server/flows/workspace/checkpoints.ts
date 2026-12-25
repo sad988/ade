@@ -58,6 +58,13 @@ export function gitCheckpoints(input: { cwd: string; patchDir: string; exec: Exe
     await inBatches(files.filter((file) => !removed.has(file)), (batch) => git(repo, "add", "-A", "--", ...batch));
   }
 
+  /** Git commits no single paths during a merge, and HEAD lacks the merged code. Conflicts are left for somebody to solve. */
+  async function concludeMerge(repo: string): Promise<void> {
+    const merging = await git(repo, "rev-parse", "--quiet", "--verify", "MERGE_HEAD").then(() => true, () => false);
+    if (!merging || (await git(repo, "ls-files", "--unmerged")).trim()) return;
+    await git(repo, "commit", "--no-edit");
+  }
+
   /** Two flows never use the index of a repository at the same time. */
   let last: Promise<unknown> = Promise.resolve();
   const inTurn = <T>(job: () => Promise<T>): Promise<T> => {
@@ -70,6 +77,7 @@ export function gitCheckpoints(input: { cwd: string; patchDir: string; exec: Exe
     async commit(owner, message) {
       const commits: { cwd: string; sha: string }[] = [];
       for (const repo of await repositories(owner)) {
+        await concludeMerge(repo);
         const { status, files } = await changes(repo, owner);
         const safe = files.filter((file) => !isSecretPath(file));
         if (safe.length === 0) continue;
@@ -84,6 +92,7 @@ export function gitCheckpoints(input: { cwd: string; patchDir: string; exec: Exe
     async putAside(owner, name) {
       const patches: string[] = [];
       for (const [index, repo] of (await repositories(owner)).entries()) {
+        await concludeMerge(repo);
         const { status, files } = await changes(repo, owner);
         if (files.length === 0) continue;
         await stage(repo, status, files);

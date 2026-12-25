@@ -79,6 +79,23 @@ it("puts failed code aside and brings it back", async () => {
   expect([await read("a.ts"), await read("new/n.ts"), await read("src/api/Api.java")]).toEqual(["a2\n", "n\n", "v2\n"]);
 });
 
+it("finishes a merge the setup left open, and keeps the merged code when it puts a flow aside", async () => {
+  await git(repo, "checkout", "-qb", "other");
+  await write("a.ts", "merged\n");
+  await git(repo, "commit", "-qam", "other");
+  await git(repo, "checkout", "-q", "-");
+  await write("b.ts", "b2\n");
+  await git(repo, "commit", "-qam", "ours");
+  await git(repo, "merge", "-q", "--no-commit", "--no-ff", "other");
+  await write("a.ts", "flow\n");
+  const patches = await checkpoints().putAside(L1, "L1-1");
+  expect(await read("a.ts")).toBe("merged\n");
+  expect(await checkpoints().bringBack(patches)).toEqual([]);
+  expect(await checkpoints().commit(L1, "feat: L1")).toHaveLength(1);
+  expect(await git(repo, "show", "--name-only", "--format=%s", "HEAD")).toBe("feat: L1\n\na.ts");
+  expect(await git(repo, "log", "-1", "--format=%p", "HEAD~1")).toContain(" ");
+});
+
 it("restores a deleted file and reports a patch that no longer fits", async () => {
   await rm(path.join(repo, "a.ts"));
   const deleted = await checkpoints().putAside(L1, "L1-1");

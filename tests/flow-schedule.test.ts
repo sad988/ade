@@ -96,6 +96,16 @@ describe("a flow and the code it builds on", () => {
   });
 });
 
+it("lets one of two flows go on that hold the same file", () => {
+  const files = ["do-it.json"];
+  const other = (phase: FlowPhase) =>
+    ids(flowsToCode(...world([{ id: "L4", phase: "ready", files, holdsFiles: true }, { id: "L10", phase, files, holdsFiles: true }])));
+  expect(other("ready")).toEqual(["L4"]);
+  for (const phase of ["coding", "queued", "testing"] as const) expect(other(phase)).toEqual([]);
+  // A flow that holds nothing yet still waits.
+  expect(flowsToCode(...world([{ id: "L4", phase: "drafting", files, holdsFiles: true }, { id: "L10", phase: "ready", files }]))).toEqual([]);
+});
+
 it("breaks a circle of two flows that hold each other's base back", () => {
   const specs: Spec[] = [
     { id: "L0", phase: "ready", files: ["src/s1.ts"] },

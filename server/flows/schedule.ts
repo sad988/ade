@@ -73,7 +73,9 @@ export function flowsToCode(board: FlowBoard, plans: Plans): FlowState[] {
   const ready = board.flows.filter((flow) => flow.phase === "ready").sort((a, b) => waiting(b) - waiting(a));
   for (const flow of ready) {
     if (!mayStartCode(flow, board, plans)) continue;
-    const others = [...busy, ...chosen].filter((other) => other.id !== flow.id);
+    // Two idle flows can hold the same file when code cannot be put aside. One of them has to go first.
+    const idle = (other: FlowState) => flow.holdsFiles && other.phase === "ready";
+    const others = [...busy.filter((other) => !idle(other)), ...chosen].filter((other) => other.id !== flow.id);
     if (others.some((other) => tasksConflict(ownerOf(flow, plans), ownerOf(other, plans)))) continue;
     chosen.push(flow);
   }
