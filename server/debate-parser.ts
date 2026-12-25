@@ -533,6 +533,18 @@ export function parseCritiqueOutput(rawText: string): ParsedCritique {
   };
 }
 
+/** The `conformance` object of a review: a verdict per property id, ids in upper case. */
+export function readConformanceVerdicts(raw: unknown): Record<string, "ok" | "mismatch"> {
+  const verdicts: Record<string, "ok" | "mismatch"> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return verdicts;
+  for (const [id, value] of Object.entries(raw)) {
+    if (typeof value !== "string") continue;
+    const v = value.trim().toLowerCase();
+    verdicts[id.toUpperCase()] = v === "ok" || v === "match" || v === "matches" ? "ok" : "mismatch";
+  }
+  return verdicts;
+}
+
 export function parseReviewOutput(rawText: string): ParsedReview {
   const parsed = extractTaggedOrJson(rawText, "ade_review");
   if (parsed && typeof parsed === "object") {
@@ -547,14 +559,7 @@ export function parseReviewOutput(rawText: string): ParsedReview {
     const issues = Array.isArray(obj.issues)
       ? obj.issues.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
-    const conformance: Record<string, "ok" | "mismatch"> = {};
-    if (obj.conformance && typeof obj.conformance === "object" && !Array.isArray(obj.conformance)) {
-      for (const [id, value] of Object.entries(obj.conformance as Record<string, unknown>)) {
-        if (typeof value !== "string") continue;
-        const v = value.trim().toLowerCase();
-        conformance[id.toUpperCase()] = v === "ok" || v === "match" || v === "matches" ? "ok" : "mismatch";
-      }
-    }
+    const conformance = readConformanceVerdicts(obj.conformance);
     return {
       verdict,
       summary,

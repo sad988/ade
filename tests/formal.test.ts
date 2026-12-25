@@ -720,7 +720,12 @@ async function runLifecycle(opts: {
   noPlanMode?: boolean;
   /** Whether the gate reaches "ready" (default true when specGate); false for failure paths. */
   specReady?: boolean;
+  /** Fast mode, with a second task that no property is about. */
+  fast?: boolean;
+  /** The first so many turns of the code task leave FP-2 without a property test. */
+  incompleteManifests?: number;
 }) {
+  let codeTurns = 0;
   const tmp = await makeTmpDir();
   const appDir = path.join(tmp, "app");
   await mkdir(appDir, { recursive: true });
@@ -759,12 +764,18 @@ async function runLifecycle(opts: {
               targetCwd: appDir,
               requirementIds: ["REQ-1"],
               acceptanceCriteria: ["REQ-1 holds"],
+              ...(opts.fast ? { files: ["ok.mjs", "impl.mjs"] } : {}),
             },
+            ...(opts.fast
+              ? [{ id: "t2", title: "Write docs", description: "Docs", targetCwd: appDir, requirementIds: ["REQ-2"], acceptanceCriteria: ["Docs exist"], files: ["docs/"] }]
+              : []),
           ],
         })}</ade_proposal>`;
       }
       if (title.includes("Critic")) return `<ade_critic>{"verdict":"CONSENSUS","summary":"ok"}</ade_critic>`;
       if (title.includes("Prover")) {
+        // Holds the proof until the unrelated task has started; a task that waited for it would hang here.
+        while (opts.fast && !turns.some((t) => t.title.includes("Write docs"))) await new Promise((r) => setTimeout(r, 5));
         await cp(path.join(FIXTURE, "src"), path.join(formalRoot, "src"), { recursive: true });
         if (opts.specGate && opts.specReady !== false) {
           // The prover keeps the spec-gate declarations in Spec and fills the holes
@@ -786,7 +797,9 @@ async function runLifecycle(opts: {
         }
         return `<ade_formal>{"summary":"model written","theorems":{"FP-1":"model.Pipeline.lag-bound"}}</ade_formal>`;
       }
+      if (title.includes("Write docs")) return "Wrote the docs.";
       if (title.includes("Exec")) {
+        codeTurns += 1;
         const manifestDir = path.join(appDir, "formal", "conformance");
         await mkdir(manifestDir, { recursive: true });
         await writeFile(path.join(appDir, "ok.mjs"), "process.exit(0)\n", "utf8");
@@ -797,7 +810,7 @@ async function runLifecycle(opts: {
             testCommand: [process.execPath, "ok.mjs"],
             properties: {
               "FP-1": { propertyTests: ["FP-1 lag bound"], differential: { c1: [process.execPath, "impl.mjs"] } },
-              "FP-2": { propertyTests: ["FP-2 order"] },
+              "FP-2": { propertyTests: codeTurns <= (opts.incompleteManifests ?? 0) ? [] : ["FP-2 order"] },
             },
           }),
           "utf8",
@@ -837,6 +850,7 @@ async function runLifecycle(opts: {
         requireFinalApproval: false,
         approvalTimeoutMinutes: 1,
         onPlanTimeout: "auto_approve",
+        ...(opts.fast ? { speedMode: "fast" as const } : {}),
       },
     });
     runRef.id = started.id;
@@ -861,6 +875,52 @@ describe("formal: full lifecycle", () => {
   it("plans, proves (after a refused attempt), checks conformance and rechecks at the end (fake antt)", async () => {
     const { finished, gated, turns, formalRoot } = await runLifecycle({ real: false, firstAttemptBroken: true });
     expectLifecycle(finished, gated, turns, formalRoot);
+  }, 120_000);
+
+  /** All three checks ran, whatever the outcome of the job. */
+  const expectAllChecked = (run: AdeRun) => {
+    expect(run.config).toMatchObject({ speedMode: "fast", verification: { mode: "antt" } });
+    expect(run.formal!.checks.at(-1)).toMatchObject({ kind: "final", ok: true, freshCache: true });
+    expect(run.formal!.properties.map((p) => [p.id, p.status, p.kernelRecheck])).toEqual([
+      ["FP-1", "proved", "passed"],
+      ["FP-2", "proved", "passed"],
+    ]);
+  };
+
+  it.each([
+    { tools: "fake antt", real: false },
+    ...(REAL_ANTT && REAL_LIB ? [{ tools: "the real antt", real: true }] : []),
+  ])("fast mode proves, rechecks and fixes code that does not match ($tools)", async ({ real }) => {
+    const { finished, gated, turns } = await runLifecycle({ real, firstAttemptBroken: false, fast: true, incompleteManifests: 1 });
+    expect(finished.error).toBeUndefined();
+    expect(finished.status).toBe("completed");
+    expectAllChecked(finished);
+    expect(finished.formal!.properties.map((p) => p.conformance)).toEqual(["property_tested", "property_tested"]);
+    expect(finished.fastReview).toMatchObject({ status: "approved", issues: [] });
+    expect(gated.pendingGate?.summary).toContain("## Formal Properties To Prove (AnTT model)");
+
+    // Only the task the properties are about waits for the proof, and it owns its manifest.
+    const plan = Object.fromEntries(finished.tasksPlan.map((t) => [t.id, t]));
+    expect(plan.t1!.dependsOn).toEqual([FORMAL_TASK_ID]);
+    expect(plan.t1!.files).toEqual(["ok.mjs", "impl.mjs", "formal/conformance/t1.json"]);
+    expect(plan.t2!.dependsOn).toEqual([]);
+    expect(plan.t2!.files).toEqual(["docs/"]);
+
+    const exec = turns.filter((t) => t.title.includes("Implement_pool") || t.title.includes("Implement pool"));
+    expect(exec).toHaveLength(2);
+    expect(exec[0]!.prompt).toContain("## Formal Model This Task Must Conform To");
+    expect(exec[1]!.prompt).toContain("FP-2: no property tests listed");
+    const reviews = turns.filter((t) => t.title.includes("Review"));
+    expect(reviews).toHaveLength(2);
+    for (const { prompt } of reviews) expect(prompt).toContain("## Model ↔ Code Conformance");
+  }, 600_000);
+
+  it("fast mode does not accept code that still does not match after the fix", async () => {
+    const { finished } = await runLifecycle({ real: false, firstAttemptBroken: false, fast: true, incompleteManifests: 9 });
+    expect(finished.status).toBe("failed");
+    expect(finished.error).toContain("FP-2: no property tests listed");
+    expectAllChecked(finished);
+    expect(finished.formal!.properties.map((p) => p.conformance)).toEqual(["property_tested", "reviewed"]);
   }, 120_000);
 
   it("runs the AnTT spec gate: formalizer writes Spec.antt, signatures pinned, prover fills holes (fake antt)", async () => {

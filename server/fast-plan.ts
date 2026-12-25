@@ -23,7 +23,6 @@ export function applyFastMode(config: RunConfig): RunConfig {
       (config.scalingMode === "auto" ? config.maxAutoConcurrency : config.maxConcurrentTasks) ?? FAST_MODE.maxTasks,
       FAST_MODE.maxTasks,
     ),
-    verification: { ...config.verification, mode: "off" },
   };
 }
 
@@ -227,6 +226,10 @@ const PLANNING_RULES = [
   "- If the goal does not fit these limits, plan it completely anyway and say in `summary` how to split it into several jobs. Never drop a requirement to save time.",
 ];
 
+/** Only with AnTT on. */
+const FORMAL_PLANNING_RULE =
+  "- ADE adds the task that proves `formalProperties` and lets only the tasks linked by `requirementIds` wait for it. Put in `requirementIds` of each task and property exactly the requirements it is about, so that unrelated tasks can start at once. A task linked to a property needs a test file in its `files` for the property tests; never list the model folder.";
+
 const CRITIC_RULES = [
   "- All tasks of a target run in ONE shared worktree, in parallel. Missing `parts`, `useWorktree` or `branchName` is correct here, not a concern.",
   '- Each task lists what only it may edit, relative to its `targetCwd`: `"files": ["src/a.ts", "src/feature/", "tests/a*.test.ts"]`. Check against the real code that:',
@@ -240,11 +243,12 @@ const CRITIC_RULES = [
 ];
 
 /** Appended to the debate prompts; it overrides the general rules about parts and worktrees. */
-export function fastPlanSection(role: "proposer" | "critic" | "synthesizer"): string {
+export function fastPlanSection(role: "proposer" | "critic" | "synthesizer", formal = false): string {
   return [
     "## Fast Mode",
     `This job should finish in about ${FAST_MODE.targetMinutes} minutes. The rules below OVERRIDE everything above about \`parts\`, \`useWorktree\`, \`branchName\` and worktree isolation.`,
     ...(role === "critic" ? CRITIC_RULES : PLANNING_RULES),
+    ...(formal && role !== "critic" ? [FORMAL_PLANNING_RULE] : []),
     ...(role === "synthesizer"
       ? ["- Your plan is executed without another critique: resolve every blocking concern and check that every task has `files` and that they do not overlap."]
       : []),

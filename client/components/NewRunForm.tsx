@@ -1299,7 +1299,7 @@ export function NewRunForm({
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityHint={speedModeHint(speedMode, planFlow, verificationMode)}
+            accessibilityHint={speedModeHint(speedMode, planFlow)}
             onPress={() => setSpeedMode((m) => (m === "fast" ? "standard" : "fast"))}
             style={{
               paddingHorizontal: 10,
@@ -1463,7 +1463,7 @@ export function NewRunForm({
           ) : null}
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {speedModeHint(speedMode, planFlow, verificationMode)}
+          {speedModeHint(speedMode, planFlow)}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
           {planFlowHint(planFlow, specMode)}

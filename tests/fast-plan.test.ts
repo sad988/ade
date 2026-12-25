@@ -61,7 +61,6 @@ describe("applyFastMode", () => {
       maxReviewCycles: 1,
       scalingMode: "auto",
       maxAutoConcurrency: 6,
-      verification: { mode: "off", maxProofAttempts: 2 },
     });
     expect(fast.maxDebateRounds).toBe(4);
   });

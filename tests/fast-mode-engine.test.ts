@@ -860,7 +860,7 @@ describe("fast mode: revision at the final gate", () => {
 });
 
 describe("fast mode: fixed settings", () => {
-  it("debates one round without formal work, whatever is configured", async () => {
+  it("debates one round, whatever is configured, and warns when AnTT has nothing to prove", async () => {
     const world = await makeWorld(THREE);
     const ade = await boot(world, {
       script: { critic: [critic("CONCERNS", [{ text: "The exit code is undefined", severity: "blocking" }])] },
@@ -868,6 +868,7 @@ describe("fast mode: fixed settings", () => {
     });
     const runId = await startRun(ade, world, {
       config: {
+        requirePlanApproval: true,
         maxDebateRounds: 3,
         planFlow: "staged",
         maxReviewCycles: 3,
@@ -877,6 +878,9 @@ describe("fast mode: fixed settings", () => {
         verification: { mode: "antt", maxProofAttempts: 2, conformanceMode: "differential" },
       },
     });
+    const gated = await waitForRun(ade.store, runId, (r) => r.pendingGate?.kind === "plan");
+    expect(gated.pendingGate?.summary).toContain("AnTT đang bật nhưng kế hoạch không có tính chất nào");
+    ade.engine.resolveApproval({ runId, decision: "approve" });
     const run = await waitForRun(ade.store, runId, completed);
 
     expect(ade.turns.slice(0, 3).map((t) => t.role)).toEqual(["proposer", "critic", "synthesizer"]);
@@ -891,8 +895,8 @@ describe("fast mode: fixed settings", () => {
       scalingMode: "auto",
       // The fixed pool of the user stays a limit.
       maxAutoConcurrency: 4,
-      verification: { mode: "off", maxProofAttempts: 2, conformanceMode: "differential" },
       // Not touched by the mode.
+      verification: { mode: "antt", maxProofAttempts: 2, conformanceMode: "differential" },
       finalAutoApproveIfGreen: true,
       autoCreateWorktree: true,
     });

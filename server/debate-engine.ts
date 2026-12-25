@@ -154,7 +154,7 @@ import {
   unownedFiles,
 } from "./fast-plan";
 import { createSharedWorktree, isRunWorktree, sameTree, type SharedWorktree, treeRoot } from "./fast-worktree";
-import { type FastReviewIssue, type FastReviewResult, runFastReview } from "./engine/fast-review";
+import { type FastReviewInput, type FastReviewIssue, type FastReviewResult, runFastReview } from "./engine/fast-review";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
 import { minorConcernsGateSection, minorConcernsPromptSection } from "./engine/minor-concerns";
@@ -239,7 +239,10 @@ function fastPlanGateSection(run: AdeRun): string {
   if (!isFast(run)) return "";
   return [
     "## Chế độ nhanh",
-    "Các task viết song song trong một worktree chung, review một lần cho cả job. Không chứng minh AnTT.",
+    "Các task viết song song trong một worktree chung, review một lần cho cả job.",
+    ...(run.config.verification?.mode === "antt" && !run.formal?.properties.length
+      ? ["- ⚠ AnTT đang bật nhưng kế hoạch không có tính chất nào để chứng minh. Hãy yêu cầu sửa kế hoạch nếu cần chứng minh."]
+      : []),
     ...fastPlanWarnings(run.tasksPlan).map((warning) => `- ⚠ ${warning}`),
   ].join("\n");
 }
@@ -2062,14 +2065,14 @@ export class AdeDebateEngine {
           r.intake = { ...r.intake, queueOrder: undefined };
         }
         if (resumeFrom === "start" && isFast(r)) {
-          const { maxDebateRounds, maxReviewCycles, planFlow, scalingMode, maxAutoConcurrency, verification } = r.config;
+          const { maxDebateRounds, maxReviewCycles, planFlow, scalingMode, maxAutoConcurrency } = r.config;
           // A debate restarted after an interruption already has the fixed values in `config`.
-          r.configBeforeFast ??= { maxDebateRounds, maxReviewCycles, planFlow, scalingMode, maxAutoConcurrency, verification };
+          r.configBeforeFast ??= { maxDebateRounds, maxReviewCycles, planFlow, scalingMode, maxAutoConcurrency };
           r.config = applyFastMode(r.config);
         }
       });
       if (resumeFrom === "start" && isFast(queued)) {
-        const proof = queued.config.verification?.mode === "antt" ? " Kiểm chứng AnTT được tắt cho lượt chạy này." : "";
+        const proof = queued.config.verification?.mode === "antt" ? " Kiểm chứng AnTT vẫn bật." : "";
         this.store.appendLog(runId, "info", `Chế độ nhanh: kế hoạch 1 vòng, task chạy song song, review một lần cho cả job.${proof}`);
       }
       await this.workspaces.materializeDeferredTargets(runId);
@@ -3188,14 +3191,21 @@ export class AdeDebateEngine {
       dependsOn: [],
       kind: "formal",
       requirementIds: Array.from(new Set(properties.flatMap((p) => p.requirementIds))),
+      // Without files it would hold back every task of the shared worktree.
+      ...(isFast(run) ? { files: [`${path.relative(primary.cwd, root)}/`] } : {}),
     };
     const codeTasks = tasks
       .filter((t) => t.id !== FORMAL_TASK_ID)
-      .map((t) =>
-        linkPropertiesToTask(t, properties).length > 0 && !t.dependsOn.includes(FORMAL_TASK_ID)
-          ? { ...t, dependsOn: [...t.dependsOn, FORMAL_TASK_ID] }
-          : t,
-      );
+      .map((t) => {
+        if (linkPropertiesToTask(t, properties).length === 0) return t;
+        const manifest = path.relative(t.targetCwd, conformanceManifestPath(t.targetCwd, formalDir, t.id));
+        return {
+          ...t,
+          dependsOn: [...new Set([...t.dependsOn, FORMAL_TASK_ID])],
+          // In fast mode a task may write only the files it owns.
+          ...(isFast(run) && t.files?.length && conformanceMode !== "review" ? { files: [...new Set([...t.files, manifest])] } : {}),
+        };
+      });
     this.store.appendLog(
       runId,
       "info",
@@ -3799,7 +3809,7 @@ export class AdeDebateEngine {
     const effectiveSpecMode = specModeOverride ?? run.config.specMode ?? "embedded";
     const formalOn = run.config.verification?.mode === "antt";
     const withFastRules = (role: Parameters<typeof fastPlanSection>[0], prompt: string) =>
-      isFast(run) ? `${prompt}\n\n${fastPlanSection(role)}` : prompt;
+      isFast(run) ? `${prompt}\n\n${fastPlanSection(role, formalOn)}` : prompt;
     const proposalOptions: ProposalOptions = { specMode: effectiveSpecMode, formal: formalOn };
     let planWarning: string | null = null;
     // Kept across passes so the Critic settles each one instead of it vanishing on a revision.
@@ -5169,7 +5179,7 @@ export class AdeDebateEngine {
     };
     // Verdicts of an earlier pass say nothing about the work as it is now.
     this.store.mutate(runId, (r) => {
-      for (const ex of r.executions) delete ex.lastReviewVerdict;
+      for (const ex of r.executions) if (ex.taskId !== FORMAL_TASK_ID) delete ex.lastReviewVerdict;
     });
     publish();
     this.ensureBaseThreads(runId);
@@ -5220,6 +5230,31 @@ export class AdeDebateEngine {
     });
     const summary = fastRunSummary(this.store.get(runId)?.timings);
     if (summary) this.store.appendLog(runId, "info", summary);
+  }
+
+  /** What the reviewer of a shared worktree is told about the proved model. */
+  private async fastFormalReview(
+    runId: string,
+    cwd: string,
+    linked: readonly { plan: WorkspaceTaskPlan; properties: readonly FormalPropertyState[] }[],
+  ): Promise<NonNullable<FastReviewInput["formal"]>> {
+    const formal = this.store.get(runId)!.formal!;
+    const { formalDir } = await this.anttConfigFor(runId, formal);
+    const properties = [...new Map(linked.flatMap((entry) => entry.properties).map((p) => [p.id, p])).values()];
+    const section = [
+      buildFormalReviewerSection({ formalRoot: formal.root, properties, conformanceMode: formal.conformanceMode }),
+      `The other files in ${formal.root} are the locked model of ADE's prover: they need no owner.`,
+      ...(formal.conformanceMode === "review"
+        ? []
+        : [
+            "Manifests:",
+            ...linked.map(
+              ({ plan, properties: own }) =>
+                `- ${plan.id} (${own.map((p) => p.id).join(", ")}): \`${conformanceManifestPath(cwd, formalDir, plan.id)}\``,
+            ),
+          ]),
+    ].join("\n");
+    return { propertyIds: properties.map((p) => p.id), section };
   }
 
   /** Connects the review of one shared worktree to its agents, gates and forum. */
@@ -5283,6 +5318,11 @@ export class AdeDebateEngine {
         ex.reviewerProvider = providerModel;
       });
     let reviewPostId: string | undefined;
+    const linked = entries
+      .filter(({ ex }) => ex?.status === "completed")
+      .map(({ plan }) => ({ plan, properties: this.linkedProvedProperties(runId, plan) }))
+      .filter(({ properties }) => properties.length > 0);
+    const formal = linked.length > 0 ? await this.fastFormalReview(runId, cwd, linked) : undefined;
 
     const result = await runFastReview(
       {
@@ -5430,6 +5470,24 @@ export class AdeDebateEngine {
           const { issues } = await runTaskQualityGates(this.store, { runId, task: gateTask, executionCwd: cwd, gateContext, signal });
           return issues;
         },
+        checkConformance: async (verdicts) => {
+          const found: FastReviewIssue[] = [];
+          // One after another: the test commands share the worktree.
+          for (const { plan, properties } of linked) {
+            const issues = await this.checkTaskConformance({
+              runId,
+              task: plan,
+              executionCwd: cwd,
+              properties,
+              ...(verdicts ? { reviewerConformance: verdicts } : {}),
+              reviewerApproved: verdicts !== null,
+              threadId: forumThreadIdForTask(plan.id),
+              signal,
+            });
+            found.push(...issues.map((issue) => ({ text: `Độ khớp mã: ${issue}`, taskId: plan.id })));
+          }
+          return found;
+        },
         diff: () => collectGitDiff(cwd, true),
       },
       {
@@ -5445,6 +5503,7 @@ export class AdeDebateEngine {
         minorConcerns: run.minorConcerns ?? [],
         gateRunsTests: Boolean(gateContext?.e2e),
         reviewEnabled: run.config.maxReviewCycles > 0,
+        ...(formal ? { formal } : {}),
         ...(revisionNote ? { revisionNote, earlierNotes: earlierRevisionNotes(run) } : {}),
         signal,
       },
@@ -5646,6 +5705,9 @@ export class AdeDebateEngine {
           manifestPath: conformanceManifestPath(executionCwd, formalDir, task.id),
           cases: formalState.conformanceMode === "differential" ? await readConformanceCases(formalState.root) : [],
         });
+        if (fast && formalState.conformanceMode !== "review") {
+          formalExecSection += `\nPut the property tests in a test file you own. If you own none that fits, create one with \`${task.id}\` in its name and mention it in your report.`;
+        }
       }
       const formalReviewSection = formalState
         ? buildFormalReviewerSection({
@@ -6120,7 +6182,8 @@ export class AdeDebateEngine {
         });
       }
 
-      if (formalProps.length > 0 && run.config.maxReviewCycles === 0) {
+      // In fast mode others still edit this worktree: runFastReviewPhase checks it at the end.
+      if (!fast && formalProps.length > 0 && run.config.maxReviewCycles === 0) {
         await this.checkTaskConformance({
           runId,
           task,

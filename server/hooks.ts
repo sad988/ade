@@ -534,7 +534,7 @@ export function registerAdeHooks(
         .optional()
         .describe('Job template name or id, e.g. "Quick fix", "Feature", "Chore", "Formal proof", or a project template.'),
       speedMode: SpeedModeSchema.optional().describe(
-        "fast: small, low-risk job in about 15 minutes (one plan round, parallel tasks, one review of the whole job, no AnTT proofs). Default: from the template, project or ADE setting.",
+        "fast: small, low-risk job in about 15 minutes (one plan round, parallel tasks, one review of the whole job; AnTT proofs as configured). Default: from the template, project or ADE setting.",
       ),
       commitType: z.string().max(20).optional().describe(
         "Conventional Commits type for ADE's local commit: feat, fix (a bug), chore, docs, refactor, test, perf, style, build, ci. Default: from the template, else inferred.",

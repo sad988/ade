@@ -1,6 +1,6 @@
 /** The one review of a fast run: review everything, fix once, confirm. Knows nothing about Paseo. */
 import type { FastReviewState, MinorConcern, WorkspaceTaskPlan } from "../../shared/contracts";
-import { formatSpecSection } from "../debate-parser";
+import { formatSpecSection, readConformanceVerdicts } from "../debate-parser";
 import { type TaskDiff, tasksConflict, unownedFiles } from "../fast-plan";
 
 export interface FastReviewIssue {
@@ -27,8 +27,15 @@ export interface FastReviewDeps {
   fix: (taskId: string, prompt: string) => Promise<string>;
   /** Runs the configured quality gates once over the worktree; [] when green or off. */
   runGates: () => Promise<string[]>;
+  /**
+   * With `formal` only: checks the code against the proved model. `verdicts` is what the reviewer said
+   * per property id, null when nobody reviewed.
+   */
+  checkConformance?: (verdicts: ConformanceVerdicts | null) => Promise<FastReviewIssue[]>;
   diff: () => Promise<TaskDiff>;
 }
+
+export type ConformanceVerdicts = Record<string, "ok" | "mismatch">;
 
 export interface FastReviewInput {
   goal: string;
@@ -41,6 +48,8 @@ export interface FastReviewInput {
   gateRunsTests: boolean;
   /** False when reviews are off: gates only, and the result is never APPROVED. */
   reviewEnabled: boolean;
+  /** Proved properties the code must match: their ids and what the reviewer is told about them. */
+  formal?: { propertyIds: readonly string[]; section: string };
   /** A person asked for changes at the final gate: applied first, then reviewed. */
   revisionNote?: string;
   /** Changes a person asked for in earlier passes, oldest first; they still hold. */
@@ -79,6 +88,7 @@ interface ReviewReply {
   issues: FastReviewIssue[];
   /** Changes were requested without a list, so the only issue is the summary. */
   vague: boolean;
+  conformance: ConformanceVerdicts;
 }
 
 interface ReviewOutcome {
@@ -190,11 +200,24 @@ function readVerdict(obj: Record<string, unknown>, tasks: readonly FastReviewTas
   const issues = (Array.isArray(obj.issues) ? obj.issues : [obj.issues])
     .map((issue) => parseIssue(issue, completedIds))
     .filter((issue) => issue !== null);
+  const conformance = readConformanceVerdicts(obj.conformance);
 
-  if (issues.length > 0) return { approved: false, issues, vague: false };
-  if (verdict === "APPROVED") return { approved: true, issues, vague: false };
-  if (verdict === "CHANGES_REQUESTED" && summary) return { approved: false, issues: [{ text: summary }], vague: true };
+  if (issues.length > 0) return { approved: false, issues, vague: false, conformance };
+  if (verdict === "APPROVED") return { approved: true, issues, vague: false, conformance };
+  if (verdict === "CHANGES_REQUESTED" && summary) return { approved: false, issues: [{ text: summary }], vague: true, conformance };
   return null;
+}
+
+/** The second reply only completes the first: what the first one found stays. */
+function mergeReplies(first: ReviewReply, second: ReviewReply): ReviewReply {
+  const known = new Set(texts(first.issues));
+  const added = second.issues.filter((issue) => !known.has(issue.text));
+  return {
+    approved: first.approved && second.approved,
+    issues: [...first.issues, ...added],
+    vague: first.vague && added.length === 0,
+    conformance: { ...first.conformance, ...second.conformance },
+  };
 }
 
 async function takeReview(ctx: Ctx, kind: "review" | "confirm", prompt: string): Promise<ReviewOutcome> {
@@ -202,13 +225,22 @@ async function takeReview(ctx: Ctx, kind: "review" | "confirm", prompt: string):
   let text = "";
   let problem = "";
   let next = prompt;
+  let partial: ReviewReply | null = null;
   for (let turn = 1; turn <= 2; turn += 1) {
     const result = await attempt(ctx, () => deps.review(kind, next));
     if (input.signal.aborted) break;
     const answer = result.ok ? result.value.trim() : "";
     if (answer) text = answer;
     const reply = answer ? parseReply(answer, input.tasks) : null;
-    if (reply) return { reply, unreadable: [], text };
+    if (reply) {
+      const merged = partial ? mergeReplies(partial, reply) : reply;
+      const missing = (input.formal?.propertyIds ?? []).filter((id) => !merged.conformance[id.toUpperCase()]);
+      if (missing.length === 0 || turn === 2) return { reply: merged, unreadable: [], text };
+      partial = reply;
+      deps.log("warn", `Người đánh giá chưa kết luận độ khớp mã của ${missing.join(", ")}; hỏi lại một lần.`);
+      next = `Your last reply has no conformance verdict for ${missing.join(", ")}. Compare the code with the model for them now if you have not, then reply again in the same form. The issues you already listed are recorded; list only new ones.\n${REPLY_FORMAT}\n\n${input.formal!.section}`;
+      continue;
+    }
 
     problem = !result.ok
       ? `lượt đánh giá bị lỗi: ${result.error}`
@@ -218,9 +250,14 @@ async function takeReview(ctx: Ctx, kind: "review" | "confirm", prompt: string):
     deps.log("warn", `Không đọc được kết quả đánh giá (lần ${turn}/2): ${problem}`);
     // Without an answer the review may never have happened, so asking for just the JSON would invite a guess.
     next = answer
-      ? `Your last reply could not be read. Do not review again: reply with only the result of the review you just did.\n${REPLY_FORMAT}`
+      ? joinSections([
+          `Your last reply could not be read. Do not review again: reply with only the result of the review you just did.\n${REPLY_FORMAT}`,
+          input.formal?.section,
+        ])
       : `Your previous turn ended without an answer. Continue the review where it stopped, or do it now if it was not done. The request was:\n\n${prompt}`;
   }
+  // The question about conformance went wrong, but the review itself was readable.
+  if (partial) return { reply: partial, unreadable: [], text };
   const name = kind === "review" ? "đánh giá" : "xác nhận sau khi sửa";
   return { reply: null, unreadable: [{ text: `Không đọc được kết quả ${name} của người đánh giá: ${problem}` }], text };
 }
@@ -230,6 +267,18 @@ async function takeGates(ctx: Ctx): Promise<GateOutcome> {
   if (result.ok) return { ran: true, issues: result.value.map((text) => ({ text })) };
   return { ran: false, issues: [{ text: `Không chạy được cổng kiểm tra chất lượng: ${result.error}` }] };
 }
+
+/** After the review, whose verdict it needs; also after the gates, so two test runs never share the worktree. */
+async function takeConformance(ctx: Ctx, reply: ReviewReply | null): Promise<GateOutcome> {
+  const { deps, input } = ctx;
+  if (!input.formal || !deps.checkConformance) return { ran: true, issues: [] };
+  const result = await attempt(ctx, () => deps.checkConformance!(reply?.conformance ?? null));
+  throwIfCanceled(input.signal);
+  if (result.ok) return { ran: true, issues: result.value };
+  return { ran: false, issues: [{ text: `Không kiểm tra được độ khớp mã với mô hình AnTT: ${result.error}` }] };
+}
+
+const joinOutcomes = (a: GateOutcome, b: GateOutcome): GateOutcome => ({ ran: a.ran && b.ran, issues: [...a.issues, ...b.issues] });
 
 async function takeDiff(ctx: Ctx): Promise<DiffInfo> {
   const result = await attempt(ctx, () => ctx.deps.diff());
@@ -342,6 +391,7 @@ function buildReviewPrompt(ctx: Ctx, diff: DiffInfo, revision: readonly FixRepor
     ].join("\n"),
     `## Checks\n${checksText(input)} A failing check is an issue.`,
     `## Reply\n${REPLY_FORMAT}`,
+    input.formal?.section,
   ]);
 }
 
@@ -369,6 +419,7 @@ function buildConfirmPrompt(
       "There is no further fix round. List only what is still wrong or newly broken; an issue you leave out counts as solved. If you could not check one, list it and say so.",
     ].join("\n"),
     `## Reply\n${REPLY_FORMAT}`,
+    input.formal?.section,
   ]);
 }
 
@@ -517,6 +568,7 @@ function withSafeReporting(deps: FastReviewDeps): FastReviewDeps {
     review: (kind, prompt) => deps.review(kind, prompt),
     fix: (taskId, prompt) => deps.fix(taskId, prompt),
     runGates: () => deps.runGates(),
+    ...(deps.checkConformance ? { checkConformance: (verdicts) => deps.checkConformance!(verdicts) } : {}),
     diff: () => deps.diff(),
   };
 }
@@ -548,7 +600,7 @@ export async function runFastReview(rawDeps: FastReviewDeps, input: FastReviewIn
   deps.onState("reviewing", texts([...revision.failed, ...unfinished]));
   if (!input.reviewEnabled) {
     deps.log("warn", "Đánh giá đang tắt: chỉ chạy cổng kiểm tra, không sửa tự động và kết quả không được tính là đạt.");
-    const gates = await takeGates(ctx);
+    const gates = joinOutcomes(await takeGates(ctx), await takeConformance(ctx, null));
     throwIfCanceled(signal);
     return finish([...revision.failed, ...gates.issues, ...unfinished], "");
   }
@@ -557,13 +609,14 @@ export async function runFastReview(rawDeps: FastReviewDeps, input: FastReviewIn
   const reviewPrompt = buildReviewPrompt(ctx, await takeDiff(ctx), revision.reports);
   const [review, gates] = await Promise.all([takeReview(ctx, "review", reviewPrompt), takeGates(ctx)]);
   throwIfCanceled(signal);
+  const conformance = await takeConformance(ctx, review.reply);
 
   const found = [...revision.failed, ...(review.reply?.issues ?? [])];
-  const fixable = [...found, ...(gates.ran ? gates.issues : [])];
-  const open = [...found, ...gates.issues, ...review.unreadable, ...unfinished];
+  const fixable = [...found, ...(gates.ran ? gates.issues : []), ...(conformance.ran ? conformance.issues : [])];
+  const open = [...found, ...gates.issues, ...conformance.issues, ...review.unreadable, ...unfinished];
   deps.log(
     open.length > 0 ? "warn" : "info",
-    `Đánh giá xong: ${review.reply?.issues.length ?? 0} vấn đề từ người đánh giá, ${gates.issues.length} từ cổng kiểm tra.`,
+    `Đánh giá xong: ${review.reply?.issues.length ?? 0} vấn đề từ người đánh giá, ${gates.issues.length} từ cổng kiểm tra${input.formal ? `, ${conformance.issues.length} về độ khớp mã` : ""}.`,
   );
   if (fixable.length === 0) return finish(open, review.text);
   if (!generalist) {
@@ -585,8 +638,15 @@ export async function runFastReview(rawDeps: FastReviewDeps, input: FastReviewIn
   );
   const [confirm, gatesAgain] = await Promise.all([takeReview(ctx, "confirm", confirmPrompt), takeGates(ctx)]);
   throwIfCanceled(signal);
+  const conformanceAgain = await takeConformance(ctx, confirm.reply);
 
   // An unread first review stays open: the confirmation only covers the fixes.
-  const left = [...openAfterConfirm(found, gates, confirm, gatesAgain), ...review.unreadable, ...unfinished];
+  const left = [
+    ...openAfterConfirm(found, gates, confirm, gatesAgain),
+    ...(!conformanceAgain.ran && conformance.ran ? conformance.issues : []),
+    ...conformanceAgain.issues,
+    ...review.unreadable,
+    ...unfinished,
+  ];
   return finish(left, confirm.text || review.text);
 }

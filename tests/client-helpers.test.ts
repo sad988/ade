@@ -705,13 +705,11 @@ describe("project config summaries", () => {
   });
 
   it("names the choices fast mode ignores, only when they apply", () => {
-    const plain = speedModeHint("fast", "classic", "off");
+    const plain = speedModeHint("fast", "classic");
     expect(plain).toContain("15 phút");
     expect(plain).not.toContain("bỏ qua");
-    expect(speedModeHint("standard", "staged", "antt")).toBe(plain);
-    expect(speedModeHint("fast", "staged", "off")).toMatch(/bỏ qua: .*"Theo chặng"\.$/);
-    expect(speedModeHint("fast", "classic", "antt")).toMatch(/bỏ qua: Kiểm chứng AnTT\.$/);
-    expect(speedModeHint("fast", "staged", "antt")).toMatch(/"Theo chặng"; Kiểm chứng AnTT\.$/);
+    expect(speedModeHint("standard", "staged")).toBe(plain);
+    expect(speedModeHint("fast", "staged")).toMatch(/bỏ qua: .*"Theo chặng"\.$/);
   });
 
   it("warns that the staged flow needs the spec", () => {

@@ -586,3 +586,84 @@ describe("runFastReview: cancel and reporting", () => {
     expect(t.logs.join("\n")).toContain("disk full");
   });
 });
+
+describe("runFastReview: conformance with the proved model", () => {
+  const formal = { propertyIds: ["FP-1", "FP-2"], section: "## Model section" };
+  const withVerdicts = (conformance: object, issues: unknown[] = []): string =>
+    `<ade_review>${JSON.stringify({ verdict: issues.length ? "CHANGES_REQUESTED" : "APPROVED", summary: "S", issues, conformance })}</ade_review>`;
+  const BOTH = withVerdicts({ "fp-1": "ok", "FP-2": "ok" });
+  const MISMATCH: FastReviewIssue = { text: "FP-2 differs", taskId: "task-2" };
+
+  /** Answers of the conformance check in order, then green; `asked` records the verdicts it got. */
+  const checker = (...answers: (FastReviewIssue[] | Error)[]) => {
+    const asked: unknown[] = [];
+    const checkConformance: FastReviewDeps["checkConformance"] = async (verdicts) => {
+      asked.push(verdicts);
+      const next = answers.shift() ?? [];
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    return { asked, checkConformance };
+  };
+
+  it("passes the verdicts on and approves when everything matches", async () => {
+    const { asked, checkConformance } = checker();
+    const t = setup({ reviews: [BOTH], deps: { checkConformance } }, { formal });
+    expect(await t.run()).toMatchObject({ approved: true, openIssues: [] });
+    expect(asked).toEqual([{ "FP-1": "ok", "FP-2": "ok" }]);
+    expect(t.reviews[0]!.prompt).toContain("## Model section");
+  });
+
+  it("lets the owner fix a mismatch and checks again", async () => {
+    const { asked, checkConformance } = checker([MISMATCH]);
+    const t = setup({ reviews: [BOTH, BOTH], deps: { checkConformance } }, { formal });
+    expect((await t.run()).approved).toBe(true);
+    expect(t.fixes.map((fix) => fix.taskId)).toEqual(["task-2"]);
+    expect(t.fixes[0]!.prompt).toContain(MISMATCH.text);
+    expect(asked).toHaveLength(2);
+  });
+
+  it.each([
+    { name: "a mismatch that stays", second: [MISMATCH] },
+    { name: "a second check that cannot run", second: new Error("boom") },
+  ])("keeps the job open after $name", async ({ second }) => {
+    const { checkConformance } = checker([MISMATCH], second);
+    const result = await setup({ reviews: [BOTH, BOTH], deps: { checkConformance } }, { formal }).run();
+    expect(result.approved).toBe(false);
+    expect(textsOf(result.openIssues)).toContain(MISMATCH.text);
+  });
+
+  it("reports a check that cannot run without asking anyone to fix it", async () => {
+    const { checkConformance } = checker(new Error("boom"));
+    const t = setup({ reviews: [BOTH], deps: { checkConformance } }, { formal });
+    const result = await t.run();
+    expect(result.approved).toBe(false);
+    expect(textsOf(result.openIssues).join()).toContain("boom");
+    expect(t.fixes).toEqual([]);
+  });
+
+  it("asks once for missing verdicts and keeps what the first reply found", async () => {
+    const { asked, checkConformance } = checker();
+    const first = withVerdicts({ "FP-1": "ok" }, [{ taskId: "task-1", text: "Bug" }]);
+    const t = setup({ reviews: [first, withVerdicts({ "FP-2": "ok" }), BOTH], deps: { checkConformance } }, { formal });
+    expect((await t.run()).approved).toBe(true);
+    expect(t.reviews.map((turn) => turn.kind)).toEqual(["review", "review", "confirm"]);
+    expect(t.reviews[1]!.prompt).toContain("no conformance verdict for FP-2");
+    expect(asked[0]).toEqual({ "FP-1": "ok", "FP-2": "ok" });
+    expect(t.fixes[0]!.prompt).toContain("Bug");
+  });
+
+  it("uses the first reply when the second cannot be read", async () => {
+    const { asked, checkConformance } = checker();
+    const t = setup({ reviews: [withVerdicts({ "FP-1": "ok" }), "???"], deps: { checkConformance } }, { formal });
+    expect((await t.run()).approved).toBe(true);
+    expect(asked).toEqual([{ "FP-1": "ok" }]);
+  });
+
+  it("still runs with reviews off, without verdicts", async () => {
+    const { asked, checkConformance } = checker([MISMATCH]);
+    const result = await setup({ deps: { checkConformance } }, { formal, reviewEnabled: false }).run();
+    expect(asked).toEqual([null]);
+    expect(result.openIssues).toEqual([MISMATCH]);
+  });
+});

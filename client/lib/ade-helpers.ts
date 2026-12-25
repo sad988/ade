@@ -35,20 +35,12 @@ export const SPEED_MODE_OPTIONS: { value: SpeedMode; label: string }[] = [
   { value: "fast", label: "Nhanh" },
 ];
 const SPEED_MODE_HINT =
-  "Nhanh: mục tiêu khoảng 15 phút cho job nhỏ. Kế hoạch 1 vòng, các task viết song song trong một worktree chung, review một lần cho cả job. Không chứng minh AnTT.";
+  "Nhanh: mục tiêu khoảng 15 phút cho job nhỏ. Kế hoạch 1 vòng, các task viết song song trong một worktree chung, review một lần cho cả job. Kiểm chứng AnTT theo cấu hình; bật thì job lâu hơn.";
 
-/** Hint under the speed choice; with "fast" it names the other choices that will have no effect. */
-export function speedModeHint(
-  speedMode: SpeedMode | "",
-  planFlow: PlanFlow | "",
-  verificationMode?: "off" | "antt",
-): string {
-  if (speedMode !== "fast") return SPEED_MODE_HINT;
-  const ignored = [
-    planFlow === "staged" ? `${PLAN_FLOW_LABEL} "Theo chặng"` : null,
-    verificationMode === "antt" ? "Kiểm chứng AnTT" : null,
-  ].filter(Boolean);
-  return ignored.length > 0 ? `${SPEED_MODE_HINT} Đang bật nhưng sẽ bị bỏ qua: ${ignored.join("; ")}.` : SPEED_MODE_HINT;
+/** Hint under the speed choice; with "fast" it says when the chosen plan flow will have no effect. */
+export function speedModeHint(speedMode: SpeedMode | "", planFlow: PlanFlow | ""): string {
+  if (speedMode !== "fast" || planFlow !== "staged") return SPEED_MODE_HINT;
+  return `${SPEED_MODE_HINT} Đang bật nhưng sẽ bị bỏ qua: ${PLAN_FLOW_LABEL} "Theo chặng".`;
 }
 
 /** Returns true when a run is in a terminal state eligible for edit/rerun. */

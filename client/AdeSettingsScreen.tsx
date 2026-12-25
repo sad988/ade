@@ -915,7 +915,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           />
           <SettingsSelect
             label={SPEED_MODE_LABEL}
-            hint={speedModeHint(draft.defaultSpeedMode, draft.defaultPlanFlow, draft.verificationMode)}
+            hint={speedModeHint(draft.defaultSpeedMode, draft.defaultPlanFlow)}
             value={draft.defaultSpeedMode}
             options={SPEED_MODE_OPTIONS}
             onValueChange={(val) => {
