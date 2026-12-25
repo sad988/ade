@@ -82,6 +82,7 @@ const form = (overrides: Partial<MobileJobFormState> = {}): MobileJobFormState =
   priorityChoice: null,
   templateId: null,
   commitType: null,
+  integrationTests: null,
   dependsOn: [],
   ...overrides,
 });
@@ -433,6 +434,7 @@ describe("job form payloads", () => {
     expect(payload).not.toHaveProperty("template");
     expect(payload).not.toHaveProperty("commitType");
     expect(payload).not.toHaveProperty("dependsOn");
+    expect(payload).not.toHaveProperty("configOverrides");
   });
 
   it("buildSubmitJobInput includes fields only when set", () => {
@@ -440,6 +442,7 @@ describe("job form payloads", () => {
       form({
         templateId: "tpl-1",
         commitType: "fix",
+        integrationTests: false,
         dependsOn: ["r1", "r2"],
         priority: 8,
         priorityTouched: true,
@@ -448,6 +451,8 @@ describe("job form payloads", () => {
     );
     expect(payload.template).toBe("tpl-1");
     expect(payload.commitType).toBe("fix");
+    // An explicit "no" also overrides a template that says yes.
+    expect(payload.configOverrides).toEqual({ integrationTests: false });
     expect(payload.dependsOn).toEqual(["r1", "r2"]);
     expect(payload.priority).toBe(8);
   });

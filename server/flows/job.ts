@@ -26,6 +26,7 @@ import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
 import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
+import { isIntegrationStep } from "./workspace/test-kinds";
 import { createSharedWorktree, isRunWorktree } from "./workspace/worktree";
 
 export interface JobHost extends AgentHost {
@@ -415,6 +416,14 @@ function planText({ summary, questions, alreadyDone, remarks, checks, setup }: F
     .join("\n\n");
 }
 
+/** Says so when the final tests had no integration tests, so a green result does not promise more than was checked. */
+function integrationNote(run: AdeRun): string {
+  if (run.flows?.checks.final.some(isIntegrationStep)) return "";
+  return run.config.integrationTests
+    ? "⚠ Job chọn chạy test IT nhưng danh sách test cuối không có lệnh IT nào."
+    : "Test IT không chạy vì job không chọn.";
+}
+
 /** The text of the final gate about the flows. */
 export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
@@ -423,6 +432,7 @@ export function finalGateSummary(run: AdeRun): string {
   return [
     "## Test cuối",
     final.steps.map(({ name, status }) => `- ${icon[status]} ${name}`).join("\n"),
+    integrationNote(run),
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
   ]
     .filter(Boolean)

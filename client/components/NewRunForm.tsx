@@ -34,6 +34,7 @@ import {
   reconcileTargetsAndPrimary,
 } from "../lib/ade-helpers";
 import { AutomaticRules } from "./AutomaticRules";
+import { IntegrationTestsOption } from "./IntegrationTestsOption";
 import { ProjectPicker } from "./ProjectPicker";
 
 export interface NewRunFormProps extends PluginHostProps {
@@ -59,6 +60,7 @@ interface InitialFormValues {
   executorProvider: string;
   reviewerProvider: string;
   verificationMode: "off" | "antt";
+  integrationTests: boolean;
 }
 
 
@@ -87,6 +89,7 @@ function buildInitialFormValues(
       executorProvider: "auto",
       reviewerProvider: "auto",
       verificationMode: "off",
+      integrationTests: false,
     };
   }
 
@@ -109,6 +112,7 @@ function buildInitialFormValues(
     executorProvider: config.executorProvider,
     reviewerProvider: config.reviewerProvider,
     verificationMode: config.verification?.mode ?? "off",
+    integrationTests: config.integrationTests ?? false,
   };
 }
 
@@ -326,6 +330,7 @@ export function NewRunForm({
   const [executorProvider, setExecutorProvider] = useState(initial.executorProvider);
   const [reviewerProvider, setReviewerProvider] = useState(initial.reviewerProvider);
   const [verificationMode, setVerificationMode] = useState<"off" | "antt">(initial.verificationMode);
+  const [integrationTests, setIntegrationTests] = useState(initial.integrationTests);
   const [previewDocs, setPreviewDocs] = useState<{ docs: DocSourceItem[]; totalChars: number } | null>(
     null,
   );
@@ -531,6 +536,7 @@ export function NewRunForm({
         executorProvider,
         reviewerProvider,
         verification: { mode: verificationMode },
+        integrationTests,
       };
 
       const specSubmission = buildSpecSubmission({
@@ -922,6 +928,7 @@ export function NewRunForm({
             </Text>
           </Pressable>
         </View>
+        <IntegrationTestsOption value={integrationTests} onChange={setIntegrationTests} theme={theme} />
 
         {roleSuggestions.length > 0 ? (
           <View

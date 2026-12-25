@@ -13,6 +13,7 @@
  *   project   — project, projectpath, path  (relative to the file's project)
  *   by        — by, submittedby, author, reporter, requester
  *   id        — id, key, ref, issue, ticket  (re-importing the same id while its run is active is a no-op)
+ *   integrationTests — integrationTests, it, testIt  (yes / no; run the integration tests at the end of the job)
  *   dependsOn — dependsOn, after, depends, blockedBy, requires  (ids of jobs/runs this one waits for)
  *
  * A "type: " prefix in the title ("fix: Login crash") also sets the commit type.
@@ -43,6 +44,7 @@ export interface ParsedJob {
   priority?: number;
   commitType?: CommitType;
   template?: string;
+  integrationTests?: boolean;
   /** As written in the file (resolve against the file's project). */
   project?: string;
   submittedBy?: string;
@@ -91,6 +93,10 @@ const FIELD_ALIASES: Record<string, string> = {
   ref: "id",
   issue: "id",
   ticket: "id",
+  integrationtests: "integrationTests",
+  integrationtest: "integrationTests",
+  it: "integrationTests",
+  testit: "integrationTests",
   dependson: "dependsOn",
   after: "dependsOn",
   depends: "dependsOn",
@@ -126,6 +132,18 @@ function asList(value: unknown): string[] {
     .split(/[,;\s]+/)
     .map((v) => v.trim())
     .filter(Boolean);
+}
+
+const YES = new Set(["true", "yes", "y", "1", "x", "on", "có", "co"]);
+const NO = new Set(["false", "no", "n", "0", "off", "không", "khong"]);
+
+/** Undefined for an empty cell. */
+function asYesNo(value: unknown, field: string): boolean | undefined {
+  const raw = asText(value).toLowerCase().normalize("NFC");
+  if (!raw) return undefined;
+  if (YES.has(raw)) return true;
+  if (NO.has(raw)) return false;
+  throw new Error(`${field} must be yes or no (got "${raw}").`);
 }
 
 /** Turn one record (field name → value) into a job, or throw with the reason. */
@@ -174,6 +192,7 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     if (fromLabel) commitType = fromLabel;
   }
 
+  const integrationTests = asYesNo(fields.integrationTests, "integrationTests");
   const template = asText(fields.template);
   const project = asText(fields.project);
   const submittedBy = asText(fields.by);
@@ -187,6 +206,7 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     ...(priority !== undefined ? { priority } : {}),
     ...(commitType ? { commitType } : {}),
     ...(template ? { template: template.slice(0, 80) } : {}),
+    ...(integrationTests !== undefined ? { integrationTests } : {}),
     ...(project ? { project } : {}),
     ...(submittedBy ? { submittedBy: submittedBy.slice(0, 120) } : {}),
     ...(id ? { id: id.slice(0, 120) } : {}),

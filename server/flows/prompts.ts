@@ -37,7 +37,7 @@ const QUESTION_EXAMPLE = {
 const QUESTION_RULE =
   "The person decides in a few seconds: one plain sentence in `text` (at most 240 characters, no file names, ids or background), 2 or 3 `options` that can really be chosen, each with its effect in a few words, and always your own advice in `recommended` with one sentence in `reason`. What only helps to look closer goes into `details`.";
 
-const PLAN_EXAMPLE = {
+const planExample = (integrationTests: boolean) => ({
   summary: "What is wrong or missing today, and how the flows cover it",
   spec: { title: "...", markdown: "## Requirements\n- REQ-1: ..." },
   alreadyDone: ["REQ-4: the code does this already (src/x.ts)"],
@@ -75,14 +75,14 @@ const PLAN_EXAMPLE = {
       },
     ],
     final: [
-      { name: "unit", argv: ["mvn", "-o", "test"], cwd: "src/api", timeoutMinutes: 30 },
-      { name: "IT", argv: ["mvn", "-o", "verify", "-DskipUTs"], cwd: "src/api", timeoutMinutes: 60 },
-      { name: "E2E", argv: ["npx", "playwright", "test"], cwd: "src/web", timeoutMinutes: 60 },
+      { name: "unit", kind: "unit", argv: ["mvn", "-o", "test"], cwd: "src/api", timeoutMinutes: 30 },
+      ...(integrationTests ? [{ name: "IT", kind: "integration", argv: ["mvn", "-o", "verify", "-DskipUTs"], cwd: "src/api", timeoutMinutes: 60 }] : []),
+      { name: "E2E", kind: "e2e", argv: ["npx", "playwright", "test"], cwd: "src/web", timeoutMinutes: 60 },
     ],
   },
-};
+});
 
-const PLAN_RULES = [
+const planRules = (integrationTests: boolean): string[] => [
   "First compare the goal and the documents with the real code. Sort every requirement: wrong today (fix), missing (new), already right (`alreadyDone`).",
   "Then cut the work into flows as small as possible. A flow answers ONE question with one answer (\"Who may reject a cancellation?\"), has a contract of a few lines and can be tested without another flow being finished. Stop cutting when two parts would edit the same piece of code.",
   "Do not solve the questions and do not design the contracts: every flow is debated on its own later. Name the question, the facts and the places in the code.",
@@ -90,7 +90,11 @@ const PLAN_RULES = [
   "`files`: everything the flow may create, edit or delete, tests included, relative to its `targetCwd`: exact paths, directories ending in `/`, or globs. Look at the code to find them.",
   "`dependsOn`: only flows whose contract this flow needs to know.",
   "`checks.groups`: how the project runs selected tests. ADE runs these commands without a shell for 2 or 3 flows at once and replaces `{tests}` with their tests. Each flow is in exactly one group. `build` holds a compile or type check only when the test command does not do it anyway. Use the versions and options this project really uses; check them in its files.",
-  "`checks.final`: the project's full unit, integration and end-to-end test commands. ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in `summary`.",
+  "Mandatory: a flow is tested only against its contract, with AnTT and fast unit tests. No command in `checks.groups` may run integration or end-to-end tests or need a database, browser, container or network, and no flow has running them among its `acceptanceCriteria`. ADE refuses such a list.",
+  `\`checks.final\`: the project's full ${integrationTests ? "unit, integration and end-to-end" : "unit and end-to-end"} test commands, each with its \`kind\` (unit, integration, e2e or other). ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in \`summary\`.`,
+  integrationTests
+    ? "The person chose integration tests for this job: `checks.final` must have the command that runs them, when the project has any."
+    : "The person did not choose integration tests for this job: no command in `checks.final` may run them, even when the goal or a document asks for them.",
   "Every `cwd` in `checks` is relative to the worktree of the flows. Commands must not push, deploy or reach anything outside this machine.",
   "`setup`: what must happen once in a fresh worktree before the code compiles (submodules, dependencies, generated files), as an instruction to an agent; empty when nothing is needed.",
   "`difficulty` of every flow decides how often it may be debated and come back from failed tests: `normal` (one clear rule, code like what is there), `hard` (several rules or states that affect each other, unclear documents, risky code) or `very_hard` (concurrency, money, permissions across modules, a change of data). Most flows are `normal`.",
@@ -119,12 +123,13 @@ const planContext = (run: AdeRun): string =>
   );
 
 export function splitPrompt(run: AdeRun): string {
+  const integrationTests = run.config.integrationTests === true;
   return join(
     "You cut a job into small flows. Other agents then debate, code and test each flow on its own, many at the same time.",
     planContext(run),
-    section("Rules", list(PLAN_RULES)),
+    section("Rules", list(planRules(integrationTests))),
     READ_ONLY,
-    `${LANGUAGE}\nReply with exactly one block:\n${json("ade_flows", PLAN_EXAMPLE)}`,
+    `${LANGUAGE}\nReply with exactly one block:\n${json("ade_flows", planExample(integrationTests))}`,
   );
 }
 
@@ -133,13 +138,13 @@ export function splitReviewPrompt(run: AdeRun, plan: string): string {
     "You check how a job was cut into flows, before anybody works on them.",
     planContext(run),
     section("The flows", plan),
-    section("Rules the flows must follow", list(PLAN_RULES)),
+    section("Rules the flows must follow", list(planRules(run.config.integrationTests === true))),
     [
       "Compare with the real code and report as `blocking`:",
       "- a requirement no flow covers, or a claim in `alreadyDone` that is not true;",
       "- a flow that hides two questions, and how to cut it;",
       "- a missing base flow, a missing or needless dependency, a needed file nobody owns;",
-      "- a command in `checks` that does not work in this project;",
+      "- a command in `checks` that does not work in this project, or that runs tests the rules do not allow there (look into scripts it calls);",
       "- a `difficulty` or `parallel` that is clearly wrong, or a question the documents answer already.",
       "Do not debate the questions themselves. Everything else is `minor`.",
     ].join("\n"),
@@ -235,7 +240,7 @@ const contractRules = (formal: boolean): string[] => [
   "Answer only the question of this flow. Short is good: a few lines of input, output, errors and rules that somebody can code and test without asking.",
   "Build on the locked contracts as they are; use their names exactly.",
   "`files`: everything that must change, tests included, relative to the targetCwd of the flow. A file you forget cannot be changed. Do not list files of other flows without need: flows that share a file wait for each other.",
-  "`tests`: tests of this contract only, fast, without a database, browser or network. `selector` is what the project's test command takes. Every rule and property has a test.",
+  "`tests`: unit tests of this contract only, fast. Mandatory: no integration or end-to-end test and nothing that needs a database, browser, container or network; ADE refuses those. `selector` is what the project's test command takes. Every rule and property has a test. When only a database could show a rule in full, test what the code decides or builds for it.",
   ...(formal
     ? ["`formalProperties`: what AnTT proves about the rule, on a small model. One to three properties that matter (who may, never both, always ends). Only when the flow has no rule at all (a label, a colour): leave the list empty and give `noProofReason`."]
     : ["Leave `formalProperties` empty."]),
@@ -313,11 +318,11 @@ export interface CodePromptInput extends FlowPromptInput {
   moreFiles?: readonly string[] | undefined;
 }
 
-const CODE_RULES = [
+const codeRules = (integrationTests: boolean): string[] => [
   "Create, edit and delete only the files of the contract. Other agents work in this same worktree right now; their half-finished code is not your problem.",
   "Do what the contract says, no more. Write its tests with exactly the given selectors.",
   "Do NOT compile, type check or run any test, and do not start servers or containers. ADE tests 2 or 3 flows together as soon as they are coded. Read your code again carefully instead.",
-  "Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: they run once at the end.",
+  `Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: ${integrationTests ? "they run once at the end" : "end-to-end tests run once at the end, integration tests not at all in this job"}.`,
   "Never run git commands that change state (add, commit, stash, checkout, restore, reset, clean). Reading (status, diff, log) is fine.",
   "Keep files compiling after every edit where you can: a test run of another flow may read them.",
   'When a file outside the contract must change, do not touch it. When the contract cannot be met as written, stop. In both cases end your reply with <ade_code>{ "needFiles": ["path"], "contractProblem": "", "modelRemark": "" }</ade_code>.',
@@ -352,7 +357,7 @@ export function codePrompt(input: CodePromptInput): string {
       ),
     hasEarlierCode && `Your earlier code is in ${cwd}. Look at \`git diff\` and the files first; keep what is right.`,
     misfits.length > 0 && `Earlier code could not be put back because the files changed since. Read it here and carry over what is right:\n${list(misfits)}`,
-    section("Rules", list(CODE_RULES)),
+    section("Rules", list(codeRules(input.run.config.integrationTests === true))),
   );
 }
 

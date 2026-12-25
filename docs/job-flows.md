@@ -26,11 +26,21 @@ yêu cầu → phân tích → cắt nhỏ ────────────�
 5. **Code.** Các luồng dùng chung một worktree. Luồng khoá file của mình cho tới khi test contract
    đạt; luồng khác cần file đó thì chờ.
 6. **Test contract.** ADE tự chạy, agent không chạy. Có 2 hoặc 3 luồng code xong thì chạy chung;
-   chỉ còn 1 luồng và không ai đang code thì chạy riêng. Chỉ biên dịch và test của contract.
-7. **Test cuối.** Khi mọi luồng đã đạt: unit, IT, E2E và các cổng chất lượng đang bật. ADE chạy hết mọi bước
+   chỉ còn 1 luồng và không ai đang code thì chạy riêng. **Luật bắt buộc:** luồng chỉ test contract, bằng AnTT
+   và unit test nhanh. ADE từ chối danh sách luồng hoặc contract có lệnh IT, E2E.
+7. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng. Sửa xong thì chạy lại cả lượt.
 8. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy và báo tên nhánh cùng mã commit. Chưa đạt, hoặc sửa
    trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy. ADE không push.
+
+## Test IT là lựa chọn của job
+
+Mặc định tắt. Bật khi tạo job: nút "Chạy test IT ở cuối job" trong các form, `integrationTests` của
+`ade_submit_job`, cột `integrationTests` trong file job, hoặc trong mẫu. Bật thì IT chạy một lần ở test cuối.
+Tắt thì ADE từ chối lệnh IT trong test cuối, và báo cáo kết quả ghi rõ IT không chạy.
+
+`server/flows/workspace/test-kinds.ts` nhận ra IT và E2E theo lệnh và tên test. Script tự viết mà tên không lộ ra điều đó thì
+dựa vào `kind` do Proposer khai và phần kiểm tra của Critic.
 
 ## ADE tự quyết định gì
 

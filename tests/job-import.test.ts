@@ -166,3 +166,13 @@ describe("settings v8", () => {
     expect(migrated).not.toHaveProperty("linearApiKey");
   });
 });
+
+describe("integration tests in job files", () => {
+  it("reads yes and no in every format and refuses anything else", () => {
+    const chosen = (text: string, format: "json" | "csv" | "md") => parseJobFile(text, format).jobs.map((job) => job.integrationTests);
+    expect(chosen(JSON.stringify([{ goal: "a", integrationTests: true }, { goal: "b", it: "không" }, { goal: "c" }]), "json")).toEqual([true, false, undefined]);
+    expect(chosen("title,test it\nA,có\nB,\n", "csv")).toEqual([true, undefined]);
+    expect(parseJobFile(JSON.stringify([{ goal: "a", it: "maybe" }]), "json").errors[0]).toContain("integrationTests must be yes or no");
+    expect(inboxJobsFromText(JSON.stringify([{ goal: "a", it: true }]), "/r/.ade/inbox/a.json", "/r", 0)[0]).toMatchObject({ integrationTests: true });
+  });
+});

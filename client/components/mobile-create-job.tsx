@@ -35,6 +35,7 @@ import {
 import { COMMIT_TYPE_OPTIONS } from "../lib/queue-helpers";
 import { radius, spacing } from "../lib/ui-tokens";
 import { InheritedConfigSummary } from "./CreateTicketModal";
+import { INTEGRATION_TESTS_HINT, INTEGRATION_TESTS_LABEL } from "./IntegrationTestsOption";
 import {
   MobileAccordion,
   MobileButton,
@@ -42,6 +43,7 @@ import {
   MobileField,
   MobileSheet,
   MobileSegmented,
+  MobileSwitchRow,
 } from "./mobile";
 
 type Theme = PluginHostProps["theme"];
@@ -240,6 +242,7 @@ export function MobileCreateJobSheet({
     priorityChoice: presetChoiceFor(RUN_PRIORITY_DEFAULT),
     templateId: null,
     commitType: null,
+    integrationTests: null,
     dependsOn: [],
   });
   const [initializedFor, setInitializedFor] = useState<string | null>(null);
@@ -280,6 +283,7 @@ export function MobileCreateJobSheet({
       priorityChoice: presetChoiceFor(RUN_PRIORITY_DEFAULT),
         templateId: null,
       commitType: null,
+      integrationTests: null,
       dependsOn: [],
     }));
     setInitializedFor("new");
@@ -306,6 +310,7 @@ export function MobileCreateJobSheet({
   const runList = runs ?? runsQuery.data?.runs ?? [];
 
   const selectedTemplate = templates.find((t) => t.id === form.templateId) ?? null;
+  const integrationTests = form.integrationTests ?? selectedTemplate?.configOverrides.integrationTests ?? false;
   const selectedProject = projectRefs.find((r) => r.id === projectId) ?? null;
 
   const editable = isEdit
@@ -322,6 +327,7 @@ export function MobileCreateJobSheet({
         next.priorityTouched = false;
       }
       next.commitType = t?.commitType ?? null;
+      next.integrationTests = null;
       return next;
     });
   };
@@ -367,7 +373,7 @@ export function MobileCreateJobSheet({
         priority: resolvePriority(form.priority, form.priorityTouched, form.priorityChoice),
         instructions: "",
         knowledgePaths: [],
-        configOverrides: selectedTemplate?.configOverrides ?? {},
+        configOverrides: { ...selectedTemplate?.configOverrides, integrationTests },
       }),
     onSuccess: ({ template }) => {
       setTemplateName("");
@@ -520,6 +526,13 @@ export function MobileCreateJobSheet({
 
       {isEdit ? null : (
         <>
+          <MobileSwitchRow
+            label={INTEGRATION_TESTS_LABEL}
+            hint={INTEGRATION_TESTS_HINT}
+            value={integrationTests}
+            onValueChange={(value) => setForm((f) => ({ ...f, integrationTests: value }))}
+            theme={theme}
+          />
           <MobileAccordion
             title="Tùy chọn thêm"
             summary={moreOptionsSummary(form, selectedTemplate?.name)}

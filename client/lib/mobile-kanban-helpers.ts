@@ -328,6 +328,8 @@ export interface MobileJobFormState {
   priorityChoice: number | null;
   templateId: string | null;
   commitType: CommitType | null;
+  /** Null: as the template says. */
+  integrationTests: boolean | null;
   /** Selected predecessor run ids for `dependsOn`. */
   dependsOn: string[];
 }
@@ -345,12 +347,13 @@ export interface MobileSubmitJobPayload {
   source: "ui";
   template?: string;
   commitType?: CommitType;
+  configOverrides?: { integrationTests: boolean };
   dependsOn?: string[];
 }
 
 /**
- * Create payload — same shape as QueueView "Thêm nhanh": `template`, `commitType` and `dependsOn`
- * appear ONLY when explicitly set.
+ * Create payload — same shape as QueueView "Thêm nhanh": `template`, `commitType`, `configOverrides`
+ * and `dependsOn` appear ONLY when explicitly set.
  */
 export function buildSubmitJobInput(form: MobileJobFormState): MobileSubmitJobPayload {
   const goal = form.goal.trim();
@@ -364,6 +367,7 @@ export function buildSubmitJobInput(form: MobileJobFormState): MobileSubmitJobPa
   };
   if (form.templateId) payload.template = form.templateId;
   if (form.commitType) payload.commitType = form.commitType;
+  if (form.integrationTests !== null) payload.configOverrides = { integrationTests: form.integrationTests };
   if (form.dependsOn.length > 0) payload.dependsOn = [...form.dependsOn];
   return payload;
 }

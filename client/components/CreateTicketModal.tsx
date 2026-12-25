@@ -17,6 +17,7 @@ import {
 } from "../../shared/contracts";
 import { deriveTicketTitle } from "../../shared/kanban";
 import { canEditTodoRun, PRIORITY_OPTIONS, summarizeProjectPrefs } from "../lib/kanban-helpers";
+import { IntegrationTestsOption } from "./IntegrationTestsOption";
 import { MobileCreateJobSheet } from "./mobile-create-job";
 
 type Theme = PluginHostProps["theme"];
@@ -178,6 +179,7 @@ function DesktopCreateTicketModal({
   const [priority, setPriority] = useState<number>(RUN_PRIORITY_DEFAULT);
   const [projectId, setProjectId] = useState<string | null>(defaultProjectId);
   const [projectName, setProjectName] = useState("");
+  const [integrationTests, setIntegrationTests] = useState(false);
   const [initializedFor, setInitializedFor] = useState<string | null>(null);
 
   // Prefill the form once the run (edit) or defaults (create) are known.
@@ -240,6 +242,7 @@ function DesktopCreateTicketModal({
         projectId,
         priority,
         knowledgePaths: [],
+        configOverrides: { integrationTests },
         source: "ui",
       });
       return run;
@@ -399,6 +402,8 @@ function DesktopCreateTicketModal({
               </View>
             )}
           </View>
+
+          {isEdit ? null : <IntegrationTestsOption value={integrationTests} onChange={setIntegrationTests} theme={theme} />}
 
           {!isEdit && selectedProject ? (
             <InheritedConfigSummary
