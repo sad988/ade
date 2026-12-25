@@ -35,40 +35,23 @@ afterEach(async () => {
 });
 
 const baseMemory = resolveMemoryConfig({
-  memoryEnabled: true,
-  hindsightEnabled: true,
   hindsightUrl: "http://localhost:8888/mcp/memory/",
-  graphifyEnabled: true,
   graphifyUrl: "http://localhost:8889/mcp",
-  memoryScope: "all_roles",
 });
 
 describe("memory config resolution", () => {
-  it("resolveMemoryConfig merges run overrides over settings", () => {
-    const cfg = resolveMemoryConfig(
-      {
-        memoryEnabled: false,
-        hindsightEnabled: true,
-        hindsightUrl: "http://h:1/mcp/memory/",
-        graphifyEnabled: true,
-        graphifyUrl: "http://g:2/sse",
-        memoryScope: "debate_only",
-      },
-      { enabled: true, scope: "execution_only" },
-    );
-    expect(cfg.enabled).toBe(true);
-    expect(cfg.scope).toBe("execution_only");
+  it("resolveMemoryConfig takes the servers from the settings", () => {
+    const cfg = resolveMemoryConfig({ hindsightUrl: "http://h:1/mcp/memory/", graphifyUrl: "http://g:2/sse" });
     expect(cfg.hindsightUrl).toBe("http://h:1/mcp/memory/");
+    expect(cfg.graphifyUrl).toBe("http://g:2/sse");
   });
 });
 
 describe("buildAgentMcpServers", () => {
-  it("returns hindsight+graphify for all roles when scope is all_roles", () => {
-    for (const role of ["proposer", "critic", "executor", "reviewer"] as const) {
-      const servers = buildAgentMcpServers(baseMemory, role);
-      expect(servers?.hindsight).toEqual({ type: "http", url: "http://localhost:8888/mcp/memory/" });
-      expect(servers?.graphify).toEqual({ type: "http", url: "http://localhost:8889/mcp" });
-    }
+  it("gives every agent hindsight and graphify", () => {
+    const servers = buildAgentMcpServers(baseMemory);
+    expect(servers?.hindsight).toEqual({ type: "http", url: "http://localhost:8888/mcp/memory/" });
+    expect(servers?.graphify).toEqual({ type: "http", url: "http://localhost:8889/mcp" });
   });
 
   it("REQ-1: picks the transport from the URL — /mcp is http, a custom /sse stays sse", () => {
@@ -80,16 +63,11 @@ describe("buildAgentMcpServers", () => {
 
     const sseMemory = resolveMemoryConfig(
       {
-        memoryEnabled: true,
-        hindsightEnabled: true,
         hindsightUrl: "http://localhost:8888/mcp/memory/",
-        graphifyEnabled: true,
         graphifyUrl: "http://localhost:9999/sse",
-        memoryScope: "all_roles",
       },
-      null,
     );
-    expect(buildAgentMcpServers(sseMemory, "proposer")?.graphify).toEqual({
+    expect(buildAgentMcpServers(sseMemory)?.graphify).toEqual({
       type: "sse",
       url: "http://localhost:9999/sse",
     });
@@ -98,39 +76,15 @@ describe("buildAgentMcpServers", () => {
   it("REQ-1: resolveMemoryConfig normalizes a stored legacy /sse graphifyUrl", () => {
     const cfg = resolveMemoryConfig(
       {
-        memoryEnabled: true,
-        hindsightEnabled: true,
         hindsightUrl: "http://localhost:8888/mcp/memory/",
-        graphifyEnabled: true,
         graphifyUrl: "http://127.0.0.1:8889/sse/",
-        memoryScope: "all_roles",
       },
-      null,
     );
     expect(cfg.graphifyUrl).toBe("http://localhost:8889/mcp");
-    const overridden = resolveMemoryConfig(null, { graphifyUrl: "http://localhost:8889/sse" });
-    expect(overridden.graphifyUrl).toBe("http://localhost:8889/mcp");
   });
 
-  it("filters roles by scope", () => {
-    const debateOnly = { ...baseMemory, scope: "debate_only" as const };
-    expect(buildAgentMcpServers(debateOnly, "proposer")).toBeDefined();
-    expect(buildAgentMcpServers(debateOnly, "executor")).toBeUndefined();
-
-    const execOnly = { ...baseMemory, scope: "execution_only" as const };
-    expect(buildAgentMcpServers(execOnly, "reviewer")).toBeDefined();
-    expect(buildAgentMcpServers(execOnly, "critic")).toBeUndefined();
-  });
-
-  it("returns undefined when disabled or no servers enabled", () => {
-    expect(buildAgentMcpServers(null, "proposer")).toBeUndefined();
-    expect(buildAgentMcpServers({ ...baseMemory, enabled: false }, "proposer")).toBeUndefined();
-    expect(
-      buildAgentMcpServers(
-        { ...baseMemory, hindsightEnabled: false, graphifyEnabled: false },
-        "proposer",
-      ),
-    ).toBeUndefined();
+  it("returns undefined without a memory config", () => {
+    expect(buildAgentMcpServers(null)).toBeUndefined();
   });
 });
 
@@ -207,9 +161,7 @@ describe("hindsight MCP calls", () => {
 
     // Per-project bank: no tag — the endpoint itself isolates the project.
     captured.calls.length = 0;
-    const projectBank = resolveMemoryConfig(null, {
-      projectRootPath: "/home/u/projects/TCI_CLM",
-    });
+    const projectBank = { ...resolveMemoryConfig(null), projectRootPath: "/home/u/projects/TCI_CLM" };
     await recallMemory(projectBank, "goal", { projectId: "proj-1" });
     toolCall = captured.calls.find((c) => c.body.method === "tools/call");
     const args = (toolCall?.body.params as { arguments?: Record<string, unknown> })?.arguments;
@@ -338,70 +290,14 @@ describe("hindsight bank helpers", () => {
     expect(deriveProjectBankUrl("not a url", "tci-clm")).toBeNull();
   });
 
-  it("REQ-2/REQ-3: resolveHindsightBank orders user → project → shared", () => {
-    const shared = resolveMemoryConfig(
-      {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        hindsightUrl: "http://localhost:8888/mcp/memory/",
-        graphifyEnabled: true,
-        graphifyUrl: "http://localhost:8889/mcp",
-        memoryScope: "all_roles",
-      },
-      { projectRootPath: "/home/u/projects/TCI_CLM" },
-    );
-    // per_project default: the project root derives the project bank.
-    expect(resolveHindsightBank(shared)).toEqual({
-      url: "http://localhost:8888/mcp/tci-clm/",
-      source: "project",
-    });
-    expect(resolveHindsightBankUrl(shared)).toBe("http://localhost:8888/mcp/tci-clm/");
-    expect(usesDedicatedHindsightBank(shared)).toBe(true);
-
-    // No project root → shared bank.
-    const noRoot = resolveMemoryConfig(null, null);
-    expect(resolveHindsightBank(noRoot)).toEqual({
-      url: "http://localhost:8888/mcp/memory/",
-      source: "shared",
-    });
-    expect(usesDedicatedHindsightBank(noRoot)).toBe(false);
-
-    // shared mode switches back to the shared bank even with a project root.
-    const sharedMode = resolveMemoryConfig(null, {
-      projectRootPath: "/home/u/projects/TCI_CLM",
-      hindsightBankMode: "shared",
-    });
-    expect(resolveHindsightBank(sharedMode).source).toBe("shared");
-
-    // Explicit user URL wins over the project bank.
-    const userBank = resolveMemoryConfig(null, {
-      projectRootPath: "/home/u/projects/TCI_CLM",
-      hindsightBankUrl: "http://localhost:9999/mcp/custom/",
-    });
-    expect(resolveHindsightBank(userBank)).toEqual({
-      url: "http://localhost:9999/mcp/custom/",
-      source: "user",
-    });
-
-    // A user URL identical to the shared bank is not "dedicated".
-    const sameBank = resolveMemoryConfig(null, {
-      hindsightBankUrl: "http://localhost:8888/mcp/memory/",
-    });
-    expect(resolveHindsightBank(sameBank).source).toBe("shared");
-
-    // A hindsightUrl without a /mcp/<bank>/ segment cannot derive → shared.
-    const oddUrl = resolveMemoryConfig(
-      {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        hindsightUrl: "http://hs:1/",
-        graphifyEnabled: true,
-        graphifyUrl: "http://localhost:8889/mcp",
-        memoryScope: "all_roles",
-      },
-      { projectRootPath: "/home/u/projects/TCI_CLM" },
-    );
-    expect(resolveHindsightBank(oddUrl).source).toBe("shared");
+  it("REQ-2/REQ-3: the project's own bank, else the shared one", () => {
+    const withRoot = (settings: Parameters<typeof resolveMemoryConfig>[0]) => ({ ...resolveMemoryConfig(settings), projectRootPath: "/home/u/projects/TCI_CLM" });
+    const project = withRoot(null);
+    expect(resolveHindsightBank(project)).toEqual({ url: "http://localhost:8888/mcp/tci-clm/", source: "project" });
+    expect(resolveHindsightBankUrl(project)).toBe("http://localhost:8888/mcp/tci-clm/");
+    expect(resolveHindsightBank(resolveMemoryConfig(null))).toEqual({ url: "http://localhost:8888/mcp/memory/", source: "shared" });
+    // A hindsightUrl without a /mcp/<bank>/ segment names no bank to derive from.
+    expect(resolveHindsightBank(withRoot({ hindsightUrl: "http://hs:1/", graphifyUrl: "http://localhost:8889/mcp" })).source).toBe("shared");
   });
 });
 
@@ -489,10 +385,7 @@ describe("workspace signals and AGENTS.md guarantee", () => {
     const res = await scanDocumentation({
       targets: [target],
       knowledgePaths: [],
-      referenceUrls: [],
-      maxFiles: 5,
-      maxCharsPerFile: 2000,
-      totalMaxChars: 10000,
+      limits: { files: 5, charsPerFile: 2000, totalChars: 10000 },
     });
 
     expect(res.docs[0]?.label).toContain("AGENTS.md");
@@ -517,10 +410,7 @@ describe("workspace signals and AGENTS.md guarantee", () => {
         },
       ],
       knowledgePaths: [],
-      referenceUrls: [],
-      maxFiles: 10,
-      maxCharsPerFile: 2000,
-      totalMaxChars: 10000,
+      limits: { files: 10, charsPerFile: 2000, totalChars: 10000 },
     });
 
     const graphDoc = res.docs.find((d) => d.label.includes("graphify knowledge graph"));

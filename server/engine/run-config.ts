@@ -24,7 +24,6 @@ export interface StartRunInput {
   targets: WorkspaceTargetInput[];
   projectTargets?: ProjectTargetInput[];
   knowledgePaths: string[];
-  referenceUrls: string[];
   primaryWorkspaceId?: string;
   primaryProjectId?: string;
   sourceRunId?: string;
@@ -37,7 +36,7 @@ export interface StartRunInput {
    * job submissions pass only the project layer so template/job one-off
    * paths never leak into saved project config. `undefined` fields are not persisted.
    */
-  persistDocStrings?: { knowledgePaths?: string[]; referenceUrls?: string[] };
+  persistDocStrings?: { knowledgePaths?: string[] };
   /** Queue jobs: create the project worktree workspaces only when the run gets a slot. */
   deferWorkspaces?: boolean;
 }
@@ -91,77 +90,8 @@ export function validateRunInputs(input: {
   };
 }
 
-export function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>): RunConfig {
-  if (!overrides) return structuredClone(base);
-  const mergedMemory =
-    overrides.memory !== undefined
-      ? { ...(base.memory ?? {}), ...overrides.memory }
-      : base.memory
-        ? { ...base.memory }
-        : undefined;
-
-  return {
-    maxDebateRounds: overrides.maxDebateRounds ?? base.maxDebateRounds,
-    requirePlanApproval: overrides.requirePlanApproval ?? base.requirePlanApproval,
-    requireFinalApproval: overrides.requireFinalApproval ?? base.requireFinalApproval,
-    approvalTimeoutMinutes: overrides.approvalTimeoutMinutes ?? base.approvalTimeoutMinutes,
-    onPlanTimeout: overrides.onPlanTimeout ?? base.onPlanTimeout,
-    onFinalTimeout: overrides.onFinalTimeout ?? base.onFinalTimeout,
-    autoCreateWorktree: overrides.autoCreateWorktree ?? base.autoCreateWorktree,
-    proposerProvider: overrides.proposerProvider ?? base.proposerProvider,
-    criticProvider: overrides.criticProvider ?? base.criticProvider,
-    executorProvider: overrides.executorProvider ?? base.executorProvider,
-    reviewerProvider: overrides.reviewerProvider ?? base.reviewerProvider,
-    ...(overrides.docMaxFiles !== undefined
-      ? { docMaxFiles: overrides.docMaxFiles }
-      : base.docMaxFiles !== undefined
-        ? { docMaxFiles: base.docMaxFiles }
-        : {}),
-    ...(overrides.docMaxCharsPerFile !== undefined
-      ? { docMaxCharsPerFile: overrides.docMaxCharsPerFile }
-      : base.docMaxCharsPerFile !== undefined
-        ? { docMaxCharsPerFile: base.docMaxCharsPerFile }
-        : {}),
-    ...(overrides.docTotalMaxChars !== undefined
-      ? { docTotalMaxChars: overrides.docTotalMaxChars }
-      : base.docTotalMaxChars !== undefined
-        ? { docTotalMaxChars: base.docTotalMaxChars }
-        : {}),
-    ...(overrides.maxConcurrentTasks !== undefined
-      ? { maxConcurrentTasks: overrides.maxConcurrentTasks }
-      : base.maxConcurrentTasks !== undefined
-        ? { maxConcurrentTasks: base.maxConcurrentTasks }
-        : {}),
-    ...(overrides.scalingMode !== undefined
-      ? { scalingMode: overrides.scalingMode }
-      : base.scalingMode !== undefined
-        ? { scalingMode: base.scalingMode }
-        : {}),
-    ...(overrides.maxAutoConcurrency !== undefined
-      ? { maxAutoConcurrency: overrides.maxAutoConcurrency }
-      : base.maxAutoConcurrency !== undefined
-        ? { maxAutoConcurrency: base.maxAutoConcurrency }
-        : {}),
-    ...(overrides.specMode !== undefined
-      ? { specMode: overrides.specMode }
-      : base.specMode !== undefined
-        ? { specMode: base.specMode }
-        : {}),
-    ...(overrides.agentPermissionMode !== undefined
-      ? { agentPermissionMode: overrides.agentPermissionMode }
-      : base.agentPermissionMode !== undefined
-        ? { agentPermissionMode: base.agentPermissionMode }
-        : {}),
-    ...(mergedMemory !== undefined ? { memory: mergedMemory } : {}),
-    ...(overrides.finalAutoApproveIfGreen !== undefined
-      ? { finalAutoApproveIfGreen: overrides.finalAutoApproveIfGreen }
-      : base.finalAutoApproveIfGreen !== undefined
-        ? { finalAutoApproveIfGreen: base.finalAutoApproveIfGreen }
-        : {}),
-    ...(overrides.verification !== undefined
-      ? { verification: { ...(base.verification ?? {}), ...overrides.verification } }
-      : base.verification !== undefined
-        ? { verification: { ...base.verification } }
-        : {}),
-  };
+export function mergeRunConfig(base: RunConfig, overrides: Partial<RunConfig> = {}): RunConfig {
+  const defined = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined)) as Partial<RunConfig>;
+  const verification = { ...base.verification, ...defined.verification };
+  return { ...structuredClone(base), ...defined, ...(verification.mode ? { verification: { ...verification, mode: verification.mode } } : {}) };
 }

@@ -24,7 +24,7 @@ export const KANBAN_COLUMNS: readonly { id: KanbanColumn; label: string }[] = [
   { id: "todo", label: "TODO" },
   { id: "reading_docs", label: "Đọc tài liệu" },
   { id: "debating", label: "Trao đổi / Phân tích" },
-  { id: "awaiting_approval", label: "Chờ duyệt" },
+  { id: "awaiting_approval", label: "Chờ bạn trả lời" },
   { id: "executing", label: "Đang thực thi" },
   { id: "done", label: "Hoàn thành" },
   { id: "failed", label: "Lỗi / Hủy" },
@@ -48,7 +48,6 @@ export function deriveKanbanColumn(status: AdeRun["status"]): KanbanColumn {
       return "reading_docs";
     case "debating":
       return "debating";
-    case "awaiting_plan_approval":
     case "awaiting_final_approval":
       return "awaiting_approval";
     case "executing":

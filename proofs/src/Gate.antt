@@ -1,590 +1,132 @@
-from Prim.Native.Nat use suc, ℕ, ◌≤◌
-from native.Bool use eqb, ltb, leb
 from std.Bool use Bool, So, and-eq-true_iff, and-true, and-false, cond, false, false≢true, not, or-eq-true_iff, true, true≢false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, cons-ne-nil
-from std.Option use Option, none, some
 from std.Logic use ◌↔◌, ◌≢◌, ◌∨₁◌
-from std.Path use refl, sym, ◌≡◌
-from adeself.Breaker use Ev, evCompleted, evFailed, runQ, q0, tripped, B1b-three-failures-trip
+from std.Path use ap, refl, sym, ◌≡◌
 
 -- ============================================================================
--- Gate policy, new code: gatePolicyConfig / capGatePolicy / withoutGateFields
--- (server/scheduler.ts:206-249), prepareJob (server/debate-engine.ts:1189-1229), mergeRunConfig
--- (debate-engine.ts:271-345), the plan gate (2212), the final gate (2299-2370), isRunGreen (178-191)
--- and awaitGateDecision's timeout (1913-1945).
+-- How a result is accepted: isRunGreen and the end of the lifecycle (server/debate-engine.ts),
+-- gatesOk and deliveryAllowed (server/gates/quality-gates.ts). Nothing here is configurable: ADE
+-- accepts a green result by itself and asks the person about every other one.
 -- ============================================================================
-
-pub data Policy : Type 0 where
-  manual : Policy
-  review_plan : Policy
-  auto_if_green : Policy
-  full_auto : Policy
-
--- onPlanTimeout ∈ {auto_approve, cancel}, onFinalTimeout ∈ {auto_approve, keep_waiting}
-pub data TAction : Type 0 where
-  auto_approve : TAction
-  cancel : TAction
-  keep_waiting : TAction
-
--- The RunConfig fields this model needs: the six gate fields (GATE_CONFIG_FIELDS) and one field
--- that stands for every other field (maxReviewCycles, providers, …).
-pub record Cfg : Type 0 where
-  requirePlan : Bool
-  requireFinal : Bool
-  timeout : ℕ
-  onPlan : TAction
-  onFinal : TAction
-  autoIfGreen : Bool
-  other : ℕ
-
--- A Partial<RunConfig>: `none` = key absent.
-pub record Ovr : Type 0 where
-  oPlan : Option Bool
-  oFinal : Option Bool
-  oTimeout : Option ℕ
-  oOnPlan : Option TAction
-  oOnFinal : Option TAction
-  oAuto : Option Bool
-  oOther : Option ℕ
-
-pub noOvr : Ovr
-noOvr = record { oPlan = none; oFinal = none; oTimeout = none; oOnPlan = none; oOnFinal = none; oAuto = none; oOther = none }
-
--- `o ?? d`
-pub orElse {ℓ} : {A : Type ℓ} → Option A → A → A
-orElse none d = d
-orElse (some b) d = b
-
--- a key of `{ ...a, ...b }`: b's when b has the key, else a's
-pub later {ℓ} : {A : Type ℓ} → Option A → Option A → Option A
-later a none = a
-later a (some b) = some b
-
-pub spread : Ovr → Ovr → Ovr
-spread a b = record
-  { oPlan = later a.oPlan b.oPlan; oFinal = later a.oFinal b.oFinal; oTimeout = later a.oTimeout b.oTimeout
-  ; oOnPlan = later a.oOnPlan b.oOnPlan; oOnFinal = later a.oOnFinal b.oOnFinal; oAuto = later a.oAuto b.oAuto
-  ; oOther = later a.oOther b.oOther }
-
--- withoutGateFields (scheduler.ts:246-249): delete the six gate keys
-pub withoutGate : Ovr → Ovr
-withoutGate o = record o { oPlan = none; oFinal = none; oTimeout = none; oOnPlan = none; oOnFinal = none; oAuto = none }
-
--- gatePolicyConfig (scheduler.ts:206-222) as a partial config: four keys, all defined
-pub policyOvr : Policy → Ovr
-policyOvr manual = record noOvr { oPlan = some true; oFinal = some true; oTimeout = some 0; oAuto = some false }
-policyOvr review_plan = record noOvr { oPlan = some true; oFinal = some true; oTimeout = some 0; oAuto = some true }
-policyOvr auto_if_green = record noOvr { oPlan = some false; oFinal = some true; oTimeout = some 0; oAuto = some true }
-policyOvr full_auto = record noOvr { oPlan = some false; oFinal = some false; oTimeout = some 0; oAuto = some false }
-
--- prepareJob (debate-engine.ts:1226-1229):
---   configOverrides = { ...withoutGateFields(mergeTemplateConfig(template.configOverrides, job.configOverrides)),
---                       ...gatePolicyConfig(gatePolicy) }
--- mergeTemplateConfig (job-templates.ts:148-158) = { ...template, ...explicit } (verification merged deeper).
-pub jobOverrides : Policy → Ovr → Ovr → Ovr
-jobOverrides p tmpl job = spread (withoutGate (spread tmpl job)) (policyOvr p)
-
--- mergeRunConfig (debate-engine.ts:271-345): every field is `overrides.x ?? base.x`; base = the
--- settings defaults (1380-1414).
-pub mergeRunConfig : Cfg → Ovr → Cfg
-mergeRunConfig b o = record
-  { requirePlan = orElse o.oPlan b.requirePlan; requireFinal = orElse o.oFinal b.requireFinal
-  ; timeout = orElse o.oTimeout b.timeout; onPlan = orElse o.oOnPlan b.onPlan; onFinal = orElse o.oOnFinal b.onFinal
-  ; autoIfGreen = orElse o.oAuto b.autoIfGreen; other = orElse o.oOther b.other }
-
--- the config a job's run gets
-pub jobConfig : Cfg → Policy → Ovr → Ovr → Cfg
-jobConfig base p tmpl job = mergeRunConfig base (jobOverrides p tmpl job)
-
--- the gate behaviour of a config
-pub record GateCfg : Type 0 where
-  gPlan : Bool
-  gFinal : Bool
-  gAuto : Bool
-  gTimeout : ℕ
-
-pub gateOf : Cfg → GateCfg
-gateOf c = record { gPlan = c.requirePlan; gFinal = c.requireFinal; gAuto = c.autoIfGreen; gTimeout = c.timeout }
-
-pub policyCfg : Policy → GateCfg
-policyCfg manual = record { gPlan = true; gFinal = true; gAuto = false; gTimeout = 0 }
-policyCfg review_plan = record { gPlan = true; gFinal = true; gAuto = true; gTimeout = 0 }
-policyCfg auto_if_green = record { gPlan = false; gFinal = true; gAuto = true; gTimeout = 0 }
-policyCfg full_auto = record { gPlan = false; gFinal = false; gAuto = false; gTimeout = 0 }
-
--- ---------------------------------------------------------------------------
--- G6 (was FALSE, now PROVED). Whatever the settings base and whatever template / job
--- configOverrides say, the gate fields of a job's run config are exactly those of its gate policy
--- (approvalTimeoutMinutes = 0 included); the other fields keep `job ?? template ?? settings`.
-pub G6-policy-owns-gate-fields : (base : Cfg) (p : Policy) (tmpl job : Ovr) →
-  (gateOf (jobConfig base p tmpl job) ≡ policyCfg p) ×
-  ((jobConfig base p tmpl job).other ≡ orElse (later tmpl.oOther job.oOther) base.other)
-unfolding gateOf jobConfig mergeRunConfig jobOverrides spread withoutGate policyOvr noOvr policyCfg orElse later
-G6-policy-owns-gate-fields base manual tmpl job = (refl, refl)
-G6-policy-owns-gate-fields base review_plan tmpl job = (refl, refl)
-G6-policy-owns-gate-fields base auto_if_green tmpl job = (refl, refl)
-G6-policy-owns-gate-fields base full_auto tmpl job = (refl, refl)
-
--- awaitGateDecision (1937-1945): a new gate times out only when approvalTimeoutMinutes > 0 and its
--- action is not keep_waiting; a gate re-opened after a restart keeps the deadline it was created
--- with (none here, so its action is keep_waiting and it never fires).
-pub isKeep : TAction → Bool
-isKeep keep_waiting = true
-isKeep auto_approve = false
-isKeep cancel = false
-
-pub timesOut : Cfg → TAction → Bool
-timesOut c a = ltb 0 c.timeout && not (isKeep a)
-
--- G6b. So no gate of a job's run ever times out (auto-approves or cancels by itself): the
--- onPlanTimeout / onFinalTimeout that come from the settings base never act.
-pub G6b-job-gates-never-time-out : (base : Cfg) (p : Policy) (tmpl job : Ovr) (a : TAction) →
-  timesOut (jobConfig base p tmpl job) a ≡ false
-unfolding timesOut jobConfig mergeRunConfig jobOverrides spread withoutGate policyOvr noOvr orElse later
-G6b-job-gates-never-time-out base manual tmpl job a = refl
-G6b-job-gates-never-time-out base review_plan tmpl job a = refl
-G6b-job-gates-never-time-out base auto_if_green tmpl job a = refl
-G6b-job-gates-never-time-out base full_auto tmpl job a = refl
-
--- The old counterexamples, re-run: a "manual" job whose template turns both gates off, and a
--- "manual" job whose own overrides ask for auto-approve, keep manual's gates.
-pub noGatesTmpl : Ovr
-noGatesTmpl = record noOvr { oPlan = some false; oFinal = some false; oTimeout = some 5; oOnFinal = some auto_approve }
-
-pub autoOvr : Ovr
-autoOvr = record noOvr { oAuto = some true }
-
-pub G6c-old-counterexamples-fixed : (base : Cfg) →
-  (gateOf (jobConfig base manual noGatesTmpl noOvr) ≡ policyCfg manual) ×
-  (gateOf (jobConfig base manual noOvr autoOvr) ≡ policyCfg manual) ×
-  (gateOf (jobConfig base full_auto noOvr (record noOvr { oFinal = some true })) ≡ policyCfg full_auto)
-G6c-old-counterexamples-fixed base =
-  ((G6-policy-owns-gate-fields base manual noGatesTmpl noOvr).0,
-   (G6-policy-owns-gate-fields base manual noOvr autoOvr).0,
-   (G6-policy-owns-gate-fields base full_auto noOvr (record noOvr { oFinal = some true })).0)
-
--- ---------------------------------------------------------------------------
--- The cap (scheduler.ts:225-232, debate-engine.ts:1189-1194).
-pub rank : Policy → ℕ
-rank manual = 0
-rank review_plan = 1
-rank auto_if_green = 2
-rank full_auto = 3
-
--- capGatePolicy: indexOf(policy) > indexOf(cap) ? cap : policy
-pub capPolicy : Policy → Policy → Policy
-capPolicy p c = cond (ltb (rank c) (rank p)) c p
-
--- IntakeSourceSchema (contracts.ts:262)
-pub data Source : Type 0 where
-  ui : Source
-  agent_tool : Source
-  inbox_folder : Source
-  file_import : Source
-  rpc : Source
-
-pub isUi : Source → Bool
-isUi ui = true
-isUi agent_tool = false
-isUi inbox_folder = false
-isUi file_import = false
-isUi rpc = false
-
--- gatePolicy = input.source === "ui" ? requested : capGatePolicy(requested, intakeMaxGatePolicy ?? "review_plan")
-pub effPolicy : Source → Policy → Policy → Policy
-effPolicy src req cap = cond (isUi src) req (capPolicy req cap)
-
-pub cap-rank : (req cap : Policy) → leb (rank (capPolicy req cap)) (rank cap) ≡ true
-unfolding capPolicy rank
-cap-rank manual manual = refl
-cap-rank manual review_plan = refl
-cap-rank manual auto_if_green = refl
-cap-rank manual full_auto = refl
-cap-rank review_plan manual = refl
-cap-rank review_plan review_plan = refl
-cap-rank review_plan auto_if_green = refl
-cap-rank review_plan full_auto = refl
-cap-rank auto_if_green manual = refl
-cap-rank auto_if_green review_plan = refl
-cap-rank auto_if_green auto_if_green = refl
-cap-rank auto_if_green full_auto = refl
-cap-rank full_auto manual = refl
-cap-rank full_auto review_plan = refl
-cap-rank full_auto auto_if_green = refl
-cap-rank full_auto full_auto = refl
-
--- What "more automatic" means for the gates: no plan gate; a green run finishes without a person;
--- any run finishes without a person.
-pub skipsPlan : GateCfg → Bool
-skipsPlan g = not g.gPlan
-
-pub greenUnattended : GateCfg → Bool
-greenUnattended g = not g.gFinal || g.gAuto
-
-pub unattended : GateCfg → Bool
-unattended g = not g.gFinal
-
-pub imp : Bool → Bool → Bool
-imp a b = not a || b
-
-pub noMoreAuto : GateCfg → GateCfg → Bool
-noMoreAuto g h =
-  imp (skipsPlan g) (skipsPlan h) && imp (greenUnattended g) (greenUnattended h) && imp (unattended g) (unattended h) &&
-  leb h.gTimeout g.gTimeout
-
--- the presets are ordered: a lower rank is never more automatic, in every respect
-pub rank-mono : (p q : Policy) → leb (rank p) (rank q) ≡ true → noMoreAuto (policyCfg p) (policyCfg q) ≡ true
-unfolding rank noMoreAuto imp skipsPlan greenUnattended unattended policyCfg
-rank-mono manual manual h = refl
-rank-mono manual review_plan h = refl
-rank-mono manual auto_if_green h = refl
-rank-mono manual full_auto h = refl
-rank-mono review_plan manual h = absurd (true≢false (sym h))
-rank-mono review_plan review_plan h = refl
-rank-mono review_plan auto_if_green h = refl
-rank-mono review_plan full_auto h = refl
-rank-mono auto_if_green manual h = absurd (true≢false (sym h))
-rank-mono auto_if_green review_plan h = absurd (true≢false (sym h))
-rank-mono auto_if_green auto_if_green h = refl
-rank-mono auto_if_green full_auto h = refl
-rank-mono full_auto manual h = absurd (true≢false (sym h))
-rank-mono full_auto review_plan h = absurd (true≢false (sym h))
-rank-mono full_auto auto_if_green h = absurd (true≢false (sym h))
-rank-mono full_auto full_auto h = refl
-
--- G10. A job from any source but "ui" runs with gates never more automatic than the cap's preset,
--- whatever policy it asked for and whatever overrides it carries.
-pub G10-cap-holds : (src : Source) (req cap : Policy) (base : Cfg) (tmpl job : Ovr) → isUi src ≡ false →
-  (leb (rank (effPolicy src req cap)) (rank cap) ≡ true) ×
-  (noMoreAuto (gateOf (jobConfig base (effPolicy src req cap) tmpl job)) (policyCfg cap) ≡ true)
-unfolding effPolicy
-G10-cap-holds src req cap base tmpl job h =
-  let r : leb (rank (effPolicy src req cap)) (rank cap) ≡ true = rw h (cap-rank req cap) in
-  (r, rw ((G6-policy-owns-gate-fields base (effPolicy src req cap) tmpl job).0) (rank-mono (effPolicy src req cap) cap r))
-
--- G10b. A cap never raises the request, and a request within the cap is kept.
-pub G10b-cap-lowers-only : (req cap : Policy) →
-  (leb (rank (capPolicy req cap)) (rank req) ≡ true) × (leb (rank req) (rank cap) ≡ true → capPolicy req cap ≡ req)
-unfolding capPolicy rank
-G10b-cap-lowers-only manual manual = (refl, λ h. refl)
-G10b-cap-lowers-only manual review_plan = (refl, λ h. refl)
-G10b-cap-lowers-only manual auto_if_green = (refl, λ h. refl)
-G10b-cap-lowers-only manual full_auto = (refl, λ h. refl)
-G10b-cap-lowers-only review_plan manual = (refl, λ h. absurd (true≢false (sym h)))
-G10b-cap-lowers-only review_plan review_plan = (refl, λ h. refl)
-G10b-cap-lowers-only review_plan auto_if_green = (refl, λ h. refl)
-G10b-cap-lowers-only review_plan full_auto = (refl, λ h. refl)
-G10b-cap-lowers-only auto_if_green manual = (refl, λ h. absurd (true≢false (sym h)))
-G10b-cap-lowers-only auto_if_green review_plan = (refl, λ h. absurd (true≢false (sym h)))
-G10b-cap-lowers-only auto_if_green auto_if_green = (refl, λ h. refl)
-G10b-cap-lowers-only auto_if_green full_auto = (refl, λ h. refl)
-G10b-cap-lowers-only full_auto manual = (refl, λ h. absurd (true≢false (sym h)))
-G10b-cap-lowers-only full_auto review_plan = (refl, λ h. absurd (true≢false (sym h)))
-G10b-cap-lowers-only full_auto auto_if_green = (refl, λ h. absurd (true≢false (sym h)))
-G10b-cap-lowers-only full_auto full_auto = (refl, λ h. refl)
-
--- G11. submitJobRpc's input is SubmitJobInputSchema.extend({ source: IntakeSourceSchema.default("rpc") })
--- (shared/contracts.ts) and index.server.ts passes it to submitJob unchanged. An RPC call that omits
--- `source` is capped like any non-UI job; only a caller that says "ui" (the Queue view) is not.
--- (Round 1 found the default was "ui", so an RPC job without a source skipped the cap.)
-pub rpcSource : Option Source → Source
-rpcSource none = rpc
-rpcSource (some s) = s
-
-pub G11-rpc-default-source-is-capped :
-  (effPolicy (rpcSource none) full_auto manual ≡ manual) × (effPolicy (rpcSource (some ui)) full_auto manual ≡ full_auto)
-unfolding effPolicy rpcSource isUi capPolicy rank
-G11-rpc-default-source-is-capped = (refl, refl)
-
--- ---------------------------------------------------------------------------
--- Phase 2: the per-project config layer (shared/project-config.ts,
--- server/config-resolver.ts, prepareJob). Non-gate fields resolve
--- job > template > project > base; the requested policy is
--- job ?? template ?? project ?? intakeDefault and non-UI sources are capped.
-pub jobConfigProj : Cfg → Policy → Ovr → Ovr → Ovr → Cfg
-jobConfigProj base p proj tmpl job =
-  mergeRunConfig base (spread (withoutGate (spread (spread proj tmpl) job)) (policyOvr p))
-
--- G12. Whatever the project, template and job layers say, the gate fields of the
--- resolved config are exactly the policy's; a non-gate field keeps
--- job ?? template ?? project ?? base.
-pub G12-project-layer-cannot-override-gate-fields :
-  (base : Cfg) (p : Policy) (proj tmpl job : Ovr) →
-  (gateOf (jobConfigProj base p proj tmpl job) ≡ policyCfg p) ×
-  ((jobConfigProj base p proj tmpl job).other ≡
-    orElse (later (later proj.oOther tmpl.oOther) job.oOther) base.other)
-unfolding gateOf jobConfigProj mergeRunConfig spread withoutGate policyOvr noOvr policyCfg orElse later
-G12-project-layer-cannot-override-gate-fields base manual proj tmpl job = (refl, refl)
-G12-project-layer-cannot-override-gate-fields base review_plan proj tmpl job = (refl, refl)
-G12-project-layer-cannot-override-gate-fields base auto_if_green proj tmpl job = (refl, refl)
-G12-project-layer-cannot-override-gate-fields base full_auto proj tmpl job = (refl, refl)
-
--- The requested gate policy, first defined of job, template, project, else the
--- intake default (resolveRequestedGatePolicy in server/config-resolver.ts).
-pub pickPolicy : Policy → Option Policy → Option Policy → Option Policy → Policy
-pickPolicy d j t p = orElse j (orElse t (orElse p d))
-
--- G13. The request order is job > template > project > default.
-pub G13-project-policy-request-order :
-  (d : Policy) (a : Policy) (t p : Option Policy) →
-  (pickPolicy d (some a) t p ≡ a) ×
-  (pickPolicy d none (some a) p ≡ a) ×
-  (pickPolicy d none none (some a) ≡ a) ×
-  (pickPolicy d none none none ≡ d)
-unfolding pickPolicy orElse
-G13-project-policy-request-order d a t p = (refl, refl, refl, refl)
-
--- G14. A project (or template, or job) may request any policy, including
--- full_auto, but a non-UI intake never exceeds the host cap.
-pub G14-non-ui-project-policy-capped :
-  (src : Source) (j t p : Option Policy) (def cap : Policy) → isUi src ≡ false →
-  leb (rank (effPolicy src (pickPolicy def j t p) cap)) (rank cap) ≡ true
-unfolding effPolicy
-G14-non-ui-project-policy-capped src j t p def cap h =
-  rw h (cap-rank (pickPolicy def j t p) cap)
-
--- ---------------------------------------------------------------------------
--- Gates. Plan gate (2212): none when requirePlanApproval is false.
-pub planWaits : GateCfg → Bool
-planWaits c = c.gPlan
 
 pub data FinalOutcome : Type 0 where
-  noGate : FinalOutcome
   autoApproved : FinalOutcome
-  waits : FinalOutcome
+  asks : FinalOutcome
 
--- Final gate (2299-2366).
---   rg       : the lifecycle resumed at a persisted final gate (resumeGate ≠ null)
+-- The end of the lifecycle.
+--   rg       : it resumed at a question persisted before a restart (resumeGate ≠ null)
 --   green    : isRunGreen(postExecRun)
---   conflict : conflicts.length > 0 (always false when rg: conflicts = [] then)
---   blk      : settings.blockAutoApproveOnConflicts (none when settings are not ready)
-pub finalStep : GateCfg → Bool → Bool → Bool → Option Bool → FinalOutcome
-finalStep c rg green conflict blk =
-  cond c.gFinal
-    (cond (not rg && c.gAuto && green && not (conflict && orElse blk true)) autoApproved waits)
-    noGate
+--   conflict : another unmerged job changed the same files (conflicts.length > 0)
+pub finalStep : Bool → Bool → Bool → FinalOutcome
+finalStep rg green conflict = cond (not rg && green && not conflict) autoApproved asks
 
--- G1/G2. full_auto never waits; manual always waits at both gates — now for every job, whatever
--- its overrides.
-pub G1-full_auto-never-waits : (base : Cfg) (tmpl job : Ovr) (rg green conflict : Bool) (blk : Option Bool) →
-  (planWaits (gateOf (jobConfig base full_auto tmpl job)) ≡ false) ×
-  (finalStep (gateOf (jobConfig base full_auto tmpl job)) rg green conflict blk ≡ noGate)
-unfolding planWaits finalStep policyCfg
-G1-full_auto-never-waits base tmpl job rg green conflict blk =
-  rw ((G6-policy-owns-gate-fields base full_auto tmpl job).0) (refl, refl)
+pub isAuto : FinalOutcome → Bool
+isAuto autoApproved = true
+isAuto asks = false
 
-pub G2-manual-always-waits : (base : Cfg) (tmpl job : Ovr) (rg green conflict : Bool) (blk : Option Bool) →
-  (planWaits (gateOf (jobConfig base manual tmpl job)) ≡ true) ×
-  (finalStep (gateOf (jobConfig base manual tmpl job)) rg green conflict blk ≡ waits)
-unfolding planWaits finalStep policyCfg
-G2-manual-always-waits base tmpl job rg green conflict blk =
-  rw ((G6-policy-owns-gate-fields base manual tmpl job).0) (refl, grind_qf)
+pub isAuto-step : (b : Bool) → isAuto (cond b autoApproved asks) ≡ b
+unfolding isAuto
+isAuto-step true = refl
+isAuto-step false = refl
 
--- G3. For EVERY configuration: the final gate is auto-approved only if the run is green, the
--- lifecycle did not resume at that gate, auto-approve is on, and a conflict exists only when
--- blockAutoApproveOnConflicts is explicitly false.
+-- G3. A result is accepted without the person only if it is green, no other job changed the same
+-- files, and no question about it is still open.
 pub G3-auto-approve-only-if-green :
-  (c : GateCfg) (rg green conflict : Bool) (blk : Option Bool) →
-  finalStep c rg green conflict blk ≡ autoApproved →
-  (green ≡ true) × (rg ≡ false) × (c.gAuto ≡ true) × (c.gFinal ≡ true) ×
-  ((conflict ≡ true) → blk ≡ some false)
-unfolding finalStep orElse
-G3-auto-approve-only-if-green c rg green conflict blk h = grind_qf
+  (rg green conflict : Bool) → finalStep rg green conflict ≡ autoApproved →
+  (green ≡ true) × (rg ≡ false) × (conflict ≡ false)
+unfolding finalStep isAuto
+G3-auto-approve-only-if-green false true false h = (refl, refl, refl)
+G3-auto-approve-only-if-green false true true h = absurd (true≢false (sym (ap isAuto h)))
+G3-auto-approve-only-if-green false false c h = absurd (true≢false (sym (ap isAuto h)))
+G3-auto-approve-only-if-green true g c h = absurd (true≢false (sym (ap isAuto h)))
+
+-- G1. And the person is not bothered with a green result nobody else touches.
+pub G1-green-never-asks : finalStep false true false ≡ autoApproved
+unfolding finalStep
+G1-green-never-asks = refl
+
+-- G2. An open question stays open across a restart, whatever the result looks like by then.
+pub G2-open-question-waits : (green conflict : Bool) → finalStep true green conflict ≡ asks
+unfolding finalStep
+G2-open-question-waits green conflict = refl
 
 -- ---------------------------------------------------------------------------
--- isRunGreen (debate-engine.ts:178-191).
-pub data ExStatus : Type 0 where
-  pending : ExStatus
-  creating_worktree : ExStatus
-  executing : ExStatus
-  reviewing : ExStatus
-  fixing : ExStatus
-  completed : ExStatus
-  failed : ExStatus
-  skipped : ExStatus
+-- isRunGreen (debate-engine.ts) over the phases of the flows (FlowPhaseSchema, shared/flows.ts).
+pub data Phase : Type 0 where
+  drafting : Phase
+  reviewing : Phase
+  proving : Phase
+  ready : Phase
+  coding : Phase
+  queued : Phase
+  testing : Phase
+  passed : Phase
+  asking : Phase
 
-pub data Verdict : Type 0 where
-  approved : Verdict
-  changes_requested : Verdict
-  error : Verdict
+pub isPassed : Phase → Bool
+isPassed passed = true
+isPassed drafting = false
+isPassed reviewing = false
+isPassed proving = false
+isPassed ready = false
+isPassed coding = false
+isPassed queued = false
+isPassed testing = false
+isPassed asking = false
 
-pub record Exec : Type 0 where
-  status : ExStatus
-  verdict : Option Verdict
-  -- planned?.kind === "formal" || ex.taskId === FORMAL_TASK_ID
-  isFormal : Bool
+pub allPassed : List Phase → Bool
+allPassed [] = true
+allPassed (p ∷ ps) = isPassed p && allPassed ps
 
-pub isCompleted : ExStatus → Bool
-isCompleted completed = true
-isCompleted pending = false
-isCompleted creating_worktree = false
-isCompleted executing = false
-isCompleted reviewing = false
-isCompleted fixing = false
-isCompleted failed = false
-isCompleted skipped = false
+-- formalOk: no property is left unproved; gates: every quality gate green; final: the final tests
+-- passed.
+pub isRunGreen : Bool → Bool → Bool → List Phase → Bool
+isRunGreen formalOk gates final [] = false
+isRunGreen formalOk gates final (p ∷ ps) = allPassed (p ∷ ps) && formalOk && gates && final
 
-pub isApproved : Option Verdict → Bool
-isApproved (some approved) = true
-isApproved (some changes_requested) = false
-isApproved (some error) = false
-isApproved none = false
+pub data AllPassed : List Phase → Type 0 where
+  allNil : AllPassed []
+  allCons : {p : Phase} {ps : List Phase} → p ≡ passed → AllPassed ps → AllPassed (p ∷ ps)
 
-pub exOk : Exec → Bool
-exOk e = isCompleted e.status && (e.isFormal || isApproved e.verdict)
+pub passed-eq : (p : Phase) → isPassed p ≡ true → p ≡ passed
+unfolding isPassed
+passed-eq passed h = refl
+passed-eq drafting h = absurd (true≢false (sym h))
+passed-eq reviewing h = absurd (true≢false (sym h))
+passed-eq proving h = absurd (true≢false (sym h))
+passed-eq ready h = absurd (true≢false (sym h))
+passed-eq coding h = absurd (true≢false (sym h))
+passed-eq queued h = absurd (true≢false (sym h))
+passed-eq testing h = absurd (true≢false (sym h))
+passed-eq asking h = absurd (true≢false (sym h))
 
-pub allOk : List Exec → Bool
-allOk [] = true
-allOk (e ∷ es) = exOk e && allOk es
+pub allPassed-sound : (ps : List Phase) → allPassed ps ≡ true → AllPassed ps
+unfolding allPassed
+allPassed-sound [] h = allNil
+allPassed-sound (p ∷ ps) h =
+  let both = (and-eq-true_iff _ _).0 h in
+  allCons (passed-eq p both.0) (allPassed-sound ps both.1)
 
--- formalOk: !(run.formal && some property is not "proved"); gatesOk: every quality gate green.
-pub isRunGreen : Bool → Bool → List Exec → Bool
-isRunGreen formalOk _ [] = false
-isRunGreen formalOk gatesOk (e ∷ es) = allOk (e ∷ es) && formalOk && gatesOk
-
-pub data AllEx (P : Exec → Type 0) : List Exec → Type 0 where
-  allNil : AllEx P []
-  allCons : {e : Exec} {es : List Exec} → P e → AllEx P es → AllEx P (e ∷ es)
-
--- a task is done: completed, and a code task has an APPROVED review
-pub GoodEx : Exec → Type 0
-GoodEx e = (e.status ≡ completed) × ((e.isFormal ≡ false) → e.verdict ≡ some approved)
-
-pub completed-eq : (s : ExStatus) → isCompleted s ≡ true → s ≡ completed
-unfolding isCompleted
-completed-eq completed h = refl
-completed-eq pending h = absurd (true≢false (sym h))
-completed-eq creating_worktree h = absurd (true≢false (sym h))
-completed-eq executing h = absurd (true≢false (sym h))
-completed-eq reviewing h = absurd (true≢false (sym h))
-completed-eq fixing h = absurd (true≢false (sym h))
-completed-eq failed h = absurd (true≢false (sym h))
-completed-eq skipped h = absurd (true≢false (sym h))
-
-pub approved-eq : (v : Option Verdict) → isApproved v ≡ true → v ≡ some approved
-unfolding isApproved
-approved-eq (some approved) h = refl
-approved-eq (some changes_requested) h = absurd (true≢false (sym h))
-approved-eq (some error) h = absurd (true≢false (sym h))
-approved-eq none h = absurd (true≢false (sym h))
-
-pub exOk-sound : (e : Exec) → exOk e ≡ true → GoodEx e
-unfolding exOk GoodEx
-exOk-sound e h =
-  let p = (and-eq-true_iff _ _).0 h in
-  (completed-eq e.status p.0,
-   λ f. let ap : isApproved e.verdict ≡ true = grind_qf (f, p.1) in approved-eq e.verdict ap)
-
-pub allOk-sound : (es : List Exec) → allOk es ≡ true → AllEx GoodEx es
-unfolding allOk
-allOk-sound [] h = allNil
-allOk-sound (e ∷ es) h =
-  let p = (and-eq-true_iff _ _).0 h in
-  allCons (exOk-sound e p.0) (allOk-sound es p.1)
-
--- G7 (PROVED, stronger than before). green ⇒ at least one task, every task completed, every code
--- (non-formal) task has an APPROVED review — whatever maxReviewCycles is — every formal
--- property is proved, and the quality gates are green.
+-- G7. green ⇒ at least one flow, every flow passed its contract tests, every formal property is
+-- proved, the quality gates are green and the final tests passed.
 pub G7-green-sound :
-  (formalOk gatesOk : Bool) (es : List Exec) → isRunGreen formalOk gatesOk es ≡ true →
-  (es ≢ []) × AllEx GoodEx es × (formalOk ≡ true) × (gatesOk ≡ true)
+  (formalOk gates final : Bool) (ps : List Phase) → isRunGreen formalOk gates final ps ≡ true →
+  (ps ≢ []) × AllPassed ps × (formalOk ≡ true) × (gates ≡ true) × (final ≡ true)
 unfolding isRunGreen
-G7-green-sound formalOk gatesOk [] h = absurd (true≢false (sym h))
-G7-green-sound formalOk gatesOk (e ∷ es) h =
-  let outer = (and-eq-true_iff _ _).0 h in
-  let inner = (and-eq-true_iff _ _).0 outer.0 in
-  (cons-ne-nil e es, allOk-sound (e ∷ es) inner.0, inner.1, outer.1)
+G7-green-sound formalOk gates final [] h = absurd (true≢false (sym h))
+G7-green-sound formalOk gates final (p ∷ ps) h =
+  let a = (and-eq-true_iff _ _).0 h in
+  let b = (and-eq-true_iff _ _).0 a.0 in
+  let c = (and-eq-true_iff _ _).0 b.0 in
+  (cons-ne-nil p ps, allPassed-sound (p ∷ ps) c.0, c.1, b.1, a.1)
 
--- G8 (was a counterexample, now PROVED). Whenever the final gate auto-approves, every code task
--- has an APPROVED review (the gate-history note at 2350 is now true).
-pub G8-auto-approved-means-reviewed :
-  (c : GateCfg) (rg conflict : Bool) (blk : Option Bool) (formalOk gatesOk : Bool) (es : List Exec) →
-  finalStep c rg (isRunGreen formalOk gatesOk es) conflict blk ≡ autoApproved → AllEx GoodEx es
-G8-auto-approved-means-reviewed c rg conflict blk formalOk gatesOk es h =
-  (G7-green-sound formalOk gatesOk es (G3-auto-approve-only-if-green c rg (isRunGreen formalOk gatesOk es) conflict blk h).0).1
-
-pub unreviewed : Exec
-unreviewed = record { status = completed; verdict = none; isFormal = false }
-
-pub G8b-old-counterexample-fixed : isRunGreen true true (unreviewed ∷ []) ≡ false
-unfolding isRunGreen allOk exOk isCompleted isApproved unreviewed
-G8b-old-counterexample-fixed = refl
-
--- ---------------------------------------------------------------------------
--- Run status without a final approval gate (2299-2313):
---   allDone = total > 0 && completedCount === total && gatesOk;
---   status = allDone ? "completed" : "failed"
-pub data RunStatus : Type 0 where
-  st_completed : RunStatus
-  st_failed : RunStatus
-
-pub lenE : List Exec → ℕ
-lenE [] = 0
-lenE (e ∷ es) = suc (lenE es)
-
-pub countDone : List Exec → ℕ
-countDone [] = 0
-countDone (e ∷ es) = cond (isCompleted e.status) (suc (countDone es)) (countDone es)
-
-pub noGateStatus : Bool → List Exec → RunStatus
-noGateStatus gatesOk es = cond (ltb 0 (lenE es) && eqb (countDone es) (lenE es) && gatesOk) st_completed st_failed
-
-pub countDone-le : (es : List Exec) → countDone es ≤ lenE es
-unfolding countDone lenE
-countDone-le [] = omega
-countDone-le (e ∷ es) = grind (countDone-le es)
-
-pub Done : Exec → Type 0
-Done e = e.status ≡ completed
-
-pub all-done : (es : List Exec) → eqb (countDone es) (lenE es) ≡ true → AllEx Done es
-unfolding countDone lenE Done
-all-done [] h = allNil
-all-done (e ∷ es) h = go (isCompleted e.status) refl (λ c. all-done es c)
-  where
-    go : (b : Bool) → isCompleted e.status ≡ b → (eqb (countDone es) (lenE es) ≡ true → AllEx Done es) → AllEx Done (e ∷ es)
-    go true k ih = allCons (completed-eq e.status k) (ih (grind (k, h)))
-    go false k ih = absurd (grind (k, h, countDone-le es))
-
-pub all-done-back : (es : List Exec) → AllEx Done es → eqb (countDone es) (lenE es) ≡ true
-unfolding countDone lenE Done isCompleted
-all-done-back [] h = refl
-all-done-back (e ∷ es) (allCons d ds) = grind (d, all-done-back es ds)
-
-pub lt0 : (n : ℕ) → ltb 0 (suc n) ≡ true
-lt0 n = grind
-
--- G9 (was FALSE, now PROVED). Without a final gate a run is "completed" exactly when it has at
--- least one task, every task completed, and the quality gates are green; otherwise "failed".
-pub G9-no-gate-completed-iff-all-done : (gatesOk : Bool) (es : List Exec) →
-  (noGateStatus gatesOk es ≡ st_completed → (es ≢ []) × AllEx Done es × (gatesOk ≡ true)) ×
-  ((es ≢ []) → AllEx Done es → gatesOk ≡ true → noGateStatus gatesOk es ≡ st_completed)
-unfolding noGateStatus lenE
-G9-no-gate-completed-iff-all-done gatesOk [] = (λ h. absurd (grind_qf h), λ ne a g. absurd (ne refl))
-G9-no-gate-completed-iff-all-done gatesOk (e ∷ es) =
-  (λ h. (cons-ne-nil e es, all-done (e ∷ es) (grind_qf h), grind_qf h),
-   λ ne a g. rw (all-done-back (e ∷ es) a, lt0 (lenE es), g) refl)
-
-pub failedEx : Exec
-failedEx = record { status = failed; verdict = some changes_requested; isFormal = false }
-
-pub okEx : Exec
-okEx = record { status = completed; verdict = some approved; isFormal = false }
-
--- the outcome recordOutcome sees (Breaker.Ev)
-pub evOf : RunStatus → Ev
-evOf st_completed = evCompleted
-evOf st_failed = evFailed
-
--- G9b. The old counterexample: one failed and one completed task, or no task, is now "failed", so
--- it is not delivered and counts for the circuit breaker (three such runs in a row trip it at
--- threshold 3).
-pub G9b-old-counterexample-fixed :
-  (noGateStatus true (failedEx ∷ okEx ∷ []) ≡ st_failed) × (noGateStatus true [] ≡ st_failed) ×
-  (noGateStatus false (okEx ∷ []) ≡ st_failed) ×
-  (tripped (runQ 3 q0 (evFailed ∷ evFailed ∷ evOf (noGateStatus true (failedEx ∷ okEx ∷ [])) ∷ [])) ≡ true)
-unfolding noGateStatus countDone lenE isCompleted failedEx okEx evOf
-G9b-old-counterexample-fixed = (refl, refl, refl, B1b-three-failures-trip)
+-- G8. So whatever ADE accepts by itself has passed all of its tests.
+pub G8-auto-approved-means-tested :
+  (rg conflict formalOk gates final : Bool) (ps : List Phase) →
+  finalStep rg (isRunGreen formalOk gates final ps) conflict ≡ autoApproved → AllPassed ps × (final ≡ true)
+G8-auto-approved-means-tested rg conflict formalOk gates final ps h =
+  let g = G7-green-sound formalOk gates final ps (G3-auto-approve-only-if-green rg (isRunGreen formalOk gates final ps) conflict h).0 in
+  (g.1, g.4)
 
 -- ---------------------------------------------------------------------------
 -- Quality gates (server/gates/quality-gates.ts). A gate is enabled or not; an enabled gate
@@ -644,29 +186,21 @@ G15-green-with-gates greenOld gates =
           (both.0, gatesOk_of_bool gates both.1))
 
 -- ---------------------------------------------------------------------------
--- Delivery (deliver / deliveryAllowed, debate-engine.ts). A run may be committed only when
--- it completed AND (the gates are green OR a person approved the final gate). runCompleted
--- models the ways a run reaches "completed": no final gate (allDone and gatesOk), a person's
--- approval, a green auto-approval, or a timed-out auto-approve — the latter two still
--- requiring gatesOk.
-abbrev pub runCompleted : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
-runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
-  (not finalGate && allDone && gatesOk) ||
-  (finalGate && (human || (autoIfGreen && greenOld && gatesOk) || (timedOut && gatesOk)))
+-- Delivery (deliver / deliveryAllowed). A run reaches "completed" by the person's approval or
+-- by a green auto-approval (green includes gatesOk); it may be committed only when the gates are
+-- green or the person approved the result.
+abbrev pub runCompleted : Bool → Bool → Bool → Bool
+runCompleted greenOld gatesOk human = human || (greenOld && gatesOk)
 
-abbrev pub runCommit : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
-runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
-  runCompleted finalGate allDone greenOld gatesOk autoIfGreen timedOut human &&
-  (gatesOk || human)
+abbrev pub runCommit : Bool → Bool → Bool → Bool
+runCommit greenOld gatesOk human = runCompleted greenOld gatesOk human && (gatesOk || human)
 
 -- G16. A commit implies gatesOk or a person's approval; with neither, no commit — a failed
 -- gate with no human approval never reaches delivery.
 pub G16-failed-gate-needs-human-to-commit :
-    (finalGate allDone greenOld gatesOk autoIfGreen timedOut human : Bool) →
-      (So (runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human) →
-          So gatesOk ∨₁ So human) ×
-      ((gatesOk ≡ false) → (human ≡ false) →
-          runCommit finalGate allDone greenOld gatesOk autoIfGreen timedOut human ≡ false)
-G16-failed-gate-needs-human-to-commit finalGate allDone greenOld gatesOk autoIfGreen timedOut human =
+    (greenOld gatesOk human : Bool) →
+      (So (runCommit greenOld gatesOk human) → So gatesOk ∨₁ So human) ×
+      ((gatesOk ≡ false) → (human ≡ false) → runCommit greenOld gatesOk human ≡ false)
+G16-failed-gate-needs-human-to-commit greenOld gatesOk human =
   (λ e. (or-eq-true_iff gatesOk human).0 ((and-eq-true_iff _ _).0 e).1,
    λ hg hh. rw (hg, hh) (and-false _))

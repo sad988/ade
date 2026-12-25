@@ -9,7 +9,6 @@ import {
   resolveHindsightBankUrl,
   resolveMemoryConfig,
   usesDedicatedHindsightBank,
-  withProjectMemoryTags,
 } from "../server/memory";
 import {
   defaultMemoryStatusPath,
@@ -30,12 +29,8 @@ afterEach(async () => {
 });
 
 const baseMemory = resolveMemoryConfig({
-  memoryEnabled: true,
-  hindsightEnabled: true,
   hindsightUrl: "http://localhost:8888/mcp/memory/",
-  graphifyEnabled: true,
   graphifyUrl: "http://localhost:8889/sse",
-  memoryScope: "all_roles",
 });
 
 // ---------------------------------------------------------------------------
@@ -130,47 +125,8 @@ describe("hindsight bank url & project tags", () => {
     expect(usesDedicatedHindsightBank(baseMemory)).toBe(false);
   });
 
-  it("honors an explicit hindsightBankUrl override only", () => {
-    const dedicated = resolveMemoryConfig(
-      {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        hindsightUrl: "http://localhost:8888/mcp/memory/",
-        graphifyEnabled: true,
-        graphifyUrl: "http://localhost:8889/sse",
-        memoryScope: "all_roles",
-      },
-      { hindsightBankUrl: "http://localhost:9999/mcp/memory/" },
-    );
-    expect(resolveHindsightBankUrl(dedicated)).toBe("http://localhost:9999/mcp/memory/");
-    expect(usesDedicatedHindsightBank(dedicated)).toBe(true);
-  });
-
-  it("treats a bankUrl equal to hindsightUrl as shared", () => {
-    const same = resolveMemoryConfig(
-      {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        hindsightUrl: "http://localhost:8888/mcp/memory/",
-        graphifyEnabled: true,
-        graphifyUrl: "http://localhost:8889/sse",
-        memoryScope: "all_roles",
-      },
-      { hindsightBankUrl: "http://localhost:8888/mcp/memory/" },
-    );
-    expect(usesDedicatedHindsightBank(same)).toBe(false);
-  });
-
-  it("withProjectMemoryTags adds project:<id> once, deduplicated", () => {
+  it("tags memories in the shared bank with their project", () => {
     expect(projectMemoryTag("proj-1")).toBe("project:proj-1");
-    expect(withProjectMemoryTags(["ade", "run:r1"], "proj-1")).toEqual([
-      "ade",
-      "run:r1",
-      "project:proj-1",
-    ]);
-    expect(withProjectMemoryTags(["project:proj-1"], "proj-1")).toEqual(["project:proj-1"]);
-    expect(withProjectMemoryTags(undefined, null)).toEqual([]);
-    expect(withProjectMemoryTags(["ade"], "  ")).toEqual(["ade"]);
   });
 });
 
@@ -305,23 +261,15 @@ import { ProjectPrefsStore } from "../server/project-prefs";
 import { ProjectPrefsSchema } from "../shared/contracts";
 
 const adeSettingsValues = {
-  memoryEnabled: true,
-  hindsightEnabled: true,
   hindsightUrl: "http://localhost:8888/mcp/memory/",
-  graphifyEnabled: true,
   graphifyUrl: "http://localhost:8889/sse",
-  memoryScope: "all_roles" as const,
 };
-
-function memoryWith(patch: Record<string, unknown> = {}) {
-  return { ...baseMemory, ...patch };
-}
 
 describe("ensureHindsightMemory", () => {
   it("okWithMission -> ready, retain allowed, update_bank never called", async () => {
     const captured = { calls: [] as { body: Record<string, unknown> }[] };
     vi.stubGlobal("fetch", mockMcpFetch({ name: "memory", mission: "shared" }, captured));
-    const res = await ensureHindsightMemory(memoryWith({ hindsightAllowBankInit: true }), {
+    const res = await ensureHindsightMemory(baseMemory, {
       projectId: "p1",
     });
     expect(res.status).toBe("ready");
@@ -338,10 +286,10 @@ describe("ensureHindsightMemory", () => {
     expect(names).not.toContain("clear_memories");
   });
 
-  it("okEmpty + allowBankInit -> registered via update_bank", async () => {
+  it("okEmpty -> registered via update_bank", async () => {
     const captured = { calls: [] as { body: Record<string, unknown> }[] };
     vi.stubGlobal("fetch", mockMcpFetch({ name: "", mission: "" }, captured));
-    const res = await ensureHindsightMemory(memoryWith({ hindsightAllowBankInit: true }), {
+    const res = await ensureHindsightMemory(baseMemory, {
       projectId: "p2",
       projectName: "Demo",
     });
@@ -352,28 +300,6 @@ describe("ensureHindsightMemory", () => {
     expect(names).toEqual(["get_bank", "update_bank"]);
   });
 
-  it("okEmpty without opt-in -> skipped, no writes at all", async () => {
-    const captured = { calls: [] as { body: Record<string, unknown> }[] };
-    vi.stubGlobal("fetch", mockMcpFetch({ name: "", mission: "" }, captured));
-    const res = await ensureHindsightMemory(memoryWith({ hindsightAllowBankInit: false }), {
-      projectId: "p3",
-    });
-    expect(res.status).toBe("skipped");
-    expect(res.updateBank).toBe(false);
-    expect(res.retain).toBe(false);
-    const names = captured.calls.map((c) => (c.body.params as { name?: string })?.name).filter(Boolean);
-    expect(names).toEqual(["get_bank"]);
-  });
-
-  it("default config (no allowBankInit) never calls update_bank", async () => {
-    const captured = { calls: [] as { body: Record<string, unknown> }[] };
-    vi.stubGlobal("fetch", mockMcpFetch({ name: "", mission: "" }, captured));
-    const res = await ensureHindsightMemory(baseMemory, { projectId: "p4" });
-    expect(res.status).toBe("skipped");
-    expect(res.updateBank).toBe(false);
-    expect(baseMemory.hindsightAllowBankInit).not.toBe(true);
-  });
-
   it("error and unknownShape -> unavailable, never update_bank", async () => {
     vi.stubGlobal(
       "fetch",
@@ -381,7 +307,7 @@ describe("ensureHindsightMemory", () => {
         throw new Error("down");
       }),
     );
-    const resErr = await ensureHindsightMemory(memoryWith({ hindsightAllowBankInit: true }), {
+    const resErr = await ensureHindsightMemory(baseMemory, {
       projectId: "p5",
     });
     expect(resErr.status).toBe("unavailable");
@@ -391,7 +317,7 @@ describe("ensureHindsightMemory", () => {
 
     const captured = { calls: [] as { body: Record<string, unknown> }[] };
     vi.stubGlobal("fetch", mockMcpFetch("garbage", captured));
-    const resShape = await ensureHindsightMemory(memoryWith({ hindsightAllowBankInit: true }), {
+    const resShape = await ensureHindsightMemory(baseMemory, {
       projectId: "p6",
     });
     expect(resShape.status).toBe("unavailable");
@@ -401,24 +327,6 @@ describe("ensureHindsightMemory", () => {
     expect(names).not.toContain("update_bank");
   });
 
-  it("uses the explicit hindsightBankUrl override and marks sharedBank=false", async () => {
-    const urls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        urls.push(String(input));
-        const body = { jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: '{"name":"b","mission":"m"}' }] } };
-        return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
-      }),
-    );
-    const res = await ensureHindsightMemory(
-      memoryWith({ hindsightBankUrl: "http://dedicated:7777/mcp/memory/" }),
-      { projectId: "p7" },
-    );
-    expect(res.sharedBank).toBe(false);
-    expect(res.bankUrl).toBe("http://dedicated:7777/mcp/memory/");
-    expect(urls.every((u) => u.startsWith("http://dedicated:7777/"))).toBe(true);
-  });
 });
 
 describe("inspectGraphify", () => {
@@ -458,10 +366,6 @@ describe("inspectGraphify", () => {
     expect(res.status).toBe("missing");
   });
 
-  it("reports missing when disabled", async () => {
-    const res = await inspectGraphify({ rootDirs: [], endpointUrl: "http://g:1/sse", enabled: false });
-    expect(res.status).toBe("missing");
-  });
 });
 
 describe("resolveProjectMemoryContext / ensureProjectMemory", () => {
@@ -471,26 +375,6 @@ describe("resolveProjectMemoryContext / ensureProjectMemory", () => {
     await store.init();
     return store;
   }
-
-  it("resolves project prefs memory config over global settings", async () => {
-    const prefs = await makePrefsStore();
-    prefs.save({
-      projectId: "proj-x",
-      projectName: "X",
-      rootPath: "/tmp/x",
-      memory: { hindsightUrl: "http://proj-hs/mcp/", hindsightAllowBankInit: true },
-    });
-    await prefs.flush();
-    const ctx = resolveProjectMemoryContext(prefs, adeSettingsValues, { projectId: "proj-x" });
-    expect("error" in ctx).toBe(false);
-    if ("error" in ctx) return;
-    expect(ctx.memory.hindsightUrl).toBe("http://proj-hs/mcp/");
-    expect(ctx.memory.hindsightAllowBankInit).toBe(true);
-    expect(ctx.memory.graphifyUrl).toBe("http://localhost:8889/mcp");
-    const echo = memoryConfigEcho(ctx.memory);
-    expect(echo.sharedBank).toBe(true);
-    expect(echo.bankUrl).toBe("http://proj-hs/mcp/");
-  });
 
   it("ensureProjectMemory persists hindsight+graphify status for the project", async () => {
     const dir = await makeTmpDir();
@@ -503,7 +387,6 @@ describe("resolveProjectMemoryContext / ensureProjectMemory", () => {
       projectId: "proj-y",
       projectName: "Y",
       rootPath: projectRoot,
-      memory: { hindsightEnabled: false },
     });
     const statusDir = path.join(dir, "status");
     const statusStore = new ProjectMemoryStatusStore(path.join(statusDir, "mem.json"));
@@ -514,21 +397,22 @@ describe("resolveProjectMemoryContext / ensureProjectMemory", () => {
       vi.fn(async () => new Response("ok", { status: 200 })),
     );
 
+    const provision = vi.fn(async () => [{ level: "warn" as const, message: "no graph tool" }]);
     const res = await ensureProjectMemory(
-      { prefs, statusStore },
+      { prefs, statusStore, provision },
       adeSettingsValues,
       { projectId: "proj-y" },
     );
     expect("error" in res).toBe(false);
     if ("error" in res) return;
     expect(res.graphify.status).toBe("ready");
-    expect(res.hindsight).toBeNull();
+    expect(provision).toHaveBeenCalledWith(projectRoot);
     await statusStore.flush();
     await prefs.flush();
 
     const stored = statusStore.get("proj-y");
     expect(stored?.graphify?.status).toBe("ready");
-    expect(stored?.hindsight?.note).toContain("disabled");
+    expect(stored?.hindsight?.note).toContain("no graph tool");
 
     // Round-trip through a fresh store instance.
     const reloaded = new ProjectMemoryStatusStore(path.join(statusDir, "mem.json"));
@@ -619,26 +503,12 @@ describe("registerHindsightProject MCP isError (reviewer)", () => {
   });
 });
 
-describe("buildAgentMcpServers bank URL (reviewer)", () => {
-  it("uses hindsightBankUrl for the agent MCP session when configured", async () => {
-    const { buildAgentMcpServers } = await import("../server/memory");
-    const dedicated = memoryWith({ hindsightBankUrl: "http://dedicated:7777/mcp/memory/" });
-    const servers = buildAgentMcpServers(dedicated, "executor");
-    expect(servers?.hindsight).toEqual({ type: "http", url: "http://dedicated:7777/mcp/memory/" });
-    // default stays on the shared URL
-    expect(buildAgentMcpServers(baseMemory, "executor")?.hindsight).toEqual({
-      type: "http",
-      url: "http://localhost:8888/mcp/memory/",
-    });
-  });
-});
-
 // ---------------------------------------------------------------------------
 // FP-3 conformance: formal/src/Lib.antt hindsight-ensure-call-order-safe-nonblocking
 // ---------------------------------------------------------------------------
 
 describe("formal conformance (formal/src/Lib.antt)", () => {
-  it("FP-3 hindsight-ensure-call-order-safe-nonblocking: update_bank iff allowBankInit && okEmpty; never delete/clear; always non-blocking", async () => {
+  it("FP-3 hindsight-ensure-call-order-safe-nonblocking: update_bank iff okEmpty; never delete/clear; always non-blocking", async () => {
     type Outcome = "okWithMission" | "okEmpty" | "error" | "unknownShape";
     const payloads: Record<Outcome, unknown> = {
       okWithMission: { name: "memory", mission: "shared bank" },
@@ -648,78 +518,33 @@ describe("formal conformance (formal/src/Lib.antt)", () => {
     };
     const nonBlocking = new Set(["ready", "registered", "skipped", "unavailable"]);
 
-    for (const allow of [false, true]) {
-      for (const outcome of Object.keys(payloads) as Outcome[]) {
-        const payload = payloads[outcome];
-        vi.stubGlobal(
-          "fetch",
-          payload === "__throw__"
-            ? vi.fn(async () => {
-                throw new Error("down");
-              })
-            : mockMcpFetch(payload),
-        );
-        const res = await ensureHindsightMemory(
-          memoryWith({ hindsightAllowBankInit: allow }),
-          { projectId: `fp3-${allow}-${outcome}` },
-        );
+    for (const outcome of Object.keys(payloads) as Outcome[]) {
+      const payload = payloads[outcome];
+      vi.stubGlobal(
+        "fetch",
+        payload === "__throw__"
+          ? vi.fn(async () => {
+              throw new Error("down");
+            })
+          : mockMcpFetch(payload),
+      );
+      const res = await ensureHindsightMemory(
+        baseMemory,
+        { projectId: `fp3-${outcome}` },
+      );
 
-        // update_bank emitted iff allowBankInit && get_bank = okEmpty
-        expect(res.updateBank).toBe(allow && outcome === "okEmpty");
-        // delete_bank / clear_memories never emitted
-        expect(res.deleteBank).toBe(false);
-        expect(res.clearMemories).toBe(false);
-        // ticket never fails; every path ends in a non-blocking status
-        expect(res.ticketFailed).toBe(false);
-        expect(nonBlocking.has(res.status)).toBe(true);
-        // get_bank always ran first (proven by bankCheck being set for reachable outcomes)
-        if (outcome !== "error") expect(res.bankCheck).toBeDefined();
-        vi.unstubAllGlobals();
-      }
+      // update_bank emitted iff get_bank = okEmpty
+      expect(res.updateBank).toBe(outcome === "okEmpty");
+      // delete_bank / clear_memories never emitted
+      expect(res.deleteBank).toBe(false);
+      expect(res.clearMemories).toBe(false);
+      // ticket never fails; every path ends in a non-blocking status
+      expect(res.ticketFailed).toBe(false);
+      expect(nonBlocking.has(res.status)).toBe(true);
+      // get_bank always ran first (proven by bankCheck being set for reachable outcomes)
+      if (outcome !== "error") expect(res.bankCheck).toBeDefined();
+      vi.unstubAllGlobals();
     }
   });
 });
 
-describe("ensureProjectMemory disabled hindsight clears stale probe fields", () => {
-  it("a later disabled probe does not keep the previous bankCheck/init", async () => {
-    const dir = await makeTmpDir();
-    const prefs = new ProjectPrefsStore(path.join(dir, "prefs.json"));
-    await prefs.init();
-    const statusStore = new ProjectMemoryStatusStore(path.join(dir, "mem.json"));
-    await statusStore.init();
-
-    // First probe: hindsight enabled, shared bank with mission -> ready/none.
-    vi.stubGlobal("fetch", mockMcpFetch({ name: "memory", mission: "m" }));
-    const first = await ensureProjectMemory(
-      { prefs, statusStore },
-      adeSettingsValues,
-      { projectId: "proj-stale", rootPath: dir },
-    );
-    expect("error" in first).toBe(false);
-    await statusStore.flush();
-    await prefs.flush();
-    expect(statusStore.get("proj-stale")?.hindsight?.bankCheck).toBe("okWithMission");
-
-    // Second probe: hindsight disabled via project prefs -> stale fields cleared.
-    prefs.save({
-      projectId: "proj-stale",
-      projectName: "Stale",
-      rootPath: dir,
-      memory: { hindsightEnabled: false },
-    });
-    await prefs.flush();
-    const second = await ensureProjectMemory(
-      { prefs, statusStore },
-      adeSettingsValues,
-      { projectId: "proj-stale", rootPath: dir },
-    );
-    expect("error" in second).toBe(false);
-    await statusStore.flush();
-
-    const stored = statusStore.get("proj-stale")?.hindsight;
-    expect(stored?.note).toContain("disabled");
-    expect(stored?.bankCheck).toBeUndefined();
-    expect(stored?.bankUrl).toBeUndefined();
-    expect(stored?.init).toBeUndefined();
-  });
-});

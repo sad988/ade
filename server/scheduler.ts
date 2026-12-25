@@ -3,10 +3,10 @@
  * acquire, and a wait bound of 2·(20 − base score) + queue length starts; see docs/continuous-mode.md).
  *
  * Every run's lifecycle asks for a slot before it does work (docs, debate, execution) and gives
- * the slot back while it waits at an approval gate or when it ends. At most `limit` runs hold a
+ * the slot back while it waits for a person or when it ends. At most `limit` runs hold a
  * slot at once; the rest wait in order of a score, highest first:
  *   score = priority + RESUME_BOOST for "resume" waiters (runs already started: returning from a
- *           gate, or resumed after a restart) + 1 for every AGING_PASSES times the waiter was
+ *           question, or resumed after a restart) + 1 for every AGING_PASSES times the waiter was
  *           passed over (another run started while it could have started);
  * then earlier queue time, then arrival order. RESUME_BOOST is larger than the priority range, so
  * resumed runs go first and priority decides among equals, until ageing lifts a long-waiting run:
@@ -271,52 +271,4 @@ export class RunScheduler {
 
 function waiterScore(w: Waiter): number {
   return w.priority + (w.kind === "resume" ? RESUME_BOOST : 0) + Math.floor(w.passed / AGING_PASSES);
-}
-
-/** Gate policy → run config fields. */
-export function gatePolicyConfig(policy: GatePolicyName): {
-  requirePlanApproval: boolean;
-  requireFinalApproval: boolean;
-  approvalTimeoutMinutes: number;
-  finalAutoApproveIfGreen: boolean;
-} {
-  switch (policy) {
-    case "manual":
-      return { requirePlanApproval: true, requireFinalApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: false };
-    case "review_plan":
-      return { requirePlanApproval: true, requireFinalApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: true };
-    case "auto_if_green":
-      return { requirePlanApproval: false, requireFinalApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: true };
-    case "full_auto":
-      return { requirePlanApproval: false, requireFinalApproval: false, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: false };
-  }
-}
-
-export type GatePolicyName = "manual" | "review_plan" | "auto_if_green" | "full_auto";
-
-/** Gate policies from least to most automatic. */
-export const GATE_POLICY_AUTOMATION: readonly GatePolicyName[] = ["manual", "review_plan", "auto_if_green", "full_auto"];
-
-/** The requested policy, lowered to `cap` when it is more automatic than the cap allows. */
-export function capGatePolicy(policy: GatePolicyName, cap: GatePolicyName): GatePolicyName {
-  const rank = GATE_POLICY_AUTOMATION.indexOf(policy);
-  // An unknown policy is never trusted to be within the cap.
-  return rank < 0 || rank > GATE_POLICY_AUTOMATION.indexOf(cap) ? cap : policy;
-}
-
-/** Run config fields that belong to the gate policy (approvals, timeouts, auto-approve). */
-export const GATE_CONFIG_FIELDS = [
-  "requirePlanApproval",
-  "requireFinalApproval",
-  "approvalTimeoutMinutes",
-  "onPlanTimeout",
-  "onFinalTimeout",
-  "finalAutoApproveIfGreen",
-] as const;
-
-/** Config overrides without the gate fields (the gate policy sets those). */
-export function withoutGateFields<T extends object>(config: T): Omit<T, (typeof GATE_CONFIG_FIELDS)[number]> {
-  const copy = { ...config } as Record<string, unknown>;
-  for (const key of GATE_CONFIG_FIELDS) delete copy[key];
-  return copy as Omit<T, (typeof GATE_CONFIG_FIELDS)[number]>;
 }

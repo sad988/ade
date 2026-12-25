@@ -54,9 +54,7 @@ const FP_INPUT = [
 describe("formal: settings and contracts", () => {
   it("migrates v4 settings to v5 with verification off by default", () => {
     expect(adeSettings.version).toBeGreaterThanOrEqual(5);
-    const v4 = { defaultMaxDebateRounds: 4, specMode: "embedded", defaultScalingMode: "fixed" };
-    const migrated = adeSettingsSchema.parse(adeSettings.migrate!(v4 as never, 4));
-    expect(migrated.defaultMaxDebateRounds).toBe(4);
+    const migrated = adeSettingsSchema.parse(adeSettings.migrate!({}, 4));
     expect(migrated.verificationMode).toBe("off");
     expect(migrated.allowedAxioms).toEqual([]);
     expect(migrated.allowedNativeExtensions).toEqual(["nat"]);
@@ -306,7 +304,7 @@ async function installFakeAntt(dir: string): Promise<{ antt: string; core: strin
 }
 
 function makeSettingsPlugin(overrides: Partial<AdeSettings>) {
-  const values = adeSettingsSchema.parse({ memoryEnabled: false, ...overrides });
+  const values = adeSettingsSchema.parse({ ...overrides });
   return {
     async read() {
       return { status: "ready" as const, revision: "1", values };
@@ -419,7 +417,7 @@ describe("formal: a job", () => {
     job.engine.cancelRun(id);
   });
 
-  it("does not accept a model that changed after the proof", async () => {
+  it("does not accept a model that changed after the proof on its own: it asks the person", async () => {
     const job = await provenJob({
       onProof: async () => {},
       onStep: async ({ step }, appDir) => {
@@ -429,9 +427,11 @@ describe("formal: a job", () => {
         return "Coded.";
       },
     });
-    const run = await job.settled(await job.start());
-    expect(run.status).toBe("failed");
+    const id = await job.start();
+    const run = await job.waitFor(id, ({ pendingGate }) => pendingGate !== null, "the question");
     expect(run.formal!.checks.at(-1)).toMatchObject({ kind: "final", ok: false });
+    expect(run.pendingGate).toMatchObject({ kind: "final", summary: expect.stringContaining("AnTT") });
+    job.engine.cancelRun(id);
   });
 
   it("neither asks for properties nor proves anything when verification is off", async () => {

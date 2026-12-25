@@ -44,7 +44,6 @@ const summary = (
   targetCount: 1,
   targetNames: ["Demo/ws"],
   currentRound: 0,
-  maxRounds: 3,
   consensusReached: false,
   taskCount: 0,
   completedTaskCount: 0,
@@ -81,7 +80,6 @@ const form = (overrides: Partial<MobileJobFormState> = {}): MobileJobFormState =
   priority: 5,
   priorityTouched: false,
   priorityChoice: null,
-  gatePolicy: null,
   templateId: null,
   commitType: null,
   dependsOn: [],
@@ -130,33 +128,20 @@ describe("loopCountsText", () => {
 });
 
 describe("pendingApprovalStrip", () => {
-  it("counts only runs with a pending gate in an awaiting status", () => {
-    const runs = [
-      summary("plan", "awaiting_plan_approval", { hasPendingGate: true }),
+  it("counts only runs whose result waits for the person", () => {
+    const strip = pendingApprovalStrip([
       summary("final", "awaiting_final_approval", { hasPendingGate: true }),
-      summary("stale", "awaiting_plan_approval", { hasPendingGate: false }),
+      summary("stale", "awaiting_final_approval", { hasPendingGate: false }),
       summary("exec", "executing", { hasPendingGate: true }),
       summary("todo", "queued"),
-    ];
-    const strip = pendingApprovalStrip(runs);
-    expect(strip.count).toBe(2);
-    expect(strip.planOnly).toBe(false);
-    expect(strip.runs.map((r) => r.id)).toEqual(["plan", "final"]);
-  });
-
-  it("is plan-only when every pending gate is a plan gate", () => {
-    const strip = pendingApprovalStrip([
-      summary("a", "awaiting_plan_approval", { hasPendingGate: true }),
-      summary("b", "awaiting_plan_approval", { hasPendingGate: true }),
     ]);
-    expect(strip.count).toBe(2);
-    expect(strip.planOnly).toBe(true);
+    expect(strip.count).toBe(1);
+    expect(strip.runs.map((r) => r.id)).toEqual(["final"]);
   });
 
   it("is empty at zero", () => {
     expect(pendingApprovalStrip([summary("x", "queued")])).toMatchObject({
       count: 0,
-      planOnly: true,
       runs: [],
     });
   });
@@ -414,7 +399,7 @@ describe("eligibleDependencies", () => {
       summary("cxl", "canceled"),
       summary("q1", "queued"),
       summary("w1", "executing"),
-      summary("g1", "awaiting_plan_approval"),
+      summary("g1", "awaiting_final_approval"),
       summary("d1", "debating"),
       summary("q2", "queued"),
     ];
@@ -443,10 +428,8 @@ describe("job form payloads", () => {
       projectId: "proj-1",
       priority: 5,
       knowledgePaths: [],
-      referenceUrls: [],
       source: "ui",
     });
-    expect(payload).not.toHaveProperty("gatePolicy");
     expect(payload).not.toHaveProperty("template");
     expect(payload).not.toHaveProperty("commitType");
     expect(payload).not.toHaveProperty("dependsOn");
@@ -455,7 +438,6 @@ describe("job form payloads", () => {
   it("buildSubmitJobInput includes fields only when set", () => {
     const payload = buildSubmitJobInput(
       form({
-        gatePolicy: "full_auto",
         templateId: "tpl-1",
         commitType: "fix",
         dependsOn: ["r1", "r2"],
@@ -464,7 +446,6 @@ describe("job form payloads", () => {
         priorityChoice: 8,
       }),
     );
-    expect(payload.gatePolicy).toBe("full_auto");
     expect(payload.template).toBe("tpl-1");
     expect(payload.commitType).toBe("fix");
     expect(payload.dependsOn).toEqual(["r1", "r2"]);
@@ -504,13 +485,13 @@ describe("job form payloads", () => {
   });
 
   it("moreOptionsSummary summarizes the collapsed accordion", () => {
-    expect(moreOptionsSummary(form())).toBe("Theo dự án, commit tự động, mẫu không");
+    expect(moreOptionsSummary(form())).toBe("Commit tự động, mẫu không");
     expect(
       moreOptionsSummary(
-        form({ gatePolicy: "manual", commitType: "docs", templateId: "t1", dependsOn: ["a", "b"] }),
+        form({ commitType: "docs", templateId: "t1", dependsOn: ["a", "b"] }),
         "Mẫu X",
       ),
-    ).toBe("Thủ công, commit docs, mẫu Mẫu X, chờ 2 việc");
+    ).toBe("Commit docs, mẫu Mẫu X, chờ 2 việc");
   });
 });
 

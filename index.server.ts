@@ -188,10 +188,6 @@ export default function contribute(server: PluginServerContext) {
     const res = await scanDocumentation({
       targets: input.targets,
       knowledgePaths,
-      referenceUrls: input.referenceUrls,
-      maxFiles: input.docMaxFiles ?? s?.docMaxFiles ?? 25,
-      maxCharsPerFile: input.docMaxCharsPerFile ?? s?.docMaxCharsPerFile ?? 12000,
-      totalMaxChars: input.docTotalMaxChars ?? s?.docTotalMaxChars ?? 60000,
     });
     return {
       docs: res.docs,

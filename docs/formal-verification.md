@@ -66,10 +66,9 @@ and whether to recheck with the proved kernel at the final gate.
 - Only the prover of a flow may edit its model; the permission hook denies other ADE agents' file
   edits under the model folder, and everyone's edits to
   `antt-project.json`. Shell edits are not parsed, but the statement and model hashes catch them.
-  The hook only sees requests that the provider asks permission for. With
-  `agentPermissionMode: autonomous` (the default), agents run in their bypass mode and ask
-  nothing, so the hook never fires. Only with `provider_default` do agents ask, so only then does the guard deny writes as they happen (`guarded` picks the same unattended mode as `autonomous` in `pickModeForRole`).
-  In both modes the proof gate and the final recheck still catch tampering: the statement
+  The hook only sees requests that the provider asks permission for. Agents run in their
+  unattended mode and ask for little, so the hook rarely fires. The proof gate and the final
+  recheck still catch tampering: the statement
   hashes and the model hash locked at the proof gate, the approved signature, the restored
   `antt-project.json`, and the axiom and hole checks.
 - Each run has its own AnTT cache (`$PASEO_HOME/ade-antt-cache/<runId>`), deleted with the run;

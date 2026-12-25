@@ -68,7 +68,7 @@ export async function jobEngine(options: JobEngineOptions = {}) {
   await store.init();
   const turns: Turn[] = [];
   const reply = fakeJobReply({ ...options, onStep: () => options.onStep?.(turns.at(-1)!, appDir) });
-  const values = adeSettingsSchema.parse({ memoryEnabled: false, inboxFolderEnabled: false, deliveryMode: "branch", ...options.settings });
+  const values = adeSettingsSchema.parse({ inboxFolderEnabled: false, ...options.settings });
   const commands = fakeCommands(options.onCommand);
   const engine = new AdeDebateEngine({
     job: commands,
@@ -97,8 +97,7 @@ export async function jobEngine(options: JobEngineOptions = {}) {
           goal: "Goal",
           targets: [target],
           knowledgePaths: [],
-          referenceUrls: [],
-          configOverrides: { requirePlanApproval: false, requireFinalApproval: false, approvalTimeoutMinutes: 0, ...config },
+          configOverrides: config,
         })
       ).id,
     waitFor: (id: string, accept: (run: AdeRun) => boolean, what: string) =>

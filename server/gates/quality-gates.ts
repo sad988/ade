@@ -1697,7 +1697,7 @@ export async function buildTaskGateContexts(input: {
     if (!target) continue;
     const context: TaskGateContext = {};
     if (deslopConfig) {
-      const useWorktree = target.isGit && run.config.autoCreateWorktree;
+      const useWorktree = target.isGit;
       try {
         const baseline = await computeDeslopBaseline({
           runId,

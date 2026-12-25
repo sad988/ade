@@ -1,22 +1,6 @@
-import type { AdeRunSummary, CommitType, GatePolicy, JobFileFormat, QueueState } from "../../shared/contracts";
-
-export const GATE_POLICY_OPTIONS: { value: GatePolicy; label: string; hint: string }[] = [
-  { value: "manual", label: "Thủ công", hint: "Bạn duyệt cả kế hoạch lẫn kết quả. Không có giới hạn thời gian." },
-  {
-    value: "review_plan",
-    label: "Duyệt kế hoạch",
-    hint: "Bạn duyệt kế hoạch; kết quả được tự động duyệt khi mọi đánh giá đều đạt, nếu không sẽ chờ bạn.",
-  },
-  {
-    value: "auto_if_green",
-    label: "Tự động nếu đạt",
-    hint: "Không cần duyệt kế hoạch; kết quả được tự động duyệt khi mọi đánh giá đều đạt, nếu không sẽ chờ bạn.",
-  },
-  { value: "full_auto", label: "Tự động hoàn toàn", hint: "Không có cổng duyệt nào. Dùng cho việc vặt ít rủi ro." },
-];
+import type { AdeRunSummary, CommitType, JobFileFormat, QueueState } from "../../shared/contracts";
 
 const WORKING = new Set(["reading_docs", "debating", "executing"]);
-const GATES = new Set(["awaiting_plan_approval", "awaiting_final_approval"]);
 
 /**
  * Split unfinished runs into queue sections. Waiting runs follow the scheduler's order when the
@@ -32,7 +16,7 @@ export function queueSections(
   for (const run of runs) {
     if (WORKING.has(run.status)) working.push(run);
     // A gate status without a pending gate: decided, now waiting for a slot.
-    else if (GATES.has(run.status)) (run.hasPendingGate ? gates : waiting).push(run);
+    else if (run.status === "awaiting_final_approval") (run.hasPendingGate ? gates : waiting).push(run);
     else if (run.status === "queued") waiting.push(run);
   }
   const order = new Map((queue?.waitingRunIds ?? []).map((id, i) => [id, i]));

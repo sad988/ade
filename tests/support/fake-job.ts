@@ -76,6 +76,10 @@ export function flowsReply(cwd: string, flows: readonly FakeFlow[] = DEFAULT_FLO
   });
 }
 
+/** For `onStep`: the first flow of a job with this goal waits for the person's answer. */
+export const questionFor = (goal: string) => (step: JobStep, prompt: string): string | undefined =>
+  step === "split" && prompt.includes(goal) ? flowsReply("", undefined, { questions: [{ flow: "L1", text: "Who may reject?" }] }) : undefined;
+
 export function contractReply(files: string[], extra: Record<string, unknown> = {}): string {
   return block("ade_contract", {
     answer: "It works like this",

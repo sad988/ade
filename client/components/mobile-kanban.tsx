@@ -809,7 +809,7 @@ export function MobileKanban({
           <Icon name="ShieldCheck" size={20} color={theme.colors.statusWarning} />
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={{ color: theme.colors.foreground, fontSize: smSize(theme), fontWeight: "700" }}>
-              {strip.count} {strip.planOnly ? "kế hoạch" : "lượt"} chờ bạn duyệt
+              {strip.count} lượt chờ bạn trả lời
             </Text>
             <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize(theme) }}>
               {strip.runs[0]?.title}

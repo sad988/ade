@@ -23,6 +23,7 @@ import {
   RunStatusSchema,
   type AdeRun,
   type KanbanColumn,
+  type SubmitJobInput,
   type UnstartedQueuedRunProbe,
   type WorkspaceTargetInput,
 } from "../shared/contracts";
@@ -48,7 +49,6 @@ afterEach(async () => {
 
 function settingsWith(overrides: Partial<AdeSettings> = {}) {
   const values = adeSettingsSchema.parse({
-    memoryEnabled: false,
     inboxFolderEnabled: false,
     ...overrides,
   });
@@ -288,7 +288,7 @@ describe("kanban columns", () => {
     expect(kanbanColumnLabel("todo")).toBe("TODO");
     expect(kanbanColumnLabel("reading_docs")).toBe("Đọc tài liệu");
     expect(kanbanColumnLabel("debating")).toBe("Trao đổi / Phân tích");
-    expect(kanbanColumnLabel("awaiting_approval")).toBe("Chờ duyệt");
+    expect(kanbanColumnLabel("awaiting_approval")).toBe("Chờ bạn trả lời");
     expect(kanbanColumnLabel("executing")).toBe("Đang thực thi");
     expect(kanbanColumnLabel("done")).toBe("Hoàn thành");
     expect(kanbanColumnLabel("failed")).toBe("Lỗi / Hủy");
@@ -373,26 +373,18 @@ describe("isUnstartedQueuedRun", () => {
 });
 
 // ---------------------------------------------------------------------------
-// ade.jobs.submit: project inheritance + non-UI gate cap
+// ade.jobs.submit: project inheritance
 // ---------------------------------------------------------------------------
 
 describe("ade.jobs.submit project config inheritance", () => {
-  it("inherits all config groups job > template > project > global for a ui ticket", async () => {
-    const { engine, prefs, templates, projectRoot } = await setup({
-      settings: { defaultMaxDebateRounds: 2 },
-    });
+  it("takes documents and models from the job, its template, then the project", async () => {
+    const { engine, prefs, templates, projectRoot } = await setup();
     engine.setQueuePaused(true); // keep every job queued & unstarted
-
     prefs.save({
       projectId: "prj_repo",
       projectName: "repo",
       rootPath: projectRoot,
       knowledgePaths: ["/proj-docs"],
-      referenceUrls: ["https://proj.example.com/spec"],
-      debate: { maxDebateRounds: 5 },
-      execution: { gatePolicy: "full_auto", maxAutoConcurrency: 3 },
-      docScan: { docMaxFiles: 40 },
-      memory: { hindsightEnabled: false, graphifyEnabled: false },
       models: { executor: { providerId: MODEL_ALT, provider: "antigravity", model: "gemini-4-hydrogen-ultra" } },
     });
     templates.save({
@@ -401,123 +393,37 @@ describe("ade.jobs.submit project config inheritance", () => {
       projectId: "prj_repo",
       instructions: "",
       knowledgePaths: ["/tpl-docs"],
-      referenceUrls: ["https://tpl.example.com"],
-      configOverrides: { maxDebateRounds: 6 },
+      configOverrides: { criticProvider: "tpl/model", executorProvider: "tpl/model" },
     });
+    const submit = (extra: Partial<SubmitJobInput>) =>
+      engine.submitJob({ goal: "Build the thing", projectId: "prj_repo", source: "ui", knowledgePaths: [], ...extra });
 
-    const { run } = await engine.submitJob({
-      goal: "Build the thing",
-      projectId: "prj_repo",
-      source: "ui",
-      priority: 7,
-      knowledgePaths: ["/job-docs", "/proj-docs"], // deduped against project paths
-      referenceUrls: [],
-    });
+    const { run } = await submit({ priority: 7, knowledgePaths: ["/job-docs", "/proj-docs"] });
     expect(run.status).toBe("queued");
-    expect(run.intake).toMatchObject({ source: "ui", priority: 7, gatePolicy: "full_auto" });
-    // project layer beats global defaults
-    expect(run.config.maxDebateRounds).toBe(5);
-    expect(run.config.maxAutoConcurrency).toBe(3);
-    expect(run.config.docMaxFiles).toBe(40);
-    expect(run.config.memory?.hindsightEnabled).toBe(false);
+    expect(run.intake).toMatchObject({ source: "ui", priority: 7 });
     expect(run.config.executorProvider).toBe(MODEL_ALT);
-    // ui source is never capped: full_auto survives
-    expect(run.config.requirePlanApproval).toBe(false);
-    expect(run.config.requireFinalApproval).toBe(false);
-    // doc strings: project then job, deduplicated (this job has no template)
     expect(run.knowledgePaths).toEqual(["/proj-docs", "/job-docs"]);
-    expect(run.referenceUrls).toEqual(["https://proj.example.com/spec"]);
 
-    // template layer beats project layer
-    const { run: templated } = await engine.submitJob({
-      goal: "Build the other thing",
-      projectId: "prj_repo",
-      template: "Deep Feature",
-      source: "ui",
-      knowledgePaths: [],
-      referenceUrls: [],
-    });
-    expect(templated.config.maxDebateRounds).toBe(6);
+    const { run: templated } = await submit({ template: "Deep Feature" });
     expect(templated.intake?.templateName).toBe("Deep Feature");
-    // template doc strings join the project layer for templated jobs
+    expect(templated.config.executorProvider).toBe("tpl/model");
     expect(templated.knowledgePaths).toEqual(["/proj-docs", "/tpl-docs"]);
-    expect(templated.referenceUrls).toEqual(["https://proj.example.com/spec", "https://tpl.example.com"]);
 
-    // job layer beats template and project
-    const { run: jobOverride } = await engine.submitJob({
-      goal: "Build the third thing",
-      projectId: "prj_repo",
-      template: "Deep Feature",
-      source: "ui",
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { maxDebateRounds: 1 },
-    });
-    expect(jobOverride.config.maxDebateRounds).toBe(1);
+    const { run: own } = await submit({ template: "Deep Feature", configOverrides: { executorProvider: "job/model" } });
+    expect(own.config).toMatchObject({ executorProvider: "job/model", criticProvider: "tpl/model" });
 
-    // Template/job doc strings are per-run: they must NOT be persisted back
-    // into the project's saved prefs (only the project layer is remembered).
-    const savedPrefs = prefs.get("prj_repo");
-    expect(savedPrefs?.knowledgePaths).toEqual(["/proj-docs"]);
-    expect(savedPrefs?.referenceUrls).toEqual(["https://proj.example.com/spec"]);
+    // Documents of a template or a job are not written back into the project's own record.
+    expect(prefs.get("prj_repo")?.knowledgePaths).toEqual(["/proj-docs"]);
   });
 
-  it("falls back to findByRootPath when projectId has no saved prefs", async () => {
+  it("finds the project's record by its folder when it was saved under another id", async () => {
     const { engine, prefs, projectRoot } = await setup();
     engine.setQueuePaused(true);
+    prefs.save({ projectId: "prj_legacy", projectName: "repo", rootPath: projectRoot, knowledgePaths: ["/legacy-docs"] });
 
-    // Prefs saved under a legacy/different projectId but the same rootPath.
-    prefs.save({
-      projectId: "prj_legacy",
-      projectName: "repo",
-      rootPath: projectRoot,
-      knowledgePaths: ["/legacy-docs"],
-      execution: { gatePolicy: "manual" },
-    });
-
-    const { run } = await engine.submitJob({
-      goal: "Job on path-only project",
-      projectId: "prj_repo",
-      source: "ui",
-      knowledgePaths: [],
-      referenceUrls: [],
-    });
-    // The rootPath fallback found prj_legacy's prefs: gate policy and doc
-    // strings are inherited even though get("prj_repo") missed.
-    expect(run.intake?.gatePolicy).toBe("manual");
-    expect(run.config.requirePlanApproval).toBe(true);
+    const { run } = await engine.submitJob({ goal: "Job on path-only project", projectId: "prj_repo", source: "ui", knowledgePaths: [] });
     expect(run.knowledgePaths).toContain("/legacy-docs");
     engine.cancelRun(run.id);
-  });
-
-  it("caps non-UI intake gate policies at intakeMaxGatePolicy", async () => {
-    const { engine, prefs, projectRoot, store } = await setup();
-    engine.setQueuePaused(true);
-
-    prefs.save({
-      projectId: "prj_repo",
-      projectName: "repo",
-      rootPath: projectRoot,
-      execution: { gatePolicy: "full_auto" },
-    });
-
-    for (const source of ["rpc", "agent_tool", "inbox_folder", "file_import"] as const) {
-      const { run } = await engine.submitJob({
-        goal: `Job via ${source}`,
-        projectId: "prj_repo",
-        source,
-        knowledgePaths: [],
-        referenceUrls: [],
-      });
-      // full_auto requested by the project, capped to the default review_plan.
-      expect(run.intake?.gatePolicy, source).toBe("review_plan");
-      expect(run.config.requirePlanApproval, source).toBe(true);
-      expect(run.config.finalAutoApproveIfGreen, source).toBe(true);
-      expect(
-        store.get(run.id)?.logs.some((l) => l.message.includes("lowered from full_auto to review_plan")),
-        source,
-      ).toBe(true);
-    }
   });
 });
 
@@ -528,13 +434,12 @@ describe("ade.jobs.submit project config inheritance", () => {
 describe("role providerModel forwarding", () => {
   async function runCompletedJob(modelsConfig: Record<string, unknown>) {
     const { engine, store, prefs, projectRoot, createdAgents } = await setup({
-      settings: { deliveryMode: "branch" },
+      settings: { },
     });
     prefs.save({
       projectId: "prj_repo",
       projectName: "repo",
       rootPath: projectRoot,
-      execution: { gatePolicy: "full_auto" },
       models: modelsConfig as never,
     });
 
@@ -543,7 +448,6 @@ describe("role providerModel forwarding", () => {
       projectId: "prj_repo",
       source: "ui",
       knowledgePaths: [],
-      referenceUrls: [],
     });
     const done = await waitFor(
       () => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null),
@@ -596,7 +500,6 @@ describe("TODO ticket editing", () => {
       source: "ui",
       priority: 1,
       knowledgePaths: [],
-      referenceUrls: [],
     });
     const high = await engine.submitJob({
       goal: "High priority ticket",
@@ -604,7 +507,6 @@ describe("TODO ticket editing", () => {
       source: "ui",
       priority: 9,
       knowledgePaths: [],
-      referenceUrls: [],
     });
     expect(store.get(low.run.id)?.status).toBe("queued");
     expect(engine.getQueueState().waitingRunIds).toEqual([high.run.id, low.run.id]);
@@ -647,15 +549,7 @@ describe("TODO ticket editing", () => {
         { workspaceId: "wks_full", cwd: projectRoot, name: "repo", projectName: "repo", isGit: true, targetRole: "full" },
       ],
       knowledgePaths: [],
-      referenceUrls: [],
       config: {
-        maxDebateRounds: 3,
-        requirePlanApproval: false,
-        requireFinalApproval: false,
-        approvalTimeoutMinutes: 0,
-        onPlanTimeout: "auto_approve",
-        onFinalTimeout: "auto_approve",
-        autoCreateWorktree: false,
         proposerProvider: "auto",
         criticProvider: "auto",
         executorProvider: "auto",
@@ -710,10 +604,9 @@ describe("TODO ticket editing", () => {
         { workspaceId: "wks_full", cwd: projectRoot, name: "repo", projectName: "repo", isGit: true, targetRole: "full" },
       ],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
+      configOverrides: { },
     });
-    await waitFor(() => store.get(active.id)?.status === "awaiting_plan_approval", 5000, "plan gate");
+    await waitFor(() => store.get(active.id)?.status !== "queued", 5000, "start");
     await expect(engine.updateRun({ runId: active.id, title: "nope" })).rejects.toThrow(/Cannot update run/);
     engine.cancelRun(active.id);
   }, 15000);
@@ -726,10 +619,9 @@ describe("TODO ticket editing", () => {
       projectId: "prj_repo",
       source: "ui",
       knowledgePaths: [],
-      referenceUrls: [],
     });
     await expect(engine.updateRun({ runId: run.id, targets: [] as never })).rejects.toThrow(/only title, goal and priority/);
-    await expect(engine.updateRun({ runId: run.id, configOverrides: { maxDebateRounds: 1 } })).rejects.toThrow(
+    await expect(engine.updateRun({ runId: run.id, configOverrides: { } })).rejects.toThrow(
       /only title, goal and priority/,
     );
     // Goal validation still applies.
@@ -739,71 +631,23 @@ describe("TODO ticket editing", () => {
 });
 
 // ---------------------------------------------------------------------------
-// ensureProjectMemory honors the run's merged memory config (job/template
-// overrides), not just project prefs + global settings.
+// The memory probe of a run
 // ---------------------------------------------------------------------------
 
-describe("project memory probe honors run memory overrides", () => {
-  it("job-level memory overrides reach ensureProjectMemory", async () => {
-    // Every memory endpoint is unreachable: without the override the probe
-    // records a failed bank check; with hindsightEnabled=false it records
-    // "disabled" and never calls fetch for the bank.
+describe("project memory probe", () => {
+  it("records what went wrong and never stops the job", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
         throw new Error("connection refused");
       }),
     );
-    const { engine, store, memoryStatus } = await setup({
-      settings: {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        hindsightUrl: "http://127.0.0.1:9/mcp/memory/",
-        graphifyEnabled: false,
-        deliveryMode: "branch",
-      },
-    });
+    const { engine, store, memoryStatus } = await setup({ settings: { hindsightUrl: "http://127.0.0.1:9/mcp/memory/" } });
     await engine.start();
-
-    // Run A: no memory override → probe hits the unreachable bank. full_auto
-    // skips the plan gate so the run can complete.
-    const a = await engine.submitJob({
-      goal: "Memory probe A",
-      projectId: "prj_repo",
-      source: "ui",
-      gatePolicy: "full_auto",
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: {},
-    });
-    await waitFor(
-      () => (store.get(a.run.id)?.status === "completed" ? store.get(a.run.id) : null),
-      15000,
-      "run A completed",
-    );
-    const statusA = memoryStatus.get("prj_repo");
-    expect(statusA?.hindsight?.init).toBe("failed");
-    expect(statusA?.hindsight?.bankCheck).toBe("error");
-
-    // Run B: job-level override disables Hindsight for this run only.
-    const b = await engine.submitJob({
-      goal: "Memory probe B",
-      projectId: "prj_repo",
-      source: "ui",
-      gatePolicy: "full_auto",
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { memory: { hindsightEnabled: false } },
-    });
-    await waitFor(
-      () => (store.get(b.run.id)?.status === "completed" ? store.get(b.run.id) : null),
-      15000,
-      "run B completed",
-    );
-    const statusB = memoryStatus.get("prj_repo");
-    expect(statusB?.hindsight?.init).toBeUndefined();
-    expect(statusB?.hindsight?.note).toContain("disabled");
-  }, 40000);
+    const { run } = await engine.submitJob({ goal: "Memory probe", projectId: "prj_repo", source: "ui", knowledgePaths: [] });
+    await waitFor(() => store.get(run.id)?.status === "completed", 15000, "run completed");
+    expect(memoryStatus.get("prj_repo")?.hindsight).toMatchObject({ init: "failed", bankCheck: "error" });
+  }, 20000);
 });
 
 // ---------------------------------------------------------------------------
@@ -821,7 +665,6 @@ describe("queue reorder (drag-and-drop)", () => {
         source: "ui",
         priority,
         knowledgePaths: [],
-        referenceUrls: [],
       });
     const a = await mk("Ticket A", 5);
     const b = await mk("Ticket B", 5);
@@ -867,7 +710,6 @@ describe("queue reorder (drag-and-drop)", () => {
       source: "ui",
       priority: 3,
       knowledgePaths: [],
-      referenceUrls: [],
     });
     const high = await engine.submitJob({
       goal: "High tier",
@@ -875,7 +717,6 @@ describe("queue reorder (drag-and-drop)", () => {
       source: "ui",
       priority: 7,
       knowledgePaths: [],
-      referenceUrls: [],
     });
     await waitFor(() => (engine.getQueueState().waitingRunIds.length === 2 ? true : null), 5000, "two waiters");
     expect(engine.getQueueState().waitingRunIds).toEqual([high.run.id, low.run.id]);
@@ -954,7 +795,6 @@ describe("queue reorder (drag-and-drop)", () => {
         source: "ui",
         priority: 5,
         knowledgePaths: [],
-        referenceUrls: [],
       });
     const gated = await mk("Gate me");
     const plain = await mk("Plain queued");
@@ -964,17 +804,20 @@ describe("queue reorder (drag-and-drop)", () => {
     const canceled = engine.cancelRun(plain.run.id, "queued");
     expect(canceled?.status).toBe("canceled");
 
-    // Stale card: the gate is "plan", so a decision expecting "final" is rejected.
+    // Stale card: a decision about the result of a run that waits for something else is rejected.
     store.mutate(gated.run.id, (r) => {
-      r.status = "awaiting_plan_approval";
+      r.status = "awaiting_final_approval";
       r.pendingGate = { kind: "plan", requestedAt: new Date().toISOString(), summary: "Plan ready" };
     });
     expect(() =>
       engine.resolveApproval({ runId: gated.run.id, decision: "approve", expectedGateKind: "final" }),
     ).toThrow(/gate kind changed/i);
-    // Matching kind passes the guard.
+    // The question the person saw is still open.
+    store.mutate(gated.run.id, (r) => {
+      r.pendingGate = { kind: "final", requestedAt: new Date().toISOString(), summary: "Result ready" };
+    });
     expect(() =>
-      engine.resolveApproval({ runId: gated.run.id, decision: "revise", note: "smaller", expectedGateKind: "plan" }),
+      engine.resolveApproval({ runId: gated.run.id, decision: "revise", note: "smaller", expectedGateKind: "final" }),
     ).not.toThrow();
     engine.cancelRun(gated.run.id);
   }, 15000);
@@ -1037,7 +880,6 @@ describe("ade.loop.ping", () => {
       projectId: "prj_repo",
       source: "ui",
       knowledgePaths: [],
-      referenceUrls: [],
     });
     expect(store.get(run.id)?.status).toBe("queued");
 

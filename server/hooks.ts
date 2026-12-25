@@ -11,7 +11,6 @@ import { z } from "zod";
 import type { PaseoApi } from "@getpaseo/client";
 import {
   type AdeRun,
-  GatePolicySchema,
   isExecutionTarget,
   normalizeCommitType,
   type QueueState,
@@ -33,9 +32,16 @@ import {
   tokenizeShell,
   type SetupPermissionVerdict,
 } from "./gates/quality-gates";
+import { finishedTreesOf, isAllowedCleanup, ownTreesOf } from "./engine/cleanup-guard";
+import { resultLines } from "./engine/run-delivery";
 import type { AdeRunStore } from "./store";
 
 type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
+
+const CLEANUP_RULE =
+  "Allowed is only `rm -rf` with literal paths (no variables or wildcards) of caches, build output and surplus documents inside your worktree, and of worktrees of finished ADE jobs.";
+/** Agents that work unattended ask for no permission, so the guard below never sees their commands: they are told as well. */
+const SAFETY_HINT = ` Never run a destructive command: forced recursive rm, git push --force, git reset --hard, git clean -fd, mkfs, dd. ${CLEANUP_RULE}`;
 
 const FILE_MUTATING_TOOL_NAMES = new Set([
   "write",
@@ -135,13 +141,22 @@ export function extractShellCommands(request: PermissionRequest): string[] {
   return commands;
 }
 
-export function findDestructiveCommand(request: PermissionRequest): string | null {
+export function findDestructiveCommand(request: PermissionRequest, isAllowed: (command: string) => boolean = () => false): string | null {
   for (const cmd of extractShellCommands(request)) {
-    if (DESTRUCTIVE_COMMAND_PATTERNS.some((pattern) => pattern.test(cmd))) {
+    if (DESTRUCTIVE_COMMAND_PATTERNS.some((pattern) => pattern.test(cmd)) && !isAllowed(cmd)) {
       return cmd;
     }
   }
   return null;
+}
+
+/** Directories a shell request says it runs in. */
+function shellCwdsOf(request: PermissionRequest): string[] {
+  const { detail, input } = request;
+  const inputCwd = (input as Record<string, unknown> | undefined)?.cwd;
+  return [detail?.type === "shell" ? detail.cwd : undefined, inputCwd]
+    .map((cwd) => (typeof cwd === "string" ? cwd.trim() : ""))
+    .filter(Boolean);
 }
 
 function normalizeToolLeaf(name: string): string {
@@ -341,12 +356,16 @@ export function describeRunForAgent(
   const depNames = depIds.map((id) => resolveTitle(id) ?? id);
   const lines = [
     `Run ${run.id} — "${run.title}"`,
-    `Status: ${run.status}${position >= 0 ? ` (position ${position + 1} in queue)` : ""}${run.pendingGate ? ` — waiting for ${run.pendingGate.kind} approval in the ADE screen` : ""}`,
+    `Status: ${run.status}${position >= 0 ? ` (position ${position + 1} in queue)` : ""}${run.pendingGate ? " — waiting for the person to decide about the result in the ADE screen" : ""}`,
   ];
+  const asking = run.status === "executing" ? (run.flows?.flows.filter(({ phase }) => phase === "asking") ?? []) : [];
+  for (const { id, question } of asking) lines.push(`Waiting for the person's answer about ${id}: ${question?.text.split("\n")[0] ?? ""}`);
   if (depNames.length > 0) {
     lines.push(`Waiting on: ${depNames.join(", ")}`);
   }
-  if (run.intake) lines.push(`Priority ${run.intake.priority}, gate policy ${run.intake.gatePolicy ?? "run config"}`);
+  if (run.intake) lines.push(`Priority ${run.intake.priority}`);
+  const result = resultLines(run);
+  if (result.length > 0) lines.push("Result:", ...result.map((line) => `- ${line}`));
   if (run.executions.length > 0) {
     lines.push("Tasks:");
     for (const ex of run.executions) {
@@ -512,7 +531,7 @@ export function registerAdeHooks(
     name: "ade_submit_job",
     title: "Queue an ADE job",
     description:
-      "Hand a piece of work to ADE (Autonomous Debate). ADE queues it and later runs its own full flow in a new worktree: read docs, debate a plan, wait for plan approval (depending on the gate policy), execute with review, and report. Use when the user asks to give/queue/delegate work to ADE. Returns the run id; check progress with ade_job_status.",
+      "Hand a piece of work to ADE (Autonomous Debate). ADE queues it and later runs its own full flow in a new worktree: read docs, cut the work into small flows, debate, code and test them, run the final tests and commit the result on a local branch. Nobody approves in between: ADE decides rounds and parallel work itself and asks the person only what the documents leave open or when a test stays red. Use when the user asks to give/queue/delegate work to ADE. Returns the run id; check progress and the result branch with ade_job_status.",
     input: z.object({
       goal: z.string().min(1).max(20_000).describe("What ADE should achieve, with all context the user gave."),
       title: z.string().max(120).optional().describe("Short title for the job."),
@@ -527,10 +546,6 @@ export function registerAdeHooks(
         .max(RUN_PRIORITY_MAX)
         .optional()
         .describe("0–9, higher starts sooner. Default 5."),
-      gatePolicy: GatePolicySchema.optional().describe(
-        "manual (human approves plan and result), review_plan (human approves the list of flows; result auto-approved when all tests pass), auto_if_green (no plan approval; result auto-approved when green), full_auto (no gates). Default: ADE setting. Jobs from agents are capped by the ADE setting intakeMaxGatePolicy (default review_plan); a higher request is lowered.",
-      ),
-      referenceUrls: z.array(z.string().url()).max(10).optional().describe("HTTP(S) references ADE should read."),
       template: z
         .string()
         .max(80)
@@ -560,12 +575,10 @@ export function registerAdeHooks(
             ...(input.title ? { title: input.title } : {}),
             projectPath: input.projectPath ?? agent.cwd,
             ...(input.priority !== undefined ? { priority: input.priority } : {}),
-            ...(input.gatePolicy ? { gatePolicy: input.gatePolicy } : {}),
             ...(input.template ? { template: input.template } : {}),
             ...(commitType ? { commitType } : {}),
             ...(input.dependsOn?.length ? { dependsOn: input.dependsOn } : {}),
             knowledgePaths: [],
-            referenceUrls: input.referenceUrls ?? [],
             submittedBy: `agent ${agent.title ?? agent.id}`,
             source: "agent_tool",
           },
@@ -584,7 +597,7 @@ export function registerAdeHooks(
     name: "ade_import_jobs",
     title: "Import jobs into ADE",
     description:
-      "Queue every job listed in a JSON, CSV or Markdown file (one job per array item / row / `## ` section; fields title, goal or description, type such as feat/fix/chore, priority, gate). All rows are validated first; if any is invalid nothing is queued. Use when the user gives ADE a file of issues or tasks.",
+      "Queue every job listed in a JSON, CSV or Markdown file (one job per array item / row / `## ` section; fields title, goal or description, type such as feat/fix/chore, priority). All rows are validated first; if any is invalid nothing is queued. Use when the user gives ADE a file of issues or tasks.",
     input: z.object({
       path: z.string().min(1).describe("Path of the job file on this machine (absolute, or relative to this agent's working directory)."),
       projectPath: z
@@ -641,7 +654,7 @@ export function registerAdeHooks(
       const unfinished = store.listUnfinished();
       if (unfinished.length === 0) return { text: "The ADE queue is empty: no unfinished runs." };
       const header = queue
-        ? `Queue ${queue.paused ? `PAUSED (${queue.pausedReason ?? "by user"})` : "running"}: ${queue.activeRunIds.length}/${queue.maxActiveRuns} working, ${queue.waitingRunIds.length} waiting, ${queue.gateRunIds.length} at approval gates.`
+        ? `Queue ${queue.paused ? `PAUSED (${queue.pausedReason ?? "by user"})` : "running"}: ${queue.activeRunIds.length}/${queue.maxActiveRuns} working, ${queue.waitingRunIds.length} waiting, ${queue.gateRunIds.length} waiting for a person's decision.`
         : "ADE engine not started yet.";
       return {
         text: [
@@ -859,8 +872,8 @@ export function registerAdeHooks(
         : role === "proposer" || role === "critic"
           ? `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Do not edit files during the debate phase; ground all reasoning in documentation.${memoryHint}`
           : role === "prover"
-            ? `You are acting as ADE PROVER for run ${runId}. Work only inside the formal model folder${formalRoot ? ` ${formalRoot}` : ""}; never edit antt-project.json; use the ade_antt_check tool to check your work.${memoryHint}`
-            : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${formalRoot ? ` The proved formal model in ${formalRoot} is read-only for you.` : ""}${memoryHint}`;
+            ? `You are acting as ADE PROVER for run ${runId}. Work only inside the formal model folder${formalRoot ? ` ${formalRoot}` : ""}; never edit antt-project.json; use the ade_antt_check tool to check your work.${SAFETY_HINT}${memoryHint}`
+            : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${formalRoot ? ` The proved formal model in ${formalRoot} is read-only for you.` : ""}${SAFETY_HINT}${memoryHint}`;
     const skill = role === "prover" ? await readSkill() : "";
     const promptAdditions = [roleHint, ...(skill ? [`# AnTT skill reference\n\n${skill}`] : [])];
 
@@ -905,28 +918,26 @@ export function registerAdeHooks(
       const run = store.findRunByAgentId(event.agent.id);
       if (!run) return;
 
-      const settingsState = await settings.read();
-      const s = settingsState.status === "ready" ? settingsState.values : null;
-      const guardEnabled = s ? s.autoGuardPermissions !== false : true;
+      const shellCwds = shellCwdsOf(event.request);
+      const ownTrees = ownTreesOf(run);
 
-      // 1. Destructive command guard always denies matched patterns when enabled
-      const destructiveCmd = findDestructiveCommand(event.request);
+      // 1. Destructive commands are always denied, except for cleaning up the job's own leftovers.
+      const destructiveCmd = findDestructiveCommand(event.request, (command) =>
+        isAllowedCleanup(command, { cwd: shellCwds[0] ?? event.agent.cwd, ownTrees, finishedTrees: finishedTreesOf(store.listRuns()) }),
+      );
       if (destructiveCmd) {
-        if (guardEnabled) {
-          await context.paseo.agents.ref(event.agent.id).respondToPermission({
-            requestId: event.request.id,
-            response: {
-              behavior: "deny",
-              message:
-                "Blocked by ADE Semi-Auto Safety Guard: destructive command requires manual user action.",
-            },
-          });
-          store.appendLog(
-            run.id,
-            "warn",
-            `Blocked destructive command on agent ${event.agent.title ?? event.agent.id}: ${destructiveCmd}`,
-          );
-        }
+        await context.paseo.agents.ref(event.agent.id).respondToPermission({
+          requestId: event.request.id,
+          response: {
+            behavior: "deny",
+            message: `Blocked by the ADE safety guard: destructive command. ${CLEANUP_RULE}`,
+          },
+        });
+        store.appendLog(
+          run.id,
+          "warn",
+          `Blocked destructive command on agent ${event.agent.title ?? event.agent.id}: ${destructiveCmd}`,
+        );
         return;
       }
 
@@ -939,21 +950,14 @@ export function registerAdeHooks(
           event.agent.cwd,
         );
         if (violation) {
-          if (guardEnabled) {
-            await context.paseo.agents.ref(event.agent.id).respondToPermission({
-              requestId: event.request.id,
-              response: { behavior: "deny", message: `Blocked by ADE formal guard: ${violation}` },
-            });
-            store.appendLog(run.id, "warn", `Blocked formal-model edit by ${event.agent.title ?? event.agent.id}: ${violation}`);
-          }
+          await context.paseo.agents.ref(event.agent.id).respondToPermission({
+            requestId: event.request.id,
+            response: { behavior: "deny", message: `Blocked by ADE formal guard: ${violation}` },
+          });
+          store.appendLog(run.id, "warn", `Blocked formal-model edit by ${event.agent.title ?? event.agent.id}: ${violation}`);
           return;
         }
       }
-
-      const permissionMode =
-        run.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
-      const autoApproveEnabled = s ? s.autoApprovePermissions !== false : true;
-      if (permissionMode === "provider_default" || !autoApproveEnabled) return;
 
       // 3. Unattended runs: nobody answers a plan-exit or a question, so the turn would stall
       // forever. Deny with an instruction to carry on (read-only roles stay in plan mode).
@@ -1000,14 +1004,6 @@ export function registerAdeHooks(
         }
       } else {
         // For shell requests with an explicit cwd, also ensure the cwd stays inside allowed roots.
-        const shellCwds: string[] = [];
-        if (event.request.detail?.type === "shell" && event.request.detail.cwd?.trim()) {
-          shellCwds.push(event.request.detail.cwd.trim());
-        }
-        const inputCwd = (event.request.input as Record<string, unknown> | undefined)?.cwd;
-        if (typeof inputCwd === "string" && inputCwd.trim()) {
-          shellCwds.push(inputCwd.trim());
-        }
         if (shellCwds.length > 0 && !arePathsWithinRoots(shellCwds, allowedRoots, baseCwd)) {
           return;
         }

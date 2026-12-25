@@ -22,9 +22,8 @@ import {
   stagedRemovalsFromStatusZ,
 } from "../server/continuous-extras";
 import { AdeDebateEngine, isRunGreen } from "../server/debate-engine";
-import { capGatePolicy, gatePolicyConfig, withoutGateFields } from "../server/scheduler";
 import { inboxJobFromText } from "../server/jobs/inbox";
-import { BUILT_IN_TEMPLATES, JobTemplateStore, mergeTemplateConfig } from "../server/jobs/job-templates";
+import { BUILT_IN_TEMPLATES, JobTemplateStore } from "../server/jobs/job-templates";
 import { AdeRunStore } from "../server/store";
 import { type AdeRun, submitJobRpc } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";
@@ -63,15 +62,7 @@ function run(overrides: Partial<AdeRun> = {}): AdeRun {
     updatedAt: now,
     targets: [{ workspaceId: "wks_1", cwd: "/w/a", name: "a", projectName: "repo", isGit: true, targetRole: "full" }],
     knowledgePaths: [],
-    referenceUrls: [],
     config: {
-      maxDebateRounds: 1,
-      requirePlanApproval: false,
-      requireFinalApproval: true,
-      approvalTimeoutMinutes: 0,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -162,10 +153,8 @@ describe("delivery", () => {
 
   it("commits locally on ade/* branches with a Conventional Commits message, never pushes", async () => {
     const r = run({ createdWorkspaceIds: ["wks_1"], executions: [exec("Add thing", [])] });
-    expect(await deliverRun(r, "branch")).toEqual([]);
-
     const commit = fakeExec("ade/abc-repo", true);
-    const [c] = await deliverRun(r, "commit", commit.fn);
+    const [c] = await deliverRun(r, commit.fn);
     expect(c).toMatchObject({ cwd: "/w/a", branch: "ade/abc-repo", commit: "abc1234", message: "feat: Run A" });
     expect(commit.calls).toContain("git add -A -- a.ts");
     expect(commit.calls.some((x) => x.startsWith("git commit -m feat: Run A"))).toBe(true);
@@ -173,19 +162,19 @@ describe("delivery", () => {
 
     // Clean worktree whose branch has no commits of its own: nothing to commit.
     const clean = fakeExec("ade/abc-repo", false, 0);
-    const [n] = await deliverRun(r, "commit", clean.fn);
+    const [n] = await deliverRun(r, clean.fn);
     expect(n).toMatchObject({ skipped: "nothing to commit" });
     expect(clean.calls.some((x) => x.startsWith("git commit"))).toBe(false);
 
     // Clean, but an agent already committed on the branch: report that commit, add none.
     const own = fakeExec("ade/abc-repo", false, 2);
-    const [o] = await deliverRun(r, "commit", own.fn);
+    const [o] = await deliverRun(r, own.fn);
     expect(o).toMatchObject({ commit: "abc1234" });
     expect(o!.skipped).toBeUndefined();
     expect(own.calls.some((x) => x.startsWith("git commit"))).toBe(false);
 
     const main = fakeExec("main", true);
-    const [m] = await deliverRun(r, "commit", main.fn);
+    const [m] = await deliverRun(r, main.fn);
     expect(m!.skipped).toMatch(/not an ADE branch/);
     expect(main.calls.some((x) => x.startsWith("git commit"))).toBe(false);
     expect(commitMessage(r)).toContain("ADE run: run_a");
@@ -269,7 +258,7 @@ describe("delivery safety", () => {
 
     // Run ade-mxyo3lkr-0vwjr: moved files into server/jobs/, and `git add` of the old path failed.
     const renamed = fake("R  server/jobs/inbox.ts\0server/inbox.ts\0 M a.ts\0");
-    const [c] = await deliverRun(r, "commit", renamed.fn);
+    const [c] = await deliverRun(r, renamed.fn);
     expect(c).toMatchObject({ commit: "abc1234" });
     expect(c!.error).toBeUndefined();
     expect(renamed.calls).toContain("git add -A -- server/jobs/inbox.ts a.ts");
@@ -277,7 +266,7 @@ describe("delivery safety", () => {
 
     // Only a staged deletion: nothing to add, the commit still records it.
     const removed = fake("D  gone.ts\0");
-    const [d] = await deliverRun(r, "commit", removed.fn);
+    const [d] = await deliverRun(r, removed.fn);
     expect(d).toMatchObject({ commit: "abc1234" });
     expect(removed.calls.some((x) => x.startsWith("git add"))).toBe(false);
     expect(removed.calls.some((x) => x.startsWith("git commit"))).toBe(true);
@@ -304,7 +293,7 @@ describe("delivery safety", () => {
       targets: [{ workspaceId: "wks_1", cwd, name: "a", projectName: "repo", isGit: true, targetRole: "full" }],
       executions: [exec("t", [], { targetCwd: cwd })],
     });
-    const [entry] = await deliverRun(r, "commit");
+    const [entry] = await deliverRun(r);
     expect(entry!.error).toBeUndefined();
     expect(entry!.commit).toBeTruthy();
     const { stdout } = await git("show", "--name-status", "--format=", "HEAD");
@@ -326,7 +315,7 @@ describe("delivery safety", () => {
       return { stdout: "", stderr: "" };
     };
     const r = run({ createdWorkspaceIds: ["wks_1"], targets: [{ workspaceId: "wks_1", cwd, name: "a", projectName: "repo", isGit: true, targetRole: "full" }], executions: [exec("t", [], { targetCwd: cwd })] });
-    const [entry] = await deliverRun(r, "commit", fn);
+    const [entry] = await deliverRun(r, fn);
     expect(entry).toMatchObject({ commit: "abc1234", excluded: [".env", "big.bin"] });
     expect(calls).toContain("git add -A -- src/a.ts .env.example");
     expect(calls.some((c) => c === "git add -A")).toBe(false);
@@ -338,25 +327,12 @@ describe("delivery safety", () => {
       if (cmd === "git" && args[0] === "commit") throw new Error("must not commit");
       return { stdout: "", stderr: "" };
     };
-    const [skipped] = await deliverRun(r, "commit", onlySecrets);
+    const [skipped] = await deliverRun(r, onlySecrets);
     expect(skipped).toMatchObject({ skipped: "only excluded files changed", excluded: [".env"] });
   });
 });
 
-describe("gate policy", () => {
-  it("caps the automation of a policy and strips gate fields from overrides", () => {
-    expect(capGatePolicy("full_auto", "review_plan")).toBe("review_plan");
-    expect(capGatePolicy("auto_if_green", "review_plan")).toBe("review_plan");
-    expect(capGatePolicy("manual", "review_plan")).toBe("manual");
-    expect(capGatePolicy("full_auto", "full_auto")).toBe("full_auto");
-    expect(capGatePolicy("yolo" as never, "review_plan")).toBe("review_plan");
-    // An RPC call that does not name its source is capped like other non-UI jobs (AnTT G11).
-    expect(submitJobRpc.input.parse({ goal: "g", projectPath: "/p" }).source).toBe("rpc");
-    expect(
-      withoutGateFields({ requirePlanApproval: false, requireFinalApproval: false, approvalTimeoutMinutes: 5, onPlanTimeout: "auto_approve" as const, maxDebateRounds: 2 }),
-    ).toEqual({ maxDebateRounds: 2 });
-  });
-
+describe("result", () => {
   it("is green only when every flow and the final tests passed (AnTT cex-green-without-review)", () => {
     const task = { id: "t", title: "t", description: "", targetCwd: "/w/a", acceptanceCriteria: [], dependsOn: [] };
     const final = { status: "passed", round: 1, steps: [] };
@@ -372,21 +348,18 @@ describe("templates", () => {
     const dir = await tmp();
     const store = new JobTemplateStore(path.join(dir, "t.json"));
     await store.init();
-    const global = store.save({ name: "Docs pass", description: "", instructions: "Docs only", knowledgePaths: [], referenceUrls: [], configOverrides: {} });
-    store.save({ name: "Repo special", description: "", projectId: "prj_1", instructions: "", knowledgePaths: [], referenceUrls: [], configOverrides: {} });
+    const global = store.save({ name: "Docs pass", description: "", instructions: "Docs only", knowledgePaths: [], configOverrides: {} });
+    store.save({ name: "Repo special", description: "", projectId: "prj_1", instructions: "", knowledgePaths: [], configOverrides: {} });
     expect(store.list("prj_2").map((t) => t.name)).toEqual([...BUILT_IN_TEMPLATES.map((t) => t.name), "Docs pass"]);
     expect(store.list("prj_1").map((t) => t.name)).toContain("Repo special");
     expect(store.resolve("quick fix")?.id).toBe("builtin-quick-fix");
     expect(store.resolve(global.id)?.name).toBe("Docs pass");
     expect(store.resolve("Repo special", "prj_2")).toBeNull();
-    expect(() => store.save({ id: "builtin-chore", name: "x", description: "", instructions: "", knowledgePaths: [], referenceUrls: [], configOverrides: {} })).toThrow(/Built-in/);
+    expect(() => store.save({ id: "builtin-chore", name: "x", description: "", instructions: "", knowledgePaths: [], configOverrides: {} })).toThrow(/Built-in/);
     await store.flush();
     const reloaded = new JobTemplateStore(path.join(dir, "t.json"));
     await reloaded.init();
     expect(reloaded.resolve("Docs pass")?.instructions).toBe("Docs only");
-    expect(mergeTemplateConfig({ verification: { mode: "antt" } }, { })).toEqual({
-      verification: { mode: "antt" },
-    });
   });
 
   it("inbox files can name a template", () => {
@@ -399,7 +372,7 @@ describe("templates", () => {
 // ---------------------------------------------------------------------------
 
 function settingsWith(overrides: Partial<AdeSettings> = {}) {
-  const values = adeSettingsSchema.parse({ memoryEnabled: false, inboxFolderEnabled: false, ...overrides });
+  const values = adeSettingsSchema.parse({ inboxFolderEnabled: false, ...overrides });
   return { async read() { return { status: "ready" as const, revision: "1", values }; }, subscribe() { return () => {}; } };
 }
 
@@ -474,15 +447,14 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     return { engine, store, templates, sent, projectRoot, wsDir, turns: fake.turns };
   }
 
-  it("applies a template's gate policy, config and standing instructions", async () => {
+  it("applies a template's standing instructions", async () => {
     const { engine, projectRoot } = await setup();
-    const { run: r } = await engine.submitJob({ goal: "Fix typo", projectPath: projectRoot, template: "Quick fix", knowledgePaths: [], referenceUrls: [], source: "ui" });
-    expect(r.intake).toMatchObject({ templateId: "builtin-quick-fix", templateName: "Quick fix", gatePolicy: "auto_if_green" });
-    expect(r.config).toMatchObject({ maxDebateRounds: 1, requirePlanApproval: false, finalAutoApproveIfGreen: true });
+    const { run: r } = await engine.submitJob({ goal: "Fix typo", projectPath: projectRoot, template: "Quick fix", knowledgePaths: [], source: "ui" });
+    expect(r.intake).toMatchObject({ templateId: "builtin-quick-fix", templateName: "Quick fix" });
     expect(r.goal).toContain('Standing instructions (template "Quick fix")');
     expect(r.logs.some((l) => l.message.includes('template "Quick fix"'))).toBe(true);
     await expect(
-      engine.submitJob({ goal: "x", projectPath: projectRoot, template: "Nope", knowledgePaths: [], referenceUrls: [], source: "rpc" }),
+      engine.submitJob({ goal: "x", projectPath: projectRoot, template: "Nope", knowledgePaths: [], source: "rpc" }),
     ).rejects.toThrow(/template "Nope" not found/);
     engine.cancelRun(r.id);
   });
@@ -500,7 +472,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
         executions: [exec("x", ["?? README.md"])],
       }),
     );
-    const { run: r } = await engine.submitJob({ goal: "Touch readme", projectPath: projectRoot, gatePolicy: "auto_if_green", knowledgePaths: [], referenceUrls: [], source: "ui" });
+    const { run: r } = await engine.submitJob({ goal: "Touch readme", projectPath: projectRoot, knowledgePaths: [], source: "ui" });
     const held = await waitFor(() => (store.get(r.id)?.pendingGate ? store.get(r.id) : null), 6000);
     expect(held.status).toBe("awaiting_final_approval");
     expect(held.pendingGate?.summary).toContain("Có thể xung đột với lượt chạy ADE khác");
@@ -524,12 +496,12 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
   it("imports a CSV job list: types, priorities, all-or-nothing, re-import by id is a no-op", async () => {
     const { engine, store, projectRoot } = await setup({ maxActiveRuns: 1 });
     engine.setQueuePaused(true);
-    const csv = ["id,title,type,priority,gate,goal", 'T-1,Login crash,bug,8,manual,"Crash on empty password, see log"', "T-2,Dark mode,feature,low,,Add a toggle"].join("\n");
+    const csv = ["id,title,type,priority,goal", 'T-1,Login crash,bug,8,"Crash on empty password, see log"', "T-2,Dark mode,feature,low,Add a toggle"].join("\n");
     const first = await engine.importJobs({ content: csv, projectPath: projectRoot });
     expect(first.deduplicated).toBe(0);
-    expect(first.runs.map((r) => [r.title, r.intake?.commitType, r.intake?.priority, r.intake?.gatePolicy, r.intake?.source])).toEqual([
-      ["Login crash", "fix", 8, "manual", "file_import"],
-      ["Dark mode", "feat", 2, "review_plan", "file_import"],
+    expect(first.runs.map((r) => [r.title, r.intake?.commitType, r.intake?.priority, r.intake?.source])).toEqual([
+      ["Login crash", "fix", 8, "file_import"],
+      ["Dark mode", "feat", 2, "file_import"],
     ]);
     expect(first.runs[0]!.goal).toBe("Crash on empty password, see log");
     expect(first.runs[0]!.intake?.externalUrl).toBe("T-1");
@@ -567,41 +539,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     for (const r of [...fromJson.runs, ...fromMd.runs]) engine.cancelRun(r.id);
   });
 
-  it("lets the gate policy win over template overrides (AnTT cex-manual-no-gates)", async () => {
-    const { engine, templates, projectRoot } = await setup();
-    templates.save({
-      name: "No gates",
-      description: "",
-      instructions: "",
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { requirePlanApproval: false, requireFinalApproval: false, approvalTimeoutMinutes: 5, onPlanTimeout: "auto_approve", maxDebateRounds: 1 },
-    });
-    const { run: r } = await engine.submitJob({ goal: "x", projectPath: projectRoot, template: "No gates", gatePolicy: "manual", knowledgePaths: [], referenceUrls: [], source: "ui" });
-    expect(r.config).toMatchObject({ ...gatePolicyConfig("manual"), maxDebateRounds: 1 });
-  });
-
-  it("lowers the gate policy of agent, file and inbox jobs to the configured cap", async () => {
-    const { engine, store, projectRoot } = await setup({ maxActiveRuns: 1 });
-    engine.setQueuePaused(true);
-    const agent = await engine.submitJob({ goal: "a", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "agent_tool" });
-    expect(agent.run.intake?.gatePolicy).toBe("review_plan");
-    expect(agent.run.config).toMatchObject(gatePolicyConfig("review_plan"));
-    expect(store.get(agent.run.id)!.logs.some((l) => l.message.includes("Gate policy lowered from full_auto to review_plan"))).toBe(true);
-    const tpl = await engine.submitJob({ goal: "b", projectPath: projectRoot, template: "Quick fix", knowledgePaths: [], referenceUrls: [], source: "file_import" });
-    expect(tpl.run.intake?.gatePolicy).toBe("review_plan");
-    const manual = await engine.submitJob({ goal: "c", projectPath: projectRoot, gatePolicy: "manual", knowledgePaths: [], referenceUrls: [], source: "inbox_folder" });
-    expect(manual.run.intake?.gatePolicy).toBe("manual");
-    const ui = await engine.submitJob({ goal: "d", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "ui" });
-    expect(ui.run.intake?.gatePolicy).toBe("full_auto");
-
-    const { engine: open, projectRoot: root2 } = await setup({ intakeMaxGatePolicy: "full_auto" });
-    open.setQueuePaused(true);
-    const allowed = await open.submitJob({ goal: "e", projectPath: root2, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "agent_tool" });
-    expect(allowed.run.intake?.gatePolicy).toBe("full_auto");
-  });
-
-  it("delivers a completed run with deliveryMode commit", async () => {
+  it("commits a completed run locally and reports its branch", async () => {
     const calls: string[] = [];
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
@@ -610,8 +548,8 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
       if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
       return { stdout: "", stderr: "" };
     };
-    const { engine, store, projectRoot } = await setup({ deliveryMode: "commit" }, execFake);
-    const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "ui" });
+    const { engine, store, sent, projectRoot } = await setup({}, execFake);
+    const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, knowledgePaths: [], source: "ui" });
     const done = await waitFor(() => {
       const x = store.get(r.id);
       return x?.deliverySettledAt ? x : null;
@@ -623,26 +561,9 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     expect(calls.some((c) => c.startsWith("git commit -m feat: Ship"))).toBe(true);
     expect(calls.some((c) => c.includes("push"))).toBe(false);
     expect(done.logs.some((l) => l.message.includes('Local commit "feat: Ship"') && l.message.includes("Not pushed."))).toBe(true);
-  });
-
-  it("settles delivery for every deliveryMode: commit commits, other modes only stamp deliverySettledAt", async () => {
-    const gitCalls: string[] = [];
-    const execFake: ExecFn = async (cmd, args) => {
-      gitCalls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/xyz-repo\n", stderr: "" };
-      if (args[0] === "status") return { stdout: " M a\0", stderr: "" };
-      if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
-      return { stdout: "", stderr: "" };
-    };
-    const { engine, store, projectRoot } = await setup({ deliveryMode: "branch" }, execFake);
-    const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, gatePolicy: "full_auto", knowledgePaths: [], referenceUrls: [], source: "ui" });
-    const done = await waitFor(() => {
-      const x = store.get(r.id);
-      return x?.status === "completed" && x.deliverySettledAt ? x : null;
-    }, 6000);
-    expect(done.delivery).toBeUndefined();
-    expect(done.deliverySettledAt).toBeTruthy();
-    expect(gitCalls.filter((c) => /^git (add|commit|push)/.test(c))).toEqual([]);
+    const report = done.forum.posts.find((post) => post.summary.startsWith("Kết quả: "));
+    expect(report?.body).toContain("ade/xyz-repo");
+    expect(sent.at(-1)?.body).toContain("ade/xyz-repo");
   });
 
   it("settleDelivery is single-flight and idempotent; non-completed runs never settle", async () => {
@@ -657,7 +578,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
       if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
       return { stdout: "", stderr: "" };
     };
-    const { engine, store } = await setup({ deliveryMode: "commit" }, execFake);
+    const { engine, store } = await setup({}, execFake);
     store.upsert(
       run({
         id: "run_old",
@@ -696,7 +617,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
       if (args[0] === "rev-parse") return { stdout: "abc1234ffffffffffffffffffffffffffffffffff\n", stderr: "" };
       return { stdout: "", stderr: "" };
     };
-    const { engine, store } = await setup({ deliveryMode: "commit" }, execFake);
+    const { engine, store } = await setup({}, execFake);
     // Crash-recovery case: completed, never delivered, no stamp → the settle at boot must run
     // the real delivery step (commit + commitSha + stamp).
     store.upsert(

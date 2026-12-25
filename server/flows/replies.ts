@@ -1,6 +1,15 @@
 /** Reads what the agents of a flow answer. Every parser returns the problem to send back when it cannot. */
 import { isExecutionTarget, type WorkspaceTargetInput, type WorkspaceTaskPlan } from "../../shared/contracts";
-import { type FlowChecks, FlowChecksSchema, type FlowContract, FlowContractSchema } from "../../shared/flows";
+import {
+  DEFAULT_PARALLEL,
+  type FlowChecks,
+  FlowChecksSchema,
+  type FlowContract,
+  FlowContractSchema,
+  type FlowDifficulty,
+  FlowDifficultySchema,
+  MAX_PARALLEL,
+} from "../../shared/flows";
 import type { FormalProperty } from "../../shared/formal";
 import { normalizeFormalProperties } from "../formal";
 import { argvExe, DANGEROUS_ARGV } from "../process-runner";
@@ -51,8 +60,11 @@ export interface FlowPlan {
   tasks: WorkspaceTaskPlan[];
   checks: FlowChecks;
   setup: string;
-  /** What the documents leave open; the person answers when approving. */
-  questions: string[];
+  /** Business decisions the documents leave open; the flow waits for the person's answer. */
+  questions: { flow: string; text: string }[];
+  difficulty: Map<string, FlowDifficulty>;
+  /** Agents at work at the same time. */
+  parallel: number;
   /** Requirements the code meets already. */
   alreadyDone: string[];
 }
@@ -96,15 +108,25 @@ function flowTask(entry: unknown, targets: readonly WorkspaceTargetInput[]): Wor
   };
 }
 
-export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[], options: { specOff: boolean }): Parsed<FlowPlan> {
+const difficultyOf = (entry: unknown): FlowDifficulty => FlowDifficultySchema.catch("normal").parse(text(record(entry).difficulty).toLowerCase().replace(/[\s-]+/g, "_"));
+
+/** A wrong estimate is no reason to refuse the reply. */
+function parallelOf(value: unknown): number {
+  const wanted = Math.round(Number(value));
+  return wanted > 0 ? Math.min(MAX_PARALLEL, wanted) : DEFAULT_PARALLEL;
+}
+
+export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[]): Parsed<FlowPlan> {
   const obj = tagged(raw, "ade_flows");
   if (!obj) return missing("ade_flows");
   if (!Array.isArray(obj.flows) || obj.flows.length === 0) return fail("`flows` must list at least one flow.");
   const tasks: WorkspaceTaskPlan[] = [];
+  const difficulty = new Map<string, FlowDifficulty>();
   for (const entry of obj.flows) {
     const task = flowTask(entry, targets.filter(isExecutionTarget));
     if (typeof task === "string") return fail(task);
     tasks.push(task);
+    difficulty.set(task.id, difficultyOf(entry));
   }
   const spec = record(obj.spec);
   const markdown = text(spec.markdown);
@@ -115,6 +137,11 @@ export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInpu
   if (unknown) return fail(`${unknown.id} depends on a flow that does not exist: ${unknown.dependsOn.join(", ")}.`);
   const cycle = dependencyCycle(tasks);
   if (cycle.length > 0) return fail(`These flows wait for each other in a circle: ${cycle.join(", ")}.`);
+  const questions = (Array.isArray(obj.questions) ? obj.questions : [])
+    .map((entry) => ({ flow: text(record(entry).flow).replace(/[^\w-]/g, "-"), text: typeof entry === "string" ? entry.trim() : text(record(entry).text) }))
+    .filter((question) => question.text);
+  const homeless = questions.find(({ flow }) => !ids.includes(flow));
+  if (homeless) return fail(`\`questions\`: name in \`flow\` the flow that needs the answer to "${homeless.text.slice(0, 80)}".`);
   const checks = FlowChecksSchema.safeParse(obj.checks ?? {});
   if (!checks.success) return fail(`checks: ${issuesOf(checks.error)}`);
   const problem = checksProblem(checks.data, ids);
@@ -123,11 +150,13 @@ export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInpu
     ok: true,
     value: {
       summary: text(obj.summary) || `${tasks.length} flows`,
-      spec: options.specOff || !markdown ? null : { title: text(spec.title), markdown },
+      spec: !markdown ? null : { title: text(spec.title), markdown },
       tasks,
       checks: checks.data,
       setup: text(obj.setup),
-      questions: texts(obj.questions),
+      questions,
+      difficulty,
+      parallel: parallelOf(obj.parallel),
       alreadyDone: texts(obj.alreadyDone),
     },
   };

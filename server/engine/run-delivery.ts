@@ -1,14 +1,23 @@
-import type { PluginNotifications, PluginSettings } from "@getpaseo/plugin/server";
-import type { adeSettingsSchema } from "../../shared/settings";
+import type { PluginNotifications } from "@getpaseo/plugin/server";
+import type { AdeRun } from "../../shared/contracts";
+import { GENERAL_THREAD_ID } from "../../shared/forum";
 import { deliverRun, deliveryCwds, type ExecFn } from "../continuous-extras";
 import { deliveryAllowed } from "../gates/quality-gates";
 import type { AdeRunStore } from "../store";
-import { readSettingsValues } from "./run-config";
 
-/** The delivery step of completed runs: a local commit in commit mode, never a push. */
+/** Where the result of a finished job is: one line per branch, for people and agents. */
+export function resultLines(run: Pick<AdeRun, "delivery">): string[] {
+  return (run.delivery ?? []).map(({ cwd, branch, commit, message, skipped, error }) => {
+    const place = branch ? `nhánh ${branch}` : cwd;
+    if (error) return `${place}: commit lỗi, code còn trong ${cwd} (${error})`;
+    if (commit) return `${place}: commit ${commit}${message ? ` "${message}"` : ""}, worktree ${cwd}, chưa push`;
+    return `${place}: không có commit (${skipped ?? "không rõ lý do"}), worktree ${cwd}`;
+  });
+}
+
+/** The delivery step of completed runs: a local commit on the job's branch, never a push. */
 export class RunDelivery {
   private readonly store: AdeRunStore;
-  private readonly settings: PluginSettings<typeof adeSettingsSchema>;
   private readonly notifications: PluginNotifications;
   private readonly exec: ExecFn;
   /** Called after every settle attempt, successful or not. */
@@ -18,13 +27,11 @@ export class RunDelivery {
 
   constructor(deps: {
     store: AdeRunStore;
-    settings: PluginSettings<typeof adeSettingsSchema>;
     notifications: PluginNotifications;
     exec: ExecFn;
     onSettled: (runId: string) => void;
   }) {
     this.store = deps.store;
-    this.settings = deps.settings;
     this.notifications = deps.notifications;
     this.exec = deps.exec;
     this.onSettled = deps.onSettled;
@@ -36,8 +43,8 @@ export class RunDelivery {
   }
 
   /**
-   * Settle a completed run's delivery exactly once: run the deliveryMode step (commit mode commits
-   * the result locally; other modes are a no-op) and stamp `deliverySettledAt`. Ordered linked
+   * Settle a completed run's delivery exactly once: commit the result locally, report where
+   * it is and stamp `deliverySettledAt`. Ordered linked
    * jobs wait for this signal before their dependents may start. Single-flight per run.
    */
   async settleDelivery(runId: string): Promise<void> {
@@ -59,22 +66,34 @@ export class RunDelivery {
   private async settleDeliveryInner(runId: string): Promise<void> {
     const run = this.store.get(runId);
     if (!run || run.status !== "completed" || run.deliverySettledAt) return;
-    const values = await readSettingsValues(this.settings);
-    const mode = values?.deliveryMode ?? "commit";
     // `delivery` already recorded (a previous settle or a legacy run) means the step ran: only stamp.
-    if (mode === "commit" && run.delivery === undefined) {
+    if (run.delivery === undefined) {
       await this.deliver(runId);
+      this.report(runId);
     }
     this.store.mutate(runId, (r) => {
       r.deliverySettledAt = new Date().toISOString();
     });
   }
 
-  /** deliveryMode commit: commit the result locally (Conventional Commits) in the run's ADE worktrees. Never pushes. */
+  /** The result as the last post of the job: which branch and commit to look at. */
+  private report(runId: string): void {
+    const run = this.store.get(runId);
+    const lines = run ? resultLines(run) : [];
+    if (!run || lines.length === 0) return;
+    this.store.ensureForumThread(runId, { id: GENERAL_THREAD_ID, kind: "general", title: "Run coordination" });
+    this.store.addForumPost(runId, {
+      threadId: GENERAL_THREAD_ID,
+      authorRole: "system",
+      agentId: null,
+      kind: "status",
+      summary: `Kết quả: ${lines[0]}`,
+      body: `## Báo cáo kết quả\n${lines.map((line) => `- ${line}`).join("\n")}`,
+    });
+  }
+
+  /** Commit the result locally (Conventional Commits) in the run's ADE worktrees. Never pushes. */
   private async deliver(runId: string): Promise<void> {
-    const values = await readSettingsValues(this.settings);
-    const mode = values?.deliveryMode ?? "commit";
-    if (mode !== "commit") return;
     const run = this.store.get(runId);
     if (!run || run.status !== "completed") return;
     // A failed quality gate is committed only when a person approved the final gate
@@ -94,7 +113,7 @@ export class RunDelivery {
       );
       return;
     }
-    const entries = await deliverRun(run, mode, this.exec);
+    const entries = await deliverRun(run, this.exec);
     this.store.mutate(runId, (r) => {
       r.delivery = entries;
     });
@@ -114,14 +133,13 @@ export class RunDelivery {
             )
             .join("; ")}. Not pushed.`,
     );
-    if (errors.length > 0 || commits.length > 0) {
-      void this.notifications
-        .send({
-          title: errors.length > 0 ? "ADE: commit gặp lỗi" : "ADE đã commit kết quả tại máy",
-          body: `${run.title}: ${errors.length > 0 ? errors[0]!.error! : commits.map((c) => `${c.branch} ${c.commit}`).join(", ")}`.slice(0, 300),
-          key: `ade-delivery-${runId}`,
-        })
-        .catch(() => {});
-    }
+    const lines = resultLines({ delivery: entries });
+    void this.notifications
+      .send({
+        title: errors.length > 0 ? "ADE: xong nhưng commit gặp lỗi" : "ADE: công việc hoàn thành",
+        body: `${run.title}: ${lines.join("; ") || "mọi luồng và test cuối đã đạt."}`.slice(0, 300),
+        key: `ade-done-${runId}`,
+      })
+      .catch(() => {});
   }
 }

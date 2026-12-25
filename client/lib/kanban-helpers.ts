@@ -1,6 +1,5 @@
 import type {
   AdeRunSummary,
-  GatePolicy,
   GraphifyMemoryStatus,
   HindsightBankCheck,
   KanbanColumn,
@@ -18,7 +17,6 @@ import {
 } from "../../shared/contracts";
 import { projectBankSlugForPath } from "../../shared/project-config";
 import type { BadgeTone } from "../components/StatusBadge";
-import { GATE_POLICY_OPTIONS } from "./queue-helpers";
 
 /**
  * Pure helpers for the Phase 2 Kanban board. A ticket IS an ADE run created via
@@ -378,31 +376,6 @@ export function kanbanDropAction(input: {
 // Project config summaries (Create Ticket modal + config panel)
 // ---------------------------------------------------------------------------
 
-function gatePolicyLabel(policy: GatePolicy | undefined): string | null {
-  if (!policy) return null;
-  return GATE_POLICY_OPTIONS.find((o) => o.value === policy)?.label ?? policy;
-}
-
-function describeConcurrency(exec: ProjectPrefs["execution"]): string | null {
-  if (!exec) return null;
-  const parts: string[] = [];
-  if (exec.scalingMode === "auto") {
-    parts.push(`song song tự động${exec.maxAutoConcurrency !== undefined ? ` ≤${exec.maxAutoConcurrency}` : ""}`);
-  } else if (exec.scalingMode === "fixed") {
-    parts.push(`song song cố định${exec.maxConcurrentTasks !== undefined ? ` ≤${exec.maxConcurrentTasks}` : ""}`);
-  } else if (exec.maxConcurrentTasks !== undefined) {
-    parts.push(`≤${exec.maxConcurrentTasks} tác vụ song song`);
-  }
-  if (exec.autoCreateWorktree !== undefined) {
-    parts.push(exec.autoCreateWorktree ? "tạo worktree" : "không worktree");
-  }
-  if (exec.deliveryMode) parts.push(exec.deliveryMode === "commit" ? "commit cục bộ" : "để nhánh chưa commit");
-  if (exec.agentPermissionMode && exec.agentPermissionMode !== "provider_default") {
-    parts.push(`quyền ${exec.agentPermissionMode}`);
-  }
-  return parts.length > 0 ? parts.join(", ") : null;
-}
-
 /**
  * One Vietnamese summary line per configured group of a project's saved prefs,
  * for the "cấu hình kế thừa" preview in the Create Ticket modal. Groups with no
@@ -412,67 +385,7 @@ export function summarizeProjectPrefs(pref: ProjectPrefs | null | undefined): st
   if (!pref) return [];
   const lines: string[] = [];
 
-  const docCount = pref.knowledgePaths.length + pref.referenceUrls.length;
-  if (docCount > 0) {
-    lines.push(
-      `Tài liệu: ${pref.knowledgePaths.length} đường dẫn, ${pref.referenceUrls.length} URL`,
-    );
-  }
-
-  const debateBits: string[] = [];
-  if (pref.debate?.maxDebateRounds !== undefined) {
-    debateBits.push(`tối đa ${pref.debate.maxDebateRounds} vòng tranh luận`);
-  }
-  if (pref.debate?.specMode === "off") debateBits.push("không tạo đặc tả");
-  else if (pref.debate?.specMode === "embedded") debateBits.push("có đặc tả");
-  if (debateBits.length > 0) lines.push(`Tranh luận: ${debateBits.join(", ")}`);
-
-  const exec = describeConcurrency(pref.execution);
-  const gate = gatePolicyLabel(pref.execution?.gatePolicy);
-  if (exec || gate) {
-    lines.push(`Thực thi & cổng: ${[gate ? `chính sách ${gate}` : null, exec].filter(Boolean).join("; ")}`);
-  }
-
-  const ds = pref.docScan;
-  if (ds && (ds.docMaxFiles !== undefined || ds.docMaxCharsPerFile !== undefined || ds.docTotalMaxChars !== undefined)) {
-    const bits: string[] = [];
-    if (ds.docMaxFiles !== undefined) bits.push(`≤${ds.docMaxFiles} file`);
-    if (ds.docMaxCharsPerFile !== undefined) bits.push(`≤${ds.docMaxCharsPerFile} ký tự/file`);
-    if (ds.docTotalMaxChars !== undefined) bits.push(`tổng ≤${ds.docTotalMaxChars} ký tự`);
-    lines.push(`Quét tài liệu: ${bits.join(", ")}`);
-  }
-
-  const mem = pref.memory;
-  if (mem) {
-    const bits: string[] = [];
-    if (mem.enabled === false) bits.push("tắt");
-    else {
-      bits.push("bật");
-      if (mem.hindsightEnabled === false) bits.push("Hindsight tắt");
-      else {
-        if (mem.hindsightBankUrl) {
-          bits.push("Hindsight ngân hàng riêng");
-        } else if (mem.hindsightBankMode === "shared") {
-          bits.push("Hindsight ngân hàng chung (gắn thẻ project)");
-        } else if (mem.hindsightBankMode === "per_project") {
-          const slug = projectBankSlugForPath(pref.rootPath);
-          bits.push(
-            slug
-              ? `Hindsight ngân hàng theo dự án (${slug})`
-              : "Hindsight ngân hàng theo dự án",
-          );
-        } else {
-          // No project-level mode: the run inherits the global setting.
-          bits.push("Hindsight ngân hàng theo cài đặt chung");
-        }
-        if (mem.hindsightAllowBankInit === true) bits.push("cho phép khởi tạo ngân hàng trống");
-      }
-      if (mem.graphifyEnabled === false) bits.push("Graphify tắt");
-      else bits.push("Graphify bật");
-      if (mem.scope && mem.scope !== "all_roles") bits.push(`phạm vi ${mem.scope}`);
-    }
-    lines.push(`Bộ nhớ: ${bits.join(", ")}`);
-  }
+  if (pref.knowledgePaths.length > 0) lines.push(`Tài liệu: ${pref.knowledgePaths.length} đường dẫn`);
 
   const modelCount = pref.models
     ? Object.values(pref.models).filter((v) => v !== undefined && v !== "auto").length

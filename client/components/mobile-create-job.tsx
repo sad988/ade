@@ -9,7 +9,6 @@ import {
   type AdeRunSummary,
   type CommitType,
   deleteJobTemplateRpc,
-  type GatePolicy,
   getProjectConfigRpc,
   getQueueRpc,
   getRunRpc,
@@ -33,7 +32,7 @@ import {
   resolvePriority,
   type MobileJobFormState,
 } from "../lib/mobile-kanban-helpers";
-import { COMMIT_TYPE_OPTIONS, GATE_POLICY_OPTIONS } from "../lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS } from "../lib/queue-helpers";
 import { radius, spacing } from "../lib/ui-tokens";
 import { InheritedConfigSummary } from "./CreateTicketModal";
 import {
@@ -239,7 +238,6 @@ export function MobileCreateJobSheet({
     priority: RUN_PRIORITY_DEFAULT,
     priorityTouched: false,
     priorityChoice: presetChoiceFor(RUN_PRIORITY_DEFAULT),
-    gatePolicy: null,
     templateId: null,
     commitType: null,
     dependsOn: [],
@@ -280,8 +278,7 @@ export function MobileCreateJobSheet({
       priority: RUN_PRIORITY_DEFAULT,
       priorityTouched: false,
       priorityChoice: presetChoiceFor(RUN_PRIORITY_DEFAULT),
-      gatePolicy: null,
-      templateId: null,
+        templateId: null,
       commitType: null,
       dependsOn: [],
     }));
@@ -319,7 +316,6 @@ export function MobileCreateJobSheet({
   const applyTemplate = (t: JobTemplate | null) => {
     setForm((f) => {
       const next: MobileJobFormState = { ...f, templateId: t?.id ?? null };
-      if (t?.gatePolicy) next.gatePolicy = t.gatePolicy;
       if (t?.priority !== undefined) {
         next.priority = t.priority;
         next.priorityChoice = presetChoiceFor(t.priority);
@@ -369,10 +365,8 @@ export function MobileCreateJobSheet({
         description: "",
         projectId: projectId ?? null,
         priority: resolvePriority(form.priority, form.priorityTouched, form.priorityChoice),
-        ...(form.gatePolicy ? { gatePolicy: form.gatePolicy } : {}),
         instructions: "",
         knowledgePaths: [],
-        referenceUrls: [],
         configOverrides: selectedTemplate?.configOverrides ?? {},
       }),
     onSuccess: ({ template }) => {
@@ -421,7 +415,6 @@ export function MobileCreateJobSheet({
         : [...f.dependsOn, id],
     }));
 
-  const gateValue = form.gatePolicy ?? NONE;
   const commitValue = form.commitType ?? NONE;
 
   const renderForm = () => (
@@ -542,32 +535,6 @@ export function MobileCreateJobSheet({
                 getProjectConfig={getProjectConfig}
               />
             ) : null}
-
-            <View style={{ gap: spacing.sm }}>
-              <FieldLabel theme={theme}>Chế độ duyệt</FieldLabel>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }}>
-                <MobileChip
-                  label="Theo dự án"
-                  active={gateValue === NONE}
-                  theme={theme}
-                  onPress={() => setForm((f) => ({ ...f, gatePolicy: null }))}
-                />
-                {GATE_POLICY_OPTIONS.map((o) => (
-                  <MobileChip
-                    key={o.value}
-                    label={o.label}
-                    active={form.gatePolicy === o.value}
-                    theme={theme}
-                    onPress={() => setForm((f) => ({ ...f, gatePolicy: o.value }))}
-                  />
-                ))}
-              </View>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize(theme) }}>
-                {form.gatePolicy
-                  ? (GATE_POLICY_OPTIONS.find((o) => o.value === form.gatePolicy)?.hint ?? "")
-                  : "Để trống sẽ dùng chính sách đã lưu của dự án (hoặc cài đặt chung)."}
-              </Text>
-            </View>
 
             <View style={{ gap: spacing.sm }}>
               <FieldLabel theme={theme}>Mẫu</FieldLabel>

@@ -124,7 +124,7 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
   };
   const start = (more: { revisionNote?: string; signal?: AbortSignal } = {}) => {
     const { signal = new AbortController().signal, revisionNote } = more;
-    const ctx = createContext(deps, { signal, formal: false, formalDir: "formal", maxRounds: 3, maxAgents: 4 });
+    const ctx = createContext(deps, { signal, formal: false, formalDir: "formal", maxAgents: 4 });
     return runFlows(ctx, { revisionNote, answerPollMs: 1 });
   };
   const flow = (id: string): FlowState => board.flows.find((candidate) => candidate.id === id)!;

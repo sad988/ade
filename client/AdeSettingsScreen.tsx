@@ -18,15 +18,13 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { listProvidersRpc } from "../shared/contracts";
 import { type AdeSettings, adeSettings, adeSettingsSchema } from "../shared/settings";
-import { StatusBadge, type BadgeTone } from "./components/StatusBadge";
+import { StatusBadge } from "./components/StatusBadge";
 import { spacing } from "./lib/ui-tokens";
 import {
-  type DocLimitErrors,
   graphifyPathMappingsToText,
   parseGraphifyPathMappingsText,
-  validateAllDocLimits,
-  validateDocLimitField,
 } from "./lib/ade-helpers";
+import { AutomaticRules } from "./components/AutomaticRules";
 import { QualityGatesSection } from "./components/QualityGatesPanel";
 
 type FormalTextKey =
@@ -65,36 +63,6 @@ const splitList = (text: string) =>
     .split(",")
     .map((p) => p.trim())
     .filter(Boolean);
-
-const PERMISSION_MODE_BADGE: Record<
-  AdeSettings["agentPermissionMode"],
-  { label: string; tone: BadgeTone }
-> = {
-  autonomous: { label: "Tự chủ", tone: "accent" },
-  guarded: { label: "Có kiểm soát", tone: "warning" },
-  provider_default: { label: "Mặc định provider", tone: "neutral" },
-};
-
-const GATE_POLICY_BADGE: Record<
-  AdeSettings["intakeDefaultGatePolicy"],
-  { label: string; tone: BadgeTone }
-> = {
-  manual: { label: "Cổng: thủ công", tone: "warning" },
-  review_plan: { label: "Cổng: duyệt kế hoạch", tone: "accent" },
-  auto_if_green: { label: "Cổng: tự động nếu đạt", tone: "success" },
-  full_auto: { label: "Cổng: toàn tự động", tone: "success" },
-};
-
-const APPROVAL_TIMEOUT_OPTIONS = [
-  { label: "Tắt (chờ vô thời hạn)", value: "0" },
-  { label: "1 phút", value: "1" },
-  { label: "5 phút (mặc định)", value: "5" },
-  { label: "10 phút", value: "10" },
-  { label: "15 phút", value: "15" },
-  { label: "30 phút", value: "30" },
-  { label: "60 phút", value: "60" },
-  { label: "120 phút", value: "120" },
-];
 
 function OverviewRow({
   icon,
@@ -158,10 +126,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const [hindsightUrlDraft, setHindsightUrlDraft] = useState("");
   const [graphifyUrlDraft, setGraphifyUrlDraft] = useState("");
   const [graphifyMappingsDraft, setGraphifyMappingsDraft] = useState("");
-  const [docMaxFilesDraft, setDocMaxFilesDraft] = useState("25");
-  const [docMaxCharsPerFileDraft, setDocMaxCharsPerFileDraft] = useState("12000");
-  const [docTotalMaxCharsDraft, setDocTotalMaxCharsDraft] = useState("60000");
-  const [docErrors, setDocErrors] = useState<DocLimitErrors>({});
   const [resetCounter, setResetCounter] = useState(0);
   const [formalText, setFormalText] = useState<Record<FormalTextKey, string> | null>(null);
   const formalInputRefs = useRef<Partial<Record<FormalTextKey, SettingsInputHandle | null>>>({});
@@ -170,9 +134,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const hindsightUrlInputRef = useRef<SettingsInputHandle>(null);
   const graphifyUrlInputRef = useRef<SettingsInputHandle>(null);
   const graphifyMappingsInputRef = useRef<SettingsInputHandle>(null);
-  const docMaxFilesInputRef = useRef<SettingsInputHandle>(null);
-  const docMaxCharsPerFileInputRef = useRef<SettingsInputHandle>(null);
-  const docTotalMaxCharsInputRef = useRef<SettingsInputHandle>(null);
 
   const lastSyncedRevisionRef = useRef<string | null>(null);
   const lastSavedValuesRef = useRef<AdeSettings | null>(null);
@@ -230,27 +191,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       }
       return merged;
     });
-
-    if (!prev || prev.docMaxFiles !== readyValues.docMaxFiles) {
-      const next = String(readyValues.docMaxFiles);
-      setDocMaxFilesDraft(next);
-      docMaxFilesInputRef.current?.replaceText(next);
-      setDocErrors((cur) => ({ ...cur, docMaxFiles: undefined }));
-    }
-
-    if (!prev || prev.docMaxCharsPerFile !== readyValues.docMaxCharsPerFile) {
-      const next = String(readyValues.docMaxCharsPerFile);
-      setDocMaxCharsPerFileDraft(next);
-      docMaxCharsPerFileInputRef.current?.replaceText(next);
-      setDocErrors((cur) => ({ ...cur, docMaxCharsPerFile: undefined }));
-    }
-
-    if (!prev || prev.docTotalMaxChars !== readyValues.docTotalMaxChars) {
-      const next = String(readyValues.docTotalMaxChars);
-      setDocTotalMaxCharsDraft(next);
-      docTotalMaxCharsInputRef.current?.replaceText(next);
-      setDocErrors((cur) => ({ ...cur, docTotalMaxChars: undefined }));
-    }
   }, [readyRevision, readyValues]);
 
   if (settingsState.status === "loading" || !draft) {
@@ -287,11 +227,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     return [...baseProviderOptions, { label: current, value: current }];
   };
 
-  const timeoutValue = String(draft.approvalTimeoutMinutes);
-  const timeoutOptions = APPROVAL_TIMEOUT_OPTIONS.some((o) => o.value === timeoutValue)
-    ? APPROVAL_TIMEOUT_OPTIONS
-    : [...APPROVAL_TIMEOUT_OPTIONS, { label: `${draft.approvalTimeoutMinutes} phút`, value: timeoutValue }];
-
   const inputScopeKey = `${settingsState.revision}-${resetCounter}`;
 
   const saveAll = async (next: AdeSettings, successMessage = "Đã lưu cài đặt ADE") => {
@@ -301,25 +236,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
     } else if (settingsState.saveError) {
       toast.error(settingsState.saveError);
     }
-  };
-
-  const handleSaveDocLimits = async () => {
-    const result = validateAllDocLimits({
-      docMaxFiles: docMaxFilesDraft,
-      docMaxCharsPerFile: docMaxCharsPerFileDraft,
-      docTotalMaxChars: docTotalMaxCharsDraft,
-    });
-    setDocErrors(result.errors);
-    if (!result.valid) {
-      toast.error("Hãy sửa các giới hạn quét tài liệu không hợp lệ trước khi lưu.");
-      return;
-    }
-    const next: AdeSettings = {
-      ...draft,
-      ...result.values,
-    };
-    setDraft(next);
-    await saveAll(next, "Đã lưu giới hạn quét tài liệu");
   };
 
   const handleReset = async () => {
@@ -336,10 +252,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       setHindsightUrlDraft(defaults.hindsightUrl);
       setGraphifyUrlDraft(defaults.graphifyUrl);
       setGraphifyMappingsDraft(graphifyPathMappingsToText(defaults.graphifyPathMappings));
-      setDocMaxFilesDraft(String(defaults.docMaxFiles));
-      setDocMaxCharsPerFileDraft(String(defaults.docMaxCharsPerFile));
-      setDocTotalMaxCharsDraft(String(defaults.docTotalMaxChars));
-      setDocErrors({});
       setFormalText(formalTextFrom(defaults));
       setResetCounter((c) => c + 1);
 
@@ -349,9 +261,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       graphifyMappingsInputRef.current?.replaceText(
         graphifyPathMappingsToText(defaults.graphifyPathMappings),
       );
-      docMaxFilesInputRef.current?.replaceText(String(defaults.docMaxFiles));
-      docMaxCharsPerFileInputRef.current?.replaceText(String(defaults.docMaxCharsPerFile));
-      docTotalMaxCharsInputRef.current?.replaceText(String(defaults.docTotalMaxChars));
 
       toast.show("Đã khôi phục cài đặt ADE về mặc định", { variant: "success" });
     } else if (settingsState.saveError) {
@@ -360,58 +269,16 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   };
 
   const providerCount = providersQuery.data?.providers.length;
-  const memoryIntegrationCount =
-    (draft.hindsightEnabled ? 1 : 0) + (draft.graphifyEnabled ? 1 : 0);
   const graphifyMappingsParsed = parseGraphifyPathMappingsText(graphifyMappingsDraft);
 
   return (
     <View style={{ gap: 20 }}>
       <SettingsSection title="Tổng quan cấu hình">
         <SettingsCard>
-          <OverviewRow icon="ShieldCheck" label="Cổng duyệt an toàn" theme={theme}>
-            <StatusBadge
-              label={`Kế hoạch: ${draft.requirePlanApproval ? "bật" : "tắt"}`}
-              tone={draft.requirePlanApproval ? "accent" : "neutral"}
-              theme={theme}
-            />
-            <StatusBadge
-              label={`Kết quả: ${draft.requireFinalApproval ? "bật" : "tắt"}`}
-              tone={draft.requireFinalApproval ? "accent" : "neutral"}
-              theme={theme}
-            />
-          </OverviewRow>
           <OverviewRow icon="Layers" label="Chế độ liên tục" theme={theme}>
             <StatusBadge
               label={`Tối đa ${draft.maxActiveRuns} chạy`}
               tone="neutral"
-              theme={theme}
-            />
-            <StatusBadge
-              label={
-                draft.deliveryMode === "commit" ? "Commit tại máy" : "Để chưa commit"
-              }
-              tone={draft.deliveryMode === "commit" ? "accent" : "neutral"}
-              theme={theme}
-            />
-          </OverviewRow>
-          <OverviewRow icon="MessagesSquare" label="Tranh luận & đặc tả" theme={theme}>
-            <StatusBadge
-              label={`${draft.defaultMaxDebateRounds} vòng tranh luận`}
-              tone="neutral"
-              theme={theme}
-            />
-            <StatusBadge
-              label={
-                draft.defaultScalingMode === "auto"
-                  ? `Tự động ≤${draft.defaultMaxAutoConcurrency}`
-                  : `Cố định ${draft.defaultMaxConcurrentTasks}`
-              }
-              tone="accent"
-              theme={theme}
-            />
-            <StatusBadge
-              label={draft.specMode === "embedded" ? "Đặc tả nhúng" : "Đặc tả tắt"}
-              tone={draft.specMode === "embedded" ? "accent" : "neutral"}
               theme={theme}
             />
           </OverviewRow>
@@ -423,17 +290,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
                   : "Tắt"
               }
               tone={draft.verificationMode === "antt" ? "accent" : "neutral"}
-              theme={theme}
-            />
-          </OverviewRow>
-          <OverviewRow icon="Brain" label="Bộ nhớ & đồ thị" theme={theme}>
-            <StatusBadge
-              label={
-                draft.memoryEnabled
-                  ? `Bật · ${memoryIntegrationCount}/2 tích hợp`
-                  : "Tắt"
-              }
-              tone={draft.memoryEnabled ? "success" : "neutral"}
               theme={theme}
             />
           </OverviewRow>
@@ -451,135 +307,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection
-        title="Tự chủ & cổng duyệt an toàn"
-        trailing={
-          <View style={{ flexDirection: "row", gap: spacing.xs }}>
-            <StatusBadge
-              label={PERMISSION_MODE_BADGE[draft.agentPermissionMode].label}
-              tone={PERMISSION_MODE_BADGE[draft.agentPermissionMode].tone}
-              theme={theme}
-            />
-            <StatusBadge
-              label={`${(draft.requirePlanApproval ? 1 : 0) + (draft.requireFinalApproval ? 1 : 0)}/2 cổng`}
-              tone={draft.requirePlanApproval && draft.requireFinalApproval ? "neutral" : "warning"}
-              theme={theme}
-            />
-          </View>
-        }
-      >
+      <SettingsSection title="ADE tự điều chỉnh theo từng job">
         <SettingsCard>
-          <SettingsSwitch
-            label="Duyệt kế hoạch trước khi thực thi"
-            hint="Tạm dừng khi vòng tranh luận đạt đồng thuận để bạn kiểm tra các tác vụ trước khi worktree bị chỉnh sửa."
-            value={draft.requirePlanApproval}
-            onValueChange={(requirePlanApproval) => {
-              const next = { ...draft, requirePlanApproval };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Cổng duyệt cuối trước khi hoàn tất"
-            hint="Tạm dừng sau khi thực thi và đánh giá mã để bạn xem diff trước khi đánh dấu hoàn tất."
-            value={draft.requireFinalApproval}
-            onValueChange={(requireFinalApproval) => {
-              const next = { ...draft, requireFinalApproval };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Thời gian chờ phản hồi (bán tự động)"
-            hint="Nếu bạn không phản hồi tại cổng duyệt trong khoảng thời gian này, ADE sẽ áp dụng cách xử lý khi hết thời gian chờ bên dưới."
-            value={timeoutValue}
-            options={timeoutOptions}
-            onValueChange={(val) => {
-              const next = { ...draft, approvalTimeoutMinutes: Number(val) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Khi cổng duyệt kế hoạch hết thời gian chờ"
-            value={draft.onPlanTimeout}
-            options={[
-              { label: "Tự động duyệt & bắt đầu thực thi", value: "auto_approve" },
-              { label: "Hủy lượt chạy", value: "cancel" },
-            ]}
-            onValueChange={(val) => {
-              const next = {
-                ...draft,
-                onPlanTimeout: val as AdeSettings["onPlanTimeout"],
-              };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Khi cổng duyệt cuối hết thời gian chờ"
-            value={draft.onFinalTimeout}
-            options={[
-              { label: "Tự động hoàn tất (giữ nguyên worktree)", value: "auto_approve" },
-              { label: "Tiếp tục chờ vô thời hạn", value: "keep_waiting" },
-            ]}
-            onValueChange={(val) => {
-              const next = {
-                ...draft,
-                onFinalTimeout: val as AdeSettings["onFinalTimeout"],
-              };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Cô lập tác vụ git trong worktree"
-            hint="Tạo một git worktree Paseo riêng cho mỗi tác vụ khi nhắm tới kho git."
-            value={draft.autoCreateWorktree}
-            onValueChange={(autoCreateWorktree) => {
-              const next = { ...draft, autoCreateWorktree };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Chế độ quyền của agent"
-            hint="Tự chủ: ưu tiên chế độ chạy không cần giám sát cho người thực thi và chỉ tự động duyệt các yêu cầu công cụ trong phạm vi, không phá hủy; các lệnh phá hủy vẫn bị chặn."
-            value={draft.agentPermissionMode}
-            options={[
-              { label: "Tự chủ (không giám sát + tự động duyệt trong phạm vi)", value: "autonomous" },
-              { label: "Có kiểm soát (duyệt thủ công, chặn lệnh phá hủy)", value: "guarded" },
-              { label: "Mặc định nhà cung cấp (giữ thiết lập của nhà cung cấp)", value: "provider_default" },
-            ]}
-            onValueChange={(val) => {
-              const next = {
-                ...draft,
-                agentPermissionMode: val as AdeSettings["agentPermissionMode"],
-              };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Tự động duyệt quyền công cụ an toàn"
-            hint="Khi bật chế độ tự chủ, tự động duyệt các yêu cầu kind='tool' trong phạm vi và không phá hủy; các mẫu lệnh phá hủy vẫn bị từ chối khi bật bảo vệ."
-            value={draft.autoApprovePermissions}
-            onValueChange={(autoApprovePermissions) => {
-              const next = { ...draft, autoApprovePermissions };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Chặn lệnh phá hủy (bán tự động)"
-            hint="Tự động từ chối các mẫu lệnh shell nguy hiểm (vd. rm -rf /, git push --force) trên các agent ADE."
-            value={draft.autoGuardPermissions}
-            onValueChange={(autoGuardPermissions) => {
-              const next = { ...draft, autoGuardPermissions };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
+          <View style={{ padding: spacing.md }}>
+            <AutomaticRules theme={theme} />
+          </View>
         </SettingsCard>
       </SettingsSection>
 
@@ -592,54 +324,17 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               tone="neutral"
               theme={theme}
             />
-            <StatusBadge
-              label={GATE_POLICY_BADGE[draft.intakeDefaultGatePolicy].label}
-              tone={GATE_POLICY_BADGE[draft.intakeDefaultGatePolicy].tone}
-              theme={theme}
-            />
           </View>
         }
       >
         <SettingsCard>
           <SettingsSelect
             label="Số lượt chạy đồng thời"
-            hint="Số lượt chạy ADE được chạy đồng thời (mặc định 6, tối đa 8) — đây là 'hàng chạy' của hàng đợi, không phải số tác vụ bên trong một lượt chạy; số tác vụ song song trong một lượt chạy do 'Mức trần tự động mở rộng' giới hạn. Các lượt chạy khác chờ trong hàng đợi; lượt chạy đang dừng ở cổng duyệt không chiếm chỗ."
+            hint="Số lượt chạy ADE được chạy đồng thời (mặc định 6, tối đa 8) — đây là 'hàng chạy' của hàng đợi, không phải số tác vụ bên trong một lượt chạy; số agent trong một lượt chạy do agent phân tích quyết định. Các lượt chạy khác chờ trong hàng đợi; lượt chạy đang chờ bạn trả lời không chiếm chỗ."
             value={String(draft.maxActiveRuns)}
             options={["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => ({ label: n, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, maxActiveRuns: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Chế độ duyệt cho công việc trong hàng đợi"
-            hint="Áp dụng cho Thêm nhanh, công cụ agent ade_submit_job và các tệp inbox không tự đặt chế độ duyệt."
-            value={draft.intakeDefaultGatePolicy}
-            options={[
-              { label: "Thủ công (duyệt kế hoạch và kết quả)", value: "manual" },
-              { label: "Duyệt kế hoạch (kết quả tự động duyệt khi đạt)", value: "review_plan" },
-              { label: "Tự động nếu đạt (không có cổng duyệt kế hoạch)", value: "auto_if_green" },
-              { label: "Tự động hoàn toàn (không có cổng duyệt)", value: "full_auto" },
-            ]}
-            onValueChange={(v) => {
-              const next = { ...draft, intakeDefaultGatePolicy: v as AdeSettings["intakeDefaultGatePolicy"] };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Chế độ duyệt tự động nhất cho việc từ agent, file và inbox"
-            hint="Công việc do agent gửi (ade_submit_job, ade_import_jobs), nhập từ file hay thả vào inbox không được tự động hơn mức này; yêu cầu cao hơn bị hạ xuống và ghi vào nhật ký. Thêm nhanh trong giao diện không bị giới hạn."
-            value={draft.intakeMaxGatePolicy}
-            options={[
-              { label: "Thủ công", value: "manual" },
-              { label: "Duyệt kế hoạch (khuyên dùng)", value: "review_plan" },
-              { label: "Tự động nếu đạt", value: "auto_if_green" },
-              { label: "Tự động hoàn toàn (không giới hạn)", value: "full_auto" },
-            ]}
-            onValueChange={(v) => {
-              const next = { ...draft, intakeMaxGatePolicy: v as AdeSettings["intakeMaxGatePolicy"] };
               setDraft(next);
               void saveAll(next);
             }}
@@ -730,14 +425,9 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       </SettingsSection>
 
       <SettingsSection
-        title="Commit & tóm tắt"
+        title="Tóm tắt hằng ngày"
         trailing={
           <View style={{ flexDirection: "row", gap: spacing.xs }}>
-            <StatusBadge
-              label={draft.deliveryMode === "commit" ? "Commit tại máy" : "Nhánh ade/*"}
-              tone={draft.deliveryMode === "commit" ? "accent" : "neutral"}
-              theme={theme}
-            />
             <StatusBadge
               label={draft.dailyDigestHour >= 0 ? `Digest ${draft.dailyDigestHour}:00` : "Digest tắt"}
               tone="neutral"
@@ -748,32 +438,8 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       >
         <SettingsCard>
           <SettingsSelect
-            label="Lượt chạy đã hoàn tất"
-            hint='Chỉ áp dụng cho worktree do ADE tạo trên nhánh ade/*. Commit được tạo tại máy, đặt tên theo kiểu Conventional Commits ("feat: …", "fix: …", "chore: …"; loại lấy từ công việc, từ mẫu của nó, hoặc được đoán). ADE không bao giờ push: việc push và merge do bạn quyết định.'
-            value={draft.deliveryMode}
-            options={[
-              { label: "Commit tại máy trên nhánh ADE (mặc định)", value: "commit" },
-              { label: "Để thay đổi chưa commit", value: "branch" },
-            ]}
-            onValueChange={(v) => {
-              const next = { ...draft, deliveryMode: v as AdeSettings["deliveryMode"] };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Hoãn tự động duyệt khi xung đột tệp"
-            hint="Cổng duyệt cuối dù đạt vẫn chờ bạn khi một lượt chạy ADE khác trong dự án đã thay đổi cùng các tệp."
-            value={draft.blockAutoApproveOnConflicts}
-            onValueChange={(blockAutoApproveOnConflicts) => {
-              const next = { ...draft, blockAutoApproveOnConflicts };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
             label="Bản tóm tắt hằng ngày (digest)"
-            hint="Một thông báo mỗi ngày về các lượt chạy: hoàn tất, thất bại, đang chạy, đang chờ và chờ duyệt."
+            hint="Một thông báo mỗi ngày về các lượt chạy: hoàn tất, thất bại, đang chạy, đang chờ và chờ bạn trả lời."
             value={String(draft.dailyDigestHour)}
             options={[{ label: "Tắt", value: "-1" }, ...["8", "12", "17", "18", "20"].map((h) => ({ label: `Lúc ${h}:00`, value: h }))].concat(
               ["-1", "8", "12", "17", "18", "20"].includes(String(draft.dailyDigestHour))
@@ -782,97 +448,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             )}
             onValueChange={(v) => {
               const next = { ...draft, dailyDigestHour: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection
-        title="Tranh luận, đặc tả & kiểm chứng"
-        trailing={
-          <View style={{ flexDirection: "row", gap: spacing.xs }}>
-            <StatusBadge
-              label={`${draft.defaultMaxDebateRounds} vòng tranh luận`}
-              tone="neutral"
-              theme={theme}
-            />
-            <StatusBadge
-              label={draft.specMode === "embedded" ? "Đặc tả nhúng" : "Đặc tả tắt"}
-              tone={draft.specMode === "embedded" ? "accent" : "neutral"}
-              theme={theme}
-            />
-          </View>
-        }
-      >
-        <SettingsCard>
-          <SettingsSelect
-            label="Số vòng tranh luận tối đa mặc định"
-            hint="Số vòng đề xuất – phản biện cho mỗi luồng trong một lần tranh luận (1–6)."
-            value={String(draft.defaultMaxDebateRounds)}
-            options={["1", "2", "3", "4", "5", "6"].map((n) => ({
-              label: `${n} vòng`,
-              value: n,
-            }))}
-            onValueChange={(v) => {
-              const next = { ...draft, defaultMaxDebateRounds: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Số tác vụ đồng thời tối đa mặc định"
-            hint="Giới hạn số worker chạy song song khi thực thi tác vụ (1–8)."
-            value={String(draft.defaultMaxConcurrentTasks)}
-            options={["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => ({
-              label: `${n} tác vụ song song`,
-              value: n,
-            }))}
-            onValueChange={(v) => {
-              const next = { ...draft, defaultMaxConcurrentTasks: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Chế độ mở rộng mặc định"
-            hint="Tự động: mở rộng nhóm worker cho mọi tác vụ có thể chạy song song (trong giới hạn mức trần tự động); Cố định: dùng số tác vụ đồng thời tối đa."
-            value={draft.defaultScalingMode}
-            options={[
-              { label: "Tự động mở rộng theo việc song song", value: "auto" },
-              { label: "Cố định kích thước nhóm", value: "fixed" },
-            ]}
-            onValueChange={(val) => {
-              const next = { ...draft, defaultScalingMode: val as AdeSettings["defaultScalingMode"] };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Mức trần tự động mở rộng"
-            hint="Giới hạn trên số tác vụ song song khi chế độ mở rộng là Tự động (1–16)."
-            value={String(draft.defaultMaxAutoConcurrency)}
-            options={Array.from({ length: 16 }, (_, i) => String(i + 1)).map((n) => ({
-              label: `Tối đa ${n} tác vụ`,
-              value: n,
-            }))}
-            onValueChange={(v) => {
-              const next = { ...draft, defaultMaxAutoConcurrency: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Chế độ quy trình theo đặc tả"
-            hint="Nhúng: tạo SpecDocument có cấu trúc từ tranh luận và áp dụng xuyên suốt quá trình thực thi và đánh giá."
-            value={draft.specMode}
-            options={[
-              { label: "Nhúng (tạo & áp dụng SpecDocument)", value: "embedded" },
-              { label: "Tắt (chỉ kế hoạch tác vụ)", value: "off" },
-            ]}
-            onValueChange={(val) => {
-              const next = { ...draft, specMode: val as AdeSettings["specMode"] };
               setDraft(next);
               void saveAll(next);
             }}
@@ -934,7 +509,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSwitch
-            label="Kiểm tra lại bằng kernel đã chứng minh tại cổng duyệt cuối"
+            label="Kiểm tra lại bằng kernel đã chứng minh trước khi hoàn tất"
             hint="Chạy lại toàn bộ bước kiểm tra với bộ nhớ đệm trống và để antt-core (kernel đã chứng minh) kiểm tra lại mọi định lý."
             value={draft.finalKernelRecheck}
             onValueChange={(finalKernelRecheck) => {
@@ -999,74 +574,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           void saveAll(next);
         }}
       />
-
-      <SettingsSection
-        title="Quét tài liệu"
-        trailing={
-          <StatusBadge
-            label={`${draft.docMaxFiles} tệp · ${Math.round(draft.docTotalMaxChars / 1000)}k ký tự`}
-            tone="neutral"
-            theme={theme}
-          />
-        }
-      >
-        <SettingsCard>
-          <SettingsInput
-            key={`docMaxFiles-${inputScopeKey}`}
-            ref={docMaxFilesInputRef}
-            label="Số tệp tối đa mỗi lần quét"
-            hint="Số nguyên từ 5 đến 100 (mặc định 25)."
-            error={docErrors.docMaxFiles ?? null}
-            initialValue={docMaxFilesDraft}
-            onChangeText={(text) => {
-              setDocMaxFilesDraft(text);
-              const res = validateDocLimitField("docMaxFiles", text);
-              setDocErrors((cur) => ({ ...cur, docMaxFiles: res.valid ? undefined : res.error }));
-            }}
-            placeholder="25"
-          />
-          <SettingsInput
-            key={`docMaxCharsPerFile-${inputScopeKey}`}
-            ref={docMaxCharsPerFileInputRef}
-            label="Số ký tự tối đa mỗi tệp"
-            hint="Số nguyên từ 1000 đến 40000 (mặc định 12000)."
-            error={docErrors.docMaxCharsPerFile ?? null}
-            initialValue={docMaxCharsPerFileDraft}
-            onChangeText={(text) => {
-              setDocMaxCharsPerFileDraft(text);
-              const res = validateDocLimitField("docMaxCharsPerFile", text);
-              setDocErrors((cur) => ({
-                ...cur,
-                docMaxCharsPerFile: res.valid ? undefined : res.error,
-              }));
-            }}
-            placeholder="12000"
-          />
-          <SettingsInput
-            key={`docTotalMaxChars-${inputScopeKey}`}
-            ref={docTotalMaxCharsInputRef}
-            label="Tổng số ký tự tối đa mỗi lần quét"
-            hint="Số nguyên từ 5000 đến 150000 (mặc định 60000)."
-            error={docErrors.docTotalMaxChars ?? null}
-            initialValue={docTotalMaxCharsDraft}
-            onChangeText={(text) => {
-              setDocTotalMaxCharsDraft(text);
-              const res = validateDocLimitField("docTotalMaxChars", text);
-              setDocErrors((cur) => ({
-                ...cur,
-                docTotalMaxChars: res.valid ? undefined : res.error,
-              }));
-            }}
-            placeholder="60000"
-          />
-          <SettingsAction
-            label="Lưu giới hạn quét tài liệu"
-            actionLabel={settingsState.saving ? "Đang lưu…" : "Lưu giới hạn"}
-            disabled={settingsState.saving}
-            onPress={() => void handleSaveDocLimits()}
-          />
-        </SettingsCard>
-      </SettingsSection>
 
       <SettingsSection
         title="Nhà cung cấp mặc định theo vai trò"
@@ -1191,44 +698,14 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
 
       <SettingsSection
         title="Bộ nhớ & đồ thị tri thức (hindsight + graphify)"
-        trailing={
-          <StatusBadge
-            label={
-              draft.memoryEnabled
-                ? `Bật · ${memoryIntegrationCount}/2 tích hợp`
-                : "Tắt"
-            }
-            tone={draft.memoryEnabled ? "success" : "neutral"}
-            theme={theme}
-          />
-        }
+        trailing={<StatusBadge label="Luôn bật" tone="success" theme={theme} />}
       >
         <SettingsCard>
-          <SettingsSwitch
-            label="Bật tích hợp bộ nhớ"
-            hint="Gắn máy chủ MCP hindsight (chỉ đọc) và graphify vào các agent ADE, đồng thời đưa bộ nhớ truy hồi được vào ngữ cảnh tranh luận."
-            value={draft.memoryEnabled}
-            onValueChange={(memoryEnabled) => {
-              const next = { ...draft, memoryEnabled };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Bộ nhớ Hindsight (chỉ đọc)"
-            hint="Gọi hindsight recall trước khi tranh luận. ADE không ghi vào Hindsight; ghi nhớ lâu dài đi qua mem promote."
-            value={draft.hindsightEnabled}
-            onValueChange={(hindsightEnabled) => {
-              const next = { ...draft, hindsightEnabled };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
           <SettingsInput
             key={`hindsightUrl-${inputScopeKey}`}
             ref={hindsightUrlInputRef}
             label="Hindsight MCP URL"
-            hint="Endpoint MCP Streamable-HTTP cho bộ nhớ hindsight."
+            hint="Endpoint MCP Streamable-HTTP. Mỗi dự án dùng ngân hàng riêng trên cùng máy chủ; dự án chưa có thì ADE tạo."
             initialValue={hindsightUrlDraft}
             onChangeText={setHindsightUrlDraft}
             placeholder="http://localhost:8888/mcp/memory/"
@@ -1239,33 +716,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             disabled={settingsState.saving}
             onPress={() => {
               const next = { ...draft, hindsightUrl: hindsightUrlDraft.trim() };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Ngân hàng Hindsight"
-            hint="Mặc định 'Theo dự án': mỗi dự án dùng ngân hàng riêng suy từ thư mục gốc (cùng bank với phiên tương tác). Chọn 'Chung' để mọi dự án dùng URL trên, tách biệt bằng thẻ project:<id>."
-            value={draft.hindsightBankMode}
-            options={[
-              { label: "Theo dự án (mặc định)", value: "per_project" },
-              { label: "Chung cho mọi dự án", value: "shared" },
-            ]}
-            onValueChange={(val) => {
-              const next = {
-                ...draft,
-                hindsightBankMode: val === "shared" ? ("shared" as const) : ("per_project" as const),
-              };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Đồ thị tri thức Graphify"
-            hint="Gắn máy chủ MCP graphify để agent có thể truy vấn đồ thị mã/tài liệu."
-            value={draft.graphifyEnabled}
-            onValueChange={(graphifyEnabled) => {
-              const next = { ...draft, graphifyEnabled };
               setDraft(next);
               void saveAll(next);
             }}
@@ -1314,24 +764,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
                 return;
               }
               const next = { ...draft, graphifyPathMappings: mappings };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Phạm vi bộ nhớ"
-            hint="Những vai trò ADE được gắn máy chủ MCP hindsight/graphify."
-            value={draft.memoryScope}
-            options={[
-              { label: "Mọi vai trò (tranh luận + thực thi)", value: "all_roles" },
-              { label: "Chỉ vai trò tranh luận (đề xuất/phản biện/tổng hợp)", value: "debate_only" },
-              { label: "Chỉ vai trò thực thi (người thực thi/người đánh giá)", value: "execution_only" },
-            ]}
-            onValueChange={(val) => {
-              const next = {
-                ...draft,
-                memoryScope: val as AdeSettings["memoryScope"],
-              };
               setDraft(next);
               void saveAll(next);
             }}
@@ -1385,7 +817,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsAction
             label="Đặt lại cài đặt ADE"
-            hint="Khôi phục mọi cài đặt ở trên (cổng duyệt, quyền, giới hạn tài liệu, nhà cung cấp, bộ nhớ, đường dẫn tri thức) về mặc định."
+            hint="Khôi phục mọi cài đặt ở trên (hàng đợi, AnTT, kiểm tra chất lượng, nhà cung cấp, bộ nhớ, đường dẫn tri thức) về mặc định."
             actionLabel={settingsState.saving ? "Đang đặt lại…" : "Khôi phục mặc định"}
             disabled={settingsState.saving}
             onPress={() => void handleReset()}

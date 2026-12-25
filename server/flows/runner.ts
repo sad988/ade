@@ -1,5 +1,5 @@
-/** Runs a job whose list of flows was approved, until the final tests are through. */
-import type { FlowBoard, FlowState } from "../../shared/flows";
+/** Runs the flows of a job, until the final tests are through. */
+import type { FlowBoard, FlowDifficulty, FlowState } from "../../shared/flows";
 import { assign, finalTests, joinGroup, setUp, testBatch } from "./checks";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, plansOf, sendBack, update } from "./context";
@@ -12,7 +12,6 @@ export interface FlowRunInput {
   signal: AbortSignal;
   formal: boolean;
   formalDir: string;
-  maxRounds: number;
   /** Agents at work at the same time. */
   maxAgents: number;
   /** What the person wrote when sending the finished job back. */
@@ -43,8 +42,9 @@ function limiter(limit: number, signal: AbortSignal): FlowContext["slots"] {
   };
 }
 
-export const newFlow = (id: string, now: string): FlowState => ({
+export const newFlow = (id: string, now: string, difficulty: FlowDifficulty = "normal"): FlowState => ({
   id,
+  difficulty,
   phase: "drafting",
   since: now,
   round: 1,

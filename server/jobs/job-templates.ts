@@ -1,59 +1,51 @@
 /**
- * Job templates for Continuous Mode: reusable presets (gate policy, priority, debate/review depth,
- * standing instructions, docs) applied when a job is submitted. Built-in templates are always
+ * Job templates for Continuous Mode: reusable presets (priority, standing instructions,
+ * docs, models) applied when a job is submitted. Built-in templates are always
  * offered; user templates are stored per host and may be limited to one project.
  */
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type JobTemplate, JobTemplateSchema, type RunConfig } from "../../shared/contracts";
+import { type JobTemplate, JobTemplateSchema } from "../../shared/contracts";
 
 export const BUILT_IN_TEMPLATES: JobTemplate[] = [
   {
     id: "builtin-quick-fix",
     name: "Quick fix",
-    description: "Small, well-understood change: one debate round per flow, auto-approved when green.",
-    gatePolicy: "auto_if_green",
+    description: "Small, well-understood change; nothing else is touched.",
     instructions: "Keep the change minimal and focused on the stated problem. Do not refactor unrelated code.",
     knowledgePaths: [],
-    referenceUrls: [],
-    configOverrides: { maxDebateRounds: 1 },
+    configOverrides: {},
     builtIn: true,
     commitType: "fix",
   },
   {
     id: "builtin-feature",
     name: "Feature",
-    description: "New behaviour: up to three debate rounds per flow, you approve the list of flows.",
-    gatePolicy: "review_plan",
+    description: "New behaviour with tests and updated user-facing docs.",
     instructions: "Cover the change with tests and update user-facing docs when behaviour changes.",
     knowledgePaths: [],
-    referenceUrls: [],
-    configOverrides: { maxDebateRounds: 3 },
+    configOverrides: {},
     builtIn: true,
     commitType: "feat",
   },
   {
     id: "builtin-chore",
     name: "Chore",
-    description: "Low-risk maintenance (docs, deps, formatting): no gates.",
-    gatePolicy: "full_auto",
+    description: "Low-risk maintenance (docs, deps, formatting), low priority.",
     priority: 3,
     instructions: "This is maintenance work: no behaviour changes.",
     knowledgePaths: [],
-    referenceUrls: [],
-    configOverrides: { maxDebateRounds: 1 },
+    configOverrides: {},
     builtIn: true,
     commitType: "chore",
   },
   {
     id: "builtin-formal",
     name: "Formal proof",
-    description: "Every contract is proved with AnTT before code; you approve the flows and the result.",
-    gatePolicy: "manual",
+    description: "Every contract is proved with AnTT before code, even when AnTT is off in the settings.",
     instructions: "",
     knowledgePaths: [],
-    referenceUrls: [],
     configOverrides: { verification: { mode: "antt" } },
     builtIn: true,
   },
@@ -142,16 +134,4 @@ export class JobTemplateStore {
       .catch((error) => console.error("[ADE] Failed to persist job templates:", error));
     return this.writeQueue;
   }
-}
-
-/** Template config under explicit job overrides (explicit wins; verification merged). */
-export function mergeTemplateConfig(
-  template: Partial<RunConfig>,
-  explicit: Partial<RunConfig> | undefined,
-): Partial<RunConfig> {
-  const merged: Partial<RunConfig> = { ...template, ...(explicit ?? {}) };
-  if (template.verification || explicit?.verification) {
-    merged.verification = { ...(template.verification ?? {}), ...(explicit?.verification ?? {}) } as RunConfig["verification"];
-  }
-  return merged;
 }

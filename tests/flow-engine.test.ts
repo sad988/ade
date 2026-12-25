@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { modelDirectory } from "../server/flows/job";
 import { forumThreadIdForTask } from "../shared/forum";
-import { block, contractReply, type FakeFlow } from "./support/fake-job";
+import { block, contractReply, type FakeFlow, flowsReply } from "./support/fake-job";
 import { type JobEngine, jobEngine, type JobEngineOptions } from "./support/job-engine";
 
 const jobs: JobEngine[] = [];
@@ -42,42 +42,40 @@ describe("a job with flows", () => {
     expect(job.commands.runs.at(-1)).toBe("final-tests");
   });
 
-  it("does only the flows the person chose and passes the note on", async () => {
-    const [first, second, third] = flows(3) as [FakeFlow, FakeFlow, FakeFlow];
-    const job = await open({ flows: [first, second, { ...third, dependsOn: ["L1"] }] });
-    const id = await job.start({ requirePlanApproval: true });
-    const gated = await job.waitFor(id, (run) => run.pendingGate?.kind === "plan", "the list of flows");
-    expect(gated.pendingGate!.summary).toContain("**L3 · Question 3** · sau L1");
-    expect(gated.pendingGate!.summary).toContain("unit: `final-tests`");
-    expect(job.turns.some(({ step }) => step === "contract")).toBe(false);
+  it("asks what only the person can decide while the other flows go on", async () => {
+    const [first, second] = flows(2) as [FakeFlow, FakeFlow];
+    const job = await open({ flows: [first, second], onStep: ({ step }, appDir) => (step === "split" ? flowsReply(appDir, [first, second], { questions: [{ flow: "L1", text: "Who may reject?" }] }) : undefined) });
+    const id = await job.start();
+    const asked = await job.waitFor(id, (run) => run.flows?.flows[1]?.phase === "passed", "the flow without a question");
+    expect(asked.flows!.flows[0]!.phase).toBe("asking");
+    expect(asked.pendingGate).toBeNull();
+    expect(asked.forum.posts.some(({ threadId, body }) => threadId === forumThreadIdForTask("L1") && body.includes("Who may reject?"))).toBe(true);
+    expect(job.turns.some(({ step, title }) => step === "contract" && title.includes("L1"))).toBe(false);
 
-    job.engine.resolveApproval({ runId: id, decision: "approve", note: "Managers may reject too", selectedTaskIds: ["L2", "L3"] });
+    job.engine.postHumanReply({ runId: id, threadId: forumThreadIdForTask("L1"), body: "Managers may reject too" });
     const done = await job.settled(id);
     expect(done.status).toBe("completed");
-    expect(done.flows!.flows.map(({ id: flow, phase }) => [flow, phase])).toEqual([["L2", "passed"], ["L3", "passed"]]);
-    expect(done.executions.map(({ taskId }) => taskId)).toEqual(["L2", "L3"]);
-    const contracts = job.turns.filter(({ step }) => step === "contract");
-    expect(contracts).toHaveLength(2);
-    for (const { prompt } of contracts) expect(prompt).toContain("Managers may reject too");
+    expect(job.turns.find(({ step, title }) => step === "contract" && title.includes("L1"))?.prompt).toContain("Managers may reject too");
   });
 
   it.each([
-    { config: { scalingMode: "fixed", maxConcurrentTasks: 2 }, limit: 2 },
-    { config: { scalingMode: "auto", maxAutoConcurrency: 3 }, limit: 3 },
-  ] as const)("keeps at most $limit agents at work ($config.scalingMode)", async ({ config, limit }) => {
+    { parallel: 2, limit: 2 },
+    { parallel: undefined, limit: 6 },
+  ])("keeps at most $limit agents at work when the analysis says $parallel", async ({ parallel, limit }) => {
     let working = 0;
     let most = 0;
     const job = await open({
-      flows: flows(6),
-      onStep: async ({ step }) => {
+      flows: flows(8),
+      onStep: async ({ step }, appDir) => {
         working += 1;
         most = Math.max(most, working);
         await new Promise((resolve) => setImmediate(resolve));
         working -= 1;
+        if (step === "split") return flowsReply(appDir, flows(8), { parallel });
         return step === "review" ? block("ade_contract_review", { summary: "fine", concerns: [] }) : undefined;
       },
     });
-    const done = await job.settled(await job.start(config));
+    const done = await job.settled(await job.start());
     expect(done.status).toBe("completed");
     expect(most).toBe(limit);
   });

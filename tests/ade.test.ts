@@ -50,10 +50,7 @@ describe("ADE server core", () => {
           },
         ],
         knowledgePaths: [kbDir],
-        referenceUrls: [],
-        maxFiles: 10,
-        maxCharsPerFile: 5000,
-        totalMaxChars: 20000,
+        limits: { files: 10, charsPerFile: 5000, totalChars: 20000 },
       });
 
       expect(res.docs).toHaveLength(3);
@@ -85,15 +82,7 @@ describe("ADE server core", () => {
       updatedAt: "2026-12-18T00:00:00.000Z",
       targets: [sampleTargets[0]!],
       knowledgePaths: [],
-      referenceUrls: [],
       config: {
-        maxDebateRounds: 3,
-        requirePlanApproval: true,
-        requireFinalApproval: true,
-        approvalTimeoutMinutes: 5,
-        onPlanTimeout: "auto_approve",
-        onFinalTimeout: "auto_approve",
-        autoCreateWorktree: true,
         proposerProvider: "auto",
         criticProvider: "auto",
         executorProvider: "auto",
@@ -131,7 +120,7 @@ describe("ADE server core", () => {
       const store1 = new AdeRunStore(storePath);
       await store1.init();
       store1.upsert(makeRun("run_active", "debating"));
-      store1.upsert(makeRun("run_gate", "awaiting_plan_approval"));
+      store1.upsert(makeRun("run_gate", "awaiting_final_approval"));
       await store1.flush();
 
       expect(store1.findRunByAgentId("agt_proposer_1")?.id).toBe("run_active");
@@ -142,7 +131,7 @@ describe("ADE server core", () => {
       await store2.init();
       expect(store2.get("run_active")?.status).toBe("debating");
       expect(store2.get("run_active")?.interruptedAt).toBeTypeOf("string");
-      expect(store2.get("run_gate")?.status).toBe("awaiting_plan_approval");
+      expect(store2.get("run_gate")?.status).toBe("awaiting_final_approval");
       expect(store2.get("run_gate")?.interruptedAt).toBeTypeOf("string");
       expect(store2.listUnfinished().map((r) => r.id).sort()).toEqual(["run_active", "run_gate"]);
     } finally {
@@ -150,8 +139,8 @@ describe("ADE server core", () => {
     }
   });
 
-  it("AdeDebateEngine auto-approves Gate 1 and Gate 2 after no-reply timeout and completes execution", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "ade-engine-timeout-"));
+  it("AdeDebateEngine runs a job from start to accepted result without asking", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "ade-engine-auto-"));
     const wsDir = path.join(tmpDir, "ws");
     await mkdir(wsDir, { recursive: true });
     await writeFile(path.join(wsDir, "README.md"), "# Demo\nSample project.", "utf8");
@@ -226,7 +215,7 @@ describe("ADE server core", () => {
         return {
           status: "ready" as const,
           revision: "1",
-          values: adeSettingsSchema.parse({ memoryEnabled: false }),
+          values: adeSettingsSchema.parse({ }),
         };
       },
       subscribe() {
@@ -246,13 +235,12 @@ describe("ADE server core", () => {
       store,
       settings,
       notifications: notifications as never,
-      resolveTimeoutMs: () => 40, // 40ms simulates 5m timeout
     });
 
     try {
       const started = await engine.startRun({
-        title: "Timeout Auto Exec Test",
-        goal: "Test semi-auto timeout",
+        title: "Automatic run",
+        goal: "Nothing to decide",
         targets: [
           {
             workspaceId: "wks_fake",
@@ -263,15 +251,6 @@ describe("ADE server core", () => {
           },
         ],
         knowledgePaths: [],
-        referenceUrls: [],
-        configOverrides: {
-          maxDebateRounds: 2,
-          requirePlanApproval: true,
-          requireFinalApproval: true,
-          approvalTimeoutMinutes: 5,
-          onPlanTimeout: "auto_approve",
-          onFinalTimeout: "auto_approve",
-        },
       });
 
       const finished = await new Promise<AdeRun>((resolve, reject) => {
@@ -292,11 +271,8 @@ describe("ADE server core", () => {
       });
 
       expect(finished.status).toBe("completed");
-      expect(finished.gateHistory).toHaveLength(2);
-      expect(finished.gateHistory[0]?.kind).toBe("plan");
-      expect(finished.gateHistory[0]?.decision).toBe("auto_approved");
-      expect(finished.gateHistory[1]?.kind).toBe("final");
-      expect(finished.gateHistory[1]?.decision).toBe("auto_approved");
+      expect(finished.gateHistory).toHaveLength(1);
+      expect(finished.gateHistory[0]).toMatchObject({ kind: "final", decision: "auto_approved" });
       expect(finished.executions[0]?.status).toBe("completed");
     } finally {
       engine.dispose();

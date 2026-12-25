@@ -110,9 +110,6 @@ export const TaskPartSchema = z.object({
 });
 export type TaskPart = z.infer<typeof TaskPartSchema>;
 
-export const ScalingModeSchema = z.enum(["fixed", "auto"]);
-export type ScalingMode = z.infer<typeof ScalingModeSchema>;
-
 /** Truncate a post body to the storage cap with a marker. */
 export function capForumBody(body: string, maxChars = MAX_FORUM_POST_BODY_CHARS): string {
   if (body.length <= maxChars) return body;

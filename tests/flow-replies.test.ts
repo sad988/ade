@@ -17,7 +17,7 @@ const problemOf = (parsed: Parsed<unknown>) => (parsed.ok ? null : parsed.proble
 
 describe("parseFlowPlan", () => {
   const read = (cwd: string, flows?: FakeFlow[], extra?: Record<string, unknown>) =>
-    parseFlowPlan(flowsReply(cwd, flows, extra), [APP, target("/docs", { targetRole: "docs_only" })], { specOff: false });
+    parseFlowPlan(flowsReply(cwd, flows, extra), [APP, target("/docs", { targetRole: "docs_only" })]);
   const planOf = (parsed: Parsed<FlowPlan>) => {
     if (!parsed.ok) throw new Error(parsed.problem);
     return parsed.value;
@@ -26,7 +26,7 @@ describe("parseFlowPlan", () => {
   it("reads flows, cleans their files and drops what does not belong", () => {
     const plan = planOf(
       read("app", [{ id: "L 1", title: "A", files: ["./src/a.ts", "/app/tests/"], dependsOn: ["L-1", "L2"] }, { id: "L2", title: "B" }], {
-        questions: ["Who may reject?", ""],
+        questions: [{ flow: "L-1", text: "Who may reject?" }, ""],
         alreadyDone: ["REQ-4"],
         checks: { groups: [{ id: "g", flows: ["L-1", "L2"], test: { name: "t", argv: ["vitest", "{tests}"] } }], final: [{ name: "unit", argv: ["npm", "test"] }] },
       }),
@@ -39,13 +39,19 @@ describe("parseFlowPlan", () => {
       dependsOn: ["L2"],
       acceptanceCriteria: ["Done"],
     });
-    expect(plan).toMatchObject({ questions: ["Who may reject?"], alreadyDone: ["REQ-4"], spec: null });
+    expect(plan).toMatchObject({ questions: [{ flow: "L-1", text: "Who may reject?" }], alreadyDone: ["REQ-4"], spec: null });
   });
 
-  it("takes the specification unless it is off", () => {
+  it("takes the specification", () => {
     const raw = flowsReply("/app", undefined, { spec: { title: "T", markdown: "# Rules" } });
-    expect(planOf(parseFlowPlan(raw, [APP], { specOff: false })).spec).toEqual({ title: "T", markdown: "# Rules" });
-    expect(planOf(parseFlowPlan(raw, [APP], { specOff: true })).spec).toBeNull();
+    expect(planOf(parseFlowPlan(raw, [APP])).spec).toEqual({ title: "T", markdown: "# Rules" });
+  });
+
+  it("takes the difficulty of each flow and how many agents work at once", () => {
+    const flows = [{ id: "L1", title: "A", difficulty: "Very hard" }, { id: "L2", title: "B" }, { id: "L3", title: "C", difficulty: "extreme" }];
+    const plan = (parallel: unknown) => planOf(parseFlowPlan(flowsReply("/app", flows, { flows: flows.map((flow) => ({ ...flow, files: ["src/"] })), parallel }), [APP]));
+    expect([...plan(3).difficulty.values()]).toEqual(["very_hard", "normal", "normal"]);
+    expect([3, 99, 0, "many"].map((wanted) => plan(wanted).parallel)).toEqual([3, 16, 6, 6]);
   });
 
   const twice: FakeFlow[] = [{ id: "L1", title: "A" }, { id: "L1", title: "B" }];
@@ -66,7 +72,8 @@ describe("parseFlowPlan", () => {
     ["no final tests", read("/app", undefined, checks(["vitest", "{tests}"], [])), "`final`"],
     ["final tests outside the worktree", read("/app", undefined, checks(["vitest", "{tests}"], [{ name: "e2e", argv: ["npm"], cwd: "../x" }])), "inside the worktree"],
     ["a flow nobody tests", read("/app", undefined, checks(["vitest", "{tests}"], undefined, ["L2"])), "check L1"],
-    ["no block", parseFlowPlan('{"flows":[]}', [APP], { specOff: false }), "<ade_flows>"],
+    ["a question for no flow", read("/app", undefined, { questions: ["Who?"] }), "`questions`"],
+    ["no block", parseFlowPlan('{"flows":[]}', [APP]), "<ade_flows>"],
   ])("sends back %s", (_case, parsed, problem) => {
     expect(problemOf(parsed)).toContain(problem);
   });

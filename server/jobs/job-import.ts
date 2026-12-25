@@ -7,13 +7,11 @@
  *   title     — title, name, summary, subject
  *   goal      — goal, description, body, details, task, content   (defaults to the title)
  *   priority  — priority, prio  (0–9, "P8", or low / medium / high / urgent)
- *   gate      — gate, gatepolicy, policy  (manual | review_plan | auto_if_green | full_auto)
  *   type      — type, committype, kind, category  (feat, fix/bug, chore, docs, refactor, test, …)
  *   labels    — labels, tags  (a commit type and "p0"…"p9" among them are used)
  *   template  — job template name or id
  *   project   — project, projectpath, path  (relative to the file's project)
  *   by        — by, submittedby, author, reporter, requester
- *   urls      — urls, links, references, url, link
  *   id        — id, key, ref, issue, ticket  (re-importing the same id while its run is active is a no-op)
  *   dependsOn — dependsOn, after, depends, blockedBy, requires  (ids of jobs/runs this one waits for)
  *
@@ -27,8 +25,6 @@
 import path from "node:path";
 import {
   type CommitType,
-  type GatePolicy,
-  GatePolicySchema,
   type JobFileFormat,
   normalizeCommitType,
   RUN_PRIORITY_MAX,
@@ -45,13 +41,11 @@ export interface ParsedJob {
   title?: string;
   goal: string;
   priority?: number;
-  gatePolicy?: GatePolicy;
   commitType?: CommitType;
   template?: string;
   /** As written in the file (resolve against the file's project). */
   project?: string;
   submittedBy?: string;
-  referenceUrls: string[];
   id?: string;
   /** Raw dependency references (run ids, ids of jobs in the same file, external ids / dedupe keys). */
   dependsOn?: string[];
@@ -76,9 +70,6 @@ const FIELD_ALIASES: Record<string, string> = {
   content: "goal",
   priority: "priority",
   prio: "priority",
-  gate: "gate",
-  gatepolicy: "gate",
-  policy: "gate",
   type: "type",
   committype: "type",
   kind: "type",
@@ -95,11 +86,6 @@ const FIELD_ALIASES: Record<string, string> = {
   author: "by",
   reporter: "by",
   requester: "by",
-  urls: "urls",
-  links: "urls",
-  references: "urls",
-  url: "urls",
-  link: "urls",
   id: "id",
   key: "id",
   ref: "id",
@@ -178,14 +164,6 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     if (label) priority = Number(label.slice(1));
   }
 
-  let gatePolicy: GatePolicy | undefined;
-  const gateRaw = asText(fields.gate);
-  if (gateRaw) {
-    const parsed = GatePolicySchema.safeParse(gateRaw.toLowerCase());
-    if (!parsed.success) throw new Error(`gate must be one of ${GatePolicySchema.options.join(", ")} (got "${gateRaw}").`);
-    gatePolicy = parsed.data;
-  }
-
   const typeRaw = asText(fields.type);
   if (typeRaw) {
     const t = normalizeCommitType(typeRaw);
@@ -200,7 +178,6 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
   const project = asText(fields.project);
   const submittedBy = asText(fields.by);
   const id = asText(fields.id);
-  const referenceUrls = asList(fields.urls).filter((u) => /^https?:\/\//i.test(u));
   const dependsOn = Array.from(new Set(asList(fields.dependsOn)));
   if (dependsOn.length > 50) throw new Error(`dependsOn lists at most 50 jobs (got ${dependsOn.length}).`);
   return {
@@ -208,12 +185,10 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     ...(title ? { title: title.slice(0, 120) } : {}),
     goal: goal.slice(0, 20_000),
     ...(priority !== undefined ? { priority } : {}),
-    ...(gatePolicy ? { gatePolicy } : {}),
     ...(commitType ? { commitType } : {}),
     ...(template ? { template: template.slice(0, 80) } : {}),
     ...(project ? { project } : {}),
     ...(submittedBy ? { submittedBy: submittedBy.slice(0, 120) } : {}),
-    referenceUrls,
     ...(id ? { id: id.slice(0, 120) } : {}),
     ...(dependsOn.length > 0 ? { dependsOn } : {}),
   };

@@ -5,7 +5,7 @@
  * for every field and alias):
  *
  *   jobs.json   [{ "title": "Login crash", "type": "bug", "priority": 8, "goal": "…" }, …]
- *   jobs.csv    title,type,priority,gate,goal            (header row; `,` `;` or tab)
+ *   jobs.csv    title,type,priority,goal                 (header row; `,` `;` or tab)
  *   job.md      ---\ntitle: …\ntype: fix\n---\nThe goal…  (one job), or one `## ` section per job
  *
  * All rows are checked first: one invalid row rejects the whole file. After pickup the file moves to
@@ -14,7 +14,7 @@
  */
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { CommitType, GatePolicy } from "../../shared/contracts";
+import type { CommitType } from "../../shared/contracts";
 import { detectJobFormat, isJobFileName, MAX_JOB_FILE_BYTES, parseFrontmatter, parseJobFile } from "./job-import";
 
 export const INBOX_DIR = path.join(".ade", "inbox");
@@ -29,11 +29,9 @@ export interface InboxJob {
   title?: string;
   goal: string;
   priority?: number;
-  gatePolicy?: GatePolicy;
   commitType?: CommitType;
   projectPath: string;
   submittedBy?: string;
-  referenceUrls: string[];
   /** Item id from the file, recorded as the commit's "Refs:". */
   ref?: string;
   dedupeKey: string;
@@ -73,11 +71,9 @@ export function inboxJobsFromText(text: string, file: string, root: string, mtim
         ...(job.title ? { title: job.title } : {}),
         goal: job.goal,
         ...(job.priority !== undefined ? { priority: job.priority } : {}),
-        ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
         ...(job.commitType ? { commitType: job.commitType } : {}),
         projectPath,
         ...(job.submittedBy ? { submittedBy: job.submittedBy } : {}),
-        referenceUrls: job.referenceUrls,
         ...(job.id ? { ref: job.id } : {}),
         // An id makes re-imports idempotent while the run is active; otherwise the file version decides.
         dedupeKey: job.id ? `job:${path.resolve(root)}:${job.id}` : `inbox:${file}:${Math.floor(mtimeMs)}:${job.row}`,

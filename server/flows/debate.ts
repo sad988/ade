@@ -1,7 +1,7 @@
 /** The debates: how the job is cut into flows, and the contract of each flow. */
 import path from "node:path";
 import type { AdeRun } from "../../shared/contracts";
-import type { FlowState } from "../../shared/flows";
+import { FLOW_LIMITS, type FlowState } from "../../shared/flows";
 import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
@@ -14,20 +14,16 @@ import { allDependents, isLocked } from "./schedule";
 // ---------------------------------------------------------------------------
 
 /** One proposal, one check, one correction: the flows get their own debates later. */
-export async function splitJob(
-  ctx: FlowContext,
-  input: { note?: string | undefined; specOff: boolean },
-): Promise<FlowPlan & { remarks: string[] }> {
+export async function splitJob(ctx: FlowContext): Promise<FlowPlan & { remarks: string[] }> {
   const run = ctx.deps.getRun();
-  const read = (raw: string) => parseFlowPlan(raw, run.targets, input);
-  const base = { run, note: input.note };
+  const read = (raw: string) => parseFlowPlan(raw, run.targets);
   const ask = (label: string, prompt: string) =>
     askAgent(ctx, { role: "proposer", flowId: null, label, prompt: () => prompt }, read);
 
-  const plan = await ask("Phân tích và cắt nhỏ", splitPrompt(base));
+  const plan = await ask("Phân tích và cắt nhỏ", splitPrompt(run));
   const review = await askAgent(
     ctx,
-    { role: "critic", flowId: null, label: "Kiểm tra cách cắt", prompt: () => splitReviewPrompt({ ...base, plan: planText(plan) }) },
+    { role: "critic", flowId: null, label: "Kiểm tra cách cắt", prompt: () => splitReviewPrompt(run, planText(plan)) },
     parseContractReview,
   );
   const remarks = review.minor;
@@ -39,25 +35,26 @@ export async function splitJob(
       role: "proposer",
       flowId: null,
       label: "Sửa cách cắt",
-      prompt: (fresh) => (fresh ? `${splitPrompt(base)}\n\nYour first version:\n${planText(plan)}\n\n${revision}` : revision),
+      prompt: (fresh) => (fresh ? `${splitPrompt(run)}\n\nYour first version:\n${planText(plan)}\n\n${revision}` : revision),
     },
     read,
   );
   return { ...corrected, remarks };
 }
 
-function planText({ summary, spec, tasks, checks, setup, questions, alreadyDone }: FlowPlan): string {
+function planText({ summary, spec, tasks, checks, setup, questions, alreadyDone, difficulty, parallel }: FlowPlan): string {
   const flows = tasks.map(({ id, title, description, targetCwd, files, dependsOn, requirementIds, acceptanceCriteria }) => ({
     id,
     title,
     description,
+    difficulty: difficulty.get(id),
     targetCwd,
     files,
     dependsOn,
     requirementIds,
     acceptanceCriteria,
   }));
-  return JSON.stringify({ summary, spec, alreadyDone, questions, setup, flows, checks }, null, 2);
+  return JSON.stringify({ summary, spec, alreadyDone, questions, parallel, setup, flows, checks }, null, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +144,7 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
     });
   }
   if (blocking.length > 0) {
-    if (flow.round >= ctx.maxRounds) {
+    if (flow.round >= FLOW_LIMITS[flow.difficulty].rounds) {
       const text = blocking.map((concern) => `- ${concern}`).join("\n");
       update(ctx, id, (f) => (f.concerns = blocking));
       return askPerson(ctx, id, `Hai bên chưa thống nhất sau ${flow.round} vòng. Bạn chọn hướng nào?\n\nĐề xuất: ${flow.contract?.answer}\n\nPhản đối:\n${text}`);

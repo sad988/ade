@@ -56,7 +56,7 @@ const KIND_META: Record<ForumPostKind, { label: string; icon: string; tone: UiTo
   reply: { label: "Trả lời", icon: "Reply", tone: "neutral" },
   status: { label: "Trạng thái", icon: "Info", tone: "neutral" },
   proof: { label: "Chứng minh", icon: "ShieldCheck", tone: "success" },
-  verification: { label: "Cổng duyệt chứng minh", icon: "BadgeCheck", tone: "success" },
+  verification: { label: "Kiểm tra chứng minh", icon: "BadgeCheck", tone: "success" },
 };
 
 function formatTime(iso: string): string {

@@ -54,7 +54,7 @@ afterEach(async () => {
 
 describe("settings v9 (maxActiveRuns 6)", () => {
   it("REQ-1: defaults maxActiveRuns to 6", () => {
-    expect(adeSettings.version).toBe(13);
+    expect(adeSettings.version).toBe(14);
     expect(adeSettingsSchema.parse({}).maxActiveRuns).toBe(6);
   });
 
@@ -67,11 +67,10 @@ describe("settings v9 (maxActiveRuns 6)", () => {
     }
     // Other stored values are kept.
     const kept = adeSettingsSchema.parse(
-      await migrate({ maxActiveRuns: 3, knowledgePaths: ["/kb"], defaultMaxDebateRounds: 4 }, 8),
+      await migrate({ maxActiveRuns: 3, knowledgePaths: ["/kb"] }, 8),
     );
     expect(kept.maxActiveRuns).toBe(3);
     expect(kept.knowledgePaths).toEqual(["/kb"]);
-    expect(kept.defaultMaxDebateRounds).toBe(4);
     const one = adeSettingsSchema.parse(await migrate({ maxActiveRuns: 1 }, 8));
     expect(one.maxActiveRuns).toBe(1);
     // A v9 store that deliberately keeps 2 is not touched.
@@ -93,18 +92,24 @@ describe("settings v9 (maxActiveRuns 6)", () => {
     }
   });
 
-  it("REQ-1: keeps the v8 deliveryMode migration", async () => {
-    const migrated = adeSettingsSchema.parse(await adeSettings.migrate!({ deliveryMode: "branch" }, 7));
-    expect(migrated.deliveryMode).toBe("commit");
+  it("v14: drops what jobs now decide by themselves and keeps the rest", async () => {
+    const stored = {
+      verificationMode: "antt", maxActiveRuns: 4, hindsightUrl: "http://hs/mcp/memory/",
+      defaultMaxDebateRounds: 4, requirePlanApproval: true, intakeMaxGatePolicy: "manual", autoGuardPermissions: false, memoryEnabled: false, deliveryMode: "branch",
+    };
+    const migrated = adeSettingsSchema.parse(await adeSettings.migrate!(stored, 13));
+    expect(migrated).toMatchObject({ verificationMode: "antt", maxActiveRuns: 4, hindsightUrl: "http://hs/mcp/memory/" });
+    for (const gone of ["defaultMaxDebateRounds", "requirePlanApproval", "intakeMaxGatePolicy", "autoGuardPermissions", "memoryEnabled", "deliveryMode"]) {
+      expect(migrated).not.toHaveProperty(gone);
+    }
   });
 });
 
 describe("settings v10 (Graphify /mcp, per-project bank, path mappings)", () => {
   it("REQ-1: defaults graphifyUrl to the /mcp endpoint", () => {
-    expect(adeSettings.version).toBe(13);
+    expect(adeSettings.version).toBe(14);
     const defaults = adeSettingsSchema.parse({});
     expect(defaults.graphifyUrl).toBe("http://localhost:8889/mcp");
-    expect(defaults.hindsightBankMode).toBe("per_project");
     expect(defaults.graphifyPathMappings).toEqual([
       { hostPath: "~/projects", serverPath: "/workspace" },
     ]);
@@ -155,7 +160,7 @@ describe("settings v10 (Graphify /mcp, per-project bank, path mappings)", () => 
 
 describe("settings v13 (one way to run a job)", () => {
   it("drops the choices of the old modes and keeps every other value", async () => {
-    const kept = { defaultMaxDebateRounds: 5, defaultScalingMode: "fixed", specMode: "off", verificationMode: "antt", maxActiveRuns: 4 };
+    const kept = { verificationMode: "antt", maxActiveRuns: 4 };
     const gone = { defaultPlanFlow: "staged", defaultSpeedMode: "fast", defaultMaxReviewCycles: 3, conformanceMode: "review", formalSpecGate: true, maxGateAttempts: 4, synthesizerProvider: "a/b" };
     for (const fromVersion of [0, 5, 9, 12]) {
       const migrated = adeSettingsSchema.parse(await adeSettings.migrate!({ ...kept, ...gone }, fromVersion));

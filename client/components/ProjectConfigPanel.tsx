@@ -7,34 +7,27 @@ import { Pressable, Text, View } from "react-native";
 import {
   ADE_ROLE_NAMES,
   type AdeRoleName,
-  type AgentPermissionMode,
   getProjectConfigRpc,
   listProvidersRpc,
   type ProjectMemoryStatus,
   projectMemoryEnsureRpc,
   projectMemoryStatusRpc,
   type RoleSuggestion,
-  type SpecMode,
   saveProjectPrefsRpc,
 } from "../../shared/contracts";
 import {
-  emptyProjectConfigForm,
   pickerValueToRoleSelection,
   projectConfigFormFromPrefs,
-  projectConfigFormIssues,
   projectConfigFormToSaveInput,
   roleSelectionPickerValue,
   type ProjectConfigFormState,
 } from "../lib/project-config-form";
 import {
-} from "../lib/ade-helpers";
-import { projectBankSlugForPath } from "../../shared/project-config";
-import {
   graphifyStatusMeta,
   hindsightBankCheckMeta,
   summarizeMemoryStatus,
 } from "../lib/kanban-helpers";
-import { GATE_POLICY_OPTIONS } from "../lib/queue-helpers";
+import { AutomaticRules } from "./AutomaticRules";
 import { StatusBadge } from "./StatusBadge";
 
 type Theme = PluginHostProps["theme"];
@@ -45,53 +38,6 @@ const ROLE_LABELS: Record<AdeRoleName, string> = {
   executor: "Người thực thi",
   reviewer: "Người đánh giá",
 };
-
-const PERMISSION_MODES: { value: AgentPermissionMode; label: string }[] = [
-  { value: "autonomous", label: "Tự chủ" },
-  { value: "guarded", label: "Có kiểm soát" },
-  { value: "provider_default", label: "Mặc định nhà cung cấp" },
-];
-
-const SPEC_MODES: { value: SpecMode; label: string }[] = [
-  { value: "embedded", label: "Có đặc tả" },
-  { value: "off", label: "Không đặc tả" },
-];
-
-const SCALING_MODES: { value: "auto" | "fixed"; label: string }[] = [
-  { value: "auto", label: "Tự động" },
-  { value: "fixed", label: "Cố định" },
-];
-
-const DELIVERY_MODES: { value: "commit" | "branch"; label: string; hint: string }[] = [
-  { value: "commit", label: "Commit cục bộ", hint: "Khi xong, ADE commit trong worktree ade/* (không push)." },
-  { value: "branch", label: "Để nhánh", hint: "Kết quả để nguyên chưa commit trong worktree để bạn tự xem/sửa." },
-];
-
-const MEMORY_SCOPES: { value: "all_roles" | "debate_only" | "execution_only"; label: string }[] = [
-  { value: "all_roles", label: "Mọi vai trò" },
-  { value: "debate_only", label: "Chỉ tranh luận" },
-  { value: "execution_only", label: "Chỉ thực thi" },
-];
-
-function bankModeOptions(slug: string): { value: "" | "per_project" | "shared"; label: string; hint: string }[] {
-  return [
-    {
-      value: "",
-      label: "Theo cài đặt chung",
-      hint: "Kế thừa chế độ ngân hàng từ cài đặt chung (mặc định: theo dự án).",
-    },
-    {
-      value: "per_project",
-      label: slug ? `Theo dự án (${slug})` : "Theo dự án",
-      hint: "Ngân hàng Hindsight theo dự án — suy từ thư mục gốc, cùng bank với phiên tương tác.",
-    },
-    {
-      value: "shared",
-      label: "Chung (gắn thẻ project)",
-      hint: "Mọi dự án dùng chung URL Hindsight ở trên, tách biệt bằng thẻ project:<id>.",
-    },
-  ];
-}
 
 // ---------------------------------------------------------------------------
 // Small building blocks (same visual language as QueueView / NewRunForm)
@@ -185,127 +131,6 @@ function TextArea({
       placeholderTextColor={theme.colors.foregroundMuted}
       style={inputStyle(theme, true)}
     />
-  );
-}
-
-function NumField({
-  label,
-  value,
-  onChange,
-  min,
-  max,
-  hint,
-  theme,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  min: number;
-  max: number;
-  hint?: string;
-  theme: Theme;
-}) {
-  const smSize = theme.fontSize?.sm ?? 12;
-  return (
-    <View style={{ gap: 4, minWidth: 150, flexGrow: 1 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>{label}</Text>
-      <TextInput
-        value={value}
-        onChangeText={onChange}
-        keyboardType="number-pad"
-        placeholder={`Để trống = kế thừa (${min}–${max})`}
-        placeholderTextColor={theme.colors.foregroundMuted}
-        style={inputStyle(theme)}
-      />
-      {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{hint}</Text> : null}
-    </View>
-  );
-}
-
-function Toggle({
-  label,
-  value,
-  onChange,
-  hint,
-  theme,
-}: {
-  label: string;
-  value: boolean;
-  onChange: (v: boolean) => void;
-  hint?: string;
-  theme: Theme;
-}) {
-  const smSize = theme.fontSize?.sm ?? 12;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected: value }}
-      onPress={() => onChange(!value)}
-      style={{ gap: 2 }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon
-          name={value ? "CheckCircle2" : "Circle"}
-          size={14}
-          color={value ? theme.colors.accent : theme.colors.foregroundMuted}
-        />
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>{label}</Text>
-      </View>
-      {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{hint}</Text> : null}
-    </Pressable>
-  );
-}
-
-function ChipRow<T extends string>({
-  options,
-  value,
-  onChange,
-  theme,
-}: {
-  options: { value: T; label: string; hint?: string }[];
-  value: T | undefined;
-  onChange: (v: T) => void;
-  theme: Theme;
-}) {
-  const smSize = theme.fontSize?.sm ?? 12;
-  const activeHint = options.find((o) => o.value === value)?.hint;
-  return (
-    <View style={{ gap: 6 }}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        {options.map((o) => {
-          const on = o.value === value;
-          return (
-            <Pressable
-              key={o.value}
-              accessibilityRole="button"
-              accessibilityState={{ selected: on }}
-              onPress={() => onChange(o.value)}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 5,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: on ? theme.colors.accent : theme.colors.border,
-                backgroundColor: on ? theme.colors.surface2 : theme.colors.surface0,
-              }}
-            >
-              <Text
-                style={{
-                  color: on ? theme.colors.accent : theme.colors.foreground,
-                  fontSize: smSize,
-                  fontWeight: "600",
-                }}
-              >
-                {o.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-      {activeHint ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{activeHint}</Text>
-      ) : null}
-    </View>
   );
 }
 
@@ -463,7 +288,7 @@ function ProjectConfigEditor({
     enabled: Boolean(projectId),
   });
 
-  const [form, setForm] = useState<ProjectConfigFormState>(() => emptyProjectConfigForm());
+  const [form, setForm] = useState<ProjectConfigFormState>(() => projectConfigFormFromPrefs(null));
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
 
   useEffect(() => {
@@ -489,8 +314,6 @@ function ProjectConfigEditor({
     [providers],
   );
 
-  const set = <K extends keyof ProjectConfigFormState>(key: K, value: ProjectConfigFormState[K]) =>
-    setForm((f) => ({ ...f, [key]: value }));
   const setModel = (role: AdeRoleName, id: string) =>
     setForm((f) => ({
       ...f,
@@ -564,10 +387,8 @@ function ProjectConfigEditor({
 
   const smSize = theme.fontSize?.sm ?? 12;
   const baseSize = theme.fontSize?.base ?? 14;
-  const dedicatedBank = form.hindsightBankUrl.trim().length > 0;
-  const formIssues = projectConfigFormIssues(form);
   const configLoadFailed = configQuery.isError;
-  const canSave = !saveMutation.isPending && !configLoadFailed && formIssues.length === 0;
+  const canSave = !saveMutation.isPending && !configLoadFailed;
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 18, gap: 14 }}>
@@ -600,261 +421,35 @@ function ProjectConfigEditor({
           </Text>
         </View>
       ) : null}
-      {formIssues.length > 0 ? (
-        <View
-          style={{
-            borderWidth: 1,
-            borderColor: theme.colors.statusWarning,
-            borderRadius: 8,
-            padding: 10,
-            backgroundColor: theme.colors.surface1,
-            gap: 2,
-          }}
-        >
-          <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "700" }}>
-            Sửa các ô số không hợp lệ trước khi lưu:
-          </Text>
-          {formIssues.map((issue) => (
-            <Text key={issue} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              • {issue} — chỉ nhận số nguyên
-            </Text>
-          ))}
-        </View>
-      ) : null}
-
-      {/* Group 1 — knowledge base & shared document paths */}
       <Panel
-        title="1. Cơ sở tri thức & tài liệu chung"
-        hint="Đường dẫn và URL tài liệu được quét cho mọi lượt chạy của dự án này (hợp nhất, khử trùng lặp với đường dẫn toàn cục)."
+        title="1. Tài liệu chung"
+        hint="Được đọc cho mọi job của dự án này, cùng với đường dẫn chung của ADE."
         theme={theme}
       >
         <Field label="Đường dẫn tài liệu (mỗi dòng một đường dẫn)" theme={theme}>
-          <TextArea value={form.knowledgeText} onChangeText={(v) => set("knowledgeText", v)} theme={theme} />
-        </Field>
-        <Field label="URL tham khảo (mỗi dòng một URL http/https)" theme={theme}>
-          <TextArea value={form.urlsText} onChangeText={(v) => set("urlsText", v)} theme={theme} />
-        </Field>
-      </Panel>
-
-      {/* Group 2 — debate loop */}
-      <Panel title="2. Vòng tranh luận" hint="Độ sâu tranh luận Proposer/Critic, chế độ đặc tả và luồng phản biện." theme={theme}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <NumField
-            label="Số vòng tranh luận tối đa"
-            value={form.maxDebateRounds}
-            onChange={(v) => set("maxDebateRounds", v)}
-            min={1}
-            max={6}
-            hint="1–6; để trống = mặc định chung."
+          <TextArea
+            value={form.knowledgeText}
+            onChangeText={(knowledgeText) => setForm((f) => ({ ...f, knowledgeText }))}
             theme={theme}
           />
-          <Field label="Chế độ đặc tả" theme={theme}>
-            <ChipRow
-              options={SPEC_MODES}
-              value={form.specMode || undefined}
-              onChange={(v) => set("specMode", v)}
-              theme={theme}
-            />
-          </Field>
-        </View>
+        </Field>
       </Panel>
 
-      {/* Group 3 — execution & semi-auto gates */}
+      <Panel title="2. ADE tự điều chỉnh theo từng job" hint="Không cần cấu hình." theme={theme}>
+        <AutomaticRules theme={theme} />
+      </Panel>
+
       <Panel
-        title="3. Thực thi & cổng duyệt bán tự động"
-        hint="Chính sách cổng, song song hóa, worktree, quyền agent và cách giao kết quả."
+        title="3. Bộ nhớ: Hindsight + Graphify"
+        hint="Luôn bật cho mọi agent. Dự án chưa có bank riêng hoặc đồ thị code thì ADE tạo trước khi chạy job."
         theme={theme}
       >
-        <Field label="Chính sách cổng duyệt" theme={theme}>
-          <ChipRow
-            options={GATE_POLICY_OPTIONS.map((o) => ({ value: o.value, label: o.label, hint: o.hint }))}
-            value={form.gatePolicy || undefined}
-            onChange={(v) => set("gatePolicy", v)}
-            theme={theme}
-          />
-        </Field>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <Field label="Chế độ song song" theme={theme}>
-            <ChipRow
-              options={SCALING_MODES}
-              value={form.scalingMode || undefined}
-              onChange={(v) => set("scalingMode", v)}
-              theme={theme}
-            />
-          </Field>
-        </View>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <NumField
-            label="Tác vụ đồng thời (cố định)"
-            value={form.maxConcurrentTasks}
-            onChange={(v) => set("maxConcurrentTasks", v)}
-            min={1}
-            max={8}
-            theme={theme}
-          />
-          <NumField
-            label="Song song tự động tối đa"
-            value={form.maxAutoConcurrency}
-            onChange={(v) => set("maxAutoConcurrency", v)}
-            min={1}
-            max={16}
-            theme={theme}
-          />
-        </View>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
-          <Toggle
-            label="Tự tạo worktree cho mỗi tác vụ"
-            value={form.autoCreateWorktree}
-            onChange={(v) => set("autoCreateWorktree", v)}
-            theme={theme}
-          />
-          <Toggle
-            label="Tự duyệt quyền trong phạm vi"
-            value={form.autoApprovePermissions}
-            onChange={(v) => set("autoApprovePermissions", v)}
-            hint="Chỉ duyệt lệnh không phá hủy nằm trong phạm vi dự án."
-            theme={theme}
-          />
-          <Toggle
-            label="Chặn lệnh phá hủy"
-            value={form.autoGuardPermissions}
-            onChange={(v) => set("autoGuardPermissions", v)}
-            hint="Luôn từ chối rm -rf, git push --force, reset --hard…"
-            theme={theme}
-          />
-        </View>
-        <Field label="Chế độ quyền agent" theme={theme}>
-          <ChipRow
-            options={PERMISSION_MODES}
-            value={form.agentPermissionMode || undefined}
-            onChange={(v) => set("agentPermissionMode", v)}
-            theme={theme}
-          />
-        </Field>
-        <Field label="Cách giao kết quả" theme={theme}>
-          <ChipRow
-            options={DELIVERY_MODES}
-            value={form.deliveryMode || undefined}
-            onChange={(v) => set("deliveryMode", v)}
-            theme={theme}
-          />
-        </Field>
-      </Panel>
-
-      {/* Group 4 — per-run documentation scan limits */}
-      <Panel
-        title="4. Giới hạn quét tài liệu (theo lượt chạy)"
-        hint="Trần số file và số ký tự đọc từ tài liệu mỗi lượt chạy; để trống = kế thừa cài đặt chung."
-        theme={theme}
-      >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <NumField label="Số file tối đa" value={form.docMaxFiles} onChange={(v) => set("docMaxFiles", v)} min={5} max={100} theme={theme} />
-          <NumField label="Ký tự tối đa / file" value={form.docMaxCharsPerFile} onChange={(v) => set("docMaxCharsPerFile", v)} min={1000} max={40000} theme={theme} />
-          <NumField label="Tổng ký tự tối đa" value={form.docTotalMaxChars} onChange={(v) => set("docTotalMaxChars", v)} min={5000} max={150000} theme={theme} />
-        </View>
-      </Panel>
-
-      {/* Group 5 — memory (Hindsight + Graphify) */}
-      <Panel
-        title="5. Bộ nhớ: Hindsight + Graphify"
-        hint="Mặc định mỗi dự án dùng ngân hàng Hindsight riêng suy từ thư mục gốc (giống phiên tương tác); chọn 'Chung' để quay lại bank dùng chung với thẻ project:<id>. Graphify chỉ báo trạng thái, không tự đăng ký."
-        theme={theme}
-      >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
-          <Toggle label="Bộ nhớ bật" value={form.memoryEnabled} onChange={(v) => set("memoryEnabled", v)} theme={theme} />
-          <Toggle label="Hindsight" value={form.hindsightEnabled} onChange={(v) => set("hindsightEnabled", v)} theme={theme} />
-          <Toggle label="Graphify" value={form.graphifyEnabled} onChange={(v) => set("graphifyEnabled", v)} theme={theme} />
-        </View>
-
-        <Field
-          label="URL Hindsight (gốc)"
-          hint={memoryEcho ? `Ngân hàng hiệu lực: ${memoryEcho.bankUrl}${memoryEcho.sharedBank ? " (chung)" : " (riêng)"}` : "URL gốc để suy ra ngân hàng riêng của dự án; ở chế độ Chung, mọi dự án dùng trực tiếp URL này và tách bằng thẻ project:" + projectId}
-          theme={theme}
-        >
-          <TextInput
-            value={form.hindsightUrl}
-            onChangeText={(v) => set("hindsightUrl", v)}
-            placeholder="http://localhost:8888/mcp/memory/"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={inputStyle(theme)}
-          />
-        </Field>
-
-        <View
-          style={{
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            borderRadius: 8,
-            padding: 10,
-            gap: 8,
-            backgroundColor: theme.colors.surface0,
-          }}
-        >
-          <Toggle
-            label="Cho phép khởi tạo ngân hàng trống (update_bank)"
-            value={form.hindsightAllowBankInit}
-            onChange={(v) => set("hindsightAllowBankInit", v)}
-            hint="Tắt mặc định. Chỉ khi BẬT và get_bank xác nhận ngân hàng hợp lệ nhưng trống, ADE mới gọi update_bank không phá hủy."
-            theme={theme}
-          />
-          <Field
-            label="URL ngân hàng Hindsight riêng (tùy chọn)"
-            hint="Chỉ dùng khi bạn chủ động nhập — thắng cả ngân hàng theo dự án lẫn ngân hàng chung. Để trống = theo chế độ ngân hàng đã chọn."
-            theme={theme}
-          >
-            <TextInput
-              value={form.hindsightBankUrl}
-              onChangeText={(v) => set("hindsightBankUrl", v)}
-              placeholder="Để trống = theo chế độ ngân hàng"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
-            />
-          </Field>
-          {dedicatedBank ? (
-            <View
-              style={{
-                borderWidth: 1,
-                borderColor: theme.colors.statusWarning,
-                borderRadius: 8,
-                padding: 8,
-                backgroundColor: theme.colors.surface1,
-              }}
-            >
-              <Text style={{ color: theme.colors.statusWarning, fontSize: smSize, fontWeight: "600" }}>
-                Cảnh báo: URL ngân hàng riêng tách dự án này khỏi ngân hàng theo dự án/chung — các bộ nhớ hiện có sẽ không được dùng.
-              </Text>
-            </View>
-          ) : null}
-        </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <Field label="URL Graphify (tùy chọn)" theme={theme}>
-            <TextInput
-              value={form.graphifyUrl}
-              onChangeText={(v) => set("graphifyUrl", v)}
-              placeholder="http://localhost:8889/mcp hoặc để trống"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={inputStyle(theme)}
-            />
-          </Field>
-          <Field label="Chế độ ngân hàng Hindsight" theme={theme}>
-            <ChipRow
-              options={bankModeOptions(projectBankSlugForPath(rootPath))}
-              value={form.hindsightBankMode}
-              onChange={(v) => set("hindsightBankMode", v)}
-              theme={theme}
-            />
-          </Field>
-          <Field label="Phạm vi bộ nhớ" theme={theme}>
-            <ChipRow
-              options={MEMORY_SCOPES}
-              value={form.memoryScope || undefined}
-              onChange={(v) => set("memoryScope", v)}
-              theme={theme}
-            />
-          </Field>
-        </View>
-
+        {memoryEcho ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+            Bank Hindsight: {memoryEcho.bankUrl || "chưa có, sẽ được tạo"}
+            {memoryEcho.sharedBank ? " (chung)" : ""}
+          </Text>
+        ) : null}
         {/* Live memory status + check */}
         <View
           style={{
@@ -898,7 +493,7 @@ function ProjectConfigEditor({
             >
               <Icon name="RefreshCw" size={13} color={theme.colors.accentForeground} />
               <Text style={{ color: theme.colors.accentForeground, fontSize: smSize, fontWeight: "700" }}>
-                {ensureMutation.isPending ? "Đang kiểm tra…" : "Kiểm tra bộ nhớ"}
+                {ensureMutation.isPending ? "Đang chuẩn bị…" : "Kiểm tra và tạo nếu thiếu"}
               </Text>
             </Pressable>
           </View>
@@ -924,9 +519,8 @@ function ProjectConfigEditor({
         </View>
       </Panel>
 
-      {/* Group 6 — per-role models */}
       <Panel
-        title="6. Mô hình theo vai trò"
+        title="4. Mô hình theo vai trò"
         hint="Chọn provider/model cụ thể từ daemon, hoặc Tự động để ADE dùng gợi ý. Giá trị lưu dưới dạng { providerId, provider, model }."
         theme={theme}
       >

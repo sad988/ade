@@ -2,14 +2,12 @@ import {
   type AdeRunSummary,
   firstExecutionTarget,
   isExecutionTarget,
-  type MemoryRunConfig,
   type ProjectTargetInput,
   type RunStatus,
   type SpecDocument,
   type SpecSeed,
   type WorkspaceTargetInput,
 } from "../../shared/contracts";
-import { adeSettingsSchema } from "../../shared/settings";
 
 /** Returns true when a run is in a terminal state eligible for edit/rerun. */
 export function isTerminalRunStatus(status: RunStatus): boolean {
@@ -39,79 +37,6 @@ export function resolveSourceRunLink(
     return { kind: "available", runId: match.id, title: match.title };
   }
   return { kind: "missing", runId: trimmed };
-}
-
-export type DocLimitField = "docMaxFiles" | "docMaxCharsPerFile" | "docTotalMaxChars";
-
-export interface DocLimitValues {
-  docMaxFiles: number;
-  docMaxCharsPerFile: number;
-  docTotalMaxChars: number;
-}
-
-export interface DocLimitDrafts {
-  docMaxFiles: string;
-  docMaxCharsPerFile: string;
-  docTotalMaxChars: string;
-}
-
-export type DocLimitErrors = Partial<Record<DocLimitField, string>>;
-
-const DOC_LIMIT_LABELS: Record<DocLimitField, { label: string; min: number; max: number }> = {
-  docMaxFiles: { label: "Số file tối đa", min: 5, max: 100 },
-  docMaxCharsPerFile: { label: "Số ký tự tối đa mỗi file", min: 1000, max: 40000 },
-  docTotalMaxChars: { label: "Tổng số ký tự tối đa", min: 5000, max: 150000 },
-};
-
-/** Validates a numeric doc-limit text input against the shared Zod schema bounds. */
-export function validateDocLimitField(
-  field: DocLimitField,
-  raw: string,
-): { valid: true; value: number } | { valid: false; error: string } {
-  const trimmed = raw.trim();
-  const meta = DOC_LIMIT_LABELS[field];
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    return {
-      valid: false,
-      error: `${meta.label} phải là số nguyên từ ${meta.min} đến ${meta.max}.`,
-    };
-  }
-  const num = Number(trimmed);
-  const parsed = adeSettingsSchema.shape[field].safeParse(num);
-  if (!parsed.success) {
-    return {
-      valid: false,
-      error: `${meta.label} phải là số nguyên từ ${meta.min} đến ${meta.max}.`,
-    };
-  }
-  return { valid: true, value: parsed.data };
-}
-
-/** Validates all three documentation scan limit inputs at once. */
-export function validateAllDocLimits(
-  drafts: DocLimitDrafts,
-): { valid: true; values: DocLimitValues; errors: DocLimitErrors } | { valid: false; errors: DocLimitErrors } {
-  const errors: DocLimitErrors = {};
-  const values: Partial<DocLimitValues> = {};
-
-  for (const field of ["docMaxFiles", "docMaxCharsPerFile", "docTotalMaxChars"] as const) {
-    const res = validateDocLimitField(field, drafts[field]);
-    if (res.valid) {
-      values[field] = res.value;
-    } else {
-      errors[field] = res.error;
-    }
-  }
-
-  if (Object.keys(errors).length > 0) {
-    return { valid: false, errors };
-  }
-
-  return {
-    valid: true,
-    values: values as DocLimitValues,
-    errors,
-  };
 }
 
 /** One host→server path mapping for the Graphify `project_path` hint. */
@@ -213,25 +138,6 @@ export function reconcileProjectTargetsAndPrimary(
   return {
     projects: normalized,
     primaryProjectId: firstFull?.projectId,
-  };
-}
-
-/**
- * Builds the configOverrides.memory object preserving any templateRun.config.memory
- * subfields (hindsightUrl, graphifyUrl, scope, etc.) while applying memoryOverride.
- */
-export function buildMergedMemoryConfig(
-  templateMemory?: MemoryRunConfig,
-  memoryOverride?: boolean | null,
-): MemoryRunConfig | undefined {
-  const hasTemplate = templateMemory !== undefined;
-  const hasOverride = memoryOverride !== null && memoryOverride !== undefined;
-  if (!hasTemplate && !hasOverride) {
-    return undefined;
-  }
-  return {
-    ...(templateMemory ?? {}),
-    ...(hasOverride ? { enabled: memoryOverride } : {}),
   };
 }
 

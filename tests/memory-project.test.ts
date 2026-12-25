@@ -35,7 +35,7 @@ afterEach(async () => {
 });
 
 function settingsWith(overrides: Record<string, unknown> = {}) {
-  const values = adeSettingsSchema.parse({ memoryEnabled: false, inboxFolderEnabled: false, ...overrides });
+  const values = adeSettingsSchema.parse({ inboxFolderEnabled: false, ...overrides });
   return {
     async read() {
       return { status: "ready" as const, revision: "1", values };
@@ -201,10 +201,7 @@ describe("graph detection under the project root", () => {
       targets: [target(worktree)],
       projectRootPath: projectRoot,
       knowledgePaths: [],
-      referenceUrls: [],
-      maxFiles: 10,
-      maxCharsPerFile: 2000,
-      totalMaxChars: 10000,
+      limits: { files: 10, charsPerFile: 2000, totalChars: 10000 },
     });
     const graphDocs = res.docs.filter((d) => d.label.includes("graphify knowledge graph"));
     expect(graphDocs).toHaveLength(1);
@@ -243,12 +240,8 @@ describe("graph detection under the project root", () => {
     const ctx = resolveProjectMemoryContext(
       prefs,
       {
-        memoryEnabled: true,
-        hindsightEnabled: true,
         hindsightUrl: "http://localhost:8888/mcp/memory/",
-        graphifyEnabled: true,
         graphifyUrl: "http://localhost:8889/mcp",
-        memoryScope: "all_roles",
       },
       { projectId: "prj_tci", rootPath: projectRoot },
     );

@@ -36,7 +36,7 @@ afterEach(async () => {
 });
 
 function makeSettingsPlugin(overrides: Partial<AdeSettings> = {}) {
-  const values = adeSettingsSchema.parse({ memoryEnabled: false, ...overrides });
+  const values = adeSettingsSchema.parse({ ...overrides });
   return {
     async read() {
       return {
@@ -144,15 +144,7 @@ function makeBaseRun(overrides: Partial<AdeRun> = {}): AdeRun {
       },
     ],
     knowledgePaths: ["/tmp/kb-run"],
-    referenceUrls: ["https://example.com/spec"],
     config: {
-      maxDebateRounds: 3,
-      requirePlanApproval: true,
-      requireFinalApproval: true,
-      approvalTimeoutMinutes: 5,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: true,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -230,64 +222,17 @@ describe("settings v4 & contracts foundation", () => {
 
     const v2Stored = {
       knowledgePaths: ["/kb/global"],
-      defaultMaxDebateRounds: 4,
-      requirePlanApproval: false,
-      memoryEnabled: true,
     };
 
     const migrated = adeSettingsSchema.parse(adeSettings.migrate!(v2Stored, 2));
     expect(migrated.knowledgePaths).toEqual(["/kb/global"]);
-    expect(migrated.defaultMaxDebateRounds).toBe(4);
-    expect(migrated.requirePlanApproval).toBe(false);
-    expect(migrated.memoryEnabled).toBe(true);
-    expect(migrated.defaultMaxConcurrentTasks).toBe(3);
-    expect(migrated.agentPermissionMode).toBe("autonomous");
-    expect(migrated.autoApprovePermissions).toBe(true);
-    expect(migrated.specMode).toBe("embedded");
-
-    const fromNull = adeSettingsSchema.parse(adeSettings.migrate!(null, 2));
-    expect(fromNull.defaultMaxConcurrentTasks).toBe(3);
-    expect(fromNull.agentPermissionMode).toBe("autonomous");
-    expect(fromNull.autoApprovePermissions).toBe(true);
-    expect(fromNull.specMode).toBe("embedded");
+    expect(migrated).toEqual({ ...adeSettingsSchema.parse({}), knowledgePaths: ["/kb/global"] });
+    expect(adeSettingsSchema.parse(adeSettings.migrate!(null, 2))).toEqual(adeSettingsSchema.parse({}));
   });
 
-  it("validates RunConfigSchema with all new override fields and rejects maxConcurrentTasks=0", () => {
-    const valid = RunConfigSchema.parse({
-      maxDebateRounds: 2,
-      requirePlanApproval: true,
-      requireFinalApproval: false,
-      autoCreateWorktree: true,
-      proposerProvider: "auto",
-      criticProvider: "auto",
-      executorProvider: "auto",
-      reviewerProvider: "auto",
-      docMaxFiles: 50,
-      docMaxCharsPerFile: 20000,
-      docTotalMaxChars: 120000,
-      maxConcurrentTasks: 6,
-      specMode: "off",
-      agentPermissionMode: "guarded",
-    });
-
-    expect(valid.docMaxFiles).toBe(50);
-    expect(valid.docMaxCharsPerFile).toBe(20000);
-    expect(valid.docTotalMaxChars).toBe(120000);
-    expect(valid.maxConcurrentTasks).toBe(6);
-    expect(valid.specMode).toBe("off");
-    expect(valid.agentPermissionMode).toBe("guarded");
-
-    const zeroConcurrency = RunConfigSchema.safeParse({
-      ...valid,
-      maxConcurrentTasks: 0,
-    });
-    expect(zeroConcurrency.success).toBe(false);
-
-    const overMaxConcurrency = RunConfigSchema.safeParse({
-      ...valid,
-      maxConcurrentTasks: 9,
-    });
-    expect(overMaxConcurrency.success).toBe(false);
+  it("keeps the models of a stored run config and drops what older versions let people set", () => {
+    const providers = { proposerProvider: "auto", criticProvider: "p/m", executorProvider: "auto", reviewerProvider: "auto" };
+    expect(RunConfigSchema.parse({ ...providers, maxConcurrentTasks: 3, gatePolicy: "manual", docMaxFiles: 50 })).toEqual(providers);
   });
 
   it("parses legacy runs without new v3 fields and supports targetRole/isExecutionTarget helpers", () => {
@@ -308,12 +253,7 @@ describe("settings v4 & contracts foundation", () => {
         },
       ],
       knowledgePaths: [],
-      referenceUrls: [],
       config: {
-        maxDebateRounds: 3,
-        requirePlanApproval: true,
-        requireFinalApproval: true,
-        autoCreateWorktree: true,
         proposerProvider: "auto",
         criticProvider: "auto",
         executorProvider: "auto",
@@ -375,19 +315,12 @@ describe("settings v4 & contracts foundation", () => {
     expect(brief).toContain("workspaceId: wks_omitted, cwd: /tmp/omitted, git: no, role: full, primary)");
   });
 
-  it("excludes primaryWorkspaceId from scanDocsRpc and includes doc-limit overrides", () => {
+  it("excludes primaryWorkspaceId from scanDocsRpc", () => {
     const parsedScan = scanDocsRpc.input.parse({
       targets: [],
       knowledgePaths: [],
-      referenceUrls: [],
-      docMaxFiles: 12,
-      docMaxCharsPerFile: 4000,
-      docTotalMaxChars: 25000,
       primaryWorkspaceId: "wks_ignored",
     });
-    expect(parsedScan.docMaxFiles).toBe(12);
-    expect(parsedScan.docMaxCharsPerFile).toBe(4000);
-    expect(parsedScan.docTotalMaxChars).toBe(25000);
     expect("primaryWorkspaceId" in parsedScan).toBe(false);
   });
 
@@ -430,17 +363,14 @@ describe("provider-selector permission modes", () => {
       { id: "accept-edits", label: "Accept Edits" },
     ];
 
-    expect(pickModeForRole("proposer", modesWithUnattended, "autonomous")).toBe("plan");
-    expect(pickModeForRole("critic", modesWithUnattended, "guarded")).toBe("plan");
-    expect(pickModeForRole("reviewer", modesWithoutPlan, "autonomous")).toBe("yolo");
-    expect(pickModeForRole("proposer", modesLegacyExecutor, "autonomous")).toBeUndefined();
+    expect(pickModeForRole("proposer", modesWithUnattended)).toBe("plan");
+    expect(pickModeForRole("critic", modesWithUnattended)).toBe("plan");
+    expect(pickModeForRole("reviewer", modesWithoutPlan)).toBe("yolo");
+    expect(pickModeForRole("proposer", modesLegacyExecutor)).toBeUndefined();
 
-    expect(pickModeForRole("executor", modesWithUnattended, "autonomous")).toBe("yolo");
-    expect(pickModeForRole("executor", modesWithUnattended, "guarded")).toBe("yolo");
-    expect(pickModeForRole("executor", modesLegacyExecutor, "autonomous")).toBe("accept-edits");
+    expect(pickModeForRole("executor", modesWithUnattended)).toBe("yolo");
+    expect(pickModeForRole("executor", modesLegacyExecutor)).toBe("accept-edits");
 
-    expect(pickModeForRole("proposer", modesWithUnattended, "provider_default")).toBeUndefined();
-    expect(pickModeForRole("executor", modesWithUnattended, "provider_default")).toBeUndefined();
 
     const paseo = makeFakePaseo("/tmp/ws", { modes: modesWithUnattended });
     const launches = await resolveRoleLaunches(
@@ -451,10 +381,9 @@ describe("provider-selector permission modes", () => {
         executor: "auto",
         reviewer: "auto",
       },
-      { permissionMode: "provider_default" },
     );
-    expect(launches.proposer.modeId).toBeUndefined();
-    expect(launches.executor.modeId).toBeUndefined();
+    expect(launches.proposer.modeId).toBe("plan");
+    expect(launches.executor.modeId).toBe("yolo");
   });
 });
 
@@ -516,7 +445,7 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
 
   it("denies destructive patterns from both request.input and request.detail (shell + worktree_setup)", async () => {
     const run = makeBaseRun();
-    const harness = setupHooksHarness(run, { agentPermissionMode: "provider_default" });
+    const harness = setupHooksHarness(run, { });
 
     const destructiveCases = [
       { id: "p1", name: "Bash", kind: "tool", input: { command: "git reset --hard HEAD~1" } },
@@ -600,8 +529,6 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
     });
 
     const harness = setupHooksHarness(run, {
-      agentPermissionMode: "autonomous",
-      autoApprovePermissions: true,
     });
 
     // Should NOT auto-approve non-tool kinds
@@ -707,6 +634,20 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
       detail: { type: "shell", command: "rm -rf /tmp/repo-a/sub", cwd: "/tmp/repo-a" },
     });
 
+    // Caches in a worktree made for the job may go; the same folder in the person's checkout may not.
+    await harness.firePermission("agt_exec_1", "/tmp/repo-a", {
+      id: "cache_in_worktree",
+      name: "Bash",
+      kind: "tool",
+      detail: { type: "shell", command: "rm -rf node_modules && npm ci", cwd: "/tmp/worktrees/task-1" },
+    });
+    await harness.firePermission("agt_exec_1", "/tmp/repo-a", {
+      id: "cache_in_checkout",
+      name: "Bash",
+      kind: "tool",
+      detail: { type: "shell", command: "rm -rf node_modules", cwd: "/tmp/repo-a" },
+    });
+
     expect(harness.responses.map((r) => [r.requestId, (r.response as { behavior: string }).behavior])).toEqual([
       ["in_repo", "allow"],
       ["in_worktree", "allow"],
@@ -716,32 +657,9 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
       ["in_rm_rf_dot", "deny"],
       ["in_rm_rf_star", "deny"],
       ["in_rm_rf_target", "deny"],
+      ["cache_in_worktree", "allow"],
+      ["cache_in_checkout", "deny"],
     ]);
-
-    // provider_default and autoApprovePermissions=false never auto-allow
-    const providerDefaultHarness = setupHooksHarness(
-      makeBaseRun({
-        config: { ...makeBaseRun().config, agentPermissionMode: "provider_default" },
-      }),
-    );
-    await providerDefaultHarness.firePermission("agt_exec_1", "/tmp/repo-a", {
-      id: "pd_1",
-      name: "Edit",
-      kind: "tool",
-      input: { filePath: "/tmp/repo-a/a.ts" },
-    });
-    expect(providerDefaultHarness.responses).toHaveLength(0);
-
-    const disabledAutoHarness = setupHooksHarness(makeBaseRun(), {
-      autoApprovePermissions: false,
-    });
-    await disabledAutoHarness.firePermission("agt_exec_1", "/tmp/repo-a", {
-      id: "da_1",
-      name: "Edit",
-      kind: "tool",
-      input: { filePath: "/tmp/repo-a/a.ts" },
-    });
-    expect(disabledAutoHarness.responses).toHaveLength(0);
   });
 });
 
@@ -792,7 +710,6 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
           goal: "   ",
           targets: [fullTarget],
           knowledgePaths: [],
-          referenceUrls: [],
         }),
       ).rejects.toThrow(/goal/i);
 
@@ -801,7 +718,6 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
           goal: "Valid goal",
           targets: [docsOnlyTarget],
           knowledgePaths: [],
-          referenceUrls: [],
         }),
       ).rejects.toThrow(/execution-eligible/i);
 
@@ -811,7 +727,6 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
           targets: [docsOnlyTarget, fullTarget],
           primaryWorkspaceId: "wks_missing",
           knowledgePaths: [],
-          referenceUrls: [],
         }),
       ).rejects.toThrow(/primaryWorkspaceId/i);
 
@@ -821,7 +736,6 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
           targets: [docsOnlyTarget, fullTarget],
           primaryWorkspaceId: "wks_docs",
           knowledgePaths: [],
-          referenceUrls: [],
         }),
       ).rejects.toThrow(/full/i);
 
@@ -830,12 +744,9 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
         goal: "No spec run",
         targets: [docsOnlyTarget, fullTarget],
         knowledgePaths: [kbRun],
-        referenceUrls: [],
         sourceRunId: "run_origin_1",
         specSeed: { title: "Ignored", markdown: "   \n  " },
         configOverrides: {
-          requirePlanApproval: false,
-          requireFinalApproval: false,
         },
       });
       expect(runWithoutSpec.debateWorkspaceId).toBe("wks_full");
@@ -849,11 +760,8 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
         targets: [docsOnlyTarget, fullTarget],
         primaryWorkspaceId: "wks_full",
         knowledgePaths: [kbRun],
-        referenceUrls: [],
         specSeed: { title: "API Spec", markdown: "# Endpoints\n- GET /health" },
         configOverrides: {
-          requirePlanApproval: false,
-          requireFinalApproval: false,
         },
       });
       expect(runWithSpec.spec?.title).toBe("API Spec");
@@ -882,24 +790,20 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
     }
   });
 
-  it("enforces atomic terminal status check in updateRun, deep-merges config.memory, and preserves execution outputs", async () => {
+  it("enforces atomic terminal status check in updateRun, keeps config fields a change leaves out, and preserves execution outputs", async () => {
     const tmpDir = await makeTmpDir();
     const store = new AdeRunStore(path.join(tmpDir, "runs.json"));
     await store.init();
 
     const activeRun = makeBaseRun({ id: "run_active", status: "debating" });
-    const gateRun = makeBaseRun({ id: "run_gate", status: "awaiting_plan_approval" });
+    const gateRun = makeBaseRun({ id: "run_gate", status: "awaiting_final_approval" });
     const doneRun = makeBaseRun({
       id: "run_done",
       status: "completed",
       error: "prior-warning",
       config: {
         ...makeBaseRun().config,
-        memory: {
-          enabled: true,
-          hindsightEnabled: true,
-          scope: "all_roles",
-        },
+        criticProvider: "claude/opus",
       },
     });
     store.upsert(activeRun);
@@ -916,14 +820,13 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
 
     try {
       await expect(engine.updateRun({ runId: "run_active", goal: "Mutate" })).rejects.toThrow(/debating/i);
-      await expect(engine.updateRun({ runId: "run_gate", goal: "Mutate" })).rejects.toThrow(/awaiting_plan_approval/i);
+      await expect(engine.updateRun({ runId: "run_gate", goal: "Mutate" })).rejects.toThrow(/awaiting_final_approval/i);
 
       const updated = await engine.updateRun({
         runId: "run_done",
         title: "Edited Title",
         goal: "Edited Goal",
         knowledgePaths: ["/custom/kb"],
-        referenceUrls: ["https://example.com/updated"],
         spec: {
           id: "spec_u",
           title: "Updated Spec",
@@ -934,12 +837,7 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
           source: "user",
         },
         configOverrides: {
-          maxConcurrentTasks: 5,
-          specMode: "off",
-          agentPermissionMode: "guarded",
-          memory: {
-            scope: "execution_only",
-          },
+          executorProvider: "devin/swe-2",
         },
       });
 
@@ -948,15 +846,8 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
       expect(updated.knowledgePaths).toEqual(["/custom/kb"]);
       expect(updated.inputsUpdatedAt).toBeTruthy();
       expect(updated.spec?.title).toBe("Updated Spec");
-      expect(updated.config.maxConcurrentTasks).toBe(5);
-      expect(updated.config.specMode).toBe("off");
-      expect(updated.config.agentPermissionMode).toBe("guarded");
-      // Deep merge preserved existing memory fields
-      expect(updated.config.memory).toEqual({
-        enabled: true,
-        hindsightEnabled: true,
-        scope: "execution_only",
-      });
+      expect(updated.config.executorProvider).toBe("devin/swe-2");
+      expect(updated.config.criticProvider).toBe("claude/opus");
       // Never mutated historical outputs
       expect(updated.docs).toEqual(doneRun.docs);
       expect(updated.debateMessages).toEqual(doneRun.debateMessages);
@@ -970,7 +861,7 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
     }
   });
 
-  it("wires updateRunRpc and scanDocsRpc doc-limit overrides in index.server.ts", async () => {
+  it("wires updateRunRpc and scanDocsRpc in index.server.ts", async () => {
     const tmpDir = await makeTmpDir();
     const wsDir = path.join(tmpDir, "ws");
     await mkdir(wsDir, { recursive: true });
@@ -981,7 +872,7 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const fakeServer = {
       registerSettings() {
-        return makeSettingsPlugin({ docMaxFiles: 25, docMaxCharsPerFile: 12000, docTotalMaxChars: 60000 });
+        return makeSettingsPlugin({ });
       },
       addHook() {
         return () => {};
@@ -1011,14 +902,10 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
             },
           ],
           knowledgePaths: [],
-          referenceUrls: [],
-          docMaxFiles: 5,
-          docMaxCharsPerFile: 1000,
-          docTotalMaxChars: 5000,
         }),
         { paseo: makeFakePaseo(wsDir) },
       )) as { docs: unknown[]; totalChars: number };
-      expect(scanRes.docs).toHaveLength(5);
+      expect(scanRes.docs).toHaveLength(6);
 
       const createHandler = handlers.get(createRunRpc.name)!;
       const updateHandler = handlers.get(updateRunRpc.name)!;
@@ -1036,10 +923,6 @@ describe("debate-engine validation, knowledgePaths, and updateRun", () => {
               isGit: false,
             },
           ],
-          configOverrides: {
-            requirePlanApproval: false,
-            requireFinalApproval: false,
-          },
         }),
         { paseo: makeFakePaseo(wsDir) },
       )) as { run: AdeRun };

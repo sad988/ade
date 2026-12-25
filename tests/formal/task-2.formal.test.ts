@@ -23,7 +23,7 @@ import { AdeRunStore } from "../../server/store";
  */
 
 function memoryWith(patch: Partial<ResolvedMemoryConfig>): ResolvedMemoryConfig {
-  return { ...resolveMemoryConfig(null, null), ...patch };
+  return { ...resolveMemoryConfig(null), ...patch };
 }
 
 const tmpDirs: string[] = [];
@@ -163,10 +163,9 @@ describe("FP-4 recall-ok-implies-nonempty", () => {
     recallReply({ results: [{ a: 1 }, { text: 42 }, null] });
     expect((await recallMemory(memory, "goal")).kind).toBe("empty");
 
-    // Disabled memory / empty query short-circuit to empty without a call.
+    // An empty query short-circuits to empty without a call.
     vi.unstubAllGlobals();
     recallReply({ results: [item(0)] });
-    expect((await recallMemory(memoryWith({ enabled: false }), "goal")).kind).toBe("empty");
     expect((await recallMemory(memory, "   ")).kind).toBe("empty");
   });
 });
@@ -241,15 +240,7 @@ function fpRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
     updatedAt: now,
     targets: [fpTarget(wsDir)],
     knowledgePaths: [],
-    referenceUrls: [],
     config: {
-      maxDebateRounds: 1,
-      requirePlanApproval: false,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 0,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -282,11 +273,7 @@ describe("ADE never writes to Hindsight", () => {
     const store = new AdeRunStore(path.join(dir, "runs.json"));
     await store.init();
     const values = adeSettingsSchema.parse({
-      memoryEnabled: true,
-      hindsightEnabled: true,
-      graphifyEnabled: false,
       hindsightUrl: fake.url,
-      deliveryMode: "branch",
       inboxFolderEnabled: false,
     });
     const settings = {

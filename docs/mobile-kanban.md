@@ -23,8 +23,8 @@ stay unit-testable.
    wired to `setQueuePausedRpc` via the board's `pauseMutation`. Tapping the
    label opens the "Chế độ 24/7" sheet.
 2. **Pending-approval strip** — shown only when
-   `pendingApprovalStrip(runs)` reports `count > 0`. "N kế hoạch/lượt chờ bạn
-   duyệt" tinted with `statusWarning`; one run opens it directly, several
+   `pendingApprovalStrip(runs)` reports `count > 0`. "N lượt chờ bạn
+   trả lời" tinted with `statusWarning`; one run opens it directly, several
    jump to the `awaiting_approval` column.
 3. **Column tabs + filter** — a leading "Lọc bảng" `MobileIconButton` (active
    state when a project filter is set), then a horizontal tab strip: one tab

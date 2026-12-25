@@ -166,7 +166,7 @@ function PropertyRow({
             ) : null}
             {prop.signature ? (
               <>
-                <EvidenceLabel icon="PenLine" label="Chữ ký đã duyệt" theme={theme} />
+                <EvidenceLabel icon="PenLine" label="Chữ ký đã khóa" theme={theme} />
                 <CodeBlock text={`${prop.theorem} : ${prop.signature}`} theme={theme} />
               </>
             ) : null}
@@ -304,7 +304,7 @@ export function FormalPanel({ formal, theme, compact = false }: { formal: Formal
         Được chứng minh trên một mô hình tại {formal.root} (thư viện {formal.libraryName}). Bản thân chứng minh không khẳng
         định mã là đúng: cột độ khớp cho thấy mã gắn với mô hình chặt đến mức nào. Tiên đề được phép:{" "}
         {formal.allowedAxioms.join(", ") || "không có"} · phần mở rộng native: {formal.nativeExtensions.join(", ") || "không có"}
-        {formal.approvedAt ? ` · mệnh đề đã khóa lúc ${formal.approvedAt.replace("T", " ").slice(0, 16)}` : " · chưa được duyệt"}.
+        {formal.approvedAt ? ` · mệnh đề đã khóa lúc ${formal.approvedAt.replace("T", " ").slice(0, 16)}` : " · chưa khóa mệnh đề"}.
       </Text>
       {/* The six-column table does not fit a phone; the rows below carry the same facts per property. */}
       {formal.properties.length > 0 && !compact ? <Markdown>{formatTraceabilityTable(formal)}</Markdown> : null}
@@ -316,7 +316,7 @@ export function FormalPanel({ formal, theme, compact = false }: { formal: Formal
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: spacing.xs }}>
             <Icon name="ShieldCheck" size={14} color={theme.colors.foreground} />
             <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "800" }}>
-              Lượt chạy cổng duyệt chứng minh
+              Lượt kiểm tra chứng minh
             </Text>
             <StatusBadge label={`${formal.proofAttempts} lần thử`} tone="neutral" theme={theme} />
           </View>

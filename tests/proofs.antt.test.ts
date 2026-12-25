@@ -1,5 +1,5 @@
 /**
- * The AnTT model of ADE's scheduler, gate policy, circuit breaker and commit types (`proofs/`).
+ * The AnTT model of ADE's scheduler, result gate, circuit breaker and commit types (`proofs/`).
  *
  * Runs whenever AnTT is available, so a change to `server/scheduler.ts` that the model does not
  * describe fails `npm test`:
@@ -44,20 +44,11 @@ const HEADLINE_THEOREMS = [
   "Scheduler.L4-old-starvation-ends",
   "Scheduler.B2-breaker-before-release",
   "Breaker.B1-breaker-trips",
-  "Gate.G1-full_auto-never-waits",
-  "Gate.G2-manual-always-waits",
+  "Gate.G1-green-never-asks",
+  "Gate.G2-open-question-waits",
   "Gate.G3-auto-approve-only-if-green",
-  "Gate.G6-policy-owns-gate-fields",
-  "Gate.G6b-job-gates-never-time-out",
   "Gate.G7-green-sound",
-  "Gate.G8-auto-approved-means-reviewed",
-  "Gate.G9-no-gate-completed-iff-all-done",
-  "Gate.G10-cap-holds",
-  "Gate.G10b-cap-lowers-only",
-  "Gate.G11-rpc-default-source-is-capped",
-  "Gate.G12-project-layer-cannot-override-gate-fields",
-  "Gate.G13-project-policy-request-order",
-  "Gate.G14-non-ui-project-policy-capped",
+  "Gate.G8-auto-approved-means-tested",
   "Gate.G15-green-with-gates",
   "Gate.G16-failed-gate-needs-human-to-commit",
   "CommitType.C1-normalize-idempotent",

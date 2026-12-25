@@ -10,7 +10,6 @@ import {
   cancelRunRpc,
   type CommitType,
   deleteJobTemplateRpc,
-  type GatePolicy,
   getQueueRpc,
   importJobsRpc,
   type JobFileFormat,
@@ -25,7 +24,7 @@ import {
   setRunPriorityRpc,
   submitJobRpc,
 } from "../../shared/contracts";
-import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, GATE_POLICY_OPTIONS, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../lib/queue-helpers";
 import { progressRatio } from "../lib/run-board-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
@@ -98,7 +97,7 @@ export function QueueCard({
         ) : null}
       </View>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-        {waitingCount} đang chờ · {queue?.gateRunIds.length ?? 0} ở cổng duyệt · chạm để thêm công việc
+        {waitingCount} đang chờ · {queue?.gateRunIds.length ?? 0} chờ bạn trả lời · chạm để thêm công việc
       </Text>
     </Pressable>
   );
@@ -302,7 +301,7 @@ function JobRow({
   progress,
 }: {
   run: AdeRunSummary;
-  leading: React.ReactNode;
+  leading?: React.ReactNode;
   detail: string;
   theme: Theme;
   trailing?: React.ReactNode;
@@ -372,7 +371,6 @@ export function QueueView({
   const [projectId, setProjectId] = useState<string | null>(null);
   const [projectName, setProjectName] = useState<string>("");
   const [priority, setPriorityValue] = useState(RUN_PRIORITY_DEFAULT);
-  const [gatePolicy, setGatePolicy] = useState<GatePolicy>("review_plan");
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [templateName, setTemplateName] = useState("");
   const [commitType, setCommitType] = useState<CommitType | null>(null);
@@ -388,7 +386,6 @@ export function QueueView({
   const templates = templatesQuery.data?.templates ?? [];
   const applyTemplate = (t: JobTemplate | null) => {
     setTemplateId(t?.id ?? null);
-    if (t?.gatePolicy) setGatePolicy(t.gatePolicy);
     if (t?.priority !== undefined) setPriorityValue(t.priority);
     setCommitType(t?.commitType ?? null);
   };
@@ -412,12 +409,10 @@ export function QueueView({
         goal: goal.trim(),
         projectId: projectId!,
         priority,
-        gatePolicy,
         ...(templateId ? { template: templateId } : {}),
         ...(commitType ? { commitType } : {}),
         ...(parseDependsOnInput(dependsOnText).length > 0 ? { dependsOn: parseDependsOnInput(dependsOnText) } : {}),
         knowledgePaths: [],
-        referenceUrls: [],
         source: "ui",
       }),
     onSuccess: ({ run }) => {
@@ -453,10 +448,8 @@ export function QueueView({
         description: "",
         projectId: projectId ?? null,
         priority,
-        gatePolicy,
         instructions: "",
         knowledgePaths: [],
-        referenceUrls: [],
         configOverrides: templates.find((t) => t.id === templateId)?.configOverrides ?? {},
       }),
     onSuccess: ({ template }) => {
@@ -497,7 +490,6 @@ export function QueueView({
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
 
-  const policyHint = GATE_POLICY_OPTIONS.find((o) => o.value === gatePolicy)?.hint ?? "";
   const canSubmit = goal.trim().length > 0 && Boolean(projectId) && !submitMutation.isPending;
 
   return (
@@ -699,16 +691,6 @@ export function QueueView({
             của lượt này.
           </Text>
         </View>
-        <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chế độ duyệt</Text>
-          <ChoiceChips
-            options={GATE_POLICY_OPTIONS}
-            value={gatePolicy}
-            onChange={setGatePolicy}
-            theme={theme}
-          />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>{policyHint}</Text>
-        </View>
         <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
           <ActionButton
             label={submitMutation.isPending ? "Đang thêm…" : "Thêm vào hàng đợi"}
@@ -860,7 +842,7 @@ export function QueueView({
 
       <Panel title="Chờ bạn" count={sections.gates.length} tone="warning" theme={theme}>
         {sections.gates.length === 0 ? (
-          <EmptyState icon="ShieldCheck" title="Không có mục nào chờ duyệt." theme={theme} />
+          <EmptyState icon="ShieldCheck" title="Không có câu hỏi nào chờ bạn." theme={theme} />
         ) : (
           sections.gates.map((run) => (
             <JobRow
@@ -869,10 +851,7 @@ export function QueueView({
               theme={theme}
               onOpen={() => onOpenRun(run.id)}
               railColor={theme.colors.statusWarning}
-              leading={
-                <StatusBadge label={run.status === "awaiting_plan_approval" ? "Kế hoạch" : "Kết quả"} tone="warning" theme={theme} />
-              }
-              detail={`${run.targetNames.join(", ")} · ${run.taskCount} tác vụ${run.gatePolicy ? ` · ${GATE_POLICY_OPTIONS.find((o) => o.value === run.gatePolicy)?.label ?? run.gatePolicy}` : ""}`}
+              detail={`${run.targetNames.join(", ")} · ${run.taskCount} tác vụ`}
               trailing={<ActionButton label="Xem xét" variant="primary" compact theme={theme} onPress={() => onOpenRun(run.id)} />}
             />
           ))

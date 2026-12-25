@@ -48,14 +48,10 @@ async function tmp(prefix = "ade-gates-"): Promise<string> {
 
 describe("ade-config v9 migration", () => {
   it("migrates v8 settings with every gate off", () => {
-    expect(adeSettings.version).toBe(13);
+    expect(adeSettings.version).toBe(14);
     const v8 = {
-      deliveryMode: "commit",
-      defaultMaxDebateRounds: 4,
-      onFinalTimeout: "auto_approve",
     };
     const migrated = adeSettingsSchema.parse(adeSettings.migrate!(v8 as never, 8));
-    expect(migrated.deliveryMode).toBe("commit");
     expect(migrated.qualityGates.deslop.enabled).toBe(false);
     expect(migrated.qualityGates.deslop.binaryPath).toBe("deslop-please");
     expect(migrated.qualityGates.deslop.lang).toBe("auto");
@@ -387,14 +383,12 @@ describe("tokenizeShell + classifySetupPermission (REQ-6 cases a–h)", () => {
     expect(verdict("cp f out.txt", true, { cwd: "/repo" })).toBe("auto");
   });
 
-  it("(f) autonomous/guarded permission modes pick an unattended provider mode, so the hook does not fire", () => {
+  it("(f) an executor runs in an unattended provider mode, so the hook does not fire", () => {
     const modes = [
       { id: "ask", label: "Ask" },
       { id: "yolo", label: "Unattended", isUnattended: true },
     ];
-    for (const mode of ["autonomous", "guarded"] as const) {
-      expect(pickModeForRole("executor", modes, mode)).toBe("yolo");
-    }
+    expect(pickModeForRole("executor", modes)).toBe("yolo");
   });
 
   it("(g) deny: destructive commands — rm -rf is always denied", () => {
@@ -415,10 +409,9 @@ describe("tokenizeShell + classifySetupPermission (REQ-6 cases a–h)", () => {
 
   it("(h) a provider with only unattended modes cannot ask — every role gets the unattended mode", () => {
     const modes = [{ id: "yolo", label: "Unattended", isUnattended: true }];
-    expect(pickModeForRole("executor", modes, "autonomous")).toBe("yolo");
-    expect(pickModeForRole("executor", modes, "guarded")).toBe("yolo");
+    expect(pickModeForRole("executor", modes)).toBe("yolo");
     // no plan mode either: read-only roles also land on the unattended mode
-    expect(pickModeForRole("proposer", modes, "autonomous")).toBe("yolo");
+    expect(pickModeForRole("proposer", modes)).toBe("yolo");
   });
 
   it("needs_bypass: eval and interpreter eval flags run code ADE cannot see", () => {
@@ -717,13 +710,8 @@ describe("contracts", () => {
       updatedAt: "2026-01-01T00:00:00Z",
       targets: [],
       knowledgePaths: [],
-      referenceUrls: [],
       config: {
-        maxDebateRounds: 1,
         maxReviewCycles: 0,
-        requirePlanApproval: false,
-        requireFinalApproval: false,
-        autoCreateWorktree: false,
         proposerProvider: "auto",
         criticProvider: "auto",
         synthesizerProvider: "auto",

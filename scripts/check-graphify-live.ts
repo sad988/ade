@@ -224,14 +224,14 @@ export async function checkGraphifyLive(options?: {
     };
   }
 
-  // The exact config ADE generates for an agent role (executor is always in scope).
+  // The exact config ADE generates for an agent role.
   const memory = resolveMemoryConfig(settings);
-  const servers = buildAgentMcpServers(memory, "executor");
+  const servers = buildAgentMcpServers(memory);
   const graphify = servers?.graphify;
   if (!graphify || !("url" in graphify)) {
     return {
       ok: false,
-      reason: "buildAgentMcpServers produced no graphify URL entry (disabled or out of scope)",
+      reason: "buildAgentMcpServers produced no graphify URL entry",
       settingsPath,
       storedVersion,
     };

@@ -1,6 +1,6 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import { type FlowBoard, type FlowPhase, type FlowState, MAX_FLOW_RETURNS } from "../../shared/flows";
+import { FLOW_LIMITS, type FlowBoard, type FlowPhase, type FlowState } from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
 import type { CommandResult } from "./workspace/command";
@@ -57,7 +57,6 @@ export interface FlowContext {
   formal: boolean;
   /** Folder of the AnTT models, relative to the worktree. */
   formalDir: string;
-  maxRounds: number;
 }
 
 export function boardOf(ctx: FlowContext): FlowBoard {
@@ -184,6 +183,7 @@ export function stopCheckpoints(ctx: FlowContext, error: unknown): void {
 export async function sendBack(ctx: FlowContext, id: string, evidence: string, options: { why: string; counts?: boolean }): Promise<void> {
   await putAside(ctx, id);
   const counts = options.counts ?? true;
+  const limit = FLOW_LIMITS[flowOf(ctx, id).difficulty].returns;
   const returns = flowOf(ctx, id).returns + (counts ? 1 : 0);
   const change = (flow: FlowState) => {
     flow.evidence = evidence;
@@ -192,12 +192,12 @@ export async function sendBack(ctx: FlowContext, id: string, evidence: string, o
     flow.blockedBy = [];
     delete flow.recall;
   };
-  if (returns > MAX_FLOW_RETURNS) {
+  if (returns > limit) {
     update(ctx, id, change);
     askPerson(
       ctx,
       id,
-      `Luồng này đã quay về tranh luận ${MAX_FLOW_RETURNS} lần mà vẫn chưa đạt (${options.why}). Bạn muốn xử lý thế nào?\n\nBằng chứng lần cuối:\n${evidence.slice(0, 3000)}`,
+      `Luồng này đã quay về tranh luận ${limit} lần mà vẫn chưa đạt (${options.why}). Bạn muốn xử lý thế nào?\n\nBằng chứng lần cuối:\n${evidence.slice(0, 3000)}`,
     );
     return;
   }
@@ -209,7 +209,7 @@ export async function sendBack(ctx: FlowContext, id: string, evidence: string, o
       flow.returns = returns;
       flow.phase = "drafting";
     },
-    `${options.why}: quay về tranh luận${counts ? ` (lần ${returns}/${MAX_FLOW_RETURNS})` : ""}.`,
+    `${options.why}: quay về tranh luận${counts ? ` (lần ${returns}/${limit})` : ""}.`,
   );
 }
 

@@ -4,7 +4,6 @@ import { z } from "zod";
 import {
   ForumPostSchema,
   ForumStateSchema,
-  ScalingModeSchema,
 } from "./forum";
 import {
   FormalStateSchema,
@@ -121,7 +120,6 @@ export const RunStatusSchema = z.enum([
   "queued",
   "reading_docs",
   "debating",
-  "awaiting_plan_approval",
   "executing",
   "awaiting_final_approval",
   "completed",
@@ -208,15 +206,9 @@ export const ProjectTargetInputSchema = z.object({
 });
 export type ProjectTargetInput = z.infer<typeof ProjectTargetInputSchema>;
 
-// Per-project configuration lives in shared/project-config.ts (Phase 2: six
-// config groups, partial-update save). Re-exported here for existing callers.
+// Per-project configuration lives in shared/project-config.ts. Re-exported here for existing callers.
 export {
   ADE_ROLE_NAMES,
-  ProjectDebateConfigSchema,
-  ProjectDocScanConfigSchema,
-  ProjectExecutionConfigSchema,
-  ProjectMemoryConfigPatchSchema,
-  ProjectMemoryConfigSchema,
   ProjectPrefsSaveInputSchema,
   ProjectPrefsSchema,
   ProjectRoleModelsSchema,
@@ -224,11 +216,6 @@ export {
 } from "./project-config";
 export type {
   AdeRoleName,
-  ProjectDebateConfig,
-  ProjectDocScanConfig,
-  ProjectExecutionConfig,
-  ProjectMemoryConfig,
-  ProjectMemoryConfigPatch,
   ProjectPrefs,
   ProjectPrefsSaveInput,
   ProjectRoleModels,
@@ -282,45 +269,6 @@ export const SpecSeedSchema = z.object({
 });
 export type SpecSeed = z.infer<typeof SpecSeedSchema>;
 
-export const AgentPermissionModeSchema = z.enum(["autonomous", "guarded", "provider_default"]);
-export type AgentPermissionMode = z.infer<typeof AgentPermissionModeSchema>;
-
-export const SpecModeSchema = z.enum(["embedded", "off"]);
-export type SpecMode = z.infer<typeof SpecModeSchema>;
-
-export const MemoryRunConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  hindsightEnabled: z.boolean().optional(),
-  hindsightUrl: z.string().optional(),
-  /**
-   * Explicit per-project bank URL; wins over every other bank source when set
-   * (and different from hindsightUrl). May create a new bank on first retain.
-   */
-  hindsightBankUrl: z.string().optional(),
-  /**
-   * Bank selection: "per_project" (default) uses each Paseo project's own bank
-   * derived from the project root; "shared" keeps every project on
-   * hindsightUrl isolated by project:<id> tags only.
-   */
-  hindsightBankMode: z.enum(["per_project", "shared"]).optional(),
-  /** Explicit opt-in: allow non-destructive update_bank on a confirmed-empty bank. */
-  hindsightAllowBankInit: z.boolean().optional(),
-  graphifyEnabled: z.boolean().optional(),
-  graphifyUrl: z.string().optional(),
-  scope: z.enum(["all_roles", "debate_only", "execution_only"]).optional(),
-});
-export type MemoryRunConfig = z.infer<typeof MemoryRunConfigSchema>;
-
-/**
- * Gate policy presets for queued jobs (Continuous Mode):
- * - manual: both gates wait for a human, no timeout.
- * - review_plan: plan gate waits for a human; final gate auto-approves only when every task is green.
- * - auto_if_green: no plan gate; final gate auto-approves only when every task is green.
- * - full_auto: no gates.
- */
-export const GatePolicySchema = z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]);
-export type GatePolicy = z.infer<typeof GatePolicySchema>;
-
 export const IntakeSourceSchema = z.enum(["ui", "agent_tool", "inbox_folder", "file_import", "rpc"]);
 export type IntakeSource = z.infer<typeof IntakeSourceSchema>;
 
@@ -366,7 +314,6 @@ export const RunIntakeSchema = z.object({
   submittedBy: z.string().optional(),
   /** 0–9, higher starts sooner. */
   priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).default(RUN_PRIORITY_DEFAULT),
-  gatePolicy: GatePolicySchema.optional(),
   queuedAt: z.string(),
   /** Inbox file the job came from (inbox_folder source). */
   inboxFile: z.string().optional(),
@@ -386,29 +333,12 @@ export const RunIntakeSchema = z.object({
 });
 export type RunIntake = z.infer<typeof RunIntakeSchema>;
 
+/** What a person chooses for a run; everything else is fixed or decided by the agent that cuts the job up. */
 export const RunConfigSchema = z.object({
-  maxDebateRounds: z.number().int().min(1).max(6),
-  requirePlanApproval: z.boolean(),
-  requireFinalApproval: z.boolean(),
-  approvalTimeoutMinutes: z.number().int().min(0).max(120).default(5),
-  onPlanTimeout: z.enum(["auto_approve", "cancel"]).default("auto_approve"),
-  onFinalTimeout: z.enum(["auto_approve", "keep_waiting"]).default("auto_approve"),
-  autoCreateWorktree: z.boolean(),
   proposerProvider: z.string(),
   criticProvider: z.string(),
   executorProvider: z.string(),
   reviewerProvider: z.string(),
-  docMaxFiles: z.number().int().min(5).max(100).optional(),
-  docMaxCharsPerFile: z.number().int().min(1000).max(40000).optional(),
-  docTotalMaxChars: z.number().int().min(5000).max(150000).optional(),
-  maxConcurrentTasks: z.number().int().min(1).max(8).optional(),
-  scalingMode: ScalingModeSchema.optional(),
-  maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
-  specMode: SpecModeSchema.optional(),
-  agentPermissionMode: AgentPermissionModeSchema.optional(),
-  memory: MemoryRunConfigSchema.optional(),
-  /** Final gate auto-approves when every flow and the final tests passed (otherwise waits, no timeout). */
-  finalAutoApproveIfGreen: z.boolean().optional(),
   verification: z
     .object({
       mode: VerificationModeSchema,
@@ -422,13 +352,10 @@ export type RunConfig = z.infer<typeof RunConfigSchema>;
 export const RunTimingsSchema = z.object({
   debateStartedAt: z.string().optional(),
   debateFinishedAt: z.string().optional(),
-  /** Accumulated wall time of every debate pass (a plan revision adds a pass). */
+  /** Wall time of cutting the job up. */
   debateMs: z.number().optional(),
   proposerMs: z.number().optional(),
   criticMs: z.number().optional(),
-  planGateRequestedAt: z.string().optional(),
-  planGateResolvedAt: z.string().optional(),
-  planGateWaitMs: z.number().optional(),
   firstCodeStartedAt: z.string().optional(),
   startToFirstCodeMs: z.number().optional(),
 });
@@ -445,7 +372,6 @@ export const AdeRunSchema = z.object({
   primaryWorkspaceId: z.string().optional(),
   sourceRunId: z.string().optional(),
   knowledgePaths: z.array(z.string()),
-  referenceUrls: z.array(z.string()),
   config: RunConfigSchema,
   debateWorkspaceId: z.string().optional(),
   spec: SpecDocumentSchema.nullable().default(null),
@@ -491,12 +417,11 @@ export const AdeRunSchema = z.object({
       kind: z.enum(["plan", "final"]),
       decision: z.enum(["approve", "revise"]),
       note: z.string().optional(),
-      selectedTaskIds: z.array(z.string()).optional(),
     })
     .optional(),
   /** A revision pass in progress (plan debate or execution); re-applied if a restart interrupts it. */
   activeRevision: z.object({ kind: z.enum(["plan", "final"]), note: z.string() }).optional(),
-  /** Local commit of the result (deliveryMode commit), one entry per ADE worktree. ADE never pushes. */
+  /** Local commit of the result of the finished job, one entry per ADE worktree. ADE never pushes. */
   delivery: z
     .array(
       z.object({
@@ -518,7 +443,7 @@ export const AdeRunSchema = z.object({
   flows: FlowBoardSchema.optional(),
   /** Quality gate results (deslop / e2e / spec), one entry per evaluation. */
   gates: z.array(GateResultSchema).optional(),
-  /** Stamped once the delivery step ran for a completed run (every deliveryMode); dependents may start. */
+  /** Stamped once the delivery step ran for a completed run; dependents may start. */
   deliverySettledAt: z.string().optional(),
   /** Ordered linked jobs: predecessors still being waited on (status stays "queued"). */
   dependencyWait: z
@@ -569,7 +494,6 @@ export const AdeRunSummarySchema = z.object({
   targetCount: z.number().int().nonnegative(),
   targetNames: z.array(z.string()),
   currentRound: z.number().int().nonnegative(),
-  maxRounds: z.number().int().positive(),
   consensusReached: z.boolean(),
   taskCount: z.number().int().nonnegative(),
   completedTaskCount: z.number().int().nonnegative(),
@@ -583,7 +507,6 @@ export const AdeRunSummarySchema = z.object({
   formalTotal: z.number().int().nonnegative().optional(),
   priority: z.number().int().optional(),
   intakeSource: IntakeSourceSchema.optional(),
-  gatePolicy: GatePolicySchema.optional(),
   queuedAt: z.string().optional(),
   startedAt: z.string().optional(),
   resumeCount: z.number().int().nonnegative().optional(),
@@ -666,7 +589,7 @@ export const deleteProjectPrefsRpc = defineRpc({
 });
 
 /**
- * The stored per-project configuration (all six groups) for the ProjectConfigPanel.
+ * The stored per-project configuration for the ProjectConfigPanel.
  * Look up by Paseo projectId, or by rootPath (project root or any path inside it).
  */
 export const getProjectConfigRpc = defineRpc({
@@ -724,18 +647,13 @@ export const ProjectMemoryStatusSchema = z.object({
 });
 export type ProjectMemoryStatus = z.infer<typeof ProjectMemoryStatusSchema>;
 
-/** Effective memory config echoed to the ProjectConfigPanel. */
+/** The memory a project uses, echoed to the ProjectConfigPanel. */
 export const ProjectMemoryConfigEchoSchema = z.object({
-  enabled: z.boolean(),
-  hindsightEnabled: z.boolean(),
   hindsightUrl: z.string(),
-  /** Effective bank endpoint: shared hindsightUrl unless hindsightBankUrl opted in. */
+  /** Bank of the project; empty while it has none. */
   bankUrl: z.string(),
   sharedBank: z.boolean(),
-  hindsightAllowBankInit: z.boolean(),
-  graphifyEnabled: z.boolean(),
   graphifyUrl: z.string(),
-  scope: z.enum(["all_roles", "debate_only", "execution_only"]),
 });
 export type ProjectMemoryConfigEcho = z.infer<typeof ProjectMemoryConfigEchoSchema>;
 
@@ -802,10 +720,6 @@ export const scanDocsRpc = defineRpc({
   input: z.object({
     targets: z.array(WorkspaceTargetInputSchema),
     knowledgePaths: z.array(z.string()),
-    referenceUrls: z.array(z.string()),
-    docMaxFiles: z.number().int().min(5).max(100).optional(),
-    docMaxCharsPerFile: z.number().int().min(1000).max(40000).optional(),
-    docTotalMaxChars: z.number().int().min(5000).max(150000).optional(),
   }),
   output: z.object({
     docs: z.array(DocSourceItemSchema),
@@ -839,7 +753,6 @@ export const createRunRpc = defineRpc({
     targets: z.array(WorkspaceTargetInputSchema).default([]),
     projectTargets: z.array(ProjectTargetInputSchema).optional(),
     knowledgePaths: z.array(z.string()).default([]),
-    referenceUrls: z.array(z.string()).default([]),
     primaryWorkspaceId: z.string().optional(),
     primaryProjectId: z.string().optional(),
     sourceRunId: z.string().optional(),
@@ -861,7 +774,6 @@ export const updateRunRpc = defineRpc({
     priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).optional(),
     targets: z.array(WorkspaceTargetInputSchema).min(1).optional(),
     knowledgePaths: z.array(z.string()).optional(),
-    referenceUrls: z.array(z.string()).optional(),
     primaryWorkspaceId: z.string().nullable().optional(),
     spec: SpecDocumentSchema.nullable().optional(),
     configOverrides: RunConfigSchema.partial().optional(),
@@ -877,9 +789,8 @@ export const approveRunRpc = defineRpc({
     runId: z.string(),
     decision: z.enum(["approve", "revise", "cancel"]),
     note: z.string().optional(),
-    selectedTaskIds: z.array(z.string()).optional(),
-    /** Stale-card guard: reject if pendingGate.kind does not match (e.g., plan vs final). */
-    expectedGateKind: z.enum(["plan", "final"]).optional(),
+    /** Stale-card guard: reject unless the run still asks this. */
+    expectedGateKind: z.literal("final").optional(),
   }),
   output: z.object({
     run: AdeRunSchema,
@@ -998,11 +909,9 @@ export const JobTemplateSchema = z.object({
   /** null/absent: offered for every project. */
   projectId: z.string().nullable().optional(),
   priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).optional(),
-  gatePolicy: GatePolicySchema.optional(),
   /** Prepended to the job goal as standing instructions. */
   instructions: z.string().max(4000).default(""),
   knowledgePaths: z.array(z.string()).default([]),
-  referenceUrls: z.array(z.string()).default([]),
   configOverrides: RunConfigSchema.partial().default({}),
   builtIn: z.boolean().optional(),
   /** Default Conventional Commits type for jobs using this template. */
@@ -1037,10 +946,8 @@ export const SubmitJobInputSchema = z.object({
   projectId: z.string().optional(),
   projectPath: z.string().optional(),
   priority: z.number().int().min(RUN_PRIORITY_MIN).max(RUN_PRIORITY_MAX).optional(),
-  gatePolicy: GatePolicySchema.optional(),
   specSeed: SpecSeedSchema.optional(),
   knowledgePaths: z.array(z.string()).default([]),
-  referenceUrls: z.array(z.string()).default([]),
   submittedBy: z.string().max(120).optional(),
   dedupeKey: z.string().max(200).optional(),
   configOverrides: RunConfigSchema.partial().optional(),
@@ -1053,8 +960,7 @@ export type SubmitJobInput = z.infer<typeof SubmitJobInputSchema>;
 
 export const submitJobRpc = defineRpc({
   name: "ade.jobs.submit",
-  // Callers that do not say where a job comes from are treated as "rpc" (capped by
-  // intakeMaxGatePolicy); the Queue view sends "ui" explicitly.
+  // Callers that do not say where a job comes from are treated as "rpc"; the Queue view sends "ui".
   input: SubmitJobInputSchema.extend({ source: IntakeSourceSchema.default("rpc") }),
   output: z.object({
     run: AdeRunSchema,

@@ -1,7 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import type { PluginSettings } from "@getpaseo/plugin/server";
 import {
   type AdeRun,
   type IntakeSource,
@@ -11,20 +10,16 @@ import {
   type RunIntake,
   type SubmitJobInput,
 } from "../../shared/contracts";
-import type { adeSettingsSchema } from "../../shared/settings";
 import {
   mergeProjectTemplateJobConfig,
-  projectPrefsGatePolicy,
   projectPrefsToRunConfig,
   resolveDocStrings,
-  resolveEffectiveGatePolicy,
 } from "../config-resolver";
 import { resolveUserPath } from "../docs-reader";
 import { type JobDependencyItem, resolveJobDependencies } from "../job-deps";
 import { detectJobFormat, MAX_JOB_FILE_BYTES, parseJobFile } from "../jobs/job-import";
 import type { JobTemplateStore } from "../jobs/job-templates";
 import type { ProjectPrefsStore } from "../project-prefs";
-import { gatePolicyConfig } from "../scheduler";
 import type { AdeRunStore } from "../store";
 import type { StartRunInput } from "./run-config";
 
@@ -73,7 +68,6 @@ export interface ImportJobsInput {
 export class JobIntake {
   private readonly paseo: PaseoApi;
   private readonly store: AdeRunStore;
-  private readonly settings: PluginSettings<typeof adeSettingsSchema>;
   private readonly projectPrefs: ProjectPrefsStore | null;
   private readonly jobTemplates: JobTemplateStore | null;
   private readonly startRun: (input: StartRunInput) => Promise<AdeRun>;
@@ -81,22 +75,19 @@ export class JobIntake {
   constructor(deps: {
     paseo: PaseoApi;
     store: AdeRunStore;
-    settings: PluginSettings<typeof adeSettingsSchema>;
     projectPrefs: ProjectPrefsStore | null;
     jobTemplates: JobTemplateStore | null;
     startRun: (input: StartRunInput) => Promise<AdeRun>;
   }) {
     this.paseo = deps.paseo;
     this.store = deps.store;
-    this.settings = deps.settings;
     this.projectPrefs = deps.projectPrefs;
     this.jobTemplates = deps.jobTemplates;
     this.startRun = deps.startRun;
   }
 
   /**
-   * Accept a job into the queue: resolve its Paseo project, apply the gate policy, and create a
-   * queued run. The run's worktree workspace is created when it gets a scheduler slot.
+   * Accept a job into the queue: resolve its Paseo project and create a queued run. The run's worktree workspace is created when it gets a scheduler slot.
    */
   async submitJob(input: JobSubmission): Promise<{
     run: AdeRun;
@@ -197,11 +188,9 @@ export class JobIntake {
           goal: job.goal,
           ...(projectPath ? { projectPath } : project ? { projectId: project.projectId } : { projectPath: baseDir! }),
           ...(job.priority !== undefined ? { priority: job.priority } : {}),
-          ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
           ...(job.commitType ? { commitType: job.commitType } : {}),
           ...(job.template ? { template: job.template } : {}),
           knowledgePaths: [],
-          referenceUrls: job.referenceUrls,
           submittedBy: job.submittedBy ?? input.submittedBy ?? (filePath ? path.basename(filePath) : "file import"),
           ...(job.id ? { dedupeKey: `job:${sourceKey}:${job.id}`, externalUrl: job.id } : {}),
           ...(job.dependsOn?.length ? { dependsOn: job.dependsOn } : {}),
@@ -230,8 +219,6 @@ export class JobIntake {
       ...(input.projectPath ? { projectPath: input.projectPath } : {}),
     });
 
-    const settingsState = await this.settings.read();
-    const s = settingsState.status === "ready" ? settingsState.values : null;
     const template = input.template ? (this.jobTemplates?.resolve(input.template, project.projectId) ?? null) : null;
     if (input.template && !template) {
       throw new Error(`Job template "${input.template}" not found for project ${project.projectName}.`);
@@ -243,19 +230,6 @@ export class JobIntake {
       this.projectPrefs?.get(project.projectId) ??
       this.projectPrefs?.findByRootPath(project.rootPath) ??
       null;
-    // Five-layer resolution (proofs/src/Gate.antt jobConfigProj / pickPolicy / cap-rank):
-    // requested policy = job ?? template ?? project ?? intake default; every non-UI
-    // source is clamped to intakeMaxGatePolicy.
-    const gate = resolveEffectiveGatePolicy({
-      source: input.source,
-      job: input.gatePolicy ?? null,
-      template: template?.gatePolicy ?? null,
-      project: projectPrefsGatePolicy(saved) ?? null,
-      globalDefault: s?.intakeDefaultGatePolicy ?? null,
-      cap: s?.intakeMaxGatePolicy ?? null,
-    });
-    const requestedPolicy = gate.requested;
-    const gatePolicy = gate.effective;
     const projectConfig = projectPrefsToRunConfig(saved);
     const commitType = input.commitType ?? template?.commitType;
 
@@ -265,7 +239,6 @@ export class JobIntake {
           source: input.source,
           ...(input.submittedBy ? { submittedBy: input.submittedBy } : {}),
           priority: input.priority ?? template?.priority ?? RUN_PRIORITY_DEFAULT,
-          gatePolicy,
           ...(template ? { templateId: template.id, templateName: template.name } : {}),
           ...(input.externalUrl ? { externalUrl: input.externalUrl } : {}),
           ...(commitType ? { commitType } : {}),
@@ -277,7 +250,7 @@ export class JobIntake {
         const fullGoal = template?.instructions.trim()
           ? `${goal}\n\n## Standing instructions (template "${template.name}")\n${template.instructions.trim()}`
           : goal;
-        const run = await this.startRun({
+        return this.startRun({
           ...(input.title ? { title: input.title } : {}),
           goal: fullGoal,
           targets: [],
@@ -288,40 +261,18 @@ export class JobIntake {
             template: template?.knowledgePaths ?? [],
             job: input.knowledgePaths,
           }),
-          referenceUrls: resolveDocStrings({
-            project: saved?.referenceUrls ?? [],
-            template: template?.referenceUrls ?? [],
-            job: input.referenceUrls,
-          }),
           // Only the project layer is remembered on the project; template/job
           // doc strings are per-run and must not leak into saved prefs.
-          persistDocStrings: {
-            knowledgePaths: saved?.knowledgePaths,
-            referenceUrls: saved?.referenceUrls,
-          },
+          persistDocStrings: { knowledgePaths: saved?.knowledgePaths },
           ...(input.specSeed ? { specSeed: input.specSeed } : {}),
-          // The gate policy owns the gate fields: project, template or job overrides
-          // cannot turn a "manual" job into one without gates (or add timeouts that
-          // auto-approve). Non-gate fields resolve job > template > project > global.
-          configOverrides: {
-            ...mergeProjectTemplateJobConfig({
-              job: input.configOverrides,
-              template: template?.configOverrides,
-              project: projectConfig,
-            }),
-            ...gatePolicyConfig(gatePolicy),
-          },
+          configOverrides: mergeProjectTemplateJobConfig({
+            job: input.configOverrides,
+            template: template?.configOverrides,
+            project: projectConfig,
+          }),
           intake,
           deferWorkspaces: true,
         });
-        if (gatePolicy !== requestedPolicy) {
-          this.store.appendLog(
-            run.id,
-            "warn",
-            `Gate policy lowered from ${requestedPolicy} to ${gatePolicy}: jobs from ${input.source.replace(/_/g, " ")} are limited by the "most automatic gate policy for agent/file jobs" setting.`,
-          );
-        }
-        return run;
       },
     };
   }

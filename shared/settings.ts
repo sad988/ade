@@ -29,36 +29,13 @@ export function normalizeGraphifyUrl(url: string): string {
 
 export const adeSettingsSchema = z.object({
   knowledgePaths: z.array(z.string()).default([]),
-  defaultMaxDebateRounds: z.number().int().min(1).max(6).default(3),
-  requirePlanApproval: z.boolean().default(true),
-  requireFinalApproval: z.boolean().default(true),
-  approvalTimeoutMinutes: z.number().int().min(0).max(120).default(5),
-  onPlanTimeout: z.enum(["auto_approve", "cancel"]).default("auto_approve"),
-  onFinalTimeout: z.enum(["auto_approve", "keep_waiting"]).default("auto_approve"),
-  autoCreateWorktree: z.boolean().default(true),
-  autoGuardPermissions: z.boolean().default(true),
   proposerProvider: z.string().default("auto"),
   criticProvider: z.string().default("auto"),
   executorProvider: z.string().default("auto"),
   reviewerProvider: z.string().default("auto"),
-  docMaxFiles: z.number().int().min(5).max(100).default(25),
-  docMaxCharsPerFile: z.number().int().min(1000).max(40000).default(12000),
-  docTotalMaxChars: z.number().int().min(5000).max(150000).default(60000),
-  memoryEnabled: z.boolean().default(true),
-  hindsightEnabled: z.boolean().default(true),
+  // Memory is always on: ADE uses the project's own bank and code graph, and creates what is missing.
   hindsightUrl: z.string().default("http://localhost:8888/mcp/memory/"),
-  graphifyEnabled: z.boolean().default(true),
   graphifyUrl: z.string().default("http://localhost:8889/mcp"),
-  memoryScope: z.enum(["all_roles", "debate_only", "execution_only"]).default("all_roles"),
-  /**
-   * Which Hindsight bank ADE reads (ade-config v10):
-   * - "per_project" (default): each Paseo project's own bank, taken from
-   *   the host's project table (`~/.config/mem/projects.json`) — the same bank
-   *   the interactive session uses; the directory slug only without a table. An explicit `hindsightBankUrl` still wins.
-   * - "shared": the configured `hindsightUrl` bank for every project, isolated
-   *   only by `project:<id>` tags (the pre-v10 behaviour).
-   */
-  hindsightBankMode: z.enum(["per_project", "shared"]).default("per_project"),
   /**
    * Host→server path mappings used to translate a project root path into the
    * path Graphify knows on its own filesystem (ade-config v10). The Graphify
@@ -75,12 +52,6 @@ export const adeSettingsSchema = z.object({
       }),
     )
     .default([{ hostPath: "~/projects", serverPath: "/workspace" }]),
-  defaultMaxConcurrentTasks: z.number().int().min(1).max(8).default(3),
-  defaultScalingMode: z.enum(["fixed", "auto"]).default("auto"),
-  defaultMaxAutoConcurrency: z.number().int().min(1).max(16).default(6),
-  agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).default("autonomous"),
-  autoApprovePermissions: z.boolean().default(true),
-  specMode: z.enum(["embedded", "off"]).default("embedded"),
   // Formal verification (AnTT, model-level proofs). Off by default.
   verificationMode: z.enum(["off", "antt"]).default("off"),
   anttBinaryPath: z.string().default("antt"),
@@ -94,16 +65,12 @@ export const adeSettingsSchema = z.object({
   allowedNativeExtensions: z.array(z.string()).default(["nat"]),
   finalKernelRecheck: z.boolean().default(true),
   // Continuous Mode (ade-config v6): run queue, intake, unattended operation.
-  /** Runs working at the same time (docs/debate/execution). Runs waiting at a gate hold no slot. */
+  /** Runs working at the same time (docs/debate/execution). Runs waiting for a person hold no slot. */
   maxActiveRuns: z.number().int().min(1).max(8).default(6),
   /** Pause the queue after this many runs fail in a row (0 = never). */
   pauseQueueAfterFailures: z.number().int().min(0).max(20).default(3),
   /** Resume interrupted runs at most this many times before marking them failed. */
   maxResumeAttempts: z.number().int().min(0).max(10).default(3),
-  /** Gate policy for jobs submitted through the queue (agent tool, inbox folder, quick add). */
-  intakeDefaultGatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).default("review_plan"),
-  /** Most automatic gate policy a job from an agent, a job file or the inbox may get (higher requests are lowered). */
-  intakeMaxGatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).default("review_plan"),
   /** Attach the ade_submit_job tool: to every interactive agent, only to ADE agents, or nowhere. */
   submitToolScope: z.enum(["all_agents", "off"]).default("all_agents"),
   /** Watch <project>/.ade/inbox/*.md for jobs. */
@@ -113,15 +80,6 @@ export const adeSettingsSchema = z.object({
   inboxPollSeconds: z.number().int().min(10).max(3600).default(30),
   /** Archive ADE worktrees of finished runs after this many days (0 = keep until archived manually). */
   autoArchiveWorktreesDays: z.number().int().min(0).max(365).default(0),
-  // Continuous Mode, delivery (ade-config v7; v8: local commits only, no GitHub/Linear intake).
-  /**
-   * What ADE does with a completed run's ADE worktrees: commit the changes locally on the ADE branch
-   * with a Conventional Commits message ("fix: …", default), or leave them uncommitted. ADE never
-   * pushes; pushing and merging are up to you.
-   */
-  deliveryMode: z.enum(["branch", "commit"]).default("commit"),
-  /** Do not auto-approve a green final gate when another ADE run changed the same files. */
-  blockAutoApproveOnConflicts: z.boolean().default(true),
   /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
   dailyDigestHour: z.number().int().min(-1).max(23).default(18),
   // Quality gates (ade-config v9): run together with the final tests of a job.
@@ -174,15 +132,10 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 13,
+  version: 14,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
-    // v8: ADE commits locally and never pushes. "pull_request" is gone, and "branch" was only the
-    // v7 default, so both become "commit". GitHub/Linear intake fields are dropped by the schema.
-    if (fromVersion < 8 && (raw.deliveryMode === "pull_request" || raw.deliveryMode === "branch")) {
-      raw.deliveryMode = "commit";
-    }
     // v9 adds quality gates, the AnTT spec gate and the setup agent. Every gate defaults to off,
     // so they change nothing for a migrated v8 configuration.
     // v9 also raises the run queue default from 2 to 6. A stored 2 cannot be told apart from the
@@ -198,6 +151,8 @@ export const adeSettings = defineSettings({
     }
     // v13: every job runs as small flows. The options of the earlier modes (plan flow, speed, review
     // cycles, synthesizer, spec gate, conformance mode) are gone; the schema drops stored values.
+    // v14: debate rounds, returns and parallel work are decided per job by the agent that cuts it up;
+    // approval, permissions, delivery, document limits and memory are fixed. Stored values are dropped.
     return adeSettingsSchema.parse(raw);
   },
 });

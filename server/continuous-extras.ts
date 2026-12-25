@@ -92,7 +92,6 @@ export function formatConflicts(conflicts: readonly FileConflict[]): string {
 // Delivery
 // ---------------------------------------------------------------------------
 
-export type DeliveryMode = "branch" | "commit";
 export type DeliveryEntry = NonNullable<AdeRun["delivery"]>[number];
 
 /**
@@ -265,8 +264,7 @@ export function commitMessage(run: AdeRun): string {
  * Commit each ADE worktree of a completed run locally on its `ade/*` branch. ADE never pushes:
  * pushing and merging stay with the user.
  */
-export async function deliverRun(run: AdeRun, mode: DeliveryMode, exec: ExecFn = defaultExec): Promise<DeliveryEntry[]> {
-  if (mode !== "commit") return [];
+export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec): Promise<DeliveryEntry[]> {
   const entries: DeliveryEntry[] = [];
   for (const cwd of deliveryCwds(run)) {
     const entry: DeliveryEntry = { cwd };
@@ -344,7 +342,7 @@ export function buildDigest(runs: readonly AdeRun[], nowMs = Date.now()): { titl
     `${failed.length} thất bại`,
     `${working.length} đang chạy`,
     `${queued.length} đang chờ`,
-    `${gates.length} chờ bạn duyệt`,
+    `${gates.length} chờ bạn quyết định`,
   ];
   const names = [
     ...gates.slice(0, 3).map((r) => `⏳ ${r.title}`),

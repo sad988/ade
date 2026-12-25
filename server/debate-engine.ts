@@ -42,6 +42,7 @@ import {
   runTaskQualityGates,
   type TaskGateContext,
 } from "./gates/quality-gates";
+import { provisionProjectMemory } from "./memory-provision";
 import { ensureProjectMemory } from "./memory-registry";
 import type { ProjectMemoryStatusStore } from "./memory-status-store";
 import {
@@ -72,14 +73,13 @@ import { RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
 import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/agent-turn";
-import { finalGateSummary, FlowJob, type JobHost, jobPatchDir, planGateSummary } from "./flows/job";
+import { finalGateSummary, FlowJob, type JobHost, jobPatchDir } from "./flows/job";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
-import { mergeRunConfig, readSettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
+import { mergeRunConfig, readSettingsValues, type SettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
 import { RunDelivery } from "./engine/run-delivery";
 import { RunDependencies } from "./engine/run-dependencies";
 import { makeId } from "./engine/run-ids";
-import { markPlanGate } from "./engine/run-timings";
 import { RunWorkspaces } from "./engine/run-workspaces";
 
 const execFileAsync = promisify(execFile);
@@ -90,12 +90,11 @@ const MAX_QUOTA_WAIT_MS = 10 * 60_000;
 type RoleLaunches = Record<"proposer" | "critic" | "executor" | "reviewer", ResolvedRoleLaunch>;
 
 /** Where a run's lifecycle (re)starts. */
-export type ResumePoint = "start" | "plan_gate" | "execute" | "final_gate";
+export type ResumePoint = "start" | "execute" | "final_gate";
 
 type GateDecisionInput = {
   decision: "approve" | "revise" | "cancel";
   note?: string;
-  selectedTaskIds?: string[];
 };
 
 /** Thrown inside a lifecycle when the plugin is stopping: the run is left as-is to be resumed later. */
@@ -108,11 +107,8 @@ class EngineShutdownError extends Error {
 /** Phase to resume an unfinished run from, based on its persisted state. */
 export function resumePointFor(run: AdeRun): ResumePoint {
   // Runs from before the flow model have no flows and start over with cutting the job up.
-  if (run.decidedGate?.kind === "plan" && run.flows) return "plan_gate";
   if (run.decidedGate?.kind === "final" && run.executions.length > 0) return "final_gate";
   switch (run.status) {
-    case "awaiting_plan_approval":
-      return run.flows ? "plan_gate" : "start";
     case "executing":
       return run.flows ? "execute" : "start";
     case "awaiting_final_approval":
@@ -123,7 +119,7 @@ export function resumePointFor(run: AdeRun): ResumePoint {
 }
 
 /**
- * "Green" for unattended final approval: every flow passed its contract tests, the final tests
+ * "Green" is what ADE accepts without asking: every flow passed its contract tests, the final tests
  * passed, every formal property is proved, and every recorded quality gate is green.
  */
 export function isRunGreen(run: AdeRun): boolean {
@@ -133,14 +129,21 @@ export function isRunGreen(run: AdeRun): boolean {
   return run.flows.final?.status === "passed";
 }
 
+/** Why the person is asked, and what the three answers do. */
+function gateQuestion(run: AdeRun, conflicts: number): string {
+  const reasons = [
+    ...(run.flows?.final?.status !== "passed" ? ["test cuối chưa đạt"] : []),
+    ...(run.formal?.properties.some(({ status }) => status !== "proved") ? ["còn tính chất AnTT chưa được chứng minh"] : []),
+    ...(!gatesOk(run.gates ?? []) ? ["cổng chất lượng chưa đạt"] : []),
+    ...(conflicts > 0 ? [`sửa trùng file với ${conflicts} job khác chưa merge`] : []),
+  ];
+  return `**Câu hỏi:** ${reasons.join(", ") || "kết quả chưa đạt đủ điều kiện tự duyệt"}. Bạn nhận kết quả này, muốn sửa thêm (ghi rõ cần sửa gì) hay hủy job?`;
+}
+
 type JobOverrides = Partial<Pick<JobHost, "command" | "programExists">>;
 
 interface PendingApproval {
-  resolve: (input: {
-    decision: "approve" | "revise" | "cancel";
-    note?: string;
-    selectedTaskIds?: string[];
-  }) => void;
+  resolve: (input: GateDecisionInput) => void;
   cleanup: () => void;
 }
 
@@ -185,14 +188,13 @@ export class AdeDebateEngine {
   private readonly memoryStatusStore: ProjectMemoryStatusStore | null;
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
-  private readonly resolveTimeoutMs: (minutes: number) => number;
   private readonly scheduler: RunScheduler;
-  /** Runs currently paused at an approval gate (no scheduler slot). */
+  /** Runs whose result waits for a person's decision (no scheduler slot). */
   private readonly gateRunIds = new Set<string>();
   /** Gate decisions that arrived before the (resumed) lifecycle reached its gate. */
   private readonly earlyDecisions = new Map<
     string,
-    GateDecisionInput & { gateKind: "plan" | "final"; gateRequestedAt: string }
+    GateDecisionInput & { gateRequestedAt: string }
   >();
   private readonly intervals: ReturnType<typeof setInterval>[] = [];
   private settingsUnsub: (() => void) | null = null;
@@ -227,7 +229,6 @@ export class AdeDebateEngine {
     projectPrefs?: ProjectPrefsStore | null;
     /** Runtime Hindsight/Graphify probe status store (ade-project-memory-status.json). */
     memoryStatus?: ProjectMemoryStatusStore | null;
-    resolveTimeoutMs?: (minutes: number) => number;
     /** Initial scheduler limit before settings are read (start()). */
     maxActiveRuns?: number;
     jobTemplates?: JobTemplateStore | null;
@@ -245,14 +246,12 @@ export class AdeDebateEngine {
     this.workspaceProfiles = deps.workspaceProfiles ?? null;
     this.projectPrefs = deps.projectPrefs ?? null;
     this.memoryStatusStore = deps.memoryStatus ?? null;
-    this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
     this.exec = deps.exec ?? defaultExec;
     this.flowCacheRoot = deps.flowCacheRoot ?? path.join(path.dirname(defaultAnttCacheRoot()), "ade-flow-cache");
     this.jobOverrides = deps.job ?? {};
     this.workspaces = new RunWorkspaces({ paseo: this.paseo, store: this.store });
     this.delivery = new RunDelivery({
       store: this.store,
-      settings: this.settings,
       notifications: this.notifications,
       exec: this.exec,
       onSettled: (runId) => this.dependencies.wakeDependencyWaiters(runId),
@@ -267,7 +266,6 @@ export class AdeDebateEngine {
     this.intake = new JobIntake({
       paseo: this.paseo,
       store: this.store,
-      settings: this.settings,
       projectPrefs: this.projectPrefs,
       jobTemplates: deps.jobTemplates ?? null,
       startRun: (input) => this.startRun(input),
@@ -601,23 +599,7 @@ export class AdeDebateEngine {
       if (point === "execute") {
         delete r.decidedGate;
       }
-      if (point === "start" && r.activeRevision?.kind === "plan") {
-        // The restarted debate gets the interrupted plan-revision request as a human forum reply
-        // (injected once into the next proposer turn).
-        r.forum.posts.push({
-          id: makeId("post"),
-          threadId: DEBATE_THREAD_ID,
-          authorRole: "human",
-          agentId: null,
-          kind: "reply",
-          status: "completed",
-          summary: summarizeForForum(r.activeRevision.note),
-          body: `Plan revision requested before the restart: ${r.activeRevision.note}`,
-          createdAt: now,
-          finishedAt: now,
-        });
-        delete r.activeRevision;
-      }
+      if (point === "start") delete r.activeRevision;
       if (wasWorking && r.interruptedAt) r.resumeCount = attempts;
       if (r.interruptedAt) {
         r.logs.push({
@@ -818,7 +800,6 @@ export class AdeDebateEngine {
       "Autonomous Debate Run";
 
     const perRunKnowledge = mergeUniqueStrings(input.knowledgePaths);
-    const perRunUrls = mergeUniqueStrings(input.referenceUrls);
     const bootstrapLogs: AdeRun["logs"] = [];
 
     let resolvedTargets: WorkspaceTargetInput[] = input.targets;
@@ -842,21 +823,15 @@ export class AdeDebateEngine {
             )
           : undefined) ?? firstFullProject;
 
-      // Persist document paths/URLs per primary project for future runs. Only the
+      // Persist document paths per primary project for future runs. Only the
       // caller-designated layer is stored — never template/job one-off strings.
       if (this.projectPrefs) {
-        const persistKnowledge = input.persistDocStrings
-          ? input.persistDocStrings.knowledgePaths
-          : perRunKnowledge;
-        const persistUrls = input.persistDocStrings
-          ? input.persistDocStrings.referenceUrls
-          : perRunUrls;
+        const persistKnowledge = input.persistDocStrings ? input.persistDocStrings.knowledgePaths : perRunKnowledge;
         this.projectPrefs.save({
           projectId: primaryProject.projectId,
           projectName: primaryProject.projectName,
           rootPath: primaryProject.rootPath,
           ...(persistKnowledge !== undefined ? { knowledgePaths: persistKnowledge } : {}),
-          ...(persistUrls !== undefined ? { referenceUrls: persistUrls } : {}),
         });
       }
 
@@ -898,32 +873,11 @@ export class AdeDebateEngine {
     const settingsState = await this.settings.read();
     const s = settingsState.status === "ready" ? settingsState.values : null;
 
-    // Compute effective knowledge (global settings union per-run) consistently at startRun/scan/updateRun
-    const _effectiveKnowledge = mergeUniqueStrings(s?.knowledgePaths ?? [], perRunKnowledge);
-    void _effectiveKnowledge;
-
     const baseConfig: RunConfig = {
-      maxDebateRounds: s?.defaultMaxDebateRounds ?? 3,
-      requirePlanApproval: s?.requirePlanApproval ?? true,
-      requireFinalApproval: s?.requireFinalApproval ?? true,
-      approvalTimeoutMinutes: s?.approvalTimeoutMinutes ?? 5,
-      onPlanTimeout: s?.onPlanTimeout ?? "auto_approve",
-      onFinalTimeout: s?.onFinalTimeout ?? "auto_approve",
-      autoCreateWorktree: s?.autoCreateWorktree ?? true,
       proposerProvider: s?.proposerProvider ?? "auto",
       criticProvider: s?.criticProvider ?? "auto",
       executorProvider: s?.executorProvider ?? "auto",
       reviewerProvider: s?.reviewerProvider ?? "auto",
-      docMaxFiles: s?.docMaxFiles ?? 25,
-      docMaxCharsPerFile: s?.docMaxCharsPerFile ?? 12000,
-      docTotalMaxChars: s?.docTotalMaxChars ?? 60000,
-      ...(s?.defaultMaxConcurrentTasks !== undefined
-        ? { maxConcurrentTasks: s.defaultMaxConcurrentTasks }
-        : {}),
-      scalingMode: s?.defaultScalingMode ?? "auto",
-      maxAutoConcurrency: s?.defaultMaxAutoConcurrency ?? 6,
-      specMode: s?.specMode ?? "embedded",
-      agentPermissionMode: s?.agentPermissionMode ?? "autonomous",
       verification: {
         mode: s?.verificationMode ?? "off",
         maxProofAttempts: s?.maxProofAttempts ?? 3,
@@ -931,10 +885,9 @@ export class AdeDebateEngine {
     };
     const config = mergeRunConfig(baseConfig, input.configOverrides);
 
-    const effectiveSpecMode = config.specMode ?? "embedded";
     const trimmedSeedMarkdown = input.specSeed?.markdown.trim();
     const initialSpec: SpecDocument | null =
-      effectiveSpecMode !== "off" && trimmedSeedMarkdown
+      trimmedSeedMarkdown
         ? {
             id: makeId("spec"),
             title: input.specSeed?.title?.trim() || `${derivedTitle} Spec`,
@@ -959,7 +912,6 @@ export class AdeDebateEngine {
       ...(validated.primaryWorkspaceId ? { primaryWorkspaceId: validated.primaryWorkspaceId } : {}),
       ...(sourceRunId ? { sourceRunId } : {}),
       knowledgePaths: perRunKnowledge,
-      referenceUrls: perRunUrls,
       config,
       debateWorkspaceId: validated.debateWorkspaceId,
       spec: initialSpec,
@@ -985,7 +937,7 @@ export class AdeDebateEngine {
           timestamp: now,
           level: "info",
           message: input.intake
-            ? `Queued job "${derivedTitle}" from ${input.intake.source}${input.intake.submittedBy ? ` (${input.intake.submittedBy})` : ""} with priority ${input.intake.priority} and gate policy ${input.intake.gatePolicy ?? "run config"}${input.intake.templateName ? `, template "${input.intake.templateName}"` : ""}.`
+            ? `Queued job "${derivedTitle}" from ${input.intake.source}${input.intake.submittedBy ? ` (${input.intake.submittedBy})` : ""} with priority ${input.intake.priority}${input.intake.templateName ? `, template "${input.intake.templateName}"` : ""}.`
             : `Created run "${derivedTitle}" targeting ${resolvedTargets.length} workspace(s).`,
         },
       ],
@@ -1007,7 +959,6 @@ export class AdeDebateEngine {
     priority?: number;
     targets?: WorkspaceTargetInput[];
     knowledgePaths?: string[];
-    referenceUrls?: string[];
     primaryWorkspaceId?: string | null;
     spec?: SpecDocument | null;
     configOverrides?: Partial<RunConfig>;
@@ -1033,7 +984,6 @@ export class AdeDebateEngine {
           [
             "targets",
             "knowledgePaths",
-            "referenceUrls",
             "primaryWorkspaceId",
             "spec",
             "configOverrides",
@@ -1114,9 +1064,6 @@ export class AdeDebateEngine {
       }
       const effectiveKnowledge = mergeUniqueStrings(s?.knowledgePaths ?? [], run.knowledgePaths);
 
-      if (input.referenceUrls !== undefined) {
-        run.referenceUrls = mergeUniqueStrings(input.referenceUrls);
-      }
       if (input.spec !== undefined) {
         run.spec = input.spec;
       }
@@ -1146,8 +1093,7 @@ export class AdeDebateEngine {
     runId: string;
     decision: "approve" | "revise" | "cancel";
     note?: string;
-    selectedTaskIds?: string[];
-    expectedGateKind?: "plan" | "final";
+    expectedGateKind?: "final";
   }): AdeRun {
     const run = this.store.get(input.runId);
     if (!run) {
@@ -1164,17 +1110,14 @@ export class AdeDebateEngine {
       // After a restart the gate is persisted but its lifecycle may still be on its way back to
       // it (or not resumed yet): keep the decision and hand it to the gate when it re-opens.
       const atGate =
-        run.pendingGate !== null &&
-        (run.status === "awaiting_plan_approval" || run.status === "awaiting_final_approval");
+        run.pendingGate !== null && run.status === "awaiting_final_approval";
       if (!atGate) {
         throw new Error(`Run ${input.runId} is not waiting for approval.`);
       }
       this.earlyDecisions.set(input.runId, {
-        gateKind: run.pendingGate!.kind,
         gateRequestedAt: run.pendingGate!.requestedAt,
         decision: input.decision,
         ...(input.note !== undefined ? { note: input.note } : {}),
-        ...(input.selectedTaskIds !== undefined ? { selectedTaskIds: input.selectedTaskIds } : {}),
       });
       if (!this.activeAbortControllers.has(input.runId)) this.resumeRun(input.runId);
       return this.store.get(input.runId) ?? run;
@@ -1184,7 +1127,6 @@ export class AdeDebateEngine {
     pending.resolve({
       decision: input.decision,
       note: input.note,
-      selectedTaskIds: input.selectedTaskIds,
     });
     this.pendingApprovals.delete(input.runId);
 
@@ -1304,7 +1246,6 @@ export class AdeDebateEngine {
     const maxSwaps = s?.maxModelFallbacks ?? this.maxModelFallbacks;
     const cooldownMinutes = s?.quotaCooldownMinutes ?? this.quotaCooldownMinutes;
     const run = this.store.get(runId);
-    const permissionMode = run?.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
     const roleLabel = opts.role;
 
     let swaps = 0;
@@ -1343,7 +1284,7 @@ export class AdeDebateEngine {
           try {
             const snapshot = await this.paseo.providers.snapshot().catch(() => null);
             const modes = snapshot?.entries.find((e) => e.provider === pick.option.provider)?.modes;
-            const modeId = pickModeForRole(opts.role, modes, permissionMode);
+            const modeId = pickModeForRole(opts.role, modes);
             const nextAgent = await opts.recreate(pick.option.id, modeId);
             slot.agent = nextAgent;
             slot.providerModel = pick.option.id;
@@ -1477,48 +1418,34 @@ export class AdeDebateEngine {
   }
 
   /**
-   * Pause at an approval gate. The run gives its scheduler slot back while it waits and asks for
-   * one again (ahead of fresh runs) after an approve/revise decision. `resumeGate` re-opens a gate
-   * persisted before a restart, keeping its original deadline.
+   * Ask the person about a result ADE may not accept by itself. The run gives its scheduler slot
+   * back while it waits and asks for one again (ahead of fresh runs) when more work is wanted.
+   * `resumeGate` re-opens a question persisted before a restart.
    */
-  private async waitForGate(
-    runId: string,
-    kind: "plan" | "final",
-    summary: string,
-    signal: AbortSignal,
-    resumeGate?: ApprovalGate | null,
-  ): Promise<GateDecisionInput> {
+  private async waitForGate(runId: string, summary: string, signal: AbortSignal, resumeGate: ApprovalGate | null): Promise<GateDecisionInput> {
     this.scheduler.release(runId);
     let result: GateDecisionInput;
     const persisted = this.store.get(runId)?.decidedGate;
-    if (persisted && persisted.kind === kind) {
+    if (persisted?.kind === "final") {
       // Decided before a restart (the run was waiting for a slot): act on it, do not re-ask.
-      result = {
-        decision: persisted.decision,
-        ...(persisted.note !== undefined ? { note: persisted.note } : {}),
-        ...(persisted.selectedTaskIds ? { selectedTaskIds: persisted.selectedTaskIds } : {}),
-      };
-      this.store.appendLog(runId, "info", `Applying the ${kind} gate decision "${persisted.decision}" recorded before the restart.`);
+      result = { decision: persisted.decision, ...(persisted.note !== undefined ? { note: persisted.note } : {}) };
+      this.store.appendLog(runId, "info", `Applying the decision "${persisted.decision}" recorded before the restart.`);
     } else {
       this.gateRunIds.add(runId);
       this.publishQueue();
       try {
-        result = await this.awaitGateDecision(runId, kind, summary, signal, resumeGate ?? null);
+        result = await this.awaitGateDecision(runId, summary, signal, resumeGate);
       } finally {
         this.gateRunIds.delete(runId);
         this.publishQueue();
       }
     }
     if (this.disposing) throw new EngineShutdownError();
-    // Approving the result only marks the run completed: no slot needed.
-    if (result.decision !== "cancel" && !(kind === "final" && result.decision === "approve")) {
+    // Accepting the result only marks the run completed: no slot needed.
+    if (result.decision === "revise") {
       const snap = this.scheduler.snapshot();
       if (snap.activeRunIds.length >= snap.limit) {
-        this.store.appendLog(
-          runId,
-          "info",
-          `Gate decision "${result.decision}" recorded; waiting for a free slot (${snap.activeRunIds.length}/${snap.limit} runs working).`,
-        );
+        this.store.appendLog(runId, "info", `Đã nhận yêu cầu sửa, đang đợi lượt chạy (${snap.activeRunIds.length}/${snap.limit} job đang làm).`);
       }
       await this.reacquireSlot(runId, signal);
     }
@@ -1542,89 +1469,33 @@ export class AdeDebateEngine {
     );
   }
 
-  private awaitGateDecision(
-    runId: string,
-    kind: "plan" | "final",
-    summary: string,
-    signal: AbortSignal,
-    resumeGate: ApprovalGate | null,
-  ): Promise<GateDecisionInput> {
-    const existingRun = this.store.get(runId);
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-
-    let gate: ApprovalGate;
-    let timeoutMs: number;
-    let timeoutMinutes: number;
-    let timeoutAction: NonNullable<ApprovalGate["timeoutAction"]>;
-    if (resumeGate && resumeGate.kind === kind) {
-      gate = resumeGate;
-      timeoutAction = resumeGate.timeoutAction ?? "keep_waiting";
-      timeoutMinutes = existingRun?.config.approvalTimeoutMinutes ?? 0;
-      const expires = resumeGate.expiresAt ? Date.parse(resumeGate.expiresAt) : NaN;
-      // A deadline that passed while ADE was down fires right away (after a short grace period).
-      timeoutMs =
-        Number.isFinite(expires) && timeoutAction !== "keep_waiting" ? Math.max(1_000, expires - nowMs) : 0;
-    } else {
-      timeoutMinutes = existingRun?.config.approvalTimeoutMinutes ?? 5;
-      timeoutAction =
-        kind === "plan"
-          ? (existingRun?.config.onPlanTimeout ?? "auto_approve")
-          : existingRun && !isRunGreen(existingRun)
-            ? "keep_waiting"
-            : (existingRun?.config.onFinalTimeout ?? "auto_approve");
-      timeoutMs =
-        timeoutMinutes > 0 && timeoutAction !== "keep_waiting"
-          ? this.resolveTimeoutMs(timeoutMinutes)
-          : 0;
-      const expiresAt = timeoutMs > 0 ? new Date(nowMs + timeoutMs).toISOString() : undefined;
-      gate = {
-        kind,
-        requestedAt: now,
-        ...(expiresAt ? { expiresAt, timeoutAction } : {}),
-        summary,
-      };
-    }
-
-    const isResume = gate === resumeGate;
+  private awaitGateDecision(runId: string, summary: string, signal: AbortSignal, resumeGate: ApprovalGate | null): Promise<GateDecisionInput> {
+    const now = new Date().toISOString();
+    const gate: ApprovalGate = resumeGate ?? { kind: "final", requestedAt: now, summary };
     this.store.mutate(runId, (run) => {
-      run.status = kind === "plan" ? "awaiting_plan_approval" : "awaiting_final_approval";
+      run.status = "awaiting_final_approval";
       run.pendingGate = gate;
-      if (kind === "plan") markPlanGate(run, "requested", gate.requestedAt);
       run.logs.push({
         id: makeId("log"),
         timestamp: now,
         level: "info",
-        message: isResume
-          ? `Re-opened ${kind} approval gate after restart${timeoutMs > 0 ? ` (deadline ${gate.expiresAt})` : ""}.`
-          : kind === "plan"
-            ? `Paused at Semi-auto Gate 1: awaiting plan approval${timeoutMs > 0 ? ` (${timeoutMinutes}m timeout -> ${timeoutAction})` : ""}.`
-            : `Paused at Semi-auto Gate 2: awaiting final approval${timeoutMs > 0 ? ` (${timeoutMinutes}m timeout -> ${timeoutAction})` : ""}.`,
+        message: resumeGate ? "Mở lại câu hỏi về kết quả sau khi khởi động lại." : "Kết quả chưa thể tự duyệt, đang hỏi bạn.",
       });
     });
-
-    const run = this.store.get(runId);
-    if (!isResume) {
+    if (!resumeGate) {
       void this.notifications
         .send({
-          title: kind === "plan" ? "ADE: kế hoạch chờ duyệt" : "ADE: kết quả chờ duyệt",
-          body: `${run?.title ?? runId}: ${summary.slice(0, 120)}${timeoutMs > 0 ? ` (tự ${timeoutAction === "auto_approve" ? "duyệt" : "hủy"} sau ${timeoutMinutes} phút)` : ""}`,
-          key: `ade-gate-${runId}-${kind}`,
+          title: "ADE cần bạn quyết định",
+          body: `${this.store.get(runId)?.title ?? runId}: ${summary.slice(0, 200)}`,
+          key: `ade-gate-${runId}-final`,
         })
         .catch((err) => console.error("[ADE] Notification error:", err));
     }
 
     return new Promise((resolve) => {
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-
-      const cleanup = () => {
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        signal.removeEventListener("abort", onAbort);
-      };
+      const onAbort = () => finish({ decision: "cancel", note: "Aborted." }, "canceled");
+      const cleanup = () => signal.removeEventListener("abort", onAbort);
 
       const finish = (result: GateDecisionInput, recordedDecision: ApprovalGate["decision"]) => {
         if (settled) return;
@@ -1632,104 +1503,35 @@ export class AdeDebateEngine {
         cleanup();
         this.pendingApprovals.delete(runId);
         if (this.disposing) {
-          // Keep the gate persisted: it is re-opened when the plugin starts again.
+          // Keep the question persisted: it is re-opened when the plugin starts again.
           resolve(result);
           return;
         }
         this.store.mutate(runId, (r) => {
-          const resolvedAt = new Date().toISOString();
-          if (kind === "plan") markPlanGate(r, "resolved", resolvedAt);
           if (r.pendingGate) {
-            r.gateHistory.push({
-              ...r.pendingGate,
-              resolvedAt,
-              decision: recordedDecision,
-              note: result.note,
-            });
+            r.gateHistory.push({ ...r.pendingGate, resolvedAt: new Date().toISOString(), decision: recordedDecision, note: result.note });
             r.pendingGate = null;
           }
-          if (result.decision === "approve" || result.decision === "revise") {
-            r.decidedGate = {
-              kind,
-              decision: result.decision,
-              ...(result.note !== undefined ? { note: result.note } : {}),
-              ...(result.selectedTaskIds ? { selectedTaskIds: result.selectedTaskIds } : {}),
-            };
+          if (result.decision !== "cancel") {
+            r.decidedGate = { kind: "final", decision: result.decision, ...(result.note !== undefined ? { note: result.note } : {}) };
           }
         });
         resolve(result);
       };
-
-      const onAbort = () => {
-        finish({ decision: "cancel", note: "Aborted." }, "canceled");
-      };
       signal.addEventListener("abort", onAbort, { once: true });
 
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const isAutoApprove = timeoutAction === "auto_approve";
-          // A failed quality gate is never auto-approved: the final gate keeps waiting for a
-          // person (who may still approve explicitly — that is the only way a failed gate
-          // reaches a commit).
-          if (kind === "final" && isAutoApprove && !gatesOk(this.store.get(runId)?.gates ?? [])) {
-            const note =
-              "Final-gate timeout reached, but a quality gate failed: not auto-approving. The gate stays open until a person decides.";
-            this.store.appendLog(runId, "warn", note);
-            void this.notifications
-              .send({
-                title: "ADE: cổng cuối chưa tự duyệt — quality gate thất bại",
-                body: `${run?.title ?? runId}: ${note}`,
-                key: `ade-gate-timeout-gates-${runId}`,
-              })
-              .catch(() => {});
-            return;
-          }
-          const note = isAutoApprove
-            ? `Auto-approved after ${timeoutMinutes}m without user response.`
-            : `Canceled after ${timeoutMinutes}m without user response.`;
-          this.store.appendLog(runId, "warn", note);
-          void this.notifications
-            .send({
-              title: isAutoApprove
-                ? `ADE tự duyệt (hết ${timeoutMinutes} phút chờ)`
-                : `ADE hết thời gian chờ (${timeoutMinutes} phút)`,
-              body: `${run?.title ?? runId}: ${note}`,
-              key: `ade-gate-timeout-${runId}-${kind}`,
-            })
-            .catch(() => {});
-
-          finish(
-            { decision: isAutoApprove ? "approve" : "cancel", note },
-            isAutoApprove ? "auto_approved" : "timed_out",
-          );
-        }, timeoutMs);
-      }
-
-      const pending: PendingApproval = {
-        cleanup,
-        resolve: (result) => {
-          const mapped: ApprovalGate["decision"] =
-            result.decision === "approve"
-              ? "approved"
-              : result.decision === "revise"
-                ? "revise"
-                : "canceled";
-          finish(result, mapped);
-        },
-      };
+      const RECORDED = { approve: "approved", revise: "revise", cancel: "canceled" } as const;
+      const pending: PendingApproval = { cleanup, resolve: (result) => finish(result, RECORDED[result.decision]) };
       this.pendingApprovals.set(runId, pending);
 
-      // A decision that arrived while the resumed lifecycle was still on its way to this gate.
-      // Only for the same gate it was made on; a gate re-opened from scratch must be seen first.
+      // A decision that arrived while the resumed lifecycle was still on its way here. Only for the
+      // same question it was made on; one asked anew must be seen first.
       const early = this.earlyDecisions.get(runId);
       if (early) {
         this.earlyDecisions.delete(runId);
-        if (early.gateKind === kind && early.gateRequestedAt === gate.requestedAt) {
-          const { gateKind: _k, gateRequestedAt: _r, ...decision } = early;
-          pending.resolve(decision);
-        } else {
-          this.store.appendLog(runId, "warn", "A gate decision sent during the restart was for a gate that no longer exists; please decide again.");
-        }
+        const { gateRequestedAt, ...decision } = early;
+        if (gateRequestedAt === gate.requestedAt) pending.resolve(decision);
+        else this.store.appendLog(runId, "warn", "A decision sent during the restart was for a question that no longer exists; please decide again.");
       }
     });
   }
@@ -1749,7 +1551,7 @@ export class AdeDebateEngine {
         return;
       }
 
-      // 0. Scheduler slot. Gates hold no slot, so a run resumed at a gate starts without one.
+      // 0. Scheduler slot. A run that waits for a person holds none, so it resumes without one.
       if (resumeFrom === "start" || resumeFrom === "execute") {
         const kind = queued.startedAt ? "resume" : "fresh";
         const snap = this.scheduler.snapshot();
@@ -1799,63 +1601,13 @@ export class AdeDebateEngine {
 
       const settingsState = await this.settings.read();
       const s = settingsState.status === "ready" ? settingsState.values : null;
-      const effectiveSpecMode = initialRun.config.specMode ?? s?.specMode ?? "embedded";
-      // Resolve memory integration (hindsight + graphify)
-      const memoryCfg = resolveMemoryConfig(s, initialRun.config.memory);
-
-      // MEM-1: resolve the Paseo project root (never a worktree name) so the
-      // per-project Hindsight bank and the Graphify project_path match the
-      // interactive session. Persisted as run.memoryContext for the agent hint.
-      if (memoryCfg.enabled) {
-        const memProject = await this.resolveMemoryProject(initialRun);
-        if (memProject.projectRootPath) memoryCfg.projectRootPath = memProject.projectRootPath;
-        const bank = resolveHindsightBank(memoryCfg);
-        const root = memoryCfg.projectRootPath;
-        const signals =
-          root && memoryCfg.graphifyEnabled
-            ? await detectWorkspaceSignals(root).catch(() => null)
-            : null;
-        const graphifyProjectPath = root
-          ? (mapToGraphifyPath(root, memoryCfg.graphifyPathMappings) ?? undefined)
-          : undefined;
-        const memoryContext: NonNullable<AdeRun["memoryContext"]> = {
-          bankUrl: bank.url,
-          bankSource: bank.source,
-          ...(bank.source === "project" && bank.url
-            ? { projectSlug: bank.url.replace(/\/+$/, "").split("/").pop() }
-            : {}),
-          ...(root ? { projectRootPath: root } : {}),
-          ...(graphifyProjectPath ? { graphifyProjectPath } : {}),
-          graphPresent: Boolean(signals?.graphifyGraphPath),
-        };
-        const prev = initialRun.memoryContext;
-        const changed =
-          !prev ||
-          prev.bankUrl !== memoryContext.bankUrl ||
-          prev.bankSource !== memoryContext.bankSource ||
-          prev.projectRootPath !== memoryContext.projectRootPath ||
-          prev.graphPresent !== memoryContext.graphPresent;
-        this.store.mutate(runId, (r) => {
-          r.memoryContext = memoryContext;
-        });
-        if (changed) {
-          this.store.appendLog(
-            runId,
-            "info",
-            bank.url
-              ? `Memory project root: ${root ?? "(unknown)"}; Hindsight bank ${bank.url} (${bank.source}).`
-              : `Memory project root: ${root}; not in the project table (~/.config/mem/projects.json), so Hindsight is off for this run.`,
-          );
-        }
-      }
+      const memoryCfg = await this.resolveRunMemory(runId, initialRun, s, signal);
 
       if (resumeFrom === "start") {
-        await this.prepareRunContext(runId, initialRun, s, memoryCfg, effectiveSpecMode, signal);
+        await this.prepareRunContext(runId, initialRun, s, memoryCfg, signal);
       }
 
       // Resolve providers & models
-      const permissionMode =
-        initialRun.config.agentPermissionMode ?? s?.agentPermissionMode ?? "autonomous";
       // Providers can still be starting right after a daemon restart: retry with backoff.
       const launches = await withRetry(
         () => {
@@ -1871,7 +1623,6 @@ export class AdeDebateEngine {
               reviewer: overrides.reviewer ?? initialRun.config.reviewerProvider,
             },
             {
-              permissionMode,
               onFallback: (role, requested) =>
                 this.store.appendLog(
                   runId,
@@ -1903,48 +1654,13 @@ export class AdeDebateEngine {
       this.ensureBaseThreads(runId);
       const job = new FlowJob(this.jobHost(runId, launches, memoryCfg), runId, jobPatchDir(this.flowCacheRoot, runId));
 
-      // 2. The list of flows, until the person agrees with it.
-      if (resumeFrom === "start" || resumeFrom === "plan_gate") {
-        let note: string | undefined;
-        for (let planned = resumeFrom === "plan_gate"; ; planned = false) {
-          if (!planned) {
-            await job.plan(note, signal);
-            this.store.mutate(runId, (r) => {
-              delete r.activeRevision;
-            });
-          }
-          if (signal.aborted) throw new Error("Run canceled.");
-          const planRun = this.store.get(runId);
-          if (!planRun) return;
-          if (!planRun.config.requirePlanApproval) break;
-
-          const resumeGate = planned ? planRun.pendingGate : null;
-          const gate = await this.waitForGate(runId, "plan", resumeGate?.summary ?? planGateSummary(planRun), signal, resumeGate);
-          if (gate.decision === "cancel") {
-            this.store.mutate(runId, (r) => {
-              r.status = "canceled";
-              // Clear queueOrder when canceled at gate
-              if (r.intake?.queueOrder) {
-                r.intake = { ...r.intake, queueOrder: undefined };
-              }
-            });
-            return;
-          }
-          if (gate.decision === "revise") {
-            const request = gate.note || "Please revise the list of flows based on user review.";
-            note = request;
-            this.store.mutate(runId, (r) => {
-              r.activeRevision = { kind: "plan", note: request };
-            });
-            this.store.appendLog(runId, "info", `User requested plan revision: ${request}`);
-            continue;
-          }
-          job.approve(gate.note?.startsWith("Auto-approved") ? undefined : gate.note, gate.selectedTaskIds);
-          break;
-        }
+      // 2. The list of flows. Nobody approves it: what only a person can decide is asked per flow.
+      if (resumeFrom === "start") {
+        await job.plan(signal);
+        if (signal.aborted) throw new Error("Run canceled.");
       }
 
-      // 3. The flows, then the result, until the person agrees with it.
+      // 3. The flows, then the result. Only a result ADE may not accept by itself goes to the person.
       let revisionNote: string | undefined =
         resumeFrom === "execute" && initialRun.activeRevision?.kind === "final" ? initialRun.activeRevision.note : undefined;
       let skipExecution = resumeFrom === "final_gate";
@@ -1973,21 +1689,6 @@ export class AdeDebateEngine {
         const failedCount = postExecRun.executions.filter((e) => e.status === "failed").length;
         const completedCount = postExecRun.executions.filter((e) => e.status === "completed").length;
 
-        if (!postExecRun.config.requireFinalApproval) {
-          // Nobody approves the result, so only a green one counts as completed (and gets committed).
-          // Everything else is a failure: it counts for the circuit breaker and the work stays in
-          // its worktree for the user to inspect.
-          const green = isRunGreen(postExecRun);
-          this.store.mutate(runId, (r) => {
-            r.status = green ? "completed" : "failed";
-            if (!green) {
-              const open = r.flows?.final?.open ?? [];
-              r.error = `Kết quả chưa đạt và job này không có bước duyệt cuối${open.length > 0 ? `: ${open.join("; ")}` : "."}`;
-            }
-          });
-          break;
-        }
-
         // Other ADE runs that changed the same files of this project (merge order matters).
         const conflicts = resumeGate
           ? []
@@ -2013,10 +1714,9 @@ export class AdeDebateEngine {
           .join("\n\n");
         const finalSummary =
           resumeGate?.summary ??
-          `${completedCount}/${postExecRun.executions.length} luồng đạt${failedCount > 0 ? `, ${failedCount} thất bại` : ""}. Xem lại diff trước khi chốt.${formalSummary ? `\n\n${formalSummary}` : ""}${gateSummary ? `\n\n${gateSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
-        const blockOnConflicts = conflicts.length > 0 && (s?.blockAutoApproveOnConflicts ?? true);
+          `${gateQuestion(postExecRun, conflicts.length)}\n\n${completedCount}/${postExecRun.executions.length} luồng đạt${failedCount > 0 ? `, ${failedCount} thất bại` : ""}.${formalSummary ? `\n\n${formalSummary}` : ""}${gateSummary ? `\n\n${gateSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
 
-        if (!resumeGate && postExecRun.config.finalAutoApproveIfGreen && isRunGreen(postExecRun) && !blockOnConflicts) {
+        if (!resumeGate && !postExecRun.decidedGate && isRunGreen(postExecRun) && conflicts.length === 0) {
           const now = new Date().toISOString();
           this.store.mutate(runId, (r) => {
             r.gateHistory.push({
@@ -2025,22 +1725,15 @@ export class AdeDebateEngine {
               summary: finalSummary,
               resolvedAt: now,
               decision: "auto_approved",
-              note: "Auto-approved: every flow and the final tests passed (gate policy).",
+              note: "Tự duyệt: mọi luồng và test cuối đã đạt.",
             });
             r.status = "completed";
           });
-          this.store.appendLog(runId, "info", "Final gate auto-approved: all tasks green. Run completed.");
-          void this.notifications
-            .send({
-              title: "ADE: công việc hoàn thành",
-              body: `${postExecRun.title}: ${completedCount} luồng đã đạt, test cuối đạt.`,
-              key: `ade-done-${runId}`,
-            })
-            .catch(() => {});
+          this.store.appendLog(runId, "info", `Tự duyệt kết quả: ${completedCount} luồng và test cuối đã đạt.`);
           break;
         }
 
-        const finalGate = await this.waitForGate(runId, "final", finalSummary, signal, resumeGate);
+        const finalGate = await this.waitForGate(runId, finalSummary, signal, resumeGate);
 
         if (finalGate.decision === "cancel") {
           this.store.mutate(runId, (r) => {
@@ -2114,13 +1807,50 @@ export class AdeDebateEngine {
     return rm(jobPatchDir(this.flowCacheRoot, runId), { recursive: true, force: true }).catch(() => {});
   }
 
+  /**
+   * MEM-1: the memory of the run belongs to the Paseo project (never a worktree name), so it matches
+   * the interactive session. A project without a bank or code graph gets them first. Kept as
+   * run.memoryContext for the agents' hint.
+   */
+  private async resolveRunMemory(runId: string, run: AdeRun, s: SettingsValues | null, signal: AbortSignal): Promise<ResolvedMemoryConfig> {
+    const memory = resolveMemoryConfig(s);
+    const { projectRootPath: root } = await this.resolveMemoryProject(run);
+    if (root) {
+      memory.projectRootPath = root;
+      for (const note of await provisionProjectMemory(root, this.exec, signal)) this.store.appendLog(runId, note.level, note.message);
+      if (signal.aborted) throw new Error("Run canceled.");
+    }
+    const bank = resolveHindsightBank(memory);
+    const signals = root ? await detectWorkspaceSignals(root).catch(() => null) : null;
+    const graphifyProjectPath = root ? mapToGraphifyPath(root, memory.graphifyPathMappings) : null;
+    const memoryContext: NonNullable<AdeRun["memoryContext"]> = {
+      bankUrl: bank.url,
+      bankSource: bank.source,
+      ...(bank.source === "project" && bank.url ? { projectSlug: bank.url.replace(/\/+$/, "").split("/").pop() } : {}),
+      ...(root ? { projectRootPath: root } : {}),
+      ...(graphifyProjectPath ? { graphifyProjectPath } : {}),
+      graphPresent: Boolean(signals?.graphifyGraphPath),
+    };
+    const { memoryContext: previous } = run;
+    this.store.mutate(runId, (r) => {
+      r.memoryContext = memoryContext;
+    });
+    if (JSON.stringify(previous) !== JSON.stringify(memoryContext)) {
+      this.store.appendLog(
+        runId,
+        bank.url && memoryContext.graphPresent ? "info" : "warn",
+        `Bộ nhớ của ${root ?? "(chưa rõ dự án)"}: Hindsight ${bank.url || "chưa có bank"}, đồ thị code ${memoryContext.graphPresent ? "có" : "chưa có"}.`,
+      );
+    }
+    return memory;
+  }
+
   /** Phase 1 of a fresh run: documentation scan, workspace profiles, and memory recall. */
   private async prepareRunContext(
     runId: string,
     initialRun: AdeRun,
     s: Awaited<ReturnType<typeof readSettingsValues>>,
     memoryCfg: ResolvedMemoryConfig,
-    effectiveSpecMode: "embedded" | "off",
     signal: AbortSignal,
   ): Promise<void> {
     // Phase 2 memory lifecycle: probe/init the project's Hindsight bank (guarded
@@ -2133,7 +1863,8 @@ export class AdeDebateEngine {
         firstExecutionTarget(initialRun.targets);
       try {
         const result = await ensureProjectMemory(
-          { prefs: this.projectPrefs, statusStore: this.memoryStatusStore },
+          // The bank entry and the graph were provided when the run started.
+          { prefs: this.projectPrefs, statusStore: this.memoryStatusStore, provision: async () => [] },
           s,
           {
             ...(projectId ? { projectId } : {}),
@@ -2146,9 +1877,6 @@ export class AdeDebateEngine {
               memoryCfg.projectRootPath,
               ...initialRun.targets.map((t) => t.cwd),
             ].filter((d): d is string => Boolean(d)),
-            // Job/template memory overrides live in run.config.memory; without
-            // this the probe would only see project prefs + global settings.
-            memoryOverride: initialRun.config.memory ?? null,
           },
           { signal },
         );
@@ -2174,7 +1902,7 @@ export class AdeDebateEngine {
     this.store.mutate(runId, (r) => {
       r.status = "reading_docs";
     });
-    this.store.appendLog(runId, "info", "Scanning workspace docs, knowledge paths, and URLs...");
+    this.store.appendLog(runId, "info", "Scanning workspace docs and knowledge paths...");
 
     const effectiveKnowledgePaths = mergeUniqueStrings(
       s?.knowledgePaths ?? [],
@@ -2186,15 +1914,11 @@ export class AdeDebateEngine {
       primaryWorkspaceId: initialRun.primaryWorkspaceId,
       projectRootPath: memoryCfg.projectRootPath,
       knowledgePaths: effectiveKnowledgePaths,
-      referenceUrls: initialRun.referenceUrls,
-      maxFiles: initialRun.config.docMaxFiles ?? s?.docMaxFiles ?? 25,
-      maxCharsPerFile: initialRun.config.docMaxCharsPerFile ?? s?.docMaxCharsPerFile ?? 12000,
-      totalMaxChars: initialRun.config.docTotalMaxChars ?? s?.docTotalMaxChars ?? 60000,
       signal,
     });
 
     const specSection =
-      effectiveSpecMode === "embedded" && initialRun.spec?.markdown.trim()
+      initialRun.spec?.markdown.trim()
         ? `## Specification (${initialRun.spec.title})\n\n${capSpecMarkdown(initialRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
         : "";
     const initialBrief = [scanResult.contextBrief, specSection].filter(Boolean).join("\n\n");
@@ -2217,9 +1941,7 @@ export class AdeDebateEngine {
         void this.workspaceProfiles
           .recordRun(
             target,
-            memoryCfg.enabled
-              ? { hindsightUrl: memoryCfg.hindsightUrl, graphifyUrl: memoryCfg.graphifyUrl }
-              : null,
+            { hindsightUrl: memoryCfg.hindsightUrl, graphifyUrl: memoryCfg.graphifyUrl },
             runId,
             memoryCfg.projectRootPath,
           )
@@ -2229,7 +1951,7 @@ export class AdeDebateEngine {
 
     // Recall relevant long-term memories into the debate context
     const bankUrl = resolveHindsightBankUrl(memoryCfg);
-    if (memoryCfg.enabled && memoryCfg.hindsightEnabled && bankUrl) {
+    if (bankUrl) {
       const recallQuery = [
         initialRun.goal,
         ...initialRun.targets.map((t) => `${t.projectName}/${t.name}`),
@@ -2368,7 +2090,7 @@ export class AdeDebateEngine {
     memory: ResolvedMemoryConfig,
     extraLabels?: Record<string, string>,
   ): { mcpServers?: AdeMcpServers; labels: Record<string, string> } {
-    const mcpServers = buildAgentMcpServers(memory, role);
+    const mcpServers = buildAgentMcpServers(memory);
     return {
       ...(mcpServers ? { mcpServers } : {}),
       labels: {

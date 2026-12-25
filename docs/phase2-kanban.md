@@ -19,15 +19,15 @@ The main ADE screen has four views: **Kanban** (default), **Lượt chạy**, **
 | `todo` | TODO | `queued` |
 | `reading_docs` | Đọc tài liệu | `reading_docs` |
 | `debating` | Trao đổi / Phân tích | `debating` |
-| `awaiting_approval` | Chờ duyệt | `awaiting_plan_approval`, `awaiting_final_approval` |
+| `awaiting_approval` | Chờ bạn trả lời | `awaiting_final_approval` |
 | `executing` | Đang thực thi | `executing` |
 | `done` | Hoàn thành | `completed` |
 | `failed` | Lỗi / Hủy | `failed`, `canceled` (toggleable filter) |
 
 - The **TODO** column header and its cards carry explicit markers while the queue is stopped:
   **Tạm dừng** (manually paused) or **Ngắt mạch lỗi** (circuit breaker tripped after
-  `pauseQueueAfterFailures` consecutive failures). Runs waiting at a gate give their scheduler
-  slot back, so they sit in *Chờ duyệt* without blocking the queue.
+  `pauseQueueAfterFailures` consecutive failures). Runs that wait for you give their scheduler
+  slot back, so they sit in *Chờ bạn trả lời* without blocking the queue.
 - **+ Ticket mới** opens the minimal Create Ticket modal requiring only **Yêu cầu** (the
   requirement; the first non-empty line also becomes the card title via `deriveTicketTitle`),
   **Ưu tiên** (`0–9`, higher first), and **Dự án** (live Paseo projects). Submitting calls
@@ -44,7 +44,7 @@ The main ADE screen has four views: **Kanban** (default), **Lượt chạy**, **
 no scheduler slot, and no trace of a start (`!startedAt`, `!interruptedAt`, `!decidedGate`,
 `!activeRevision`, `currentRound === 0`, empty debate messages, forum posts, spec, executions,
 `pendingGate === null`, `gateHistory.length === 0`). Any other field (`targets`,
-`knowledgePaths`, `referenceUrls`, `primaryWorkspaceId`, `spec`, `configOverrides`) is rejected
+`knowledgePaths`, `primaryWorkspaceId`, `spec`, `configOverrides`) is rejected
 while queued. A `queued` run that already started once and was re-queued by a restart
 (`startedAt`/`interruptedAt` set) is **not** editable — resumed runs keep their history. While
 the queue-state query is still loading the UI treats the ticket as not editable rather than
@@ -84,7 +84,7 @@ explicitly (`setRunPriority`, `updateRun` priority, `reorderQueue` itself re-set
 `queuedAt`) order and passes `manualOrder` into `scheduler.acquire`, so the dragged order
 survives restarts. Stale-card guards accompany the flow: `ade.runs.cancel` accepts an
 optional `expectedStatus` and `ade.runs.approve` an optional `expectedGateKind`
-(`"plan" | "final"`) so decisions made from an out-of-date card are rejected instead of
+(`"final"`) so decisions made from an out-of-date card are rejected instead of
 silently applied.
 
 **Formal model note:** `proofs/src/Scheduler.antt` does not yet model `manualOrder`,
@@ -96,37 +96,19 @@ only generates pre-reorder op traces, so the checked fragment remains valid for 
 
 `ProjectPrefsSchema` (`shared/project-config.ts`) is stored in
 `~/.paseo/ade-project-prefs.json` (override home with `PASEO_HOME`), keyed by Paseo
-`projectId`, with `rootPath` fallback matching (`findByRootPath`). Records are
-**backward compatible** with the legacy 6-field shape (`projectId`, `projectName`,
-`rootPath`, `knowledgePaths`, `referenceUrls`, `updatedAt`): every config group is optional, so
-old files load unchanged and gain fields as they are saved.
+`projectId`, with `rootPath` fallback matching (`findByRootPath`). It holds:
 
-Six config groups (`server/project-prefs.ts`, `ProjectPrefsStore`):
-
-1. **Knowledge base & shared document paths** — `knowledgePaths`, `referenceUrls`.
-2. **Debate loop** (`debate`) — `maxDebateRounds` (`1–6`), `specMode` (`embedded`/`off`).
-3. **Execution & semi-auto gates** (`execution`) — `scalingMode` (`auto`/`fixed`),
-   `maxConcurrentTasks` (`1–8`), `maxAutoConcurrency` (`1–16`),
-   `autoCreateWorktree`, `gatePolicy` (`manual`/`review_plan`/`auto_if_green`/`full_auto`),
-   `agentPermissionMode`, `autoApprovePermissions`, `autoGuardPermissions`, `deliveryMode`
-   (`commit`/`branch`). Note: `autoApprovePermissions`, `autoGuardPermissions`, and
-   `deliveryMode` are stored per project but are **not** currently mapped by
-   `projectPrefsToRunConfig` — the runtime still reads the global settings for those three.
-4. **Per-run documentation scan limits** (`docScan`) — `docMaxFiles` (`5–100`),
-   `docMaxCharsPerFile` (`1000–40000`), `docTotalMaxChars` (`5000–150000`).
-5. **Memory** (`memory`) — `enabled`, `hindsightEnabled`, `hindsightUrl`,
-   `hindsightBankMode` (`per_project` default / `shared`), `hindsightBankUrl?`
-   (explicit opt-in override only), `hindsightAllowBankInit` (default `false`),
-   `graphifyEnabled`, `graphifyUrl`, `scope` (`all_roles`/`debate_only`/`execution_only`).
-6. **Per-role models** (`models`) — `proposer`, `critic`, `executor`, `reviewer`; each accepts `"auto"`, a legacy string id (`"provider/model"` or a provider
+1. **Documents** — `knowledgePaths`.
+2. **Per-role models** (`models`) — `proposer`, `critic`, `executor`, `reviewer`; each accepts `"auto"`, a legacy string id (`"provider/model"` or a provider
    name), or the `RoleSuggestionSchema` object `{ providerId, provider?, model? }`.
+
+Records of older versions also held reference URLs, debate, execution, scan and memory options. They load, and those
+groups are dropped with the next save. What replaced them: `docs/job-flows.md`, "ADE tự quyết định gì".
 
 **Partial-update save.** `ade.projects.prefs.save` takes `ProjectPrefsSaveInputSchema`: every
 field optional. `ProjectPrefsStore.save` merges onto the stored record — absent fields keep
-their values, group objects (`debate`, `execution`, `docScan`, `memory`, `models`) merge one
-level deep, and `null` in a patch clears that override so the global default applies again.
-Callers that only send `knowledgePaths`/`referenceUrls` (e.g. `NewRunForm`) never wipe the
-other groups. `projectName`/`rootPath` are required only when creating a record.
+their values, `models` merges role by role, and `null` clears a role so the global default applies again.
+Callers that only send `knowledgePaths` (e.g. `NewRunForm`) never wipe the models. `projectName`/`rootPath` are required only when creating a record.
 
 **Atomic persistence.** Both stores write via temp-file-and-rename behind a serialized
 per-file write queue, so concurrent/back-to-back saves on the same file never corrupt or lose
@@ -139,79 +121,52 @@ record for the panel), `ade.projects.memory.status` (last recorded probe, no liv
 `ade.projects.memory.ensure` (the **Kiểm tra bộ nhớ** button — live probe, persists status,
 never fails the caller).
 
-## Five-layer precedence in `prepareJob`
+## Precedence in `prepareJob`
 
-`server/config-resolver.ts` resolves every job's effective config inside
-`JobIntake.prepareJob` (`server/engine/job-intake.ts`). This mirrors the proved AnTT model
-in `proofs/src/Gate.antt` (`jobConfigProj`, `pickPolicy`, `cap-rank`; theorems G12/G13/G14)
-and the locked formal model `formal/src/Lib.antt`.
+`server/config-resolver.ts` resolves a job's config inside `JobIntake.prepareJob` (`server/engine/job-intake.ts`).
 
-- **Non-gate fields**: `job override > template > projectConfig > globalSettings >
-  schemaDefaults`. `mergeProjectTemplateJobConfig` merges job/template/project layers
-  (project first, job last so job wins); `memory` and `verification` merge one level deeper;
-  global settings and schema defaults are then applied by `mergeRunConfig`.
-- **`knowledgePaths` / `referenceUrls`**: deduplicated union
-  `mergeUniqueStrings(global, project, template, job)` — additive, never overridden. Only the
-  project layer is persisted back onto the project prefs (`persistDocStrings`); template/job
-  doc strings are per-run and never leak into saved prefs.
-- **`gatePolicy`**: `job.gatePolicy ?? template.gatePolicy ?? project.gatePolicy ??
-  global.intakeDefaultGatePolicy ?? "review_plan"` (`resolveRequestedGatePolicy`), then clamped
-  by `capGatePolicy(..., global.intakeMaxGatePolicy)` for **every intake source other than
-  `"ui"`** (`resolveEffectiveGatePolicy`). A project requesting `full_auto` still gets capped
-  when the job arrives via inbox/agent/RPC; the run log records the lowering.
-- **Gate fields** (`GATE_CONFIG_FIELDS`: `requirePlanApproval`, `requireFinalApproval`,
-  `approvalTimeoutMinutes`, `onPlanTimeout`, `onFinalTimeout`,
-  `finalAutoApproveIfGreen`): owned **exclusively** by `gatePolicyConfig(gatePolicy)` — they
-  are stripped from every config layer (`withoutGateFields`), so no layer can turn a `manual`
-  job into a gateless one or add auto-approve timeouts.
+- **Models and verification**: `job > template > project > global settings > defaults`.
+- **`knowledgePaths`**: deduplicated union `mergeUniqueStrings(global, project, template, job)` — additive, never
+  overridden. Only the project layer is persisted back onto the project record; paths of a template or job are per-run.
 
 ## Per-role models end-to-end
 
-Project `models` selections resolve per role as `job > template > project > global > "auto"`
-(`resolveRoleProviderIds`), are normalized to the `providerModel` id
+Project `models` selections resolve per role as `job > template > project > global > "auto"`, are normalized to the `providerModel` id
 (`provider/model`) passed to `paseo.agents.create` via `resolveRoleLaunches`
 (`server/provider-selector.ts`). A concrete selection that is not among the daemon's
 enabled provider/model options falls back to ADE's automatic per-role suggestion and calls
 `onFallback` (logged as a warning) — runs never fail because of a stale model id.
-`validateRoleModels` flags selections that are missing from the daemon's provider list (used
-by tests/callers); the config panel itself populates its per-role pickers from
-`ade.providers.list`, which returns the live provider/model options plus per-role
-`suggestions`.
+The config panel populates its per-role pickers from `ade.providers.list`, which returns the live
+provider/model options plus per-role `suggestions`.
 
 ## Memory lifecycle (Hindsight + Graphify)
 
 `server/memory-registry.ts` runs `ensureProjectMemory` once per run, at the start of
-`prepareRunContext` (before the docs scan). It is **non-blocking by contract**: every outcome
+`prepareRunContext` (before the docs scan). Before that, `server/memory-provision.ts` gives a project what it misses:
+an entry in `~/.config/mem/projects.json` (`mem register`) and a code graph (`graphify update`, listed in
+`.git/info/exclude`). Memory cannot be switched off. All of it is **non-blocking by contract**: every outcome
 degrades to a recorded status and `ticketFailed` is always `false`.
 
-### Hindsight — per-project bank by default, shared bank opt-in
+### Hindsight — one bank per project
 
-- Bank resolution (`resolveHindsightBank`) picks, in order: an explicit user
-  `hindsightBankUrl` → the **per-project bank** listed for the Paseo project
-  root (never a worktree name) in `~/.config/mem/projects.json` — e.g.
-  `TCI_CLM` → `http://localhost:8888/mcp/tci-clm/` — when
-  `hindsightBankMode === "per_project"` → the shared `hindsightUrl`. Setting
-  `hindsightBankMode: "shared"` is the opt-out that keeps every project on the
-  shared bank.
+- `resolveHindsightBank` takes the bank listed for the Paseo project root (never a worktree name) in
+  `~/.config/mem/projects.json` — e.g. `TCI_CLM` → `http://localhost:8888/mcp/tci-clm/`. The shared `hindsightUrl` is
+  used only when the project root is unknown.
 - The `project:<projectId>` isolation tag is merged into `recall` tag
-  lists **only on the shared bank** — a per-project or user bank already
+  lists **only on the shared bank** — a per-project bank already
   isolates by endpoint, so tags are never sent there.
-- **No guessed banks**: a project missing from the table runs without Hindsight
+- **No guessed banks**: a project that cannot be added to the table runs without Hindsight
   (logged once per run). Only a host without the table falls back to the
   directory slug (`TCI_CLM` → `tci-clm`).
 - `inspectHindsightBank` calls the read-only `get_bank` tool and classifies strictly:
   `okWithMission` (valid bank record with name/mission), `okEmpty` (valid record, both empty),
   `error` (transport/MCP failure/timeout), `unknownShape` (unrecognized payload — never
   written to).
-- **Bank init is opt-in**: `update_bank` (non-destructive mission write) is called **iff**
-  `hindsightAllowBankInit === true` **and** `get_bank` returned `okEmpty`. It is never called
+- **Bank init**: `update_bank` (non-destructive mission write) is called **iff** `get_bank` returned `okEmpty`. It is never called
   on `error`, `unknownShape`, or `okWithMission`. `delete_bank`/`clear_memories` are never
   called (the result type pins `deleteBank: false`, `clearMemories: false`).
-- **Optional dedicated bank**: `hindsightBankUrl` is honored only when the user explicitly
-  sets it — it wins over the per-project derivation, and the project is isolated from both
-  the shared and the derived per-project bank.
 - Ensure statuses: `ready` (existing bank untouched), `registered` (empty bank initialized),
-  `skipped` (disabled / init not allowed), `unavailable` (probe or init failed — run
+  `skipped` (no bank), `unavailable` (probe or init failed — run
   continues).
 
 ### Recall at run time (honest logging)
@@ -233,9 +188,8 @@ degrades to a recorded status and `ticketFailed` is always `false`.
 `inspectGraphify` checks in order: (1) a local `graphify-out/graph.json`/`manifest.json`
 under a project root → `ready`; (2) otherwise, if a `graphifyUrl` endpoint is configured, a
 single GET probe → `ready` on 2xx, `unavailable` on non-2xx/404/error/timeout; (3) nothing
-found and no endpoint → `missing` (also the result when Graphify is disabled). There is no
-`"registered"` state and ADE never executes shell commands for Graphify; it reports status
-and a hint only.
+found and no endpoint → `missing`. This
+probe reports status and a hint only.
 
 Agent-facing wiring (ade-config v10): the default endpoint is
 `http://localhost:8889/mcp` over **Streamable HTTP** — the path's trailing `/sse`
@@ -282,8 +236,8 @@ scheduled agent on `ade_job_status` so the hooks (not just a status read) fire.
 
 ## Files & tests
 
-- Server: `server/config-resolver.ts` (5-layer merge), `server/project-prefs.ts`,
-  `server/memory-status-store.ts`, `server/memory-registry.ts`, `server/memory.ts`,
+- Server: `server/config-resolver.ts` (config layers), `server/project-prefs.ts`,
+  `server/memory-provision.ts`, `server/memory-status-store.ts`, `server/memory-registry.ts`, `server/memory.ts`,
   `server/scheduler.ts`, `server/engine/job-intake.ts` (`prepareJob`),
   `server/debate-engine.ts` (`updateRun`, `prepareRunContext`).
 - Shared: `shared/kanban.ts` (columns, `isUnstartedQueuedRun`),
@@ -291,8 +245,7 @@ scheduled agent on `ade_job_status` so the hooks (not just a status read) fire.
 - Client: `client/components/KanbanBoard.tsx`, `CreateTicketModal.tsx`,
   `ProjectConfigPanel.tsx`, `client/lib/kanban-helpers.ts`,
   `client/lib/project-config-form.ts`; view switch in `client/AdeScreen.tsx`.
-- Proofs: `proofs/src/Gate.antt` models `jobConfigProj`/`pickPolicy`/`cap-rank` (the
-  `proj : Ovr` layer); re-checked by `npm test` when AnTT is available.
+- Proofs: `proofs/src/Gate.antt` models when a result is accepted without a person; re-checked by `npm test` when AnTT is available.
 - Tests: `tests/kanban.test.ts`, `tests/project-config.test.ts`,
   `tests/project-defaults.test.ts`, `tests/memory-registry.test.ts`,
   `tests/memory.test.ts`, `tests/proofs-model.test.ts`, `tests/proofs.antt.test.ts`.

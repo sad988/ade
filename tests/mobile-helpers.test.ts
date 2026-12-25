@@ -64,16 +64,15 @@ describe("showBottomNav", () => {
 });
 
 describe("gateBadgeCount", () => {
-  it("counts only runs waiting at an approval gate", () => {
+  it("counts only runs whose result waits for the person", () => {
     const runs = [
-      run("a", "awaiting_plan_approval", { hasPendingGate: true }),
       run("b", "awaiting_final_approval", { hasPendingGate: true }),
-      run("c", "awaiting_plan_approval", { hasPendingGate: false }), // decided, waiting for a slot
+      run("c", "awaiting_final_approval", { hasPendingGate: false }), // decided, waiting for a slot
       run("d", "queued"),
       run("e", "executing"),
       run("f", "completed"),
     ];
-    expect(gateBadgeCount(runs, emptyQueue)).toBe(2);
+    expect(gateBadgeCount(runs, emptyQueue)).toBe(1);
   });
 
   it("returns 0 with no runs or no queue state", () => {

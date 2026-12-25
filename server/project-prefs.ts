@@ -10,9 +10,6 @@ import { mergeUniqueStrings } from "./docs-reader";
 
 const PROJECT_PREFS_FILENAME = "ade-project-prefs.json";
 
-/** Config groups merged field-by-field on partial save (omitted sub-keys preserved). */
-const MERGED_GROUPS = ["debate", "execution", "docScan", "memory", "models"] as const;
-
 export function defaultProjectPrefsPath(): string {
   const paseoHome = process.env.PASEO_HOME?.trim() || path.join(os.homedir(), ".paseo");
   return path.join(paseoHome, PROJECT_PREFS_FILENAME);
@@ -40,14 +37,12 @@ function mergeDefined<T extends object>(
 }
 
 /**
- * Stores per-project configuration (document paths/URLs plus the Phase 2 config
- * groups: debate, execution & gates, doc scan limits, memory, per-role models)
- * in `~/.paseo/ade-project-prefs.json`.
+ * Stores per-project configuration (document paths and per-role models) in
+ * `~/.paseo/ade-project-prefs.json`.
  *
  * `save` is a strict partial merge: fields absent from the input keep their
- * previously saved values, so callers that only send `knowledgePaths`/
- * `referenceUrls` (e.g. NewRunForm) never wipe the other groups. Group objects
- * (`debate`, `execution`, `docScan`, `memory`, `models`) merge one level deep.
+ * previously saved values, so callers that only send `knowledgePaths` (e.g.
+ * NewRunForm) never wipe the models. `models` merges one level deep.
  * Writes are atomic (temp file + rename) and serialized through a per-file
  * queue so back-to-back saves never corrupt or lose updates.
  */
@@ -119,17 +114,7 @@ export class ProjectPrefsStore {
     if (input.knowledgePaths !== undefined) {
       merged.knowledgePaths = mergeUniqueStrings(input.knowledgePaths);
     }
-    if (input.referenceUrls !== undefined) {
-      merged.referenceUrls = mergeUniqueStrings(input.referenceUrls);
-    }
-    for (const group of MERGED_GROUPS) {
-      const patch = input[group] as Record<string, unknown> | undefined;
-      if (patch === undefined) continue;
-      merged[group] = mergeDefined(
-        existing?.[group] as Record<string, unknown> | undefined,
-        patch,
-      );
-    }
+    merged.models = mergeDefined(existing?.models, input.models);
 
     const pref = ProjectPrefsSchema.parse({
       ...merged,

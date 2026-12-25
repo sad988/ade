@@ -12,7 +12,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AdeRun,
-  type AgentPermissionMode,
   createRunRpc,
   type DocSourceItem,
   firstExecutionTarget,
@@ -23,22 +22,18 @@ import {
   type RunConfig,
   saveProjectPrefsRpc,
   scanDocsRpc,
-  type SpecMode,
   type SpecSeed,
   updateRunRpc,
   type WorkspaceTargetInput,
 } from "../../shared/contracts";
 import { adeSettings } from "../../shared/settings";
 import {
-  buildMergedMemoryConfig,
   buildSpecSubmission,
-  type DocLimitErrors,
   isTerminalRunStatus,
   reconcileProjectTargetsAndPrimary,
   reconcileTargetsAndPrimary,
-  validateAllDocLimits,
-  validateDocLimitField,
 } from "../lib/ade-helpers";
+import { AutomaticRules } from "./AutomaticRules";
 import { ProjectPicker } from "./ProjectPicker";
 
 export interface NewRunFormProps extends PluginHostProps {
@@ -51,42 +46,18 @@ export interface NewRunFormProps extends PluginHostProps {
   onCancel?: () => void;
 }
 
-const TIMEOUT_STEPS = [0, 1, 5, 10, 15, 30, 60, 120];
-const PERMISSION_MODES: { value: AgentPermissionMode; label: string }[] = [
-  { value: "autonomous", label: "Tự chủ" },
-  { value: "guarded", label: "Có kiểm soát" },
-  { value: "provider_default", label: "Mặc định của nhà cung cấp" },
-];
-
 interface InitialFormValues {
   title: string;
   goal: string;
   selectedTargets: WorkspaceTargetInput[];
   primaryWorkspaceId: string | undefined;
   knowledgeText: string;
-  urlsText: string;
   specTitle: string;
   specMarkdown: string;
-  maxRounds: number;
-  requirePlanApproval: boolean;
-  requireFinalApproval: boolean;
-  approvalTimeoutMinutes: number;
-  onPlanTimeout: "auto_approve" | "cancel";
-  onFinalTimeout: "auto_approve" | "keep_waiting";
-  autoCreateWorktree: boolean;
   proposerProvider: string;
   criticProvider: string;
   executorProvider: string;
   reviewerProvider: string;
-  docMaxFilesText: string;
-  docMaxCharsPerFileText: string;
-  docTotalMaxCharsText: string;
-  maxConcurrentTasks: number;
-  scalingMode: "fixed" | "auto";
-  maxAutoConcurrency: number;
-  specMode: SpecMode;
-  agentPermissionMode: AgentPermissionMode;
-  memoryOverride: boolean | null;
   verificationMode: "off" | "antt";
 }
 
@@ -109,29 +80,12 @@ function buildInitialFormValues(
       selectedTargets: [],
       primaryWorkspaceId: undefined,
       knowledgeText: "",
-      urlsText: "",
       specTitle: specSeed?.title ?? "",
       specMarkdown: specSeed?.markdown ?? "",
-      maxRounds: 3,
-      requirePlanApproval: true,
-      requireFinalApproval: true,
-      approvalTimeoutMinutes: 5,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: true,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
-      docMaxFilesText: "25",
-      docMaxCharsPerFileText: "12000",
-      docTotalMaxCharsText: "60000",
-      maxConcurrentTasks: 3,
-      scalingMode: "auto",
-      maxAutoConcurrency: 6,
-      specMode: "embedded",
-      agentPermissionMode: "autonomous",
-      memoryOverride: null,
       verificationMode: "off",
     };
   }
@@ -141,7 +95,6 @@ function buildInitialFormValues(
     templateRun.primaryWorkspaceId,
   );
 
-  // A fast run stores the values that mode fixes; the form shows what was configured before.
   const config = templateRun.config;
   return {
     title: templateRun.title,
@@ -149,29 +102,12 @@ function buildInitialFormValues(
     selectedTargets: reconciled.targets,
     primaryWorkspaceId: reconciled.primaryWorkspaceId,
     knowledgeText: templateRun.knowledgePaths.join("\n"),
-    urlsText: templateRun.referenceUrls.join("\n"),
     specTitle: specSeed?.title ?? templateRun.spec?.title ?? "",
     specMarkdown: specSeed?.markdown ?? templateRun.spec?.markdown ?? "",
-    maxRounds: config.maxDebateRounds,
-    requirePlanApproval: config.requirePlanApproval,
-    requireFinalApproval: config.requireFinalApproval,
-    approvalTimeoutMinutes: config.approvalTimeoutMinutes ?? 5,
-    onPlanTimeout: config.onPlanTimeout ?? "auto_approve",
-    onFinalTimeout: config.onFinalTimeout ?? "auto_approve",
-    autoCreateWorktree: config.autoCreateWorktree,
     proposerProvider: config.proposerProvider,
     criticProvider: config.criticProvider,
     executorProvider: config.executorProvider,
     reviewerProvider: config.reviewerProvider,
-    docMaxFilesText: String(config.docMaxFiles ?? 25),
-    docMaxCharsPerFileText: String(config.docMaxCharsPerFile ?? 12000),
-    docTotalMaxCharsText: String(config.docTotalMaxChars ?? 60000),
-    maxConcurrentTasks: config.maxConcurrentTasks ?? 3,
-    scalingMode: config.scalingMode ?? "fixed",
-    maxAutoConcurrency: config.maxAutoConcurrency ?? 6,
-    specMode: config.specMode ?? "embedded",
-    agentPermissionMode: config.agentPermissionMode ?? "autonomous",
-    memoryOverride: config.memory?.enabled ?? null,
     verificationMode: config.verification?.mode ?? "off",
   };
 }
@@ -334,45 +270,6 @@ function ProviderPicker({
   );
 }
 
-function TogglePill({
-  label,
-  value,
-  onPress,
-  theme,
-}: {
-  label: string;
-  value: boolean;
-  onPress: () => void;
-  theme: PluginHostProps["theme"];
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: value ? theme.colors.accent : theme.colors.border,
-        backgroundColor: value ? theme.colors.surface2 : theme.colors.surface1,
-      }}
-    >
-      <Icon
-        name={value ? "CheckCircle2" : "Circle"}
-        size={14}
-        color={value ? theme.colors.accent : theme.colors.foregroundMuted}
-      />
-      <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
 export function NewRunForm({
   theme,
   host,
@@ -422,40 +319,12 @@ export function NewRunForm({
   const [resolvedProjects, setResolvedProjects] = useState<Record<string, ProjectTargetInput>>({});
   const [loadedPrefsProjectId, setLoadedPrefsProjectId] = useState<string | null>(null);
   const [knowledgeText, setKnowledgeText] = useState(initial.knowledgeText);
-  const [urlsText, setUrlsText] = useState(initial.urlsText);
   const [specTitle, setSpecTitle] = useState(initial.specTitle);
   const [specMarkdown, setSpecMarkdown] = useState(initial.specMarkdown);
-  const [maxRounds, setMaxRounds] = useState(initial.maxRounds);
-  const [requirePlanApproval, setRequirePlanApproval] = useState(initial.requirePlanApproval);
-  const [requireFinalApproval, setRequireFinalApproval] = useState(initial.requireFinalApproval);
-  const [approvalTimeoutMinutes, setApprovalTimeoutMinutes] = useState(
-    initial.approvalTimeoutMinutes,
-  );
-  const [onPlanTimeout, setOnPlanTimeout] = useState<"auto_approve" | "cancel">(
-    initial.onPlanTimeout,
-  );
-  const [onFinalTimeout, setOnFinalTimeout] = useState<"auto_approve" | "keep_waiting">(
-    initial.onFinalTimeout,
-  );
-  const [autoCreateWorktree, setAutoCreateWorktree] = useState(initial.autoCreateWorktree);
   const [proposerProvider, setProposerProvider] = useState(initial.proposerProvider);
   const [criticProvider, setCriticProvider] = useState(initial.criticProvider);
   const [executorProvider, setExecutorProvider] = useState(initial.executorProvider);
   const [reviewerProvider, setReviewerProvider] = useState(initial.reviewerProvider);
-  const [docMaxFilesText, setDocMaxFilesText] = useState(initial.docMaxFilesText);
-  const [docMaxCharsPerFileText, setDocMaxCharsPerFileText] = useState(
-    initial.docMaxCharsPerFileText,
-  );
-  const [docTotalMaxCharsText, setDocTotalMaxCharsText] = useState(initial.docTotalMaxCharsText);
-  const [docLimitErrors, setDocLimitErrors] = useState<DocLimitErrors>({});
-  const [maxConcurrentTasks, setMaxConcurrentTasks] = useState(initial.maxConcurrentTasks);
-  const [scalingMode, setScalingMode] = useState<"fixed" | "auto">(initial.scalingMode);
-  const [maxAutoConcurrency, setMaxAutoConcurrency] = useState(initial.maxAutoConcurrency);
-  const [specMode, setSpecMode] = useState<SpecMode>(initial.specMode);
-  const [agentPermissionMode, setAgentPermissionMode] = useState<AgentPermissionMode>(
-    initial.agentPermissionMode,
-  );
-  const [memoryOverride, setMemoryOverride] = useState<boolean | null>(initial.memoryOverride);
   const [verificationMode, setVerificationMode] = useState<"off" | "antt">(initial.verificationMode);
   const [previewDocs, setPreviewDocs] = useState<{ docs: DocSourceItem[]; totalChars: number } | null>(
     null,
@@ -481,7 +350,7 @@ export function NewRunForm({
   const savedPrefsByProjectId = useMemo(() => {
     const map = new Map<
       string,
-      { knowledgePaths: string[]; referenceUrls: string[]; projectName: string; rootPath: string }
+      { knowledgePaths: string[]; projectName: string; rootPath: string }
     >();
     for (const pref of projectPrefsQuery.data?.prefs ?? []) {
       map.set(pref.projectId, pref);
@@ -492,7 +361,7 @@ export function NewRunForm({
   const savedDocsProjectIds = useMemo(() => {
     const ids = new Set<string>();
     for (const pref of projectPrefsQuery.data?.prefs ?? []) {
-      if (pref.knowledgePaths.length > 0 || pref.referenceUrls.length > 0) {
+      if (pref.knowledgePaths.length > 0) {
         ids.add(pref.projectId);
       }
     }
@@ -540,7 +409,7 @@ export function NewRunForm({
     return firstExecutionTarget(selectedProjects) ?? selectedProjects[0] ?? null;
   }, [primaryProjectId, selectedProjects]);
 
-  // Auto-load saved document paths & URLs when selecting/switching primary project (create mode)
+  // Auto-load saved document paths when selecting/switching primary project (create mode)
   useEffect(() => {
     if (templateRun) return;
     if (!activePrimaryProject) return;
@@ -550,10 +419,8 @@ export function NewRunForm({
     const saved = savedPrefsByProjectId.get(activePrimaryProject.projectId);
     if (saved) {
       setKnowledgeText(saved.knowledgePaths.join("\n"));
-      setUrlsText(saved.referenceUrls.join("\n"));
     } else if (settingsState.status === "ready") {
       setKnowledgeText(settingsState.values.knowledgePaths.join("\n"));
-      setUrlsText("");
     }
     setLoadedPrefsProjectId(activePrimaryProject.projectId);
   }, [
@@ -569,26 +436,10 @@ export function NewRunForm({
     if (templateRun) return;
     if (settingsState.status === "ready" && !initializedFromSettings) {
       const s = settingsState.values;
-      setMaxRounds(s.defaultMaxDebateRounds);
-      setRequirePlanApproval(s.requirePlanApproval);
-      setRequireFinalApproval(s.requireFinalApproval);
-      setApprovalTimeoutMinutes(s.approvalTimeoutMinutes);
-      setOnPlanTimeout(s.onPlanTimeout);
-      setOnFinalTimeout(s.onFinalTimeout);
-      setAutoCreateWorktree(s.autoCreateWorktree);
       setProposerProvider(s.proposerProvider);
       setCriticProvider(s.criticProvider);
       setExecutorProvider(s.executorProvider);
       setReviewerProvider(s.reviewerProvider);
-      setDocMaxFilesText(String(s.docMaxFiles));
-      setDocMaxCharsPerFileText(String(s.docMaxCharsPerFile));
-      setDocTotalMaxCharsText(String(s.docTotalMaxChars));
-      setMaxConcurrentTasks(s.defaultMaxConcurrentTasks);
-      setScalingMode(s.defaultScalingMode);
-      setMaxAutoConcurrency(s.defaultMaxAutoConcurrency);
-      setSpecMode(s.specMode);
-      setAgentPermissionMode(s.agentPermissionMode);
-      setMemoryOverride(null);
       setVerificationMode(s.verificationMode);
       if (!loadedPrefsProjectId && s.knowledgePaths.length > 0) {
         setKnowledgeText(s.knowledgePaths.join("\n"));
@@ -598,11 +449,6 @@ export function NewRunForm({
   }, [templateRun, settingsState, initializedFromSettings, loadedPrefsProjectId]);
 
   const knowledgeList = knowledgeText
-    .split(/[\n,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const urlList = urlsText
     .split(/[\n,]/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -617,12 +463,6 @@ export function NewRunForm({
       return next.join("\n");
     });
   };
-
-  const docValidation = validateAllDocLimits({
-    docMaxFiles: docMaxFilesText,
-    docMaxCharsPerFile: docMaxCharsPerFileText,
-    docTotalMaxChars: docTotalMaxCharsText,
-  });
 
   const hasFullProject = Boolean(firstExecutionTarget(selectedProjects));
   const hasFullTarget = isTemplateMode
@@ -651,7 +491,6 @@ export function NewRunForm({
         projectName: activePrimaryProject.projectName,
         rootPath: activePrimaryProject.rootPath,
         knowledgePaths: knowledgeList,
-        referenceUrls: urlList,
       });
     },
     onSuccess: (res) => {
@@ -664,20 +503,7 @@ export function NewRunForm({
   });
 
   const scanMutation = useMutation({
-    mutationFn: () => {
-      if (!docValidation.valid) {
-        setDocLimitErrors(docValidation.errors);
-        throw new Error("Hãy sửa giới hạn quét tài liệu không hợp lệ trước khi quét.");
-      }
-      return scanDocs({
-        targets: scanTargets,
-        knowledgePaths: knowledgeList,
-        referenceUrls: urlList,
-        docMaxFiles: docValidation.values.docMaxFiles,
-        docMaxCharsPerFile: docValidation.values.docMaxCharsPerFile,
-        docTotalMaxChars: docValidation.values.docTotalMaxChars,
-      });
-    },
+    mutationFn: () => scanDocs({ targets: scanTargets, knowledgePaths: knowledgeList }),
     onSuccess: (res) => {
       setPreviewDocs(res);
       toast.show(`Tìm thấy ${res.docs.length} tài liệu (${res.totalChars} ký tự)`, { variant: "info" });
@@ -689,11 +515,6 @@ export function NewRunForm({
 
   const submitMutation = useMutation({
     mutationFn: async (action: "save" | "rerun" | "create") => {
-      if (!docValidation.valid) {
-        setDocLimitErrors(docValidation.errors);
-        throw new Error("Hãy sửa giới hạn quét tài liệu không hợp lệ trước khi gửi.");
-      }
-
       if ((action === "save" || action === "rerun") && (!templateRun || !isTerminalRunStatus(templateRun.status))) {
         throw new Error("Chỉ có thể sửa hoặc chạy lại lượt chạy đã hoàn thành, thất bại hoặc đã hủy.");
       }
@@ -704,29 +525,11 @@ export function NewRunForm({
         selectedProjects,
         primaryProjectId,
       );
-      const memoryConfig = buildMergedMemoryConfig(templateRun?.config.memory, memoryOverride);
       const configOverrides: Partial<RunConfig> = {
-        maxDebateRounds: maxRounds,
-        requirePlanApproval,
-        requireFinalApproval,
-        approvalTimeoutMinutes,
-        onPlanTimeout,
-        onFinalTimeout,
-        autoCreateWorktree,
         proposerProvider,
         criticProvider,
         executorProvider,
         reviewerProvider,
-        docMaxFiles: docValidation.values.docMaxFiles,
-        docMaxCharsPerFile: docValidation.values.docMaxCharsPerFile,
-        docTotalMaxChars: docValidation.values.docTotalMaxChars,
-        maxConcurrentTasks,
-        scalingMode,
-        maxAutoConcurrency,
-        specMode,
-        // The other fields go out as chosen; the engine overrides what fast mode fixes.
-        agentPermissionMode,
-        ...(memoryConfig !== undefined ? { memory: memoryConfig } : {}),
         verification: { mode: verificationMode },
       };
 
@@ -744,8 +547,7 @@ export function NewRunForm({
           goal: goal.trim(),
           targets: reconciled.targets,
           knowledgePaths: knowledgeList,
-          referenceUrls: urlList,
-          primaryWorkspaceId: reconciled.primaryWorkspaceId ?? null,
+            primaryWorkspaceId: reconciled.primaryWorkspaceId ?? null,
           spec: specSubmission.spec,
           configOverrides,
         });
@@ -764,7 +566,6 @@ export function NewRunForm({
             }
           : { primaryWorkspaceId: reconciled.primaryWorkspaceId }),
         knowledgePaths: knowledgeList,
-        referenceUrls: urlList,
         ...(action === "rerun" && templateRun ? { sourceRunId: templateRun.id } : {}),
         ...(specSubmission.specSeed ? { specSeed: specSubmission.specSeed } : {}),
         configOverrides,
@@ -811,10 +612,6 @@ export function NewRunForm({
     ...(providersQuery.data?.providers.map((p) => ({ id: p.id, label: p.label })) ?? []),
   ];
 
-  const memoryEnabledEffective =
-    memoryOverride ??
-    (settingsState.status === "ready" ? settingsState.values.memoryEnabled : true);
-
   const baseSize = theme.fontSize?.base ?? 14;
   const smSize = theme.fontSize?.sm ?? 12;
   const lgSize = theme.fontSize?.lg ?? 16;
@@ -827,12 +624,8 @@ export function NewRunForm({
     Boolean(goal.trim()) &&
     hasTargetsSelected &&
     hasFullTarget &&
-    docValidation.valid &&
     !submitMutation.isPending &&
     (!isTemplateMode || isTemplateEditable);
-
-  const currentPermissionLabel =
-    PERMISSION_MODES.find((m) => m.value === agentPermissionMode)?.label ?? agentPermissionMode;
 
   return (
     <ScrollView
@@ -871,7 +664,7 @@ export function NewRunForm({
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
           {templateRun
             ? `Đang sửa mẫu từ "${templateRun.title}" (${templateRun.id}). "Lưu thay đổi" cập nhật dữ liệu đầu vào/đặc tả đã lưu mà không khởi chạy agent; "Lưu & chạy lại" bắt đầu một lượt chạy liên kết.`
-            : "Các agent đọc tài liệu của workspace và tài liệu chung, tranh luận kế hoạch qua nhiều vòng, thực thi trong các worktree tách biệt và dừng lại ở các cổng duyệt bán tự động."}
+            : "Các agent đọc tài liệu của workspace và tài liệu chung, cắt yêu cầu thành luồng nhỏ, tranh luận, code và test từng luồng trong worktree riêng, và chỉ hỏi bạn khi không tự quyết được."}
         </Text>
       </View>
 
@@ -1091,31 +884,6 @@ export function NewRunForm({
         />
       </View>
 
-      <View style={{ gap: 6 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "600" }}>
-          URL tham khảo (tùy chọn)
-        </Text>
-        <TextInput
-          value={urlsText}
-          onChangeText={setUrlsText}
-          multiline
-          placeholder="https://... (mỗi dòng một URL)"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          style={{
-            minHeight: 54,
-            backgroundColor: theme.colors.surface1,
-            color: theme.colors.foreground,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            borderRadius: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            fontSize: smSize,
-            textAlignVertical: "top",
-          }}
-        />
-      </View>
-
       <View
         style={{
           padding: 12,
@@ -1127,113 +895,10 @@ export function NewRunForm({
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-          Vòng tranh luận, thực thi & cổng duyệt bán tự động
+          ADE tự điều chỉnh theo từng job
         </Text>
+        <AutomaticRules theme={theme} />
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <TogglePill
-            label="Duyệt kế hoạch trước khi thực thi"
-            value={requirePlanApproval}
-            onPress={() => setRequirePlanApproval((v) => !v)}
-            theme={theme}
-          />
-          <TogglePill
-            label="Cổng duyệt kết quả"
-            value={requireFinalApproval}
-            onPress={() => setRequireFinalApproval((v) => !v)}
-            theme={theme}
-          />
-          <TogglePill
-            label="Tách biệt bằng git worktree"
-            value={autoCreateWorktree}
-            onPress={() => setAutoCreateWorktree((v) => !v)}
-            theme={theme}
-          />
-        </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setMaxRounds((r) => (r >= 6 ? 1 : r + 1))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Số vòng tranh luận: {maxRounds}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setMaxConcurrentTasks((n) => (n >= 8 ? 1 : n + 1))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              {scalingMode === "auto" ? "Số luồng cố định (không dùng): " : "Số tác vụ song song: "}
-              {maxConcurrentTasks}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setScalingMode((m) => (m === "auto" ? "fixed" : "auto"))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Mở rộng: {scalingMode === "auto" ? "Tự động" : "Cố định"}
-            </Text>
-          </Pressable>
-          {scalingMode === "auto" ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setMaxAutoConcurrency((n) => (n >= 16 ? 1 : n + 1))}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                Giới hạn tự động: {maxAutoConcurrency}
-              </Text>
-            </Pressable>
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setSpecMode((m) => (m === "embedded" ? "off" : "embedded"))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Chế độ đặc tả: {specMode === "embedded" ? "Nhúng" : "Tắt"}
-            </Text>
-          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityHint="Chứng minh các thuộc tính đã thống nhất trên mô hình của thiết kế bằng AnTT"
@@ -1256,87 +921,6 @@ export function NewRunForm({
               Chứng minh hình thức: {verificationMode === "antt" ? "Mô hình AnTT" : "Tắt"}
             </Text>
           </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              const idx = PERMISSION_MODES.findIndex((m) => m.value === agentPermissionMode);
-              const next = PERMISSION_MODES[(idx + 1) % PERMISSION_MODES.length];
-              if (next) setAgentPermissionMode(next.value);
-            }}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Quyền: {currentPermissionLabel}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              const idx = TIMEOUT_STEPS.indexOf(approvalTimeoutMinutes);
-              setApprovalTimeoutMinutes(TIMEOUT_STEPS[(idx + 1) % TIMEOUT_STEPS.length] ?? 5);
-            }}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Hết giờ chờ phản hồi: {approvalTimeoutMinutes === 0 ? "Tắt" : `${approvalTimeoutMinutes} phút`}
-            </Text>
-          </Pressable>
-          {approvalTimeoutMinutes > 0 ? (
-            <>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  setOnPlanTimeout((v) => (v === "auto_approve" ? "cancel" : "auto_approve"))
-                }
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 8,
-                  backgroundColor: theme.colors.surface2,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                }}
-              >
-                <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                  Hết giờ duyệt kế hoạch: {onPlanTimeout === "auto_approve" ? "Tự động thực thi" : "Hủy"}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  setOnFinalTimeout((v) =>
-                    v === "auto_approve" ? "keep_waiting" : "auto_approve",
-                  )
-                }
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 8,
-                  backgroundColor: theme.colors.surface2,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                }}
-              >
-                <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                  Hết giờ duyệt kết quả: {onFinalTimeout === "auto_approve" ? "Tự động hoàn thành" : "Tiếp tục chờ"}
-                </Text>
-              </Pressable>
-            </>
-          ) : null}
         </View>
 
         {roleSuggestions.length > 0 ? (
@@ -1464,139 +1048,6 @@ export function NewRunForm({
             theme={theme}
           />
         </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <TogglePill
-            label="Bộ nhớ: hindsight + graphify"
-            value={memoryEnabledEffective}
-            onPress={() => setMemoryOverride((prev) => !(prev ?? memoryEnabledEffective))}
-            theme={theme}
-          />
-        </View>
-      </View>
-
-      <View
-        style={{
-          padding: 12,
-          borderRadius: 10,
-          backgroundColor: theme.colors.surface1,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          gap: 8,
-        }}
-      >
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-          Giới hạn quét tài liệu (theo lượt chạy)
-        </Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <View style={{ flexGrow: 1, minWidth: 140, gap: 4 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Số tệp tối đa (5–100)
-            </Text>
-            <TextInput
-              value={docMaxFilesText}
-              onChangeText={(text) => {
-                setDocMaxFilesText(text);
-                const res = validateDocLimitField("docMaxFiles", text);
-                setDocLimitErrors((cur) => ({
-                  ...cur,
-                  docMaxFiles: res.valid ? undefined : res.error,
-                }));
-              }}
-              placeholder="25"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={{
-                backgroundColor: theme.colors.surface0,
-                color: theme.colors.foreground,
-                borderWidth: 1,
-                borderColor: docLimitErrors.docMaxFiles
-                  ? theme.colors.statusDanger
-                  : theme.colors.border,
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                fontSize: smSize,
-              }}
-            />
-            {docLimitErrors.docMaxFiles ? (
-              <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                {docLimitErrors.docMaxFiles}
-              </Text>
-            ) : null}
-          </View>
-
-          <View style={{ flexGrow: 1, minWidth: 160, gap: 4 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Ký tự tối đa / tệp (1000–40000)
-            </Text>
-            <TextInput
-              value={docMaxCharsPerFileText}
-              onChangeText={(text) => {
-                setDocMaxCharsPerFileText(text);
-                const res = validateDocLimitField("docMaxCharsPerFile", text);
-                setDocLimitErrors((cur) => ({
-                  ...cur,
-                  docMaxCharsPerFile: res.valid ? undefined : res.error,
-                }));
-              }}
-              placeholder="12000"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={{
-                backgroundColor: theme.colors.surface0,
-                color: theme.colors.foreground,
-                borderWidth: 1,
-                borderColor: docLimitErrors.docMaxCharsPerFile
-                  ? theme.colors.statusDanger
-                  : theme.colors.border,
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                fontSize: smSize,
-              }}
-            />
-            {docLimitErrors.docMaxCharsPerFile ? (
-              <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                {docLimitErrors.docMaxCharsPerFile}
-              </Text>
-            ) : null}
-          </View>
-
-          <View style={{ flexGrow: 1, minWidth: 160, gap: 4 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Tổng ký tự tối đa (5000–150000)
-            </Text>
-            <TextInput
-              value={docTotalMaxCharsText}
-              onChangeText={(text) => {
-                setDocTotalMaxCharsText(text);
-                const res = validateDocLimitField("docTotalMaxChars", text);
-                setDocLimitErrors((cur) => ({
-                  ...cur,
-                  docTotalMaxChars: res.valid ? undefined : res.error,
-                }));
-              }}
-              placeholder="60000"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={{
-                backgroundColor: theme.colors.surface0,
-                color: theme.colors.foreground,
-                borderWidth: 1,
-                borderColor: docLimitErrors.docTotalMaxChars
-                  ? theme.colors.statusDanger
-                  : theme.colors.border,
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                fontSize: smSize,
-              }}
-            />
-            {docLimitErrors.docTotalMaxChars ? (
-              <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                {docLimitErrors.docTotalMaxChars}
-              </Text>
-            ) : null}
-          </View>
-        </View>
       </View>
 
       {previewDocs ? (
@@ -1630,7 +1081,7 @@ export function NewRunForm({
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, paddingBottom: 12 }}>
         <Pressable
           accessibilityRole="button"
-          disabled={scanTargets.length === 0 || !docValidation.valid || scanMutation.isPending}
+          disabled={scanTargets.length === 0 || scanMutation.isPending}
           onPress={() => scanMutation.mutate()}
           style={{
             flexDirection: "row",
@@ -1643,7 +1094,7 @@ export function NewRunForm({
             borderWidth: 1,
             borderColor: theme.colors.border,
             opacity:
-              scanTargets.length === 0 || !docValidation.valid || scanMutation.isPending
+              scanTargets.length === 0 || scanMutation.isPending
                 ? 0.5
                 : 1,
           }}

@@ -5,7 +5,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { type AdeRun, forumPostRpc } from "../../shared/contracts";
-import { FLOW_PHASE_LABELS, type FlowState, MAX_FLOW_RETURNS } from "../../shared/flows";
+import { FLOW_DIFFICULTY_LABELS, FLOW_LIMITS, FLOW_PHASE_LABELS, type FlowState } from "../../shared/flows";
 import { forumThreadIdForTask } from "../../shared/forum";
 import {
   askingFlows,
@@ -142,8 +142,11 @@ function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Th
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
             <StatusBadge label={FLOW_PHASE_LABELS[flow.phase]} tone={tone} theme={theme} dot />
+            {flow.difficulty === "normal" ? null : (
+              <StatusBadge label={FLOW_DIFFICULTY_LABELS[flow.difficulty]} tone="accent" theme={theme} />
+            )}
             {flow.returns > 0 ? (
-              <StatusBadge label={`Quay về ${flow.returns}/${MAX_FLOW_RETURNS}`} tone="warning" theme={theme} />
+              <StatusBadge label={`Quay về ${flow.returns}/${FLOW_LIMITS[flow.difficulty].returns}`} tone="warning" theme={theme} />
             ) : null}
             {properties > 0 ? (
               <StatusBadge
@@ -213,7 +216,7 @@ export function FlowPanel({ run, theme }: { run: AdeRun; theme: Theme }) {
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.sm }}>
         <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "800" }}>Các luồng</Text>
         <Text style={{ flexShrink: 1, color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          {flowCounts(board.flows)}
+          {flowCounts(board.flows)} · tối đa {board.parallel} agent cùng lúc
         </Text>
       </View>
 

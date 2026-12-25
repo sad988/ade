@@ -1,6 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type {
-  AgentPermissionMode,
   ProviderOption,
   RoleSuggestion,
 } from "../shared/contracts";
@@ -53,9 +52,7 @@ export async function discoverAvailableProviders(paseo: PaseoApi): Promise<Provi
 export function pickModeForRole(
   role: AgentRoleKind,
   modes: { id: string; label?: string; isUnattended?: boolean }[] | undefined,
-  permissionMode: AgentPermissionMode = "autonomous",
 ): string | undefined {
-  if (permissionMode === "provider_default") return undefined;
   if (!modes || modes.length === 0) return undefined;
   const ids = new Set(modes.map((m) => m.id));
 
@@ -216,14 +213,12 @@ export async function resolveRoleLaunches(
   paseo: PaseoApi,
   requested: Record<AgentRoleKind, string>,
   options?: {
-    permissionMode?: AgentPermissionMode;
     /** Called when an explicitly requested provider/model id is not on this daemon. */
     onFallback?: (role: AgentRoleKind, requested: string) => void;
     /** Models currently on quota cooldown; skipped during resolution. */
     isExhausted?: (providerModel: string) => boolean;
   },
 ): Promise<Record<AgentRoleKind, ResolvedRoleLaunch>> {
-  const permissionMode = options?.permissionMode ?? "autonomous";
   const snapshot = await paseo.providers.waitForReady({ timeoutMs: 8000 }).catch(() => paseo.providers.snapshot());
   const allOptions = await discoverAvailableProviders(paseo);
   if (allOptions.length === 0) {
@@ -256,7 +251,7 @@ export async function resolveRoleLaunches(
         fallbackOption;
     }
     const providerEntry = entryByProvider.get(chosen.provider);
-    const modeId = pickModeForRole(role, providerEntry?.modes, permissionMode);
+    const modeId = pickModeForRole(role, providerEntry?.modes);
     return {
       providerModel: chosen.id,
       ...(modeId ? { modeId } : {}),

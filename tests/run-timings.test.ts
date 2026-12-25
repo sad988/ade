@@ -3,7 +3,6 @@ import {
   addDebateTurn,
   markDebate,
   markFirstCode,
-  markPlanGate,
 } from "../server/engine/run-timings";
 import type { AdeRun } from "../shared/contracts";
 
@@ -13,29 +12,27 @@ const at = (time: string): string => `2026-12-25T${time}.000Z`;
 const makeRun = (extra: Partial<AdeRun> = {}): AdeRun => ({ createdAt: at("09:00:00"), ...extra }) as AdeRun;
 
 describe("timing windows", () => {
-  it.each([
-    ["debateMs", (r: AdeRun, open: boolean, now: string) => markDebate(r, open ? "started" : "finished", now)],
-    ["planGateWaitMs", (r: AdeRun, open: boolean, now: string) => markPlanGate(r, open ? "requested" : "resolved", now)],
-  ] as const)("%s accumulates and tolerates restarts, strays and bad input", (key, mark) => {
+  it("debateMs accumulates and tolerates restarts, strays and bad input", () => {
+    const mark = (r: AdeRun, open: boolean, now: string) => markDebate(r, open ? "started" : "finished", now);
     const run = makeRun();
     mark(run, false, at("10:00:00"));
     mark(run, true, "not a date");
-    expect(run.timings?.[key]).toBeUndefined();
+    expect(run.timings?.debateMs).toBeUndefined();
 
     mark(run, true, at("10:00:00"));
     mark(run, false, "not a date");
     mark(run, false, at("10:01:00"));
     mark(run, false, at("10:09:00"));
-    expect(run.timings?.[key]).toBe(60_000);
+    expect(run.timings?.debateMs).toBe(60_000);
 
     mark(run, true, at("11:00:00"));
     mark(run, true, at("11:10:00"));
     mark(run, false, at("11:12:00"));
-    expect(run.timings?.[key]).toBe(180_000);
+    expect(run.timings?.debateMs).toBe(180_000);
 
     mark(run, true, at("12:00:00"));
     mark(run, false, at("11:00:00"));
-    expect(run.timings?.[key]).toBe(180_000);
+    expect(run.timings?.debateMs).toBe(180_000);
   });
 
   it("adds turns per role, never negative", () => {
@@ -52,10 +49,10 @@ describe("markFirstCode", () => {
   it("summarises every phase once", () => {
     const run = makeRun({
       startedAt: at("10:00:00"),
-      timings: { debateMs: 414_000, proposerMs: 240_000, criticMs: 168_000, planGateWaitMs: 132_000 },
+      timings: { debateMs: 414_000, proposerMs: 240_000, criticMs: 168_000 },
     });
     expect(markFirstCode(run, at("10:15:00"))).toBe(
-      "Bắt đầu code sau 15,0 phút: cắt luồng 6,9 (Proposer 4,0; Critic 2,8), chờ duyệt 2,2.",
+      "Bắt đầu code sau 15,0 phút: cắt luồng 6,9 (Proposer 4,0; Critic 2,8).",
     );
     expect(run.timings).toMatchObject({ firstCodeStartedAt: at("10:15:00"), startToFirstCodeMs: 900_000 });
     expect(markFirstCode(run, at("10:20:00"))).toBeNull();

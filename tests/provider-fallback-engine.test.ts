@@ -33,9 +33,6 @@ afterEach(async () => {
 
 function settingsWith(overrides: Partial<AdeSettings> = {}) {
   const values = adeSettingsSchema.parse({
-    memoryEnabled: false,
-    hindsightEnabled: false,
-    graphifyEnabled: false,
     inboxFolderEnabled: false,
     ...overrides,
   });
@@ -220,15 +217,7 @@ function persistedRun(wsDir: string, id: string): AdeRun {
     updatedAt: now,
     targets: [target(wsDir)],
     knowledgePaths: [],
-    referenceUrls: [],
     config: {
-      maxDebateRounds: 1,
-      requirePlanApproval: false,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 0,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -275,8 +264,6 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 10
 }
 
 const noGates = {
-  requirePlanApproval: false,
-  requireFinalApproval: false,
 } as const;
 
 describe("quota fallback — engine", () => {
@@ -296,10 +283,8 @@ describe("quota fallback — engine", () => {
       goal: "Debate fallback",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
       configOverrides: {
         ...noGates,
-        maxDebateRounds: 3,
         proposerProvider: "claude/opus",
         criticProvider: "openai/gpt-5.2",
         executorProvider: "openai/gpt-5.2",
@@ -351,7 +336,6 @@ describe("quota fallback — engine", () => {
       goal: "Executor fallback",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
       configOverrides: {
         ...noGates,
         proposerProvider: "openai/gpt-5.2",
@@ -395,7 +379,6 @@ describe("quota fallback — engine", () => {
       goal: "No fallback budget",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
       configOverrides: {
         ...noGates,
         proposerProvider: "claude/opus",

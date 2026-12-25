@@ -51,7 +51,7 @@ describe("project → bank table", () => {
   it("a missing table keeps the slug rule; a broken one never guesses a bank", async () => {
     process.env.MEM_REGISTRY = path.join(dir, "absent.json");
     expect(lookupProjectBank("/x/TCI_CLM")).toEqual({ kind: "no_table" });
-    const memory = resolveMemoryConfig(null, { projectRootPath: "/x/TCI_CLM" });
+    const memory = { ...resolveMemoryConfig(null), projectRootPath: "/x/TCI_CLM" };
     expect(resolveHindsightBank(memory).url).toBe("http://localhost:8888/mcp/tci-clm/");
     for (const bad of ["{", "null", "[]", '{"projects":{}}']) {
       await table(bad);
@@ -61,7 +61,7 @@ describe("project → bank table", () => {
 
   it("uses the listed bank, not the directory name", async () => {
     await table({ projects: [{ root: "/x/TCI_CLM", bank: "claims" }] });
-    expect(resolveHindsightBank(resolveMemoryConfig(null, { projectRootPath: "/x/TCI_CLM" }))).toEqual({
+    expect(resolveHindsightBank({ ...resolveMemoryConfig(null), projectRootPath: "/x/TCI_CLM" })).toEqual({
       url: "http://localhost:8888/mcp/claims/",
       source: "project",
     });
@@ -71,15 +71,11 @@ describe("project → bank table", () => {
     await table({ projects: [{ root: "/x/other", bank: "other" }] });
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
-    const memory = resolveMemoryConfig(null, { projectRootPath: "/x/new", hindsightAllowBankInit: true });
+    const memory = { ...resolveMemoryConfig(null), projectRootPath: "/x/new" };
     expect(resolveHindsightBank(memory).url).toBe("");
-    expect(Object.keys(buildAgentMcpServers(memory, "executor") ?? {})).toEqual(["graphify"]);
+    expect(Object.keys(buildAgentMcpServers(memory) ?? {})).toEqual(["graphify"]);
     expect(await recallMemory(memory, "goal")).toEqual({ kind: "empty" });
     expect((await ensureHindsightMemory(memory, { projectId: "p" })).status).toBe("skipped");
     expect(fetchSpy).not.toHaveBeenCalled();
-
-    // An explicit bank URL is the user's own choice and still wins.
-    const user = { ...memory, hindsightBankUrl: "http://localhost:9999/mcp/mine/" };
-    expect(resolveHindsightBank(user)).toEqual({ url: "http://localhost:9999/mcp/mine/", source: "user" });
   });
 });

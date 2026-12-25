@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildMergedMemoryConfig,
   buildSpecSubmission,
   graphifyPathMappingsToText,
   isTerminalRunStatus,
@@ -8,64 +7,12 @@ import {
   parseGraphifyPathMappingsText,
   reconcileTargetsAndPrimary,
   resolveSourceRunLink,
-  validateAllDocLimits,
-  validateDocLimitField,
   type WorkspaceCardSnapshot,
 } from "../client/lib/ade-helpers";
 import { projectBankSlugForPath } from "../shared/project-config";
 import type { SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
 
 describe("ADE client helpers", () => {
-  it("validates documentation scan limit fields against schema bounds", () => {
-    expect(validateDocLimitField("docMaxFiles", "5")).toEqual({ valid: true, value: 5 });
-    expect(validateDocLimitField("docMaxFiles", "100")).toEqual({ valid: true, value: 100 });
-    expect(validateDocLimitField("docMaxFiles", "4").valid).toBe(false);
-    expect(validateDocLimitField("docMaxFiles", "101").valid).toBe(false);
-    expect(validateDocLimitField("docMaxFiles", "12.5").valid).toBe(false);
-    expect(validateDocLimitField("docMaxFiles", "").valid).toBe(false);
-
-    expect(validateDocLimitField("docMaxCharsPerFile", "1000")).toEqual({
-      valid: true,
-      value: 1000,
-    });
-    expect(validateDocLimitField("docMaxCharsPerFile", "40000")).toEqual({
-      valid: true,
-      value: 40000,
-    });
-    expect(validateDocLimitField("docMaxCharsPerFile", "999").valid).toBe(false);
-
-    expect(validateDocLimitField("docTotalMaxChars", "5000")).toEqual({
-      valid: true,
-      value: 5000,
-    });
-    expect(validateDocLimitField("docTotalMaxChars", "150000")).toEqual({
-      valid: true,
-      value: 150000,
-    });
-    expect(validateDocLimitField("docTotalMaxChars", "150001").valid).toBe(false);
-
-    const allOk = validateAllDocLimits({
-      docMaxFiles: "25",
-      docMaxCharsPerFile: "12000",
-      docTotalMaxChars: "60000",
-    });
-    expect(allOk).toEqual({
-      valid: true,
-      values: { docMaxFiles: 25, docMaxCharsPerFile: 12000, docTotalMaxChars: 60000 },
-      errors: {},
-    });
-
-    const allBad = validateAllDocLimits({
-      docMaxFiles: "abc",
-      docMaxCharsPerFile: "500",
-      docTotalMaxChars: "200000",
-    });
-    expect(allBad.valid).toBe(false);
-    expect(allBad.errors.docMaxFiles).toBeTruthy();
-    expect(allBad.errors.docMaxCharsPerFile).toBeTruthy();
-    expect(allBad.errors.docTotalMaxChars).toBeTruthy();
-  });
-
   it("auto-reassigns primaryWorkspaceId when primary is deselected or demoted to docs_only", () => {
     const t1: WorkspaceTargetInput = {
       workspaceId: "wks_1",
@@ -109,26 +56,6 @@ describe("ADE client helpers", () => {
     // When only docs_only targets remain, primaryWorkspaceId becomes undefined
     expect(reconcileTargetsAndPrimary([t2], "wks_2").primaryWorkspaceId).toBeUndefined();
     expect(reconcileTargetsAndPrimary([], "wks_1").primaryWorkspaceId).toBeUndefined();
-  });
-
-  it("preserves templateRun.config.memory subfields when merging memoryOverride", () => {
-    expect(buildMergedMemoryConfig(undefined, null)).toBeUndefined();
-    expect(buildMergedMemoryConfig(undefined, true)).toEqual({ enabled: true });
-
-    const templateMem = {
-      enabled: true,
-      hindsightEnabled: true,
-      hindsightUrl: "http://custom-hindsight:8888/mcp",
-      graphifyEnabled: false,
-      graphifyUrl: "http://custom-graphify:8889/sse",
-      scope: "debate_only" as const,
-    };
-
-    expect(buildMergedMemoryConfig(templateMem, null)).toEqual(templateMem);
-    expect(buildMergedMemoryConfig(templateMem, false)).toEqual({
-      ...templateMem,
-      enabled: false,
-    });
   });
 
   it("treats empty spec markdown as null spec and omitted specSeed", () => {
@@ -245,7 +172,6 @@ describe("ADE client helpers", () => {
     expect(isTerminalRunStatus("queued")).toBe(false);
     expect(isTerminalRunStatus("reading_docs")).toBe(false);
     expect(isTerminalRunStatus("debating")).toBe(false);
-    expect(isTerminalRunStatus("awaiting_plan_approval")).toBe(false);
     expect(isTerminalRunStatus("executing")).toBe(false);
     expect(isTerminalRunStatus("awaiting_final_approval")).toBe(false);
   });
@@ -276,7 +202,7 @@ describe("ADE client helpers", () => {
   });
 });
 
-import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, GATE_POLICY_OPTIONS, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../client/lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../client/lib/queue-helpers";
 import type { AdeRunSummary } from "../shared/contracts";
 
 describe("queue helpers (Continuous Mode)", () => {
@@ -290,7 +216,6 @@ describe("queue helpers (Continuous Mode)", () => {
     targetCount: 1,
     targetNames: ["p/w"],
     currentRound: 0,
-    maxRounds: 3,
     consensusReached: false,
     taskCount: 0,
     completedTaskCount: 0,
@@ -303,7 +228,7 @@ describe("queue helpers (Continuous Mode)", () => {
       summary("a", "queued", { priority: 2, queuedAt: "2026-12-20T00:00:01.000Z" }),
       summary("b", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
       summary("c", "executing", { startedAt: "2026-12-20T00:01:00.000Z" }),
-      summary("d", "awaiting_plan_approval", { hasPendingGate: true }),
+      summary("d", "awaiting_final_approval", { hasPendingGate: true }),
       summary("e", "completed"),
       // Approved at the gate, now waiting for a slot.
       summary("f", "awaiting_final_approval", { hasPendingGate: false, priority: 1 }),
@@ -326,14 +251,13 @@ describe("queue helpers (Continuous Mode)", () => {
     expect(ordered.waiting.map((r) => r.id)).toEqual(["f", "a", "b"]);
   });
 
-  it("formats relative times and lists every gate policy", () => {
+  it("formats relative times", () => {
     const now = Date.parse("2026-12-20T12:00:00.000Z");
     expect(relativeTime("2026-12-20T11:59:50.000Z", now)).toBe("vừa xong");
     expect(relativeTime("2026-12-20T11:55:00.000Z", now)).toBe("5 phút trước");
     expect(relativeTime("2026-12-20T09:00:00.000Z", now)).toBe("3 giờ trước");
     expect(relativeTime("2026-12-17T12:00:00.000Z", now)).toBe("3 ngày trước");
     expect(relativeTime("nope", now)).toBe("");
-    expect(GATE_POLICY_OPTIONS.map((o) => o.value)).toEqual(["manual", "review_plan", "auto_if_green", "full_auto"]);
   });
 
   it("resolves dependency wait titles for queue rows, falling back to the run id", () => {
@@ -423,7 +347,6 @@ describe("kanban board helpers", () => {
     targetCount: 1,
     targetNames: ["Demo/ws"],
     currentRound: 0,
-    maxRounds: 3,
     consensusReached: false,
     taskCount: 0,
     completedTaskCount: 0,
@@ -459,7 +382,7 @@ describe("kanban board helpers", () => {
       summary("low", "queued", { priority: 2, queuedAt: "2026-12-20T00:00:01.000Z" }),
       summary("hi", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
       summary("docs", "reading_docs", { startedAt: "2026-12-20T00:02:00.000Z" }),
-      summary("plan", "awaiting_plan_approval", { hasPendingGate: true }),
+      summary("plan", "awaiting_final_approval", { hasPendingGate: true }),
       summary("exec", "executing"),
       summary("done", "completed"),
       summary("cxl", "canceled"),
@@ -671,7 +594,6 @@ describe("project config summaries", () => {
     projectName: "Demo",
     rootPath: "/tmp/demo",
     knowledgePaths: [],
-    referenceUrls: [],
     updatedAt: "2026-12-20T00:00:00.000Z",
     ...overrides,
   });
@@ -682,116 +604,10 @@ describe("project config summaries", () => {
     expect(summarizeProjectPrefs(pref())).toEqual([]);
   });
 
-  it("summarizes every configured group in Vietnamese", () => {
-    const lines = summarizeProjectPrefs(
-      pref({
-        knowledgePaths: ["/docs"],
-        referenceUrls: ["https://example.com/spec"],
-        debate: { maxDebateRounds: 4, specMode: "embedded" },
-        execution: {
-          gatePolicy: "review_plan",
-          scalingMode: "auto",
-          maxAutoConcurrency: 6,
-          autoCreateWorktree: true,
-          deliveryMode: "commit",
-          agentPermissionMode: "autonomous",
-        },
-        docScan: { docMaxFiles: 40, docMaxCharsPerFile: 12000, docTotalMaxChars: 60000 },
-        memory: {
-          enabled: true,
-          hindsightEnabled: true,
-          hindsightBankMode: "per_project",
-          hindsightAllowBankInit: false,
-          graphifyEnabled: false,
-          scope: "debate_only",
-        },
-        models: {
-          proposer: { providerId: "p1", provider: "prov", model: "m1" },
-          critic: "auto",
-          executor: "legacy/model",
-        },
-      }),
-    );
-    expect(lines).toEqual([
-      "Tài liệu: 1 đường dẫn, 1 URL",
-      "Tranh luận: tối đa 4 vòng tranh luận, có đặc tả",
-      "Thực thi & cổng: chính sách Duyệt kế hoạch; song song tự động ≤6, tạo worktree, commit cục bộ, quyền autonomous",
-      "Quét tài liệu: ≤40 file, ≤12000 ký tự/file, tổng ≤60000 ký tự",
-      "Bộ nhớ: bật, Hindsight ngân hàng theo dự án (demo), Graphify tắt, phạm vi debate_only",
-      "Mô hình riêng: 2/4 vai trò",
-    ]);
-  });
-
-  it("only emits lines for groups that have saved values", () => {
-    const lines = summarizeProjectPrefs(
-      pref({
-        memory: { enabled: false, hindsightAllowBankInit: false },
-        models: { reviewer: "auto" },
-      }),
-    );
-    expect(lines).toEqual(["Bộ nhớ: tắt"]);
-  });
-
-  it("flags the opt-in bank init and dedicated bank URL", () => {
-    const lines = summarizeProjectPrefs(
-      pref({
-        memory: {
-          enabled: true,
-          hindsightEnabled: true,
-          hindsightBankUrl: "http://bank:8888/mcp",
-          hindsightAllowBankInit: true,
-          graphifyEnabled: true,
-        },
-      }),
-    );
-    expect(lines[0]).toContain("Hindsight ngân hàng riêng");
-    expect(lines[0]).toContain("cho phép khởi tạo ngân hàng trống");
-    expect(lines[0]).toContain("Graphify bật");
-  });
-
-  it("labels the shared bank mode with the project tag note", () => {
-    const lines = summarizeProjectPrefs(
-      pref({
-        rootPath: "/home/u/projects/TCI_CLM",
-        memory: {
-          enabled: true,
-          hindsightEnabled: true,
-          hindsightBankMode: "shared",
-          hindsightAllowBankInit: false,
-          graphifyEnabled: true,
-        },
-      }),
-    );
-    expect(lines[0]).toContain("Hindsight ngân hàng chung (gắn thẻ project)");
-    expect(lines[0]).not.toContain("theo dự án");
-  });
-
-  it("derives the per-project bank slug from the project root, not a worktree", () => {
-    const lines = summarizeProjectPrefs(
-      pref({
-        rootPath: "/home/u/projects/TCI_CLM/",
-        memory: {
-          enabled: true,
-          hindsightEnabled: true,
-          hindsightBankMode: "per_project",
-          hindsightAllowBankInit: false,
-          graphifyEnabled: true,
-        },
-      }),
-    );
-    expect(lines[0]).toContain("Hindsight ngân hàng theo dự án (tci-clm)");
-  });
-
-  it("labels an unset bank mode as inherited from the global settings", () => {
-    const lines = summarizeProjectPrefs(
-      pref({
-        rootPath: "/home/u/projects/TCI_CLM",
-        memory: { enabled: true, hindsightEnabled: true, hindsightAllowBankInit: false, graphifyEnabled: true },
-      }),
-    );
-    expect(lines[0]).toContain("Hindsight ngân hàng theo cài đặt chung");
-    expect(lines[0]).not.toContain("theo dự án");
-    expect(lines[0]).not.toContain("ngân hàng chung");
+  it("counts the documents and the roles with a model of their own", () => {
+    const models = { proposer: { providerId: "p1", provider: "prov", model: "m1" }, critic: "auto", executor: "legacy/model" };
+    expect(summarizeProjectPrefs(pref({ knowledgePaths: ["/docs"], models }))).toEqual(["Tài liệu: 1 đường dẫn", "Mô hình riêng: 2/4 vai trò"]);
+    expect(summarizeProjectPrefs(pref({ models: { reviewer: "auto" } }))).toEqual([]);
   });
 });
 
@@ -821,11 +637,8 @@ describe("memory status presentation", () => {
 
 import {
   configLinesToList,
-  emptyProjectConfigForm,
-  parseConfigInt,
   pickerValueToRoleSelection,
   projectConfigFormFromPrefs,
-  projectConfigFormIssues,
   projectConfigFormToSaveInput,
   roleSelectionPickerValue,
 } from "../client/lib/project-config-form";
@@ -836,133 +649,23 @@ describe("project config form helpers", () => {
     projectName: "Demo",
     rootPath: "/tmp/demo",
     knowledgePaths: [],
-    referenceUrls: [],
     updatedAt: "2026-12-20T00:00:00.000Z",
     ...overrides,
   });
   const ids = { projectId: "prj_1", projectName: "Demo", rootPath: "/tmp/demo" };
 
-  it("empty form defaults booleans to global defaults and clears optionals with null", () => {
-    const input = projectConfigFormToSaveInput(emptyProjectConfigForm(), ids);
-    expect(input.projectId).toBe("prj_1");
-    expect(input.knowledgePaths).toEqual([]);
-    // Global defaults (shared/settings.ts): safety features stay ON.
-    expect(input.execution?.autoCreateWorktree).toBe(true);
-    expect(input.execution?.autoApprovePermissions).toBe(true);
-    expect(input.execution?.autoGuardPermissions).toBe(true);
-    expect(input.memory?.enabled).toBe(true);
-    expect(input.memory?.hindsightEnabled).toBe(true);
-    expect(input.memory?.graphifyEnabled).toBe(true);
-    expect(input.memory?.hindsightAllowBankInit).toBe(false);
-    // Empty optional fields → null = clear any saved override.
-    expect(input.debate).toEqual({ maxDebateRounds: null, specMode: null });
-    expect(input.execution?.gatePolicy).toBeNull();
-    expect(input.docScan?.docMaxFiles).toBeNull();
-    expect(input.memory?.hindsightUrl).toBeNull();
-    expect(input.memory?.hindsightBankMode).toBeNull();
-    expect(input.memory?.hindsightBankUrl).toBeNull();
-    expect(input.memory?.graphifyUrl).toBeNull();
-    expect(input.memory?.scope).toBeNull();
-    expect(input.models).toBeUndefined();
+  it("saves an empty form as no documents and no models", () => {
+    expect(projectConfigFormToSaveInput(projectConfigFormFromPrefs(null), ids)).toEqual({ ...ids, knowledgePaths: [] });
   });
 
-  it("round-trips a fully populated prefs record through the form", () => {
-    const stored = pref({
-      knowledgePaths: ["/docs", "/more"],
-      referenceUrls: ["https://ex.com"],
-      debate: { maxDebateRounds: 4, specMode: "off" },
-      execution: {
-        gatePolicy: "full_auto",
-        scalingMode: "auto",
-        maxAutoConcurrency: 8,
-        autoCreateWorktree: true,
-        agentPermissionMode: "guarded",
-        autoApprovePermissions: true,
-        autoGuardPermissions: false,
-        deliveryMode: "branch",
-      },
-      docScan: { docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 },
-      memory: {
-        enabled: true,
-        hindsightEnabled: true,
-        hindsightUrl: "http://hs:8888/mcp",
-        hindsightBankMode: "shared",
-        hindsightAllowBankInit: true,
-        hindsightBankUrl: "http://bank:9999/mcp",
-        graphifyEnabled: false,
-        graphifyUrl: "http://g:9000/sse",
-        scope: "execution_only",
-      },
-      models: {
-        proposer: { providerId: "prov/m1", provider: "prov", model: "m1" },
-        critic: "auto",
-        executor: "legacy/model",
-      },
-    });
-
-    const form = projectConfigFormFromPrefs(stored);
-    expect(form.maxDebateRounds).toBe("4");
-    expect(form.specMode).toBe("off");
-    expect(form.gatePolicy).toBe("full_auto");
-    expect(form.scalingMode).toBe("auto");
-    expect(form.autoCreateWorktree).toBe(true);
-    expect(form.agentPermissionMode).toBe("guarded");
-    expect(form.deliveryMode).toBe("branch");
-    expect(form.docMaxFiles).toBe("30");
-    expect(form.hindsightBankMode).toBe("shared");
-    expect(form.hindsightAllowBankInit).toBe(true);
-    expect(form.hindsightBankUrl).toBe("http://bank:9999/mcp");
-    expect(form.graphifyEnabled).toBe(false);
-    expect(form.memoryScope).toBe("execution_only");
-    expect(form.models.proposer).toEqual({ providerId: "prov/m1", provider: "prov", model: "m1" });
-    expect(form.models.critic).toBe("auto");
-    expect(form.models.executor).toBe("legacy/model");
+  it("carries documents and models of a stored record through the form unchanged", () => {
+    const models = { proposer: { providerId: "prov/m1", provider: "prov", model: "m1" }, critic: "auto", executor: "legacy/model" };
+    const form = projectConfigFormFromPrefs(pref({ knowledgePaths: ["/docs", "/more"], models }));
     expect(form.models.reviewer).toBeUndefined();
-
-    const input = projectConfigFormToSaveInput(form, ids);
-    expect(input.knowledgePaths).toEqual(["/docs", "/more"]);
-    expect(input.referenceUrls).toEqual(["https://ex.com"]);
-    expect(input.debate).toEqual({ maxDebateRounds: 4, specMode: "off" });
-    expect(input.execution).toMatchObject({
-      gatePolicy: "full_auto",
-      scalingMode: "auto",
-      maxAutoConcurrency: 8,
-      autoCreateWorktree: true,
-      autoApprovePermissions: true,
-      autoGuardPermissions: false,
-      deliveryMode: "branch",
-    });
-    expect(input.docScan).toEqual({ docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 });
-    expect(input.memory).toMatchObject({
-      enabled: true,
-      hindsightBankMode: "shared",
-      hindsightAllowBankInit: true,
-      hindsightBankUrl: "http://bank:9999/mcp",
-      graphifyEnabled: false,
-      scope: "execution_only",
-    });
-    expect(input.models?.proposer).toEqual({ providerId: "prov/m1", provider: "prov", model: "m1" });
-    expect(input.models?.critic).toBe("auto");
-    expect(input.models?.executor).toBe("legacy/model");
-    expect(input.models?.reviewer).toBeUndefined();
+    expect(projectConfigFormToSaveInput(form, ids)).toEqual({ ...ids, knowledgePaths: ["/docs", "/more"], models });
   });
 
-  it("clears emptied fields with null and rejects malformed numbers", () => {
-    const form = emptyProjectConfigForm();
-    form.maxDebateRounds = "  ";
-    form.docMaxFiles = "abc"; // unparseable → null on save + reported as an issue
-    form.hindsightUrl = "   ";
-    const input = projectConfigFormToSaveInput(form, ids);
-    expect(input.debate?.maxDebateRounds).toBeNull();
-    expect(input.docScan?.docMaxFiles).toBeNull();
-    expect(input.memory?.hindsightUrl).toBeNull();
-    expect(projectConfigFormIssues(form)).toEqual(['Số file tối đa ("abc")']);
-    expect(parseConfigInt("12.9")).toBeUndefined(); // decimals rejected, not truncated
-    expect(parseConfigInt("12 files")).toBeUndefined();
-    expect(parseConfigInt("-3")).toBeUndefined();
-    expect(parseConfigInt("007")).toBe(7);
-    expect(parseConfigInt("")).toBeUndefined();
-    // Lists split on newlines only — commas inside paths/URLs are preserved.
+  it("splits paths on new lines only: a comma is part of a path", () => {
     expect(configLinesToList(" /a \n/b, /c \n\n")).toEqual(["/a", "/b, /c"]);
   });
 

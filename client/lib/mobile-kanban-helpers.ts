@@ -1,7 +1,6 @@
 import type {
   AdeRunSummary,
   CommitType,
-  GatePolicy,
   KanbanColumn,
   LoopPingResult,
   QueueState,
@@ -16,7 +15,7 @@ import {
   type KanbanDropPlan,
   type KanbanLoopState,
 } from "./kanban-helpers";
-import { GATE_POLICY_OPTIONS, relativeTime } from "./queue-helpers";
+import { relativeTime } from "./queue-helpers";
 
 /**
  * Pure helpers for the compact (phone-width) Kanban board and the "Việc mới"
@@ -73,27 +72,15 @@ export function loopCountsText(queue: QueueState | null): string {
 
 export interface PendingApprovalStrip {
   count: number;
-  /** True when every pending gate is a plan gate — only then may the copy say "kế hoạch". */
-  planOnly: boolean;
   /** The runs waiting at a gate, in board order (first is used as the subtitle). */
   runs: AdeRunSummary[];
 }
 
-const GATE_STATUSES = new Set<AdeRunSummary["status"]>([
-  "awaiting_plan_approval",
-  "awaiting_final_approval",
-]);
-
-/**
- * Runs paused at an approval gate (same rule as `queueSections().gates`). The
- * strip wording distinguishes plan gates from final reviews via the run status,
- * which `hasPendingGate` alone cannot tell apart.
- */
+/** Runs whose result waits for the person (same rule as `queueSections().gates`). */
 export function pendingApprovalStrip(runs: readonly AdeRunSummary[]): PendingApprovalStrip {
-  const pending = runs.filter((r) => r.hasPendingGate && GATE_STATUSES.has(r.status));
+  const pending = runs.filter((r) => r.hasPendingGate && r.status === "awaiting_final_approval");
   return {
     count: pending.length,
-    planOnly: pending.every((r) => r.status === "awaiting_plan_approval"),
     runs: pending,
   };
 }
@@ -339,8 +326,6 @@ export interface MobileJobFormState {
   priorityTouched: boolean;
   /** Last preset priority chosen (2|5|8), or null while a custom value is active. */
   priorityChoice: number | null;
-  /** null = "Theo dự án" — the field is then omitted from the payload. */
-  gatePolicy: GatePolicy | null;
   templateId: string | null;
   commitType: CommitType | null;
   /** Selected predecessor run ids for `dependsOn`. */
@@ -357,18 +342,15 @@ export interface MobileSubmitJobPayload {
   projectId: string;
   priority: number;
   knowledgePaths: string[];
-  referenceUrls: string[];
   source: "ui";
-  gatePolicy?: GatePolicy;
   template?: string;
   commitType?: CommitType;
   dependsOn?: string[];
 }
 
 /**
- * Create payload — same shape as QueueView "Thêm nhanh": `gatePolicy`,
- * `template`, `commitType` and `dependsOn` appear ONLY when explicitly set, so
- * an unset gate policy keeps the project/global default instead of forcing one.
+ * Create payload — same shape as QueueView "Thêm nhanh": `template`, `commitType` and `dependsOn`
+ * appear ONLY when explicitly set.
  */
 export function buildSubmitJobInput(form: MobileJobFormState): MobileSubmitJobPayload {
   const goal = form.goal.trim();
@@ -378,10 +360,8 @@ export function buildSubmitJobInput(form: MobileJobFormState): MobileSubmitJobPa
     projectId: form.projectId!,
     priority: resolvePriority(form.priority, form.priorityTouched, form.priorityChoice),
     knowledgePaths: [],
-    referenceUrls: [],
     source: "ui",
   };
-  if (form.gatePolicy) payload.gatePolicy = form.gatePolicy;
   if (form.templateId) payload.template = form.templateId;
   if (form.commitType) payload.commitType = form.commitType;
   if (form.dependsOn.length > 0) payload.dependsOn = [...form.dependsOn];
@@ -437,14 +417,11 @@ export function eligibleDependencies(
 
 /** One-line summary for the closed "Tùy chọn thêm" accordion. */
 export function moreOptionsSummary(
-  form: Pick<MobileJobFormState, "gatePolicy" | "commitType" | "templateId" | "dependsOn">,
+  form: Pick<MobileJobFormState, "commitType" | "templateId" | "dependsOn">,
   templateName?: string | null,
 ): string {
-  const gate = form.gatePolicy
-    ? (GATE_POLICY_OPTIONS.find((o) => o.value === form.gatePolicy)?.label ?? form.gatePolicy)
-    : "Theo dự án";
   const commit = form.commitType ?? "tự động";
   const template = form.templateId ? (templateName ?? "đã chọn") : "không";
   const dep = form.dependsOn.length > 0 ? `, chờ ${form.dependsOn.length} việc` : "";
-  return `${gate}, commit ${commit}, mẫu ${template}${dep}`;
+  return `Commit ${commit}, mẫu ${template}${dep}`;
 }

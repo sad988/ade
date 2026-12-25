@@ -1,13 +1,12 @@
 import { z } from "zod";
-import { ScalingModeSchema } from "./forum";
 
 /**
- * Per-project configuration for ADE Phase 2 (24/7 Kanban kit), stored in
- * `~/.paseo/ade-project-prefs.json` by `server/project-prefs.ts`.
+ * Per-project configuration, stored in `~/.paseo/ade-project-prefs.json` by
+ * `server/project-prefs.ts`: the documents to read and a model per role. Everything
+ * else is fixed or decided per job by the agent that cuts the job up.
  *
  * This module is intentionally self-contained (it must not import
- * `shared/contracts.ts`, which re-exports these schemas). The enum schemas below
- * mirror the ones in `contracts.ts`/`settings.ts`; keep the values in sync.
+ * `shared/contracts.ts`, which re-exports these schemas).
  *
  * Runtime memory probe/init status deliberately does NOT live here: it is kept
  * in the separate `~/.paseo/ade-project-memory-status.json` store so prefs saves
@@ -16,129 +15,7 @@ import { ScalingModeSchema } from "./forum";
  */
 
 // ---------------------------------------------------------------------------
-// Group 2 — debate loop
-// ---------------------------------------------------------------------------
-
-export const ProjectDebateConfigSchema = z.object({
-  maxDebateRounds: z.number().int().min(1).max(6).optional(),
-  specMode: z.enum(["embedded", "off"]).optional(),
-});
-export type ProjectDebateConfig = z.infer<typeof ProjectDebateConfigSchema>;
-
-/**
- * Save-input variant: every leaf accepts `null`, which the prefs store treats
- * as "clear this override" (the key is removed so the global default applies
- * again). `undefined` still means "leave unchanged".
- */
-export const ProjectDebateConfigPatchSchema = z.object({
-  maxDebateRounds: z.number().int().min(1).max(6).nullable().optional(),
-  specMode: z.enum(["embedded", "off"]).nullable().optional(),
-});
-export type ProjectDebateConfigPatch = z.infer<typeof ProjectDebateConfigPatchSchema>;
-
-// ---------------------------------------------------------------------------
-// Group 3 — execution & semi-auto gates
-// ---------------------------------------------------------------------------
-
-export const ProjectExecutionConfigSchema = z.object({
-  scalingMode: ScalingModeSchema.optional(),
-  maxConcurrentTasks: z.number().int().min(1).max(8).optional(),
-  maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
-  autoCreateWorktree: z.boolean().optional(),
-  /** Requested gate policy for jobs of this project (capped for non-UI intake). */
-  gatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).optional(),
-  agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).optional(),
-  autoApprovePermissions: z.boolean().optional(),
-  autoGuardPermissions: z.boolean().optional(),
-  /** Local delivery of finished runs: "commit" (default) or "branch" (uncommitted). */
-  deliveryMode: z.enum(["branch", "commit"]).optional(),
-});
-export type ProjectExecutionConfig = z.infer<typeof ProjectExecutionConfigSchema>;
-
-/** Save-input variant: optional leaves accept `null` = clear the saved override. */
-export const ProjectExecutionConfigPatchSchema = z.object({
-  scalingMode: ScalingModeSchema.nullable().optional(),
-  maxConcurrentTasks: z.number().int().min(1).max(8).nullable().optional(),
-  maxAutoConcurrency: z.number().int().min(1).max(16).nullable().optional(),
-  autoCreateWorktree: z.boolean().optional(),
-  gatePolicy: z.enum(["manual", "review_plan", "auto_if_green", "full_auto"]).nullable().optional(),
-  agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).nullable().optional(),
-  autoApprovePermissions: z.boolean().optional(),
-  autoGuardPermissions: z.boolean().optional(),
-  deliveryMode: z.enum(["branch", "commit"]).nullable().optional(),
-});
-export type ProjectExecutionConfigPatch = z.infer<typeof ProjectExecutionConfigPatchSchema>;
-
-// ---------------------------------------------------------------------------
-// Group 4 — per-run documentation scan limits
-// ---------------------------------------------------------------------------
-
-export const ProjectDocScanConfigSchema = z.object({
-  docMaxFiles: z.number().int().min(5).max(100).optional(),
-  docMaxCharsPerFile: z.number().int().min(1000).max(40000).optional(),
-  docTotalMaxChars: z.number().int().min(5000).max(150000).optional(),
-});
-export type ProjectDocScanConfig = z.infer<typeof ProjectDocScanConfigSchema>;
-
-/** Save-input variant: optional leaves accept `null` = clear the saved override. */
-export const ProjectDocScanConfigPatchSchema = z.object({
-  docMaxFiles: z.number().int().min(5).max(100).nullable().optional(),
-  docMaxCharsPerFile: z.number().int().min(1000).max(40000).nullable().optional(),
-  docTotalMaxChars: z.number().int().min(5000).max(150000).nullable().optional(),
-});
-export type ProjectDocScanConfigPatch = z.infer<typeof ProjectDocScanConfigPatchSchema>;
-
-// ---------------------------------------------------------------------------
-// Group 5 — memory (Hindsight + Graphify)
-// ---------------------------------------------------------------------------
-
-export const ProjectMemoryConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  hindsightEnabled: z.boolean().optional(),
-  /** Shared Hindsight bank endpoint (the fallback bank; per-project banks derive from it). */
-  hindsightUrl: z.string().optional(),
-  /**
-   * Bank selection: "per_project" (default) reads/writes each project's own
-   * bank — the same one the interactive session uses, derived from the Paseo
-   * project root. "shared" keeps every project on `hindsightUrl` isolated by
-   * `project:<id>` tags only.
-   */
-  hindsightBankMode: z.enum(["per_project", "shared"]).optional(),
-  /**
-   * Explicit per-project bank URL override; wins over the per-project bank and
-   * the shared bank. ADE only reads from it.
-   */
-  hindsightBankUrl: z.string().optional(),
-  /**
-   * Allow ADE to call the non-destructive `update_bank` only when `get_bank`
-   * confirms a valid response with an empty bank. Default: false (never write).
-   */
-  hindsightAllowBankInit: z.boolean().default(false),
-  graphifyEnabled: z.boolean().optional(),
-  graphifyUrl: z.string().optional(),
-  scope: z.enum(["all_roles", "debate_only", "execution_only"]).optional(),
-});
-export type ProjectMemoryConfig = z.infer<typeof ProjectMemoryConfigSchema>;
-
-/**
- * Patch variant: no field defaults, so an omitted key stays omitted for partial
- * merge. Optional leaves accept `null` = clear the saved override.
- */
-export const ProjectMemoryConfigPatchSchema = z.object({
-  enabled: z.boolean().optional(),
-  hindsightEnabled: z.boolean().optional(),
-  hindsightUrl: z.string().nullable().optional(),
-  hindsightBankMode: z.enum(["per_project", "shared"]).nullable().optional(),
-  hindsightBankUrl: z.string().nullable().optional(),
-  hindsightAllowBankInit: z.boolean().optional(),
-  graphifyEnabled: z.boolean().optional(),
-  graphifyUrl: z.string().nullable().optional(),
-  scope: z.enum(["all_roles", "debate_only", "execution_only"]).nullable().optional(),
-});
-export type ProjectMemoryConfigPatch = z.infer<typeof ProjectMemoryConfigPatchSchema>;
-
-// ---------------------------------------------------------------------------
-// Group 6 — per-role models
+// Per-role models
 // ---------------------------------------------------------------------------
 
 /**
@@ -215,21 +92,14 @@ export function projectBankSlugForPath(rootPath: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Backward compatible with the legacy 6-field records
- * ({ projectId, projectName, rootPath, knowledgePaths, referenceUrls, updatedAt }):
- * every config group is optional. Groups 1–2 are the top-level
- * knowledgePaths/referenceUrls plus the nested `debate` group.
+ * Records written by older versions hold more groups (reference URLs, debate, execution,
+ * document limits, memory); they are dropped on parse.
  */
 export const ProjectPrefsSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
   rootPath: z.string(),
   knowledgePaths: z.array(z.string()).default([]),
-  referenceUrls: z.array(z.string()).default([]),
-  debate: ProjectDebateConfigSchema.optional(),
-  execution: ProjectExecutionConfigSchema.optional(),
-  docScan: ProjectDocScanConfigSchema.optional(),
-  memory: ProjectMemoryConfigSchema.optional(),
   models: ProjectRoleModelsSchema.optional(),
   updatedAt: z.string(),
 });
@@ -246,11 +116,6 @@ export const ProjectPrefsSaveInputSchema = z.object({
   projectName: z.string().min(1).optional(),
   rootPath: z.string().min(1).optional(),
   knowledgePaths: z.array(z.string()).optional(),
-  referenceUrls: z.array(z.string()).optional(),
-  debate: ProjectDebateConfigPatchSchema.optional(),
-  execution: ProjectExecutionConfigPatchSchema.optional(),
-  docScan: ProjectDocScanConfigPatchSchema.optional(),
-  memory: ProjectMemoryConfigPatchSchema.optional(),
   models: ProjectRoleModelsPatchSchema.optional(),
 });
 export type ProjectPrefsSaveInput = z.infer<typeof ProjectPrefsSaveInputSchema>;

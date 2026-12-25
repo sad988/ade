@@ -38,6 +38,15 @@ const PRIORITY_FILENAMES = new Set([
   "package.json",
 ]);
 
+export interface DocLimits {
+  files: number;
+  charsPerFile: number;
+  totalChars: number;
+}
+
+/** How much documentation goes into one job. */
+export const DOC_LIMITS: DocLimits = { files: 25, charsPerFile: 12_000, totalChars: 60_000 };
+
 export interface DocScanOptions {
   targets: WorkspaceTargetInput[];
   primaryWorkspaceId?: string;
@@ -48,10 +57,8 @@ export interface DocScanOptions {
    */
   projectRootPath?: string;
   knowledgePaths: string[];
-  referenceUrls: string[];
-  maxFiles: number;
-  maxCharsPerFile: number;
-  totalMaxChars: number;
+  /** Defaults to `DOC_LIMITS`; tests use smaller ones. */
+  limits?: DocLimits;
   signal?: AbortSignal;
 }
 
@@ -172,102 +179,8 @@ async function collectCandidateFiles(
   return results;
 }
 
-function htmlToPlainText(raw: string): string {
-  return raw
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<\/(p|div|h[1-6]|li|tr|section|article|br)\s*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-async function fetchUrlDoc(
-  url: string,
-  maxChars: number,
-  signal?: AbortSignal,
-): Promise<DocSourceItem> {
-  const id = `url-${Buffer.from(url).toString("base64url").slice(0, 16)}`;
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(url.trim());
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new Error("Only http:// and https:// URLs are supported.");
-    }
-  } catch (error) {
-    return {
-      id,
-      sourceType: "url",
-      label: url,
-      pathOrUrl: url,
-      sizeChars: 0,
-      excerpt: "",
-      truncated: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10_000);
-  const onAbort = () => controller.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    const response = await fetch(parsedUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: "text/markdown, text/plain, text/html;q=0.9, application/json;q=0.8" },
-    });
-    if (!response.ok) {
-      return {
-        id,
-        sourceType: "url",
-        label: parsedUrl.hostname + parsedUrl.pathname,
-        pathOrUrl: parsedUrl.toString(),
-        sizeChars: 0,
-        excerpt: "",
-        truncated: false,
-        error: `HTTP ${response.status} ${response.statusText}`,
-      };
-    }
-
-    const contentType = response.headers.get("content-type") ?? "";
-    const rawText = await response.text();
-    const normalized = contentType.includes("html") ? htmlToPlainText(rawText) : rawText.trim();
-    const truncated = normalized.length > maxChars;
-    const excerpt = truncated ? `${normalized.slice(0, maxChars)}\n...[truncated]` : normalized;
-
-    return {
-      id,
-      sourceType: "url",
-      label: parsedUrl.hostname + parsedUrl.pathname,
-      pathOrUrl: parsedUrl.toString(),
-      sizeChars: normalized.length,
-      excerpt,
-      truncated,
-    };
-  } catch (error) {
-    return {
-      id,
-      sourceType: "url",
-      label: parsedUrl.hostname + parsedUrl.pathname,
-      pathOrUrl: parsedUrl.toString(),
-      sizeChars: 0,
-      excerpt: "",
-      truncated: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener("abort", onAbort);
-  }
-}
-
 export async function scanDocumentation(options: DocScanOptions): Promise<DocScanResult> {
+  const limits = options.limits ?? DOC_LIMITS;
   const docs: DocSourceItem[] = [];
   const seenPaths = new Set<string>();
   let totalChars = 0;
@@ -282,7 +195,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
     },
   ): Promise<void> => {
     if (options.signal?.aborted) return;
-    if (docs.length >= options.maxFiles || totalChars >= options.totalMaxChars) return;
+    if (docs.length >= limits.files || totalChars >= limits.totalChars) return;
     const resolved = path.resolve(fullPath);
     if (seenPaths.has(resolved)) return;
     seenPaths.add(resolved);
@@ -291,8 +204,8 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
       const content = await readFile(resolved, "utf8");
       const trimmed = content.trim();
       if (!trimmed) return;
-      const remainingBudget = Math.max(500, options.totalMaxChars - totalChars);
-      const cap = Math.min(options.maxCharsPerFile, remainingBudget);
+      const remainingBudget = Math.max(500, limits.totalChars - totalChars);
+      const cap = Math.min(limits.charsPerFile, remainingBudget);
       const truncated = trimmed.length > cap;
       const excerpt = truncated ? `${trimmed.slice(0, cap)}\n...[truncated]` : trimmed;
       totalChars += excerpt.length;
@@ -364,7 +277,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
     }
 
     const candidates = await collectCandidateFiles(rootDir, 4, options.signal);
-    const perTargetCap = Math.max(4, Math.ceil(options.maxFiles / Math.max(1, options.targets.length)));
+    const perTargetCap = Math.max(4, Math.ceil(limits.files / Math.max(1, options.targets.length)));
     for (const candidate of candidates.slice(0, perTargetCap)) {
       await tryReadFile(candidate.fullPath, {
         sourceType: "workspace",
@@ -408,20 +321,12 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
     const rootDir = resolveUserPath(rawKnowledgePath);
     const candidates = await collectCandidateFiles(rootDir, 4, options.signal);
     for (const candidate of candidates) {
-      if (docs.length >= options.maxFiles || totalChars >= options.totalMaxChars) break;
+      if (docs.length >= limits.files || totalChars >= limits.totalChars) break;
       await tryReadFile(candidate.fullPath, {
         sourceType: "knowledge",
         label: `${path.basename(rootDir)}/${candidate.relPath}`,
       });
     }
-  }
-
-  for (const rawUrl of options.referenceUrls) {
-    const trimmed = rawUrl.trim();
-    if (!trimmed) continue;
-    const item = await fetchUrlDoc(trimmed, options.maxCharsPerFile, options.signal);
-    totalChars += item.excerpt.length;
-    docs.push(item);
   }
 
   const contextBrief = formatContextBrief(options.targets, docs, options.primaryWorkspaceId);
@@ -456,7 +361,7 @@ export function formatContextBrief(
     ...targetLines,
     "",
     `## Discovered Documentation (${docs.length} sources)`,
-    ...(docSections.length > 0 ? docSections : ["No documentation files or URLs were found."]),
+    ...(docSections.length > 0 ? docSections : ["No documentation files were found."]),
   ].join("\n\n");
 }
 

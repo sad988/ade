@@ -28,13 +28,15 @@ const PLAN_EXAMPLE = {
   summary: "What is wrong or missing today, and how the flows cover it",
   spec: { title: "...", markdown: "## Requirements\n- REQ-1: ..." },
   alreadyDone: ["REQ-4: the code does this already (src/x.ts)"],
-  questions: ["A business decision the documents leave open"],
+  questions: [{ flow: "L1", text: "A business decision the documents leave open, the options and their effect" }],
+  parallel: 6,
   setup: "",
   flows: [
     {
       id: "L1",
       title: "Short name",
       question: "The one question this flow answers",
+      difficulty: "normal",
       description: "fix or new, what the document asks for, what the code does today, where",
       targetCwd: "/exact/path",
       files: ["src/a.ts", "tests/a.test.ts"],
@@ -78,16 +80,12 @@ const PLAN_RULES = [
   "`checks.final`: the project's full unit, integration and end-to-end test commands. ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in `summary`.",
   "Every `cwd` in `checks` is relative to the worktree of the flows. Commands must not push, deploy or reach anything outside this machine.",
   "`setup`: what must happen once in a fresh worktree before the code compiles (submodules, dependencies, generated files), as an instruction to an agent; empty when nothing is needed.",
-  "`questions`: only business decisions the documents leave open. Say what you will assume without an answer.",
+  "`difficulty` of every flow decides how often it may be debated and come back from failed tests: `normal` (one clear rule, code like what is there), `hard` (several rules or states that affect each other, unclear documents, risky code) or `very_hard` (concurrency, money, permissions across modules, a change of data). Most flows are `normal`.",
+  "`parallel`: how many agents work at the same time, 1 to 16. Judge by the amount and weight of the work: about one per flow that can go on without another, less when flows share files or their tests are heavy for one machine.",
+  "`questions`: only business decisions the documents leave open and nobody may guess. That flow waits until the person has answered, the others go on; nobody approves the list. When several flows need the answer, ask it in a base flow they depend on.",
 ];
 
-export interface PlanPromptInput {
-  run: AdeRun;
-  /** The person asked for changes to the list. */
-  note?: string | undefined;
-}
-
-const planContext = ({ run }: PlanPromptInput): string =>
+const planContext = (run: AdeRun): string =>
   join(
     section("Goal", run.goal),
     section("Workspaces", list(run.targets.map((t) => `${t.cwd} (${t.projectName}${t.targetRole === "docs_only" ? ", documents only" : ""})`))),
@@ -95,30 +93,29 @@ const planContext = ({ run }: PlanPromptInput): string =>
     run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
   );
 
-export function splitPrompt(input: PlanPromptInput): string {
+export function splitPrompt(run: AdeRun): string {
   return join(
     "You cut a job into small flows. Other agents then debate, code and test each flow on its own, many at the same time.",
-    planContext(input),
-    section("Change request of the person", input.note),
+    planContext(run),
     section("Rules", list(PLAN_RULES)),
     READ_ONLY,
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_flows", PLAN_EXAMPLE)}`,
   );
 }
 
-export function splitReviewPrompt(input: PlanPromptInput & { plan: string }): string {
+export function splitReviewPrompt(run: AdeRun, plan: string): string {
   return join(
     "You check how a job was cut into flows, before anybody works on them.",
-    planContext(input),
-    section("Change request of the person", input.note),
-    section("The flows", input.plan),
+    planContext(run),
+    section("The flows", plan),
     section("Rules the flows must follow", list(PLAN_RULES)),
     [
       "Compare with the real code and report as `blocking`:",
       "- a requirement no flow covers, or a claim in `alreadyDone` that is not true;",
       "- a flow that hides two questions, and how to cut it;",
       "- a missing base flow, a missing or needless dependency, a needed file nobody owns;",
-      "- a command in `checks` that does not work in this project.",
+      "- a command in `checks` that does not work in this project;",
+      "- a `difficulty` or `parallel` that is clearly wrong, or a question the documents answer already.",
       "Do not debate the questions themselves. Everything else is `minor`.",
     ].join("\n"),
     READ_ONLY,
@@ -190,7 +187,6 @@ function flowContext(input: FlowPromptInput): string {
     section("Other flows (not yours)", list(others)),
     section("Contracts already locked", otherContracts(input)),
     run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
-    section("The person said when approving the flows", board.approvalNote),
     section("Answers of the person to this flow", list(flow.answers)),
   );
 }

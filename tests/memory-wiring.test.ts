@@ -140,7 +140,7 @@ afterEach(async () => {
 
 function memoryWith(fake: FakeMcp, patch: Partial<ResolvedMemoryConfig> = {}): ResolvedMemoryConfig {
   return {
-    ...resolveMemoryConfig(null, null),
+    ...resolveMemoryConfig(null),
     hindsightUrl: fake.url("memory"),
     ...patch,
   };
@@ -148,7 +148,7 @@ function memoryWith(fake: FakeMcp, patch: Partial<ResolvedMemoryConfig> = {}): R
 
 /** Shared-bank config (no project root → source "shared"). */
 function sharedMemory(fake: FakeMcp): ResolvedMemoryConfig {
-  return memoryWith(fake, { hindsightBankMode: "shared" });
+  return memoryWith(fake);
 }
 
 /** Per-project bank config: worktree target, project root TCI_CLM. */

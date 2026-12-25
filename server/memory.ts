@@ -10,7 +10,6 @@ export { projectBankSlug };
 
 export type AdeMcpServers = NonNullable<PaseoAgentConfig["mcpServers"]>;
 
-export type MemoryScope = "all_roles" | "debate_only" | "execution_only";
 export type AgentMemoryRole =
   | "proposer"
   | "critic"
@@ -24,44 +23,24 @@ export interface GraphifyPathMapping {
 }
 
 /** Which Hindsight bank a resolved memory config reads. ADE never writes to Hindsight. */
-export type HindsightBankSource = "user" | "project" | "shared";
-export type HindsightBankMode = "per_project" | "shared";
+export type HindsightBankSource = "project" | "shared";
 
 const DEFAULT_GRAPHIFY_PATH_MAPPINGS: GraphifyPathMapping[] = [
   { hostPath: "~/projects", serverPath: "/workspace" },
 ];
 
+/** The memory servers of a run. Memory is always on, for every role. */
 export interface ResolvedMemoryConfig {
-  enabled: boolean;
-  hindsightEnabled: boolean;
+  /** A bank on the Hindsight server; the project's own bank has the same address with its name. */
   hindsightUrl: string;
   /**
-   * Explicit per-project bank URL override. When set (and different from the
-   * shared `hindsightUrl`) it wins over every other bank source.
-   */
-  hindsightBankUrl?: string;
-  /**
-   * Bank selection (ade-config v10): "per_project" derives each Paseo project's
-   * own bank from `projectRootPath` (same bank the interactive session uses);
-   * "shared" keeps every project on `hindsightUrl` isolated by `project:<id>`
-   * tags only.
-   */
-  hindsightBankMode: HindsightBankMode;
-  /**
-   * Paseo project root on the host (never a worktree path). Used to derive the
-   * per-project bank slug and the Graphify `project_path`; absent → shared bank.
+   * Paseo project root on the host (never a worktree path). Decides the project's bank and the
+   * Graphify `project_path`; absent → shared bank.
    */
   projectRootPath?: string;
-  /**
-   * Explicit opt-in: allow ADE to call the non-destructive `update_bank` only
-   * when `get_bank` confirms a valid response with an empty bank. Default false.
-   */
-  hindsightAllowBankInit?: boolean;
-  graphifyEnabled: boolean;
   graphifyUrl: string;
   /** Host→server path mappings for the Graphify `project_path` hint. */
   graphifyPathMappings: GraphifyPathMapping[];
-  scope: MemoryScope;
 }
 
 const MCP_TIMEOUT_MS = 6000;
@@ -341,34 +320,19 @@ export function deriveProjectBankUrl(hindsightUrl: string, slug: string): string
 }
 
 /**
- * Resolve which Hindsight bank a memory config uses, in priority order:
- * 1. `hindsightBankUrl` — explicit user opt-in (ignored when identical to the
- *    shared URL, matching the previous `usesDedicatedHindsightBank` rule);
- * 2. per-project bank — `hindsightBankMode === "per_project"` with a known
- *    `projectRootPath` and a derivable `/mcp/<bank>/` URL. The bank name comes
- *    from the host's project table; a project missing from that table has no
- *    bank (empty URL, which every caller treats as "Hindsight off"). Only a
- *    host without a table falls back to the directory slug;
- * 3. the shared `hindsightUrl`.
+ * Which Hindsight bank a run uses: the project's own one, or the configured `hindsightUrl` when the
+ * project is not known. The bank name comes from the host's project table; a project missing from
+ * that table has no bank (empty URL, which every caller treats as "no Hindsight"). Only a host
+ * without a table falls back to the directory slug.
  */
-export function resolveHindsightBank(
-  memory: ResolvedMemoryConfig,
-): { url: string; source: HindsightBankSource } {
+export function resolveHindsightBank(memory: ResolvedMemoryConfig): { url: string; source: HindsightBankSource } {
   const sharedUrl = memory.hindsightUrl.trim();
-  const userUrl = memory.hindsightBankUrl?.trim();
-  if (userUrl && userUrl !== sharedUrl) return { url: userUrl, source: "user" };
-
-  if (memory.hindsightBankMode === "per_project") {
-    const root = memory.projectRootPath?.trim();
-    if (root) {
-      const found = lookupProjectBank(root);
-      if (found.kind === "unlisted") return { url: "", source: "project" };
-      const bank = found.kind === "bank" ? found.bank : projectBankSlug(path.basename(root));
-      if (bank) {
-        const url = deriveProjectBankUrl(sharedUrl, bank);
-        if (url) return { url, source: "project" };
-      }
-    }
+  const root = memory.projectRootPath?.trim();
+  if (root) {
+    const found = lookupProjectBank(root);
+    if (found.kind === "unlisted") return { url: "", source: "project" };
+    const url = deriveProjectBankUrl(sharedUrl, found.kind === "bank" ? found.bank : projectBankSlug(path.basename(root)));
+    if (url) return { url, source: "project" };
   }
   return { url: sharedUrl, source: "shared" };
 }
@@ -415,75 +379,23 @@ export function mapToGraphifyPath(
   return joined || "/";
 }
 
-/**
- * Resolve the effective memory configuration for a run by merging plugin settings
- * with optional per-run overrides. `graphifyUrl` is normalized on both layers so
- * a stored legacy `/sse` default resolves to the `/mcp` endpoint.
- */
+/** The memory servers from the settings. A stored legacy `/sse` default resolves to the `/mcp` endpoint. */
 export function resolveMemoryConfig(
-  settings: {
-    memoryEnabled: boolean;
-    hindsightEnabled: boolean;
-    hindsightUrl: string;
-    hindsightBankMode?: HindsightBankMode;
-    graphifyEnabled: boolean;
-    graphifyUrl: string;
-    graphifyPathMappings?: GraphifyPathMapping[];
-    memoryScope: MemoryScope;
-  } | null,
-  runOverride?: {
-    enabled?: boolean;
-    hindsightEnabled?: boolean;
-    hindsightUrl?: string;
-    hindsightBankUrl?: string;
-    hindsightBankMode?: HindsightBankMode;
-    hindsightAllowBankInit?: boolean;
-    projectRootPath?: string;
-    graphifyEnabled?: boolean;
-    graphifyUrl?: string;
-    graphifyPathMappings?: GraphifyPathMapping[];
-    scope?: MemoryScope;
-  } | null,
+  settings: { hindsightUrl: string; graphifyUrl: string; graphifyPathMappings?: GraphifyPathMapping[] } | null,
 ): ResolvedMemoryConfig {
-  const base: ResolvedMemoryConfig = {
-    enabled: settings?.memoryEnabled ?? true,
-    hindsightEnabled: settings?.hindsightEnabled ?? true,
-    hindsightUrl: settings?.hindsightUrl ?? "http://localhost:8888/mcp/memory/",
-    hindsightBankMode: settings?.hindsightBankMode ?? "per_project",
-    graphifyEnabled: settings?.graphifyEnabled ?? true,
-    graphifyUrl: normalizeGraphifyUrl(
-      settings?.graphifyUrl ?? "http://localhost:8889/mcp",
-    ),
-    graphifyPathMappings:
-      settings?.graphifyPathMappings ?? DEFAULT_GRAPHIFY_PATH_MAPPINGS,
-    scope: settings?.memoryScope ?? "all_roles",
-  };
-  if (!runOverride) return base;
   return {
-    enabled: runOverride.enabled ?? base.enabled,
-    hindsightEnabled: runOverride.hindsightEnabled ?? base.hindsightEnabled,
-    hindsightUrl: runOverride.hindsightUrl ?? base.hindsightUrl,
-    hindsightBankUrl: runOverride.hindsightBankUrl ?? base.hindsightBankUrl,
-    hindsightBankMode: runOverride.hindsightBankMode ?? base.hindsightBankMode,
-    projectRootPath: runOverride.projectRootPath ?? base.projectRootPath,
-    hindsightAllowBankInit: runOverride.hindsightAllowBankInit ?? base.hindsightAllowBankInit,
-    graphifyEnabled: runOverride.graphifyEnabled ?? base.graphifyEnabled,
-    graphifyUrl: normalizeGraphifyUrl(runOverride.graphifyUrl ?? base.graphifyUrl),
-    graphifyPathMappings: runOverride.graphifyPathMappings ?? base.graphifyPathMappings,
-    scope: runOverride.scope ?? base.scope,
+    hindsightUrl: settings?.hindsightUrl ?? "http://localhost:8888/mcp/memory/",
+    graphifyUrl: normalizeGraphifyUrl(settings?.graphifyUrl ?? "http://localhost:8889/mcp"),
+    graphifyPathMappings: settings?.graphifyPathMappings ?? DEFAULT_GRAPHIFY_PATH_MAPPINGS,
   };
 }
 
-/**
- * Effective Hindsight bank endpoint for a resolved memory config: the explicit
- * `hindsightBankUrl` when set, else the per-project bank derived from
- * `projectRootPath` (per_project mode), else the shared `hindsightUrl`.
- */
+/** Endpoint of the bank a run uses; empty when the project has none. */
 export function resolveHindsightBankUrl(memory: ResolvedMemoryConfig): string {
   return resolveHindsightBank(memory).url;
 }
 
-/** True when the project uses a dedicated bank (explicit URL or per-project) instead of the shared bank. */
+/** True when the project uses its own bank instead of the shared one. */
 export function usesDedicatedHindsightBank(memory: ResolvedMemoryConfig): boolean {
   return resolveHindsightBank(memory).source !== "shared";
 }
@@ -491,21 +403,6 @@ export function usesDedicatedHindsightBank(memory: ResolvedMemoryConfig): boolea
 /** Tag isolating a Paseo project's memories inside the shared Hindsight bank. */
 export function projectMemoryTag(projectId: string): string {
   return `project:${projectId}`;
-}
-
-/**
- * Merge the `project:<projectId>` isolation tag into a tag list (deduplicated,
- * order-preserving). Used on `recall` so shared-bank memories stay
- * attributable to their project.
- */
-export function withProjectMemoryTags(
-  tags: readonly string[] | undefined,
-  projectId: string | null | undefined,
-): string[] {
-  const out = [...(tags ?? [])];
-  const tag = projectId?.trim() ? projectMemoryTag(projectId.trim()) : null;
-  if (tag && !out.includes(tag)) out.push(tag);
-  return out;
 }
 
 /**
@@ -529,34 +426,14 @@ function normalizeMemoryTags(
   return out;
 }
 
-const DEBATE_ROLES = new Set<AgentMemoryRole>(["proposer", "critic"]);
-const EXECUTION_ROLES = new Set<AgentMemoryRole>(["executor", "reviewer"]);
-
-/**
- * Build the mcpServers map to attach to an ADE agent's session config, or undefined
- * when memory integration is disabled or the role is outside the configured scope.
- */
-export function buildAgentMcpServers(
-  memory: ResolvedMemoryConfig | null | undefined,
-  role: AgentMemoryRole,
-): AdeMcpServers | undefined {
-  if (!memory?.enabled) return undefined;
-
-  const inScope =
-    memory.scope === "all_roles" ||
-    (memory.scope === "debate_only" && DEBATE_ROLES.has(role)) ||
-    (memory.scope === "execution_only" && EXECUTION_ROLES.has(role));
-  if (!inScope) return undefined;
-
+/** The memory servers of an ADE agent, or undefined when none is configured. */
+export function buildAgentMcpServers(memory: ResolvedMemoryConfig | null | undefined): AdeMcpServers | undefined {
+  if (!memory) return undefined;
   const servers: AdeMcpServers = {};
   const bankUrl = resolveHindsightBankUrl(memory);
-  if (memory.hindsightEnabled && bankUrl) {
-    servers.hindsight = { type: "http", url: bankUrl };
-  }
-  if (memory.graphifyEnabled && memory.graphifyUrl.trim()) {
-    const url = memory.graphifyUrl.trim();
-    servers.graphify = { type: graphifyTransportFor(url), url };
-  }
+  if (bankUrl) servers.hindsight = { type: "http", url: bankUrl };
+  const graphifyUrl = memory.graphifyUrl.trim();
+  if (graphifyUrl) servers.graphify = { type: graphifyTransportFor(graphifyUrl), url: graphifyUrl };
   return Object.keys(servers).length > 0 ? servers : undefined;
 }
 
@@ -633,9 +510,7 @@ export async function recallMemory(
   query: string,
   options?: { signal?: AbortSignal; projectId?: string | null },
 ): Promise<RecallMemoryResult> {
-  if (!memory.enabled || !memory.hindsightEnabled || !query.trim()) {
-    return { kind: "empty" };
-  }
+  if (!query.trim()) return { kind: "empty" };
   const bank = resolveHindsightBank(memory);
   if (!bank.url) return { kind: "empty" };
   const projectId = options?.projectId?.trim() || null;
@@ -673,7 +548,7 @@ export async function recallMemory(
 }
 
 // ---------------------------------------------------------------------------
-// Hindsight bank inspection & opt-in initialization
+// Hindsight bank inspection & initialization
 // ---------------------------------------------------------------------------
 
 /**
@@ -760,9 +635,8 @@ export async function inspectHindsightBank(
 
 /**
  * Non-destructive bank initialization: calls `update_bank` to record the
- * project's mission/description. Callers must gate this behind
- * `hindsightAllowBankInit === true` AND an `okEmpty` `inspectHindsightBank`
- * outcome — this function performs no checks of its own beyond a non-empty URL.
+ * project's mission/description. Callers must gate this behind an `okEmpty`
+ * `inspectHindsightBank` outcome — this function performs no checks of its own beyond a non-empty URL.
  * It never calls `delete_bank` or `clear_memories`.
  */
 export async function registerHindsightProject(

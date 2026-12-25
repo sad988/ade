@@ -240,7 +240,6 @@ function DesktopCreateTicketModal({
         projectId,
         priority,
         knowledgePaths: [],
-        referenceUrls: [],
         source: "ui",
       });
       return run;

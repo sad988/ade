@@ -45,15 +45,7 @@ function makeRun(cwd: string, overrides: Partial<AdeRun> = {}): AdeRun {
     updatedAt: "2026-12-18T00:00:00.000Z",
     targets: [{ workspaceId: "wks_1", cwd, name: "main", projectName: "p", isGit: false, targetRole: "full" }],
     knowledgePaths: [],
-    referenceUrls: [],
     config: {
-      maxDebateRounds: 2,
-      requirePlanApproval: false,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 5,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -135,13 +127,6 @@ describe("forum data model (REQ-1)", () => {
     await expect(readFile(`${file}.migrated`, "utf8")).resolves.toContain("run_forum");
   });
 
-  it("migrates settings v3 to v4 with scaling defaults", () => {
-    expect(adeSettings.version).toBeGreaterThanOrEqual(4);
-    const migrated = adeSettingsSchema.parse(adeSettings.migrate!({ defaultMaxConcurrentTasks: 2 }, 3));
-    expect(migrated.defaultMaxConcurrentTasks).toBe(2);
-    expect(migrated.defaultScalingMode).toBe("auto");
-    expect(migrated.defaultMaxAutoConcurrency).toBe(6);
-  });
 });
 
 describe("forum debate and human replies (REQ-2, REQ-7)", () => {

@@ -8,7 +8,7 @@ import {
   type WorkspaceTargetInput,
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
-import { type FlowBoard, FlowBoardSchema } from "../../shared/flows";
+import { DEFAULT_PARALLEL, FlowBoardSchema, type FlowCheckStep, type FlowState } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
 import { commitTypeForRun, type ExecFn } from "../continuous-extras";
 import type { AnttConfig } from "../formal";
@@ -101,20 +101,15 @@ export class FlowJob {
   // -------------------------------------------------------------------------
 
   /** Analyses the job and cuts it into flows. */
-  async plan(note: string | undefined, signal: AbortSignal): Promise<void> {
+  async plan(signal: AbortSignal): Promise<void> {
     this.mutate((run) => {
       run.status = "debating";
       run.currentRound = 1;
       markDebate(run, "started", new Date().toISOString());
     });
-    this.store.appendLog(this.runId, "info", note ? "Cắt lại các luồng theo yêu cầu của bạn..." : "Đang so tài liệu với code và cắt công việc thành luồng nhỏ...");
+    this.store.appendLog(this.runId, "info", "Đang so tài liệu với code và cắt công việc thành luồng nhỏ...");
     try {
-      const run = this.run();
-      const plan = await splitJob(await this.context(signal), {
-        note,
-        specOff: run.config.specMode === "off",
-      });
-      this.savePlan(plan);
+      this.savePlan(await splitJob(await this.context(signal)));
     } finally {
       this.mutate((run) => markDebate(run, "finished", new Date().toISOString()));
     }
@@ -122,11 +117,22 @@ export class FlowJob {
 
   private savePlan(plan: FlowPlan & { remarks: string[] }): void {
     const now = new Date().toISOString();
+    const questions = new Map<string, string>();
+    for (const { flow, text } of plan.questions) questions.set(flow, [questions.get(flow), text].filter(Boolean).join("\n\n"));
     this.mutate((run) => {
       run.consensusReached = true;
       run.agreedPlanSummary = planText(plan);
       run.tasksPlan = plan.tasks;
-      run.flows = FlowBoardSchema.parse({ checks: plan.checks, setup: plan.setup, flows: plan.tasks.map(({ id }) => newFlow(id, now)) });
+      run.flows = FlowBoardSchema.parse({
+        checks: plan.checks,
+        setup: plan.setup,
+        parallel: plan.parallel,
+        flows: plan.tasks.map(({ id }): FlowState => {
+          const flow = newFlow(id, now, plan.difficulty.get(id));
+          const question = questions.get(id);
+          return question ? { ...flow, phase: "asking", question: { text: question, askedAt: now } } : flow;
+        }),
+      });
       run.executions = [];
       if (plan.spec) {
         run.spec = {
@@ -140,21 +146,13 @@ export class FlowJob {
         };
       }
     });
-    this.store.appendLog(this.runId, "info", `Đã cắt thành ${plan.tasks.length} luồng.`);
-  }
-
-  /** The person agreed; `selected` leaves out the other flows. */
-  approve(note: string | undefined, selected: readonly string[] | undefined): void {
-    this.mutate((run) => {
-      const board = run.flows;
-      if (!board) return;
-      if (note) board.approvalNote = note;
-      if (!selected?.length) return;
-      run.tasksPlan = run.tasksPlan.filter(({ id }) => selected.includes(id));
-      board.flows = board.flows.filter(({ id }) => selected.includes(id));
-      for (const group of board.checks.groups) group.flows = group.flows.filter((id) => selected.includes(id));
-      board.checks.groups = board.checks.groups.filter(({ flows }) => flows.length > 0);
-    });
+    const hard = [...plan.difficulty.values()].filter((difficulty) => difficulty !== "normal").length;
+    this.store.appendLog(
+      this.runId,
+      "info",
+      `Đã cắt thành ${plan.tasks.length} luồng${hard > 0 ? ` (${hard} luồng khó, được thêm lượt)` : ""}, tối đa ${plan.parallel} agent làm cùng lúc${questions.size > 0 ? `; ${questions.size} luồng đợi bạn trả lời` : ""}.`,
+    );
+    for (const [flowId, question] of questions) this.ask(flowId, question);
   }
 
   // -------------------------------------------------------------------------
@@ -238,7 +236,7 @@ export class FlowJob {
       this.usePlace(target, { ...here, own: true }, undefined);
       return { ...here, own: true };
     }
-    if (!target.isGit || !run.config.autoCreateWorktree) {
+    if (!target.isGit) {
       this.usePlace(target, { ...here, own: false }, undefined);
       return { ...here, own: false };
     }
@@ -285,14 +283,11 @@ export class FlowJob {
   private async context(signal: AbortSignal): Promise<FlowContext> {
     const run = this.run();
     const { formalDir } = await this.host.antt(null);
-    const { config } = run;
-    const maxAgents = config.scalingMode === "fixed" ? (config.maxConcurrentTasks ?? 6) : (config.maxAutoConcurrency ?? 6);
     return createContext(this.deps(signal), {
       signal,
-      formal: config.verification?.mode === "antt",
+      formal: run.config.verification?.mode === "antt",
       formalDir: modelDirectory(formalDir),
-      maxRounds: config.maxDebateRounds,
-      maxAgents,
+      maxAgents: run.flows?.parallel ?? DEFAULT_PARALLEL,
     });
   }
 
@@ -401,33 +396,17 @@ export class FlowJob {
   }
 }
 
-/** The text of the plan gate. */
-export function planGateSummary(run: AdeRun): string {
-  const board: FlowBoard | undefined = run.flows;
-  if (!board) return run.agreedPlanSummary;
-  const flows = run.tasksPlan.map((task) => {
-    const after = task.dependsOn.length > 0 ? ` · sau ${task.dependsOn.join(", ")}` : "";
-    return `- **${task.id} · ${task.title}**${after}\n  ${task.description.split("\n")[0]}\n  File: ${(task.files ?? []).join(", ")}`;
-  });
-  const command = ({ name, argv, cwd }: FlowBoard["checks"]["final"][number]) => `${name}: \`${argv.join(" ")}\`${cwd ? ` (trong ${cwd})` : ""}`;
-  return [
-    run.agreedPlanSummary,
-    `## ${flows.length} luồng\n${flows.join("\n")}`,
-    `## Cách test\nTest contract (2 đến 3 luồng một lượt):\n${board.checks.groups.map((group) => `- ${group.flows.join(", ")}: ${[...group.build, group.test].map(command).join("; ")}`).join("\n")}\n\nTest cuối, một lần khi mọi luồng đã đạt:\n${board.checks.final.map((step) => `- ${command(step)}`).join("\n")}`,
-    board.setup ? `## Chuẩn bị môi trường\n${board.setup}` : "",
-    run.config.verification?.mode === "antt" ? "" : "⚠ AnTT đang tắt: contract không được chứng minh.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function planText({ summary, questions, alreadyDone, remarks }: FlowPlan & { remarks: string[] }): string {
+function planText({ summary, questions, alreadyDone, remarks, checks, setup }: FlowPlan & { remarks: string[] }): string {
   const list = (title: string, items: readonly string[]) => (items.length > 0 ? `## ${title}\n${items.map((item) => `- ${item}`).join("\n")}` : "");
+  const command = ({ name, argv, cwd }: FlowCheckStep) => `${name}: \`${argv.join(" ")}\`${cwd ? ` (trong ${cwd})` : ""}`;
   return [
     summary,
-    list("Câu hỏi cần bạn trả lời (ghi vào ô ghi chú khi duyệt)", questions),
+    list("Câu hỏi cho bạn", questions.map(({ flow, text }) => `${flow}: ${text}`)),
     list("Đã đúng sẵn, không làm lại", alreadyDone),
     list("Lưu ý khi kiểm tra cách cắt", remarks),
+    list("Test contract, 2 đến 3 luồng một lượt", checks.groups.map((group) => `${group.flows.join(", ")}: ${[...group.build, group.test].map(command).join("; ")}`)),
+    list("Test cuối, một lần khi mọi luồng đã đạt", checks.final.map(command)),
+    setup ? `## Chuẩn bị môi trường\n${setup}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");

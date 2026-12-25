@@ -17,13 +17,13 @@ import { adeSettings } from "../../shared/settings";
  *   endpoint; every other URL is unchanged, and the transport after
  *   normalization is http for legacy URLs and sse for non-legacy /sse URLs.
  * - FP-2 `recall-tags-iff-shared-and-project`: resolveHindsightBank picks
- *   user → project → shared, and recallMemory sends the project:<id> tag if
+ *   project → shared, and recallMemory sends the project:<id> tag if
  *   and only if the source is shared and a projectId exists.
  */
 
 function memoryWith(patch: Partial<ResolvedMemoryConfig>): ResolvedMemoryConfig {
   return {
-    ...resolveMemoryConfig(null, null),
+    ...resolveMemoryConfig(null),
     ...patch,
   };
 }
@@ -104,29 +104,16 @@ describe("FP-2 recall-tags-iff-shared-and-project", () => {
     return derivable ? "http://localhost:8888/mcp/memory/" : "http://localhost:8888/";
   }
 
-  it("source = user if userUrlSet; project if per_project+root+derivable; else shared", () => {
-    for (const userUrlSet of [true, false]) {
-      for (const sharedMode of [true, false]) {
-        for (const projectRootKnown of [true, false]) {
-          for (const derivable of [true, false]) {
-            const memory = memoryWith({
-              hindsightUrl: bankUrlFor(derivable),
-              hindsightBankMode: sharedMode ? "shared" : "per_project",
-              projectRootPath: projectRootKnown ? "/home/u/projects/TCI_CLM" : undefined,
-              hindsightBankUrl: userUrlSet ? "http://bank:7777/mcp/x/" : undefined,
-            });
-            const { source } = resolveHindsightBank(memory);
-            const expected = userUrlSet
-              ? "user"
-              : !sharedMode && projectRootKnown && derivable
-                ? "project"
-                : "shared";
-            expect(
-              source,
-              `user=${userUrlSet} shared=${sharedMode} root=${projectRootKnown} derivable=${derivable}`,
-            ).toBe(expected);
-          }
-        }
+  it("source = project if root+derivable; else shared", () => {
+    for (const projectRootKnown of [true, false]) {
+      for (const derivable of [true, false]) {
+        const memory = memoryWith({
+          hindsightUrl: bankUrlFor(derivable),
+          projectRootPath: projectRootKnown ? "/home/u/projects/TCI_CLM" : undefined,
+        });
+        expect(resolveHindsightBank(memory).source, `root=${projectRootKnown} derivable=${derivable}`).toBe(
+          projectRootKnown && derivable ? "project" : "shared",
+        );
       }
     }
   });
@@ -158,33 +145,23 @@ describe("FP-2 recall-tags-iff-shared-and-project", () => {
       }),
     );
 
-    for (const userUrlSet of [true, false]) {
-      for (const sharedMode of [true, false]) {
-        for (const projectRootKnown of [true, false]) {
-          for (const projectIdPresent of [true, false]) {
-            seen.length = 0;
-            const memory = memoryWith({
-              hindsightUrl: bankUrlFor(true),
-              hindsightBankMode: sharedMode ? "shared" : "per_project",
-              projectRootPath: projectRootKnown ? "/home/u/projects/TCI_CLM" : undefined,
-              hindsightBankUrl: userUrlSet ? "http://bank:7777/mcp/x/" : undefined,
-            });
-            await recallMemory(memory, "q", {
-              projectId: projectIdPresent ? "proj-1" : null,
-            });
-            const call = seen[0];
-            expect(call, "recall call recorded").toBeDefined();
-            const hasTags =
-              Array.isArray(call!.args.tags) && (call!.args.tags as string[]).length > 0;
-            const source = resolveHindsightBank(memory).source;
-            const label = `user=${userUrlSet} shared=${sharedMode} root=${projectRootKnown} projectId=${projectIdPresent}`;
-            // tags iff shared && projectIdPresent — user and project banks never carry them.
-            expect(hasTags, label).toBe(source === "shared" && projectIdPresent);
-            if (hasTags) {
-              expect(call!.args.tags).toEqual(["project:proj-1"]);
-            }
-          }
-        }
+    for (const projectRootKnown of [true, false]) {
+      for (const projectIdPresent of [true, false]) {
+        seen.length = 0;
+        const memory = memoryWith({
+          hindsightUrl: bankUrlFor(true),
+          projectRootPath: projectRootKnown ? "/home/u/projects/TCI_CLM" : undefined,
+        });
+        await recallMemory(memory, "q", {
+          projectId: projectIdPresent ? "proj-1" : null,
+        });
+        const call = seen[0];
+        expect(call, "recall call recorded").toBeDefined();
+        const { source } = resolveHindsightBank(memory);
+        // A project bank never carries the tag.
+        expect(call!.args.tags, `root=${projectRootKnown} projectId=${projectIdPresent}`).toEqual(
+          source === "shared" && projectIdPresent ? ["project:proj-1"] : undefined,
+        );
       }
     }
   });

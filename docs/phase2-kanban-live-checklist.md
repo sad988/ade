@@ -1,5 +1,8 @@
 # Phase 2 Kanban — live-app verification checklist
 
+> Written for settings v9. Gate policies, reference URLs, debate, execution, scan and memory options left the project
+> configuration in settings v14, so item 4 no longer applies and items that set them need only documents and models.
+
 This checklist covers what the automated tests cannot prove: a real Paseo app, real providers,
 real Hindsight/Graphify endpoints, a real daemon restart, and the Vietnamese Kanban UI. It
 follows the format of `docs/formal-verification-live-checklist.md` and

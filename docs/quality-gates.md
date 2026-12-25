@@ -148,14 +148,9 @@ finding no flow caused waits for a person at the final gate. Each result is post
 - **No final gate** (`requireFinalApproval` off): the run is `completed` only
   when it is green; otherwise it is `failed` — a
   failed gate is never silently accepted or committed.
-- **Final-gate timeout**: with `onFinalTimeout: auto_approve`, a timeout while
-  `¬gatesOk` does **not** auto-approve — the gate keeps waiting and a
-  notification is sent (the same check applies when a persisted gate re-opens
-  after a restart). A person can still approve explicitly; that is the only way
-  a failed gate reaches a commit.
-- **Auto-approve-if-green** (gate policies `review_plan`/`auto_if_green`)
-  already uses `isRunGreen`, so a failed gate blocks it.
-- **`deliver()`**: with `deliveryMode: commit`, a `completed` run is committed
+- **Acceptance** uses `isRunGreen`, so a failed gate makes ADE ask a person. Only that person's approval
+  brings a failed gate to a commit.
+- **`deliver()`**: a `completed` run is committed
   only when `deliveryAllowed` — `gatesOk`, **or** the last final-gate decision
   was a *person's* `approved` (auto-approvals never count). Otherwise each
   delivery entry is recorded `skipped: "quality gate failed and no person

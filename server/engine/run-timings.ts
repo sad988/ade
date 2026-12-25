@@ -3,15 +3,6 @@ import type { AdeRun, RunTimings } from "../../shared/contracts";
 // Each function mutates `run.timings` (creating it) and is called inside store.mutate.
 // `now` is an ISO timestamp. All of them tolerate restarts and repeated calls.
 
-interface WindowKeys {
-  start: "debateStartedAt" | "planGateRequestedAt";
-  end: "debateFinishedAt" | "planGateResolvedAt";
-  total: "debateMs" | "planGateWaitMs";
-}
-
-const DEBATE: WindowKeys = { start: "debateStartedAt", end: "debateFinishedAt", total: "debateMs" };
-const PLAN_GATE: WindowKeys = { start: "planGateRequestedAt", end: "planGateResolvedAt", total: "planGateWaitMs" };
-
 /** Never negative; null when either timestamp is missing or unparseable. */
 function elapsedMs(from: string | undefined, to: string): number | null {
   const ms = Date.parse(to) - Date.parse(from ?? "");
@@ -23,25 +14,19 @@ function timingsOf(run: AdeRun): RunTimings {
   return run.timings;
 }
 
-/** A window is open while its start is set and its end is not; opening it again restarts it. */
-function openWindow(run: AdeRun, keys: WindowKeys, now: string): void {
+/** Cutting the job up; starting again after a restart starts a new window and keeps the total. */
+export function markDebate(run: AdeRun, event: "started" | "finished", now: string): void {
   if (Number.isNaN(Date.parse(now))) return;
   const timings = timingsOf(run);
-  timings[keys.start] = now;
-  delete timings[keys.end];
-}
-
-function closeWindow(run: AdeRun, keys: WindowKeys, now: string): void {
-  const timings = run.timings;
-  if (!timings || timings[keys.end]) return;
-  const ms = elapsedMs(timings[keys.start], now);
-  if (ms === null) return;
-  timings[keys.end] = now;
-  timings[keys.total] = (timings[keys.total] ?? 0) + ms;
-}
-
-export function markDebate(run: AdeRun, event: "started" | "finished", now: string): void {
-  (event === "started" ? openWindow : closeWindow)(run, DEBATE, now);
+  if (event === "started") {
+    timings.debateStartedAt = now;
+    delete timings.debateFinishedAt;
+    return;
+  }
+  const ms = elapsedMs(timings.debateStartedAt, now);
+  if (timings.debateFinishedAt || ms === null) return;
+  timings.debateFinishedAt = now;
+  timings.debateMs = (timings.debateMs ?? 0) + ms;
 }
 
 /** Add one finished agent turn (wall time) to its role's total. */
@@ -56,10 +41,6 @@ export function addDebateTurn(
   const timings = timingsOf(run);
   const key = `${role}Ms` as const;
   timings[key] = (timings[key] ?? 0) + ms;
-}
-
-export function markPlanGate(run: AdeRun, event: "requested" | "resolved", now: string): void {
-  (event === "requested" ? openWindow : closeWindow)(run, PLAN_GATE, now);
 }
 
 const minutes = (ms: number): string => (ms / 60_000).toFixed(1).replace(".", ",");
@@ -81,10 +62,7 @@ export function markFirstCode(run: AdeRun, now: string): string | null {
     ...labelled("Critic", timings.criticMs),
   ].join("; ");
   const debate = labelled("cắt luồng", timings.debateMs)[0] ?? (roles ? "tranh luận" : "");
-  const parts = [
-    ...(debate ? [roles ? `${debate} (${roles})` : debate] : []),
-    ...labelled("chờ duyệt", timings.planGateWaitMs),
-  ].join(", ");
+  const parts = debate ? (roles ? `${debate} (${roles})` : debate) : "";
   const head = total === null ? "Bắt đầu code" : `Bắt đầu code sau ${minutes(total)} phút`;
   return `${head}${parts ? `: ${parts}` : ""}.`;
 }

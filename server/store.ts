@@ -42,7 +42,13 @@ export const MAX_SETUP_SESSIONS = 20;
 const PERSIST_RETRY_MS = 5_000;
 
 const ACTIVE_STATUSES = new Set<AdeRun["status"]>(["queued", "reading_docs", "debating", "executing"]);
-const GATE_STATUSES = new Set<AdeRun["status"]>(["awaiting_plan_approval", "awaiting_final_approval"]);
+const GATE_STATUSES = new Set<AdeRun["status"]>(["awaiting_final_approval"]);
+
+/** Older versions asked for approval of the list of flows; such a run goes on with its flows. */
+function withoutPlanGate(item: unknown): unknown {
+  const run = item as { status?: unknown } | null;
+  return run?.status === "awaiting_plan_approval" ? { ...run, status: "executing", pendingGate: null } : item;
+}
 export const TERMINAL_RUN_STATUSES = new Set<AdeRun["status"]>(["completed", "failed", "canceled"]);
 
 export interface QueueMeta {
@@ -74,7 +80,6 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
     targetCount: run.targets.length,
     targetNames: run.targets.map((t) => `${t.projectName}/${t.name}`),
     currentRound: run.currentRound,
-    maxRounds: run.config.maxDebateRounds,
     consensusReached: run.consensusReached,
     taskCount: run.executions.length > 0 ? run.executions.length : run.tasksPlan.length,
     completedTaskCount,
@@ -87,7 +92,6 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
       ? {
           priority: run.intake.priority,
           intakeSource: run.intake.source,
-          ...(run.intake.gatePolicy ? { gatePolicy: run.intake.gatePolicy } : {}),
           queuedAt: run.intake.queuedAt,
           ...(run.intake.queueOrder ? { queueOrder: run.intake.queueOrder } : {}),
         }
@@ -200,7 +204,7 @@ export class AdeRunStore {
 
     const now = new Date().toISOString();
     for (const item of loaded) {
-      const res = AdeRunSchema.safeParse(item);
+      const res = AdeRunSchema.safeParse(withoutPlanGate(item));
       if (!res.success) continue;
       const run = res.data;
       if (!run.forum) run.forum = { threads: [], posts: [] };

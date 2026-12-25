@@ -26,7 +26,6 @@ import {
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
-import { GATE_POLICY_OPTIONS } from "../lib/queue-helpers";
 import {
   pipelineStagesForRun,
   type PipelineStage,
@@ -112,7 +111,6 @@ const PIPELINE_STAGE_STATUS_LABELS: Record<PipelineStageStatus, string> = {
   done: "Xong",
   active: "Đang chạy",
   pending: "Chờ",
-  skipped: "Bỏ qua",
   failed: "Lỗi",
   canceled: "Đã hủy",
 };
@@ -126,8 +124,7 @@ function pipelineStageTone(status: PipelineStageStatus): UiTone {
 
 function PipelineStepper({ stages, theme }: { stages: PipelineStage[]; theme: Theme }) {
   const smSize = theme.fontSize?.sm ?? 12;
-  const required = stages.filter((stage) => stage.status !== "skipped");
-  const doneCount = required.filter((stage) => stage.status === "done").length;
+  const doneCount = stages.filter((stage) => stage.status === "done").length;
 
   return (
     <View
@@ -143,7 +140,7 @@ function PipelineStepper({ stages, theme }: { stages: PipelineStage[]; theme: Th
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
         <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "800" }}>Tiến trình</Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          {doneCount}/{required.length} giai đoạn
+          {doneCount}/{stages.length} giai đoạn
         </Text>
       </View>
       <ScrollView
@@ -158,7 +155,7 @@ function PipelineStepper({ stages, theme }: { stages: PipelineStage[]; theme: Th
           const connectorColor = previous
             ? toneColors(theme, pipelineStageTone(previous.status)).border
             : theme.colors.border;
-          const muted = stage.status === "pending" || stage.status === "skipped";
+          const muted = stage.status === "pending";
           return (
             <View key={stage.id} style={{ flexDirection: "row", alignItems: "flex-start" }}>
               {index > 0 ? (
@@ -189,66 +186,6 @@ function PipelineStepper({ stages, theme }: { stages: PipelineStage[]; theme: Th
         })}
       </ScrollView>
     </View>
-  );
-}
-
-function PlanTaskRow({
-  task,
-  checked,
-  theme,
-  onToggle,
-}: {
-  task: WorkspaceTaskPlan;
-  checked: boolean;
-  theme: Theme;
-  onToggle: () => void;
-}) {
-  const smSize = theme.fontSize?.sm ?? 12;
-  const badges = [
-    task.dependsOn.length > 0 ? `sau ${task.dependsOn.join(", ")}` : null,
-    task.files?.length ? `${task.files.length} file` : null,
-  ].filter((badge) => badge !== null);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected: checked }}
-      onPress={onToggle}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: spacing.sm,
-        padding: spacing.sm,
-        borderRadius: radius.md,
-        backgroundColor: theme.colors.surface0,
-        borderWidth: 1,
-        borderColor: checked ? theme.colors.accent : theme.colors.border,
-        borderLeftWidth: rail.width,
-        borderLeftColor: checked ? theme.colors.accent : theme.colors.border,
-        opacity: pressed ? 0.85 : 1,
-      })}
-    >
-      <Icon
-        name={checked ? "CheckCircle2" : "Circle"}
-        size={16}
-        color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
-      />
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-          {task.id} · {task.title}
-        </Text>
-        <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          {task.description}
-        </Text>
-        {badges.length > 0 ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-            {badges.map((badge) => (
-              <StatusBadge key={badge} label={badge} tone="neutral" theme={theme} />
-            ))}
-          </View>
-        ) : null}
-      </View>
-    </Pressable>
   );
 }
 
@@ -619,8 +556,6 @@ export function RunDetailView({
     (run.forum?.posts.length ?? 0) > 0 || !isTerminalRunStatus(run.status) ? "forum" : "debate",
   );
   const [gateNote, setGateNote] = useState("");
-  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
-  const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
   const [logLevelFilter, setLogLevelFilter] = useState<LogLevelFilter>("all");
 
   const listRuns = useRpc(listRunsRpc);
@@ -636,25 +571,6 @@ export function RunDetailView({
   });
 
   useEffect(() => {
-    setSelectedTaskIds(run.tasksPlan.map((t) => t.id));
-  }, [run.id, run.tasksPlan]);
-
-  useEffect(() => {
-    const expiresAt = run.pendingGate?.expiresAt;
-    if (!expiresAt) {
-      setRemainingSeconds(null);
-      return;
-    }
-    const update = () => {
-      const diff = Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1000));
-      setRemainingSeconds(diff);
-    };
-    update();
-    const timer = setInterval(update, 1000);
-    return () => clearInterval(timer);
-  }, [run.pendingGate?.expiresAt]);
-
-  useEffect(() => {
     if (run.status === "executing" || run.status === "awaiting_final_approval") {
       // The forum already follows execution live; only jump away from the debate tab.
       setActiveTab((prev) => (prev === "debate" ? "execution" : prev));
@@ -667,14 +583,10 @@ export function RunDetailView({
         runId: run.id,
         decision,
         note: gateNote.trim() || undefined,
-        selectedTaskIds:
-          run.pendingGate?.kind === "plan" && selectedTaskIds.length > 0
-            ? selectedTaskIds
-            : undefined,
       }),
     onSuccess: (_res, decision) => {
       setGateNote("");
-      toast.show(`Đã gửi quyết định: ${decision === "approve" ? "Duyệt" : decision === "revise" ? "Yêu cầu sửa" : "Hủy"}`, { variant: "success" });
+      toast.show(`Đã gửi quyết định: ${decision === "approve" ? "Nhận kết quả" : decision === "revise" ? "Yêu cầu sửa" : "Hủy"}`, { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -728,12 +640,6 @@ export function RunDetailView({
     logLevelFilter === "all" ? run.logs : run.logs.filter((entry) => entry.level === logLevelFilter);
   const warnLogCount = run.logs.filter((entry) => entry.level === "warn").length;
   const errorLogCount = run.logs.filter((entry) => entry.level === "error").length;
-
-  const toggleTaskSelected = (taskId: string) => {
-    setSelectedTaskIds((prev) =>
-      prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId],
-    );
-  };
 
   return (
     <ScrollView
@@ -849,7 +755,6 @@ export function RunDetailView({
                   ? `Xếp hàng từ ${INTAKE_SOURCE_LABELS[run.intake.source] ?? run.intake.source.replace(/_/g, " ")}${run.intake.submittedBy ? ` bởi ${run.intake.submittedBy}` : ""} (${formatTimestamp(run.intake.queuedAt)})`
                   : null,
                 run.intake ? `độ ưu tiên ${run.intake.priority}` : null,
-                run.intake?.gatePolicy ? `chế độ duyệt ${GATE_POLICY_OPTIONS.find((o) => o.value === run.intake?.gatePolicy)?.label ?? run.intake.gatePolicy}` : null,
                 run.startedAt ? `bắt đầu ${formatTimestamp(run.startedAt)}` : run.status === "queued" ? "đang chờ lượt trống" : null,
                 run.resumeCount ? `tiếp tục ${run.resumeCount}× sau khi khởi động lại` : null,
                 run.interruptedAt ? "bị gián đoạn — đang tiếp tục" : null,
@@ -1136,53 +1041,23 @@ export function RunDetailView({
                 }}
               >
                 <Icon
-                  name={run.pendingGate.kind === "plan" ? "ListChecks" : "ShieldCheck"}
+                  name="ShieldCheck"
                   size={18}
                   color={theme.colors.statusWarning}
                 />
               </View>
               <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "800", flexShrink: 1 }}>
-                {run.pendingGate.kind === "plan"
-                  ? "Duyệt danh sách luồng trước khi làm"
-                  : "Duyệt kết quả trước khi hoàn thành"}
+                ADE cần bạn quyết định về kết quả
               </Text>
             </View>
-            {remainingSeconds !== null ? (
-              <StatusBadge
-                label={`${run.pendingGate.timeoutAction === "cancel" ? "Tự động hủy" : "Tự động tiếp tục"} sau ${String(Math.floor(remainingSeconds / 60)).padStart(2, "0")}:${String(remainingSeconds % 60).padStart(2, "0")}`}
-                tone="warning"
-                theme={theme}
-              />
-            ) : null}
           </View>
           <Markdown>{run.pendingGate.summary}</Markdown>
-
-          {run.pendingGate.kind === "plan" && run.tasksPlan.length > 0 ? (
-            <View style={{ gap: spacing.xs }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                Chọn luồng để làm ({selectedTaskIds.length}/{run.tasksPlan.length}):
-              </Text>
-              {run.tasksPlan.map((task) => (
-                <PlanTaskRow
-                  key={task.id}
-                  task={task}
-                  checked={selectedTaskIds.includes(task.id)}
-                  theme={theme}
-                  onToggle={() => toggleTaskSelected(task.id)}
-                />
-              ))}
-            </View>
-          ) : null}
 
           <TextInput
             value={gateNote}
             onChangeText={setGateNote}
             multiline
-            placeholder={
-              run.pendingGate.kind === "plan"
-                ? "Trả lời các câu hỏi ở trên, hoặc nói cần cắt lại thế nào…"
-                : "Góp ý hoặc hướng dẫn chỉnh sửa (tùy chọn)…"
-            }
+            placeholder="Cần sửa gì (nếu chọn sửa thêm)…"
             placeholderTextColor={theme.colors.foregroundMuted}
             style={{
               backgroundColor: theme.colors.surface0,
@@ -1198,7 +1073,7 @@ export function RunDetailView({
 
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
             <ActionButton
-              label={run.pendingGate.kind === "plan" ? "Duyệt và làm" : "Duyệt và hoàn thành"}
+              label="Nhận kết quả"
               icon="Check"
               variant="primary"
               compact
@@ -1207,7 +1082,7 @@ export function RunDetailView({
               onPress={() => approveMutation.mutate("approve")}
             />
             <ActionButton
-              label="Yêu cầu sửa"
+              label="Sửa thêm"
               icon="RotateCcw"
               variant="secondary"
               compact
@@ -1403,7 +1278,7 @@ export function RunDetailView({
           {run.gateHistory.length > 0 ? (
             <View style={{ gap: 6 }}>
               <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>
-                Lịch sử cổng duyệt ({run.gateHistory.length})
+                Lịch sử quyết định ({run.gateHistory.length})
               </Text>
               {run.gateHistory.map((gate, idx) => (
                 <View

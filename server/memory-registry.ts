@@ -1,9 +1,7 @@
 import path from "node:path";
-import type { MemoryRunConfig, ProjectPrefs } from "../shared/contracts";
-import { projectPrefsToRunConfig } from "./config-resolver";
+import type { ProjectPrefs } from "../shared/contracts";
 import {
   inspectHindsightBank,
-  normalizeGraphifyUrl,
   registerHindsightProject,
   resolveHindsightBankUrl,
   resolveMemoryConfig,
@@ -18,6 +16,7 @@ import type {
   ProjectMemoryStatus,
   ProjectMemoryStatusStore,
 } from "./memory-status-store";
+import { type MemoryNote, provisionProjectMemory } from "./memory-provision";
 import type { ProjectPrefsStore } from "./project-prefs";
 import { detectWorkspaceSignals } from "./workspace-profiles";
 
@@ -31,7 +30,7 @@ export interface HindsightEnsureResult {
   bankUrl: string;
   sharedBank: boolean;
   bankCheck?: HindsightBankCheck;
-  /** True iff `hindsightAllowBankInit === true` AND get_bank returned okEmpty. */
+  /** True iff get_bank returned okEmpty. */
   updateBank: boolean;
   /** Whether the bank is usable for this project (non-blocking either way). */
   retain: boolean;
@@ -48,14 +47,13 @@ export interface HindsightEnsureResult {
  * Ensure a project's Hindsight memory is usable, following the proved FP-3
  * call order: `get_bank` → decide → optional non-destructive `update_bank`.
  *
- * - The bank comes from `resolveHindsightBank`: explicit `hindsightBankUrl` →
- *   per-project bank derived from `projectRootPath` (per_project mode) → the
- *   shared `hindsightUrl`. `project:<projectId>` tags apply on the shared bank
- *   only.
- * - `update_bank` is emitted if and only if `hindsightAllowBankInit === true`
- *   AND `get_bank` returned `okEmpty` (a confirmed valid response with empty
- *   `name` and `mission`). It is never emitted on `error`, `unknownShape`, or
- *   `okWithMission`, and `delete_bank`/`clear_memories` are never called.
+ * - The bank comes from `resolveHindsightBank`: the project's own bank, or the
+ *   shared `hindsightUrl` when the project is not known. `project:<projectId>`
+ *   tags apply on the shared bank only.
+ * - `update_bank` is emitted if and only if `get_bank` returned `okEmpty` (a
+ *   confirmed valid response with empty `name` and `mission`). It is never
+ *   emitted on `error`, `unknownShape`, or `okWithMission`, and
+ *   `delete_bank`/`clear_memories` are never called.
  * - Every outcome is non-blocking: the result always reports a status and
  *   `ticketFailed` is always false.
  */
@@ -77,7 +75,7 @@ export async function ensureHindsightMemory(
   };
 
   if (!bankUrl) {
-    return { ...base, status: "skipped", detail: "No Hindsight URL configured." };
+    return { ...base, status: "skipped", detail: "Dự án chưa có bank Hindsight." };
   }
 
   const check = await inspectHindsightBank(bankUrl, options);
@@ -88,13 +86,6 @@ export async function ensureHindsightMemory(
       // Existing bank (shared or dedicated) keeps working untouched.
       return { ...withCheck, retain: true, status: "ready" };
     case "okEmpty": {
-      if (memory.hindsightAllowBankInit !== true) {
-        return {
-          ...withCheck,
-          status: "skipped",
-          detail: "Bank is empty and bank initialization is not enabled for this project.",
-        };
-      }
       const ok = await registerHindsightProject(bankUrl, project, options);
       if (!ok) {
         return {
@@ -171,13 +162,8 @@ export interface GraphifyInspection {
 export async function inspectGraphify(options: {
   rootDirs?: readonly (string | null | undefined)[];
   endpointUrl?: string | null;
-  enabled?: boolean;
   signal?: AbortSignal;
 }): Promise<GraphifyInspection> {
-  if (options.enabled === false) {
-    return { status: "missing", hint: "Graphify is disabled in this project's memory settings." };
-  }
-
   for (const dir of options.rootDirs ?? []) {
     if (!dir?.trim()) continue;
     const signals = await detectWorkspaceSignals(dir).catch(() => null);
@@ -239,11 +225,7 @@ export interface ProjectMemoryContext {
 
 type MemorySettingsInput = Parameters<typeof resolveMemoryConfig>[0];
 
-/**
- * Resolve the effective memory configuration for a project lookup: project
- * prefs (all six groups already flattened into run-config overrides) merged
- * over global settings via `resolveMemoryConfig`.
- */
+/** The memory of a project: the servers of the settings plus the project root that decides its bank and graph. */
 export function resolveProjectMemoryContext(
   prefs: ProjectPrefsStore,
   settings: MemorySettingsInput,
@@ -263,8 +245,7 @@ export function resolveProjectMemoryContext(
     return { error: "projectId or rootPath is required." };
   }
 
-  const overrides = pref ? projectPrefsToRunConfig(pref) : null;
-  const memory = resolveMemoryConfig(settings, overrides?.memory ?? null);
+  const memory = resolveMemoryConfig(settings);
   // The project root (prefs first, then the lookup path) drives the
   // per-project bank slug and the Graphify path mapping — never a worktree.
   // An empty-string rootPath counts as absent and falls through, and a
@@ -290,33 +271,23 @@ export function resolveProjectMemoryContext(
 /** Shape echoed back to the UI so the panel can show the effective config. */
 export function memoryConfigEcho(memory: ResolvedMemoryConfig) {
   return {
-    enabled: memory.enabled,
-    hindsightEnabled: memory.hindsightEnabled,
     hindsightUrl: memory.hindsightUrl,
     bankUrl: resolveHindsightBankUrl(memory),
     sharedBank: !usesDedicatedHindsightBank(memory),
-    hindsightAllowBankInit: memory.hindsightAllowBankInit === true,
-    graphifyEnabled: memory.graphifyEnabled,
     graphifyUrl: memory.graphifyUrl,
-    scope: memory.scope,
   };
 }
 
 export interface EnsureProjectMemoryDeps {
   prefs: ProjectPrefsStore;
   statusStore: ProjectMemoryStatusStore;
+  /** Creates what the project is missing first; tests inject a fake. */
+  provision?: (projectRoot: string) => Promise<MemoryNote[]>;
 }
 
 export interface EnsureProjectMemoryInput extends ProjectMemoryLookup {
   /** Extra workspace roots to probe for a local graphify graph. */
   rootDirs?: string[];
-  /**
-   * The run's merged memory config (job > template > project > global already
-   * resolved into `run.config.memory`). Layered over the project-prefs-resolved
-   * config so per-job/template overrides (e.g. `hindsightEnabled: false`,
-   * `hindsightBankUrl`, `hindsightAllowBankInit`) are honored by the probe.
-   */
-  memoryOverride?: MemoryRunConfig | null;
 }
 
 export interface EnsureProjectMemoryResult {
@@ -334,8 +305,8 @@ const HINDSIGHT_INIT: Record<HindsightEnsureStatus, ProjectHindsightStatus["init
 };
 
 /**
- * Probe Hindsight (`get_bank` → optional guarded `update_bank`) and Graphify
- * for a project, persist the results into the memory status store, and return
+ * Create the bank entry and code graph a project is missing, probe Hindsight
+ * (`get_bank` → `update_bank` on an empty bank) and Graphify, persist the results into the memory status store, and return
  * the fresh status. Never throws for unreachable endpoints and never fails a
  * ticket: every probe degrades to a recorded status.
  */
@@ -348,61 +319,24 @@ export async function ensureProjectMemory(
   const ctx = resolveProjectMemoryContext(deps.prefs, settings, input);
   if ("error" in ctx) return ctx;
 
-  const { projectId, pref } = ctx;
-  // The run's own memory config wins per-field over the project-resolved one;
-  // for prepareJob runs it already contains the project layer merged in.
-  const override = input.memoryOverride ?? null;
-  const memory: ResolvedMemoryConfig = override
-    ? {
-        enabled: override.enabled ?? ctx.memory.enabled,
-        hindsightEnabled: override.hindsightEnabled ?? ctx.memory.hindsightEnabled,
-        hindsightUrl: override.hindsightUrl ?? ctx.memory.hindsightUrl,
-        hindsightBankUrl: override.hindsightBankUrl ?? ctx.memory.hindsightBankUrl,
-        hindsightBankMode: override.hindsightBankMode ?? ctx.memory.hindsightBankMode,
-        projectRootPath: ctx.memory.projectRootPath,
-        hindsightAllowBankInit:
-          override.hindsightAllowBankInit ?? ctx.memory.hindsightAllowBankInit,
-        graphifyEnabled: override.graphifyEnabled ?? ctx.memory.graphifyEnabled,
-        graphifyUrl: normalizeGraphifyUrl(override.graphifyUrl ?? ctx.memory.graphifyUrl),
-        graphifyPathMappings: ctx.memory.graphifyPathMappings,
-        scope: override.scope ?? ctx.memory.scope,
-      }
-    : ctx.memory;
+  const { projectId, pref, memory } = ctx;
+  const notes = memory.projectRootPath ? await (deps.provision ?? provisionProjectMemory)(memory.projectRootPath) : [];
   const now = new Date().toISOString();
 
-  let hindsight: ProjectHindsightStatus | undefined;
-  let hindsightResult: HindsightEnsureResult | null = null;
-  if (memory.enabled && memory.hindsightEnabled) {
-    hindsightResult = await ensureHindsightMemory(
-      memory,
-      { projectId, projectName: pref?.projectName },
-      options,
-    );
-    hindsight = {
-      bankUrl: hindsightResult.bankUrl,
-      sharedBank: hindsightResult.sharedBank,
-      bankCheck: hindsightResult.bankCheck,
-      init: HINDSIGHT_INIT[hindsightResult.status],
-      checkedAt: now,
-      note: hindsightResult.detail,
-    };
-  } else {
-    // Explicitly clear probe fields: the store merges one level deep, so
-    // undefined values overwrite stale results from earlier probes.
-    hindsight = {
-      bankUrl: undefined,
-      sharedBank: undefined,
-      bankCheck: undefined,
-      init: undefined,
-      checkedAt: now,
-      note: "Hindsight disabled in memory settings.",
-    };
-  }
+  const hindsightResult = await ensureHindsightMemory(memory, { projectId, projectName: pref?.projectName }, options);
+  const problems = notes.filter(({ level }) => level === "warn").map(({ message }) => message);
+  const hindsight: ProjectHindsightStatus = {
+    bankUrl: hindsightResult.bankUrl,
+    sharedBank: hindsightResult.sharedBank,
+    bankCheck: hindsightResult.bankCheck,
+    init: HINDSIGHT_INIT[hindsightResult.status],
+    checkedAt: now,
+    note: [hindsightResult.detail, ...problems].filter(Boolean).join(" ") || undefined,
+  };
 
   const graphify = await inspectGraphify({
     rootDirs: [...ctx.rootDirs, ...(input.rootDirs ?? [])],
-    endpointUrl: memory.enabled && memory.graphifyEnabled ? memory.graphifyUrl : null,
-    enabled: memory.enabled && memory.graphifyEnabled,
+    endpointUrl: memory.graphifyUrl,
     signal: options?.signal,
   });
   const graphifyStatus: ProjectGraphifyStatus = {

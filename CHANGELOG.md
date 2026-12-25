@@ -6,26 +6,37 @@ release: [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-Settings schema: v13.
+Settings schema: v14.
 
 ### Changed
 
 - **One way to run a job: small flows.** A job is cut into flows of one question each. Every flow is debated,
   agreed as a contract, proved with AnTT, coded and tested on its own, and only a failed flow goes back to its
   debate. See [docs/job-flows.md](docs/job-flows.md).
-- You approve the list of flows once, before any code. A flow that needs a decision asks you while the others go on.
+- **ADE decides how a job runs; there is nothing to set.** The agent that cuts the job rates each flow (2 debate rounds,
+  4 or 6 for a hard one; 2 to 4 returns) and says how many run side by side (1 to 16).
+- **No approval steps.** A green result is accepted, committed on a local branch and reported with branch and commit. ADE asks
+  only what it cannot decide: a business question at its flow, or a result that is not green or touches files of another job.
+  This also holds for jobs from agents and files.
+- **Memory is always on.** A project without a Hindsight bank entry or a code graph gets both before its first job.
+- Destructive commands are denied except for cleanup: caches, build output and surplus documents in a worktree of the job, and
+  worktrees of completed, committed jobs. Unattended agents are also told this rule.
 - ADE runs contract tests for 2 or 3 flows together, and unit, integration and end-to-end tests once at the end.
 - "Green" now means: every flow passed, the final tests passed, every property proved, every quality gate passed.
 - Unfinished runs from an earlier version start again with cutting the job into flows.
 
 ### Removed
 
+- Settings, project options and job fields for reference URLs, debate rounds, spec mode, gate policies and timeouts, agents side by
+  side, worktrees, permissions, delivery mode, document limits and memory switches. Stored values are dropped on migration; the
+  `gate` and `urls` columns of job files are ignored.
 - Plan flow (`classic` / `staged`), speed mode (`standard` / `fast`), review cycles, parts of a task, the synthesizer
   role, the AnTT spec gate, conformance modes and `maxGateAttempts`. Settings are migrated; the `speed` column of job
   files is no longer read.
 
 ### Fixed
 
+- "Change this" on a result, sent before a restart, is carried out instead of being replaced by automatic approval.
 - A thread on the forum closes when its flow passed.
 
 ## [0.1.0] - 2026-12-25

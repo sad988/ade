@@ -34,3 +34,6 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 // The host's real project → bank table must not decide test results.
 process.env.MEM_REGISTRY = "/nonexistent/mem/projects.json";
+// Nor may a test add its throwaway project to that table or build a code graph for it.
+process.env.ADE_MEM_COMMAND = "ade-test-no-mem";
+process.env.ADE_GRAPHIFY_COMMAND = "ade-test-no-graphify";

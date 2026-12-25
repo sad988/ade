@@ -100,12 +100,10 @@ export function runStatusMeta(status: string): { label: string; tone: BadgeTone 
       return { label: "Đọc tài liệu", tone: "accent" };
     case "debating":
       return { label: "Phân tích & cắt luồng", tone: "accent" };
-    case "awaiting_plan_approval":
-      return { label: "Chờ duyệt luồng", tone: "warning" };
     case "executing":
       return { label: "Đang làm các luồng", tone: "accent" };
     case "awaiting_final_approval":
-      return { label: "Duyệt kết quả", tone: "warning" };
+      return { label: "Chờ bạn quyết định", tone: "warning" };
     case "completed":
       return { label: "Hoàn thành", tone: "success" };
     case "failed":

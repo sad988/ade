@@ -10,8 +10,24 @@ import { FormalStateSchema } from "./formal";
 export const MAX_BATCH_FLOWS = 3;
 /** So many flows are enough to start a test run. */
 export const MIN_BATCH_FLOWS = 2;
-/** Failed tests send a flow back to its debate this often; after that a person is asked. */
-export const MAX_FLOW_RETURNS = 2;
+/** How hard a flow is, judged by the agent that cuts the job up. */
+export const FlowDifficultySchema = z.enum(["normal", "hard", "very_hard"]);
+export type FlowDifficulty = z.infer<typeof FlowDifficultySchema>;
+/**
+ * What the difficulty allows before a person is asked: debate rounds until both sides agree, and
+ * times failed tests send the flow back to its debate.
+ */
+export const FLOW_LIMITS: Record<FlowDifficulty, { rounds: number; returns: number }> = {
+  normal: { rounds: 2, returns: 2 },
+  hard: { rounds: 4, returns: 3 },
+  very_hard: { rounds: 6, returns: 4 },
+};
+export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
+
+/** Agents at work at the same time when the job does not say. */
+export const DEFAULT_PARALLEL = 6;
+export const MAX_PARALLEL = 16;
+const MAX_STEP_MINUTES = 240;
 
 /** One command, without a shell. */
 export const FlowCheckStepSchema = z.object({
@@ -19,7 +35,8 @@ export const FlowCheckStepSchema = z.object({
   argv: z.array(z.string()).min(1),
   /** Relative to the directory the flows are coded in. */
   cwd: z.string().default(""),
-  timeoutMinutes: z.number().min(1).max(120).default(15),
+  /** Kept within 1 minute and 4 hours; an odd estimate is no reason to refuse the whole reply. */
+  timeoutMinutes: z.number().default(15).transform((minutes) => Math.min(MAX_STEP_MINUTES, Math.max(1, minutes))),
 });
 export type FlowCheckStep = z.infer<typeof FlowCheckStepSchema>;
 
@@ -87,6 +104,7 @@ export const FlowStateSchema = z.object({
   phase: FlowPhaseSchema,
   /** When the phase began. */
   since: z.string(),
+  difficulty: FlowDifficultySchema.default("normal"),
   /** Debate round since the flow last entered the debate. */
   round: z.number().int().positive().default(1),
   /** Times tests sent it back since a person last answered. */
@@ -150,8 +168,8 @@ export const FlowBoardSchema = z.object({
   setupDone: z.boolean().default(false),
   /** Build errors that were there before the job, by check group and step. */
   baseline: z.record(z.string(), z.array(z.string())).default({}),
-  /** What the person wrote when approving the list of flows. */
-  approvalNote: z.string().optional(),
+  /** Agents at work at the same time, decided from the amount of work. */
+  parallel: z.number().int().min(1).max(MAX_PARALLEL).default(DEFAULT_PARALLEL),
   /** Every agent that worked on the job since the list was made. */
   agentIds: z.array(z.string()).default([]),
   flows: z.array(FlowStateSchema).default([]),

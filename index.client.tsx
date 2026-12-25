@@ -87,7 +87,7 @@ function AdeWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemPro
   return (
     <WorkspaceRowBadge
       icon="MessagesSquare"
-      label={needsApproval ? "ADE cần duyệt" : `ADE (${active.length})`}
+      label={needsApproval ? "ADE cần bạn trả lời" : `ADE (${active.length})`}
       tone={needsApproval ? "warning" : "info"}
     />
   );

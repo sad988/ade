@@ -8,12 +8,13 @@ import { AdeDebateEngine, isRunGreen, resumePointFor } from "../server/debate-en
 import { memoryHintForRun, registerAdeHooks, unattendedPermissionReply } from "../server/hooks";
 import { resolveJobDependencies } from "../server/job-deps";
 import { inboxJobFromText, parseInboxMarkdown } from "../server/jobs/inbox";
-import { AGING_PASSES, gatePolicyConfig, RunScheduler } from "../server/scheduler";
+import { AGING_PASSES, RunScheduler } from "../server/scheduler";
 import { AdeRunStore, runsDirFor } from "../server/store";
 import { type AdeRun, type GateResult, type WorkspaceTargetInput, type WorkspaceTaskExecution } from "../shared/contracts";
 import type { ExecFn } from "../server/continuous-extras";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
-import { fakeCommands, type FakeFlow, fakeJobReply, type JobStep, storedFlows, block } from "./support/fake-job";
+import { forumThreadIdForTask } from "../shared/forum";
+import { fakeCommands, type FakeFlow, fakeJobReply, type JobStep, questionFor, storedFlows, block } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
 const engines: AdeDebateEngine[] = [];
@@ -39,7 +40,7 @@ afterEach(async () => {
 });
 
 function settingsWith(overrides: Partial<AdeSettings> = {}) {
-  const values = adeSettingsSchema.parse({ memoryEnabled: false, inboxFolderEnabled: false, ...overrides });
+  const values = adeSettingsSchema.parse({ inboxFolderEnabled: false, ...overrides });
   return {
     async read() {
       return { status: "ready" as const, revision: "1", values };
@@ -65,11 +66,9 @@ function gateSettings(
   overrides: {
     deslop?: boolean;
     e2e?: { enabled: boolean; command?: string[]; commandSource?: "settings" | "manifest" };
-    deliveryMode?: "branch" | "commit";
   } = {},
 ): Partial<AdeSettings> {
   return {
-    deliveryMode: overrides.deliveryMode ?? "branch",
     qualityGates: {
       deslop: {
         enabled: overrides.deslop ?? false,
@@ -199,7 +198,6 @@ function target(wsDir: string): WorkspaceTargetInput {
 
 interface SetupExtra {
   exec?: ExecFn;
-  resolveTimeoutMs?: (minutes: number) => number;
 }
 
 async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettings>; storeFile?: string } & SetupExtra = {}) {
@@ -220,7 +218,6 @@ async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettin
     notifications: notifications as never,
     maxActiveRuns: opts.settings?.maxActiveRuns ?? 2,
     ...(opts.exec ? { exec: opts.exec } : {}),
-    ...(opts.resolveTimeoutMs ? { resolveTimeoutMs: opts.resolveTimeoutMs } : {}),
   });
   engines.push(engine);
   return { dir, wsDir, store, engine, commands, ...fake };
@@ -236,7 +233,10 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 30
   }
 }
 
-const noGates = { requirePlanApproval: false, requireFinalApproval: false } as const;
+/** Final tests that fail for a reason outside the job, so the person is asked. */
+const failingFinal: Partial<FakeOptions> = { onCommand: ([program]) => (program === "final-tests" ? "port 5432 is taken" : undefined) };
+
+const asks = (store: AdeRunStore, id: string) => store.get(id)?.flows?.flows[0]?.phase === "asking";
 
 describe("RunScheduler", () => {
   it("limits active runs, orders by resume-first then priority then queue time, and pauses fresh runs only", async () => {
@@ -328,24 +328,16 @@ describe("RunScheduler", () => {
     expect(s.snapshot().activeRunIds.sort()).toEqual(["a", "c"]);
   });
 
-  it("maps gate policies to run config", () => {
-    expect(gatePolicyConfig("manual")).toMatchObject({ requirePlanApproval: true, requireFinalApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: false });
-    expect(gatePolicyConfig("review_plan")).toMatchObject({ requirePlanApproval: true, finalAutoApproveIfGreen: true });
-    expect(gatePolicyConfig("auto_if_green")).toMatchObject({ requirePlanApproval: false, finalAutoApproveIfGreen: true });
-    expect(gatePolicyConfig("full_auto")).toMatchObject({ requirePlanApproval: false, requireFinalApproval: false });
-  });
 });
 
 describe("settings v6", () => {
   it("adds Continuous Mode defaults", () => {
     expect(adeSettings.version).toBeGreaterThanOrEqual(6);
-    const migrated = adeSettingsSchema.parse(adeSettings.migrate!({ defaultMaxDebateRounds: 2 }, 5));
+    const migrated = adeSettingsSchema.parse(adeSettings.migrate!({ }, 5));
     expect(migrated).toMatchObject({
-      defaultMaxDebateRounds: 2,
       maxActiveRuns: 6,
       pauseQueueAfterFailures: 3,
       maxResumeAttempts: 3,
-      intakeDefaultGatePolicy: "review_plan",
       submitToolScope: "all_agents",
       inboxFolderEnabled: true,
       autoArchiveWorktreesDays: 0,
@@ -356,8 +348,8 @@ describe("settings v6", () => {
 describe("engine queue", () => {
   it("keeps runs queued beyond maxActiveRuns and starts them as slots free up", async () => {
     const { engine, store, wsDir } = await setup({ codeDelayMs: 80, settings: { maxActiveRuns: 1 } });
-    const a = await engine.startRun({ goal: "A", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
-    const b = await engine.startRun({ goal: "B", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
+    const a = await engine.startRun({ goal: "A", targets: [target(wsDir)], knowledgePaths: [] });
+    const b = await engine.startRun({ goal: "B", targets: [target(wsDir)], knowledgePaths: [] });
 
     await waitFor(() => store.get(a.id)?.status === "executing", 3000, "A executing");
     expect(store.get(b.id)?.status).toBe("queued");
@@ -368,22 +360,20 @@ describe("engine queue", () => {
     expect(store.get(b.id)?.startedAt! >= store.get(a.id)?.startedAt!).toBe(true);
   });
 
-  it("gives the slot back while a run waits at a gate", async () => {
-    const { engine, store, wsDir } = await setup({ settings: { maxActiveRuns: 1 } });
+  it("gives the slot back while a run waits for an answer", async () => {
+    const { engine, store, wsDir } = await setup({ settings: { maxActiveRuns: 1 }, onStep: questionFor("Gated") });
     const gated = await engine.startRun({
       goal: "Gated",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
-    const other = await engine.startRun({ goal: "Other", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
+    const other = await engine.startRun({ goal: "Other", targets: [target(wsDir)], knowledgePaths: [] });
 
-    await waitFor(() => store.get(gated.id)?.status === "awaiting_plan_approval", 3000, "gate");
+    await waitFor(() => asks(store, gated.id), 3000, "question");
     await waitFor(() => store.get(other.id)?.status === "completed", 3000, "other completed");
-    expect(engine.getQueueState().gateRunIds).toEqual([gated.id]);
+    expect(engine.getQueueState().activeRunIds).toEqual([]);
 
-    engine.resolveApproval({ runId: gated.id, decision: "approve" });
+    engine.postHumanReply({ runId: gated.id, threadId: forumThreadIdForTask("L1"), body: "Managers" });
     await waitFor(() => store.get(gated.id)?.status === "completed", 3000, "gated completed");
   });
 
@@ -403,8 +393,6 @@ describe("engine queue", () => {
           goal,
           targets: [target(wsDir)],
           knowledgePaths: [],
-          referenceUrls: [],
-          configOverrides: { ...noGates, requireFinalApproval: false },
           intake: { source: "rpc", priority: 5, queuedAt: new Date().toISOString() },
         }),
       );
@@ -419,10 +407,8 @@ describe("engine queue", () => {
       goal: "Form run",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
-    await waitFor(() => store.get(formRun.id)?.status === "awaiting_plan_approval", 3000, "form run started");
+    await waitFor(() => store.get(formRun.id)?.status !== "queued", 3000, "form run started");
     expect(store.get(runs[2]!.id)?.logs.some((l) => l.message.includes("Waiting for a free slot"))).toBe(true);
     engine.cancelRun(formRun.id);
 
@@ -431,31 +417,27 @@ describe("engine queue", () => {
     await waitFor(() => store.get(runs[2]!.id)?.status === "failed", 15000, "third run ran");
   }, 25000);
 
-  it("auto-approves the final gate when every task is green (review_plan / auto_if_green)", async () => {
+  it("accepts a green result without asking", async () => {
     const { engine, store, wsDir } = await setup();
     const run = await engine.startRun({
       goal: "Green",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { ...gatePolicyConfig("auto_if_green") },
     });
     const done = await waitFor(() => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null), 4000, "completed");
     expect(done.gateHistory.at(-1)).toMatchObject({ kind: "final", decision: "auto_approved" });
     expect(isRunGreen(done)).toBe(true);
   });
 
-  it("waits at the final gate when the final tests fail for a reason outside the job", async () => {
-    const { engine, store, wsDir } = await setup({ onCommand: ([program]) => (program === "final-tests" ? "port 5432 is taken" : undefined) });
+  it("asks about the result when the final tests fail for a reason outside the job", async () => {
+    const { engine, store, wsDir } = await setup(failingFinal);
     const run = await engine.startRun({
       goal: "Not green",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: gatePolicyConfig("auto_if_green"),
     });
     const waiting = await waitFor(() => (store.get(run.id)?.status === "awaiting_final_approval" ? store.get(run.id) : null), 6000, "final gate");
-    expect(waiting.pendingGate?.expiresAt).toBeUndefined();
+    expect(waiting.pendingGate?.summary).toContain("test cuối chưa đạt");
     expect(waiting.pendingGate?.summary).toContain("not ours");
     engine.cancelRun(run.id);
   }, 10000);
@@ -483,8 +465,6 @@ describe("engine queue", () => {
         goal: "Gate fix",
         targets: [target(context.wsDir)],
         knowledgePaths: [],
-        referenceUrls: [],
-        configOverrides: noGates,
       });
       const done = await waitFor(
         () => {
@@ -531,13 +511,14 @@ describe("engine queue", () => {
     expect(e2e.at(-1)?.cwd).toBe(wsDir);
   }, 12000);
 
-  it("fails a run without a final gate when a quality gate failed and no flow caused it", async () => {
+  it("asks about the result when a quality gate failed and no flow caused it", async () => {
     const { engine, store, wsDir } = await setup({
       settings: gateSettings({ e2e: { enabled: true, command: ["/bin/false"] } }),
     });
-    const run = await engine.startRun({ goal: "No gate", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
-    const done = await waitFor(() => (store.get(run.id)?.status === "failed" ? store.get(run.id) : null), 8000, "failed run");
-    expect(done.error).toBeTruthy();
+    const run = await engine.startRun({ goal: "No gate", targets: [target(wsDir)], knowledgePaths: [] });
+    const waiting = await waitFor(() => (store.get(run.id)?.pendingGate ? store.get(run.id) : null), 8000, "question");
+    expect(waiting.pendingGate?.summary).toContain("cổng chất lượng chưa đạt");
+    engine.cancelRun(run.id);
   }, 12000);
 
   it("runs the manifest e2e command and shows the gate table in the final summary", async () => {
@@ -548,15 +529,12 @@ describe("engine queue", () => {
       goal: "E2E gate",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { requirePlanApproval: false, requireFinalApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: false },
     });
-    const waiting = await waitFor(() => (store.get(run.id)?.status === "awaiting_final_approval" ? store.get(run.id) : null), 8000, "final gate");
-    expect(waiting.pendingGate?.summary).toContain("| e2e | L1 | PASSED | 1 |");
-    expect(waiting.pendingGate?.summary).toContain("## Test cuối");
-    expect(waiting.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate PASSED"))).toBe(true);
-    engine.resolveApproval({ runId: run.id, decision: "approve" });
-    await waitFor(() => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null), 4000, "completed");
+    const done = await waitFor(() => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null), 8000, "completed");
+    const { summary } = done.gateHistory.at(-1)!;
+    expect(summary).toContain("| e2e | L1 | PASSED | 1 |");
+    expect(summary).toContain("## Test cuối");
+    expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate PASSED"))).toBe(true);
   }, 12000);
 });
 
@@ -576,15 +554,7 @@ function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
     updatedAt: now,
     targets: [target(wsDir)],
     knowledgePaths: [],
-    referenceUrls: [],
     config: {
-      maxDebateRounds: 2,
-      requirePlanApproval: true,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 0,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -638,46 +608,49 @@ describe("restart recovery", () => {
     const wsDir = "/tmp/x";
     expect(resumePointFor(persistedRun(wsDir, { status: "queued" }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "debating" }))).toBe("start");
-    expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_plan_approval" }))).toBe("plan_gate");
-    expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_plan_approval", flows: undefined }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "executing" }))).toBe("execute");
     // A job from before the flows has nothing to go on with.
     expect(resumePointFor(persistedRun(wsDir, { status: "executing", flows: undefined }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_final_approval", executions: [] }))).toBe("start");
   });
 
-  it("re-opens a persisted plan gate and accepts an approval sent before the gate is back", async () => {
-    const dir = await makeTmpDir();
-    const wsDir = path.join(dir, "ws");
+  const now = "2026-12-20T00:00:00.000Z";
+  const finalGate = { kind: "final" as const, requestedAt: now, summary: "Persisted question" };
+  /** A job whose flows and final tests are done. */
+  const finishedRun = (wsDir: string, overrides: Partial<AdeRun>) => {
+    const tasks = storedTasks(wsDir);
+    return persistedRun(wsDir, {
+      ...storedFlows(tasks, "passed", { final: { status: "passed", round: 1, steps: [], open: [] } }),
+      executions: tasks.map(({ id, title, description }) => ({
+        taskId: id, title, description, targetCwd: wsDir, isWorktree: false, status: "completed" as const, reviewCycles: 0, updatedAt: now,
+      })),
+      ...overrides,
+    });
+  };
+
+  it("re-opens a persisted question and accepts an answer sent before it is back", async () => {
+    const wsDir = path.join(await makeTmpDir(), "ws");
     await mkdir(wsDir, { recursive: true });
-    const gate = { kind: "plan" as const, requestedAt: "2026-12-20T00:00:00.000Z", summary: "Persisted plan summary" };
-    const { engine, store } = await restartWith(
-      persistedRun(wsDir, { status: "awaiting_plan_approval", pendingGate: gate }),
-    );
+    const { engine, store } = await restartWith(finishedRun(wsDir, { status: "awaiting_final_approval", pendingGate: finalGate }));
     expect(store.get("run_resume")?.interruptedAt).toBeTypeOf("string");
 
     await engine.start();
-    // The approval arrives while the resumed lifecycle is still on its way to the gate.
+    // The answer arrives while the resumed lifecycle is still on its way to the question.
     engine.resolveApproval({ runId: "run_resume", decision: "approve" });
     const done = await waitFor(() => (store.get("run_resume")?.status === "completed" ? store.get("run_resume") : null), 4000, "completed");
-    expect(done.gateHistory.at(-1)).toMatchObject({ kind: "plan", decision: "approved", summary: "Persisted plan summary" });
+    expect(done.gateHistory.at(-1)).toMatchObject({ kind: "final", decision: "approved", summary: "Persisted question" });
     expect(done.interruptedAt).toBeUndefined();
-    expect(done.executions.map((e) => e.status)).toEqual(["completed", "completed"]);
   });
 
-  it("cuts a resumed list of flows again with the person's note", async () => {
-    const dir = await makeTmpDir();
-    const wsDir = path.join(dir, "ws");
+  it("goes on with a job that waited for the approval of its flows, which nobody gives any more", async () => {
+    const wsDir = path.join(await makeTmpDir(), "ws");
     await mkdir(wsDir, { recursive: true });
-    const gate = { kind: "plan" as const, requestedAt: "2026-12-20T00:00:00.000Z", summary: "Plan" };
-    const { engine, store, turns } = await restartWith(persistedRun(wsDir, { status: "awaiting_plan_approval", pendingGate: gate }));
+    const old = { status: "awaiting_plan_approval", pendingGate: { ...finalGate, kind: "plan" as const } } as unknown as Partial<AdeRun>;
+    const { engine, store } = await restartWith(persistedRun(wsDir, old));
+    expect(store.get("run_resume")).toMatchObject({ status: "executing", pendingGate: null });
     await engine.start();
-    await waitFor(() => engine.getQueueState().gateRunIds.includes("run_resume"), 3000, "gate re-opened");
-    engine.resolveApproval({ runId: "run_resume", decision: "revise", note: "Smaller steps" });
-    await waitFor(() => store.get("run_resume")?.pendingGate?.summary.includes("Plan OK"), 3000, "revised plan gate");
-    expect(turns[0]?.prompt).toContain("Smaller steps");
-    expect(store.get("run_resume")?.tasksPlan.map(({ id }) => id)).toEqual(["L1"]);
-    engine.cancelRun("run_resume");
+    const done = await waitFor(() => (store.get("run_resume")?.status === "completed" ? store.get("run_resume") : null), 4000, "completed");
+    expect(done.executions.map((e) => e.status)).toEqual(["completed", "completed"]);
   });
 
   it("goes on with the flows after a restart: a passed one is not coded again", async () => {
@@ -709,12 +682,12 @@ describe("restart recovery", () => {
     before.upsert({
       ...persistedRun(wsDir, { status: "queued", startedAt: undefined }),
       id: "run_fresh",
-      intake: { source: "ui", priority: 5, gatePolicy: "manual", queuedAt: "2026-12-19T00:00:00.000Z" },
+      intake: { source: "ui", priority: 5, queuedAt: "2026-12-19T00:00:00.000Z" },
     });
     before.upsert({
       ...persistedRun(wsDir, { status: "debating", startedAt: "2026-12-20T00:00:00.000Z" }),
       id: "run_started",
-      intake: { source: "ui", priority: 9, gatePolicy: "manual", queuedAt: "2026-12-20T00:00:00.000Z" },
+      intake: { source: "ui", priority: 9, queuedAt: "2026-12-20T00:00:00.000Z" },
     });
     await before.flush();
     const { engine, store } = await setup({ storeFile, settings: { maxActiveRuns: 1 } });
@@ -745,58 +718,41 @@ describe("restart recovery", () => {
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
     const { engine, store } = await restartWith(
-      persistedRun(wsDir, {
-        status: "awaiting_plan_approval",
-        pendingGate: null,
-        decidedGate: { kind: "plan", decision: "approve", selectedTaskIds: ["t1"] },
-        gateHistory: [{ kind: "plan", requestedAt: "2026-12-20T00:00:00.000Z", summary: "Plan", decision: "approved" }],
+      finishedRun(wsDir, {
+        status: "awaiting_final_approval",
+        decidedGate: { kind: "final", decision: "approve" },
+        gateHistory: [{ ...finalGate, decision: "approved" }],
       }),
     );
     await engine.start();
     const done = await waitFor(() => (store.get("run_resume")?.status === "completed" ? store.get("run_resume") : null), 4000, "completed");
     expect(done.gateHistory).toHaveLength(1); // no second gate
-    expect(done.executions.map((e) => e.taskId)).toEqual(["t1"]); // task selection kept
     expect(done.decidedGate).toBeUndefined();
   });
 
   for (const restarted of [false, true]) {
-    it(`a change at the final gate goes to its flow only${restarted ? ", also after a restart" : ""}`, async () => {
+    it(`a change the person asks for goes to its flow only${restarted ? ", also after a restart" : ""}`, async () => {
       const dir = await makeTmpDir();
       const wsDir = path.join(dir, "ws");
       await mkdir(wsDir, { recursive: true });
-      const now = "2026-12-20T00:00:00.000Z";
-      const tasks = storedTasks(wsDir);
-      const final = { status: "passed" as const, round: 1, steps: [], open: [] };
       const { engine, store, turns } = await restartWith(
-        persistedRun(wsDir, {
-          config: { ...persistedRun(wsDir, {}).config, requireFinalApproval: true },
-          ...storedFlows(tasks, "passed", { final }),
-          ...(restarted
-            ? { status: "executing" as const, activeRevision: { kind: "final" as const, note: "Rename the helper" } }
-            : { status: "awaiting_final_approval" as const, pendingGate: { kind: "final" as const, requestedAt: now, summary: "2/2" } }),
-          executions: tasks.map(({ id, title, description }) => ({
-            taskId: id, title, description, targetCwd: wsDir, isWorktree: false, status: "completed" as const, reviewCycles: 0, updatedAt: now,
-          })),
-        }),
+        finishedRun(
+          wsDir,
+          restarted
+            ? { status: "executing", activeRevision: { kind: "final", note: "Rename the helper" } }
+            : { status: "awaiting_final_approval", pendingGate: finalGate },
+        ),
         { onStep: (step) => (step === "assign" ? block("ade_assign", { flows: [{ id: "t2", reason: "its helper" }], open: [] }) : undefined) },
       );
       await engine.start();
       if (!restarted) engine.resolveApproval({ runId: "run_resume", decision: "revise", note: "Rename the helper" });
-      const waiting = await waitFor(
-        () => {
-          const r = store.get("run_resume");
-          return r?.status === "awaiting_final_approval" && r.pendingGate && r.pendingGate.summary !== "2/2" ? r : null;
-        },
-        4000,
-        "second final gate",
-      );
+      const done = await waitFor(() => (store.get("run_resume")?.status === "completed" ? store.get("run_resume") : null), 4000, "completed");
       const coders = turns.filter((t) => t.title.includes("Code"));
       expect(coders).toHaveLength(1);
       expect(coders[0]!.title).toContain("Second");
       expect(coders[0]!.prompt).toContain("Rename the helper");
-      expect(waiting.activeRevision).toBeUndefined();
-      expect(waiting.flows?.final?.status).toBe("passed");
-      engine.cancelRun("run_resume");
+      expect(done.activeRevision).toBeUndefined();
+      expect(done.gateHistory.at(-1)).toMatchObject({ kind: "final", decision: "auto_approved" });
     });
   }
 
@@ -804,14 +760,14 @@ describe("restart recovery", () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
-    const gate = { kind: "plan" as const, requestedAt: "2026-12-20T00:00:00.000Z", summary: "Old plan" };
-    // No flows: resumes from "start", so the job is cut up again and opens a new gate.
+    // No flows: resumes from "start", so the job is done again and asks a new question.
     const { engine, store } = await restartWith(
-      persistedRun(wsDir, { status: "awaiting_plan_approval", pendingGate: gate, tasksPlan: [], flows: undefined, startedAt: undefined }),
+      persistedRun(wsDir, { status: "awaiting_final_approval", pendingGate: finalGate, tasksPlan: [], flows: undefined, startedAt: undefined }),
+      failingFinal,
     );
     engine.resolveApproval({ runId: "run_resume", decision: "approve" });
-    await waitFor(() => store.get("run_resume")?.pendingGate?.summary.includes("Plan OK"), 4000, "new gate");
-    expect(store.get("run_resume")?.status).toBe("awaiting_plan_approval");
+    await waitFor(() => store.get("run_resume")?.pendingGate?.summary.includes("test cuối chưa đạt"), 4000, "new question");
+    expect(store.get("run_resume")?.status).toBe("awaiting_final_approval");
     expect(store.get("run_resume")?.logs.some((l) => l.message.includes("please decide again"))).toBe(true);
     engine.cancelRun("run_resume");
   });
@@ -852,24 +808,22 @@ describe("restart recovery", () => {
   });
 
   it("stopping the plugin leaves runs resumable instead of canceling them", async () => {
-    const { engine, store, wsDir } = await setup();
+    const { engine, store, wsDir } = await setup(failingFinal);
     const run = await engine.startRun({
       goal: "Survive restart",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
-    await waitFor(() => store.get(run.id)?.status === "awaiting_plan_approval", 3000, "gate");
+    await waitFor(() => store.get(run.id)?.status === "awaiting_final_approval", 3000, "gate");
     engine.dispose();
     await new Promise((r) => setTimeout(r, 30));
-    expect(store.get(run.id)?.status).toBe("awaiting_plan_approval");
+    expect(store.get(run.id)?.status).toBe("awaiting_final_approval");
     expect(store.get(run.id)?.pendingGate).not.toBeNull();
   });
 });
 
 describe("intake", () => {
-  it("submitJob resolves the project by path, applies the gate policy, defers the worktree, and dedupes", async () => {
+  it("submitJob resolves the project by path, defers the worktree, and dedupes", async () => {
     const dir = await makeTmpDir();
     const projectRoot = path.join(dir, "repo");
     await mkdir(path.join(projectRoot, "pkg"), { recursive: true });
@@ -882,7 +836,7 @@ describe("intake", () => {
       ],
     });
     // Occupy the only slot so the job stays queued.
-    const blocker = await engine.startRun({ goal: "Blocker", targets: [target(projectRoot)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
+    const blocker = await engine.startRun({ goal: "Blocker", targets: [target(projectRoot)], knowledgePaths: [] });
     await waitFor(() => store.get(blocker.id)?.status !== "queued", 3000, "blocker started");
 
     const { run, deduplicated } = await engine.submitJob({
@@ -890,23 +844,21 @@ describe("intake", () => {
       projectPath: path.join(projectRoot, "pkg"),
       priority: 7,
       knowledgePaths: [],
-      referenceUrls: [],
       submittedBy: "tester",
       dedupeKey: "job-1",
       source: "rpc",
     });
     expect(deduplicated).toBe(false);
     expect(run.status).toBe("queued");
-    expect(run.intake).toMatchObject({ source: "rpc", priority: 7, gatePolicy: "review_plan", submittedBy: "tester" });
-    expect(run.config).toMatchObject({ requirePlanApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: true });
+    expect(run.intake).toMatchObject({ source: "rpc", priority: 7, submittedBy: "tester" });
     expect(run.targets[0]).toMatchObject({ workspaceId: "proj:prj_repo", cwd: projectRoot });
     expect(createdWorkspaces).toHaveLength(0);
 
-    const again = await engine.submitJob({ goal: "Add a health endpoint", projectPath: projectRoot, knowledgePaths: [], referenceUrls: [], dedupeKey: "job-1", source: "rpc" });
+    const again = await engine.submitJob({ goal: "Add a health endpoint", projectPath: projectRoot, knowledgePaths: [], dedupeKey: "job-1", source: "rpc" });
     expect(again).toMatchObject({ deduplicated: true, run: { id: run.id } });
 
     // Once it gets the slot the worktree workspace is created and replaces the placeholder.
-    await waitFor(() => store.get(run.id)?.status === "awaiting_plan_approval", 4000, "job at plan gate");
+    await waitFor(() => store.get(run.id)?.createdWorkspaceIds?.length, 4000, "the worktree");
     expect(createdWorkspaces).toHaveLength(1);
     expect(createdWorkspaces[0]).toMatchObject({ source: { kind: "worktree", projectId: "prj_repo", action: "branch-off" } });
     const started = store.get(run.id)!;
@@ -916,7 +868,7 @@ describe("intake", () => {
     engine.cancelRun(run.id);
 
     await expect(
-      engine.submitJob({ goal: "x", projectPath: "/definitely/not/a/project", knowledgePaths: [], referenceUrls: [], source: "rpc" }),
+      engine.submitJob({ goal: "x", projectPath: "/definitely/not/a/project", knowledgePaths: [], source: "rpc" }),
     ).rejects.toThrow(/No Paseo project contains/);
   });
 
@@ -925,10 +877,9 @@ describe("intake", () => {
       meta: { title: "T", priority: "3" },
       body: "Body text",
     });
-    const job = inboxJobFromText("---\ngate: full_auto\nproject: pkg\nurls: https://a.dev, nope\nby: alice\n---\nDo it", "/r/.ade/inbox/a.md", "/r", 1000);
-    expect(job).toMatchObject({ gatePolicy: "full_auto", projectPath: "/r/pkg", referenceUrls: ["https://a.dev"], submittedBy: "alice", goal: "Do it" });
+    const job = inboxJobFromText("---\nproject: pkg\nby: alice\n---\nDo it", "/r/.ade/inbox/a.md", "/r", 1000);
+    expect(job).toMatchObject({ projectPath: "/r/pkg", submittedBy: "alice", goal: "Do it" });
     expect(() => inboxJobFromText("---\npriority: 12\n---\nx", "/r/a.md", "/r", 1)).toThrow(/priority/);
-    expect(() => inboxJobFromText("---\ngate: yolo\n---\nx", "/r/a.md", "/r", 1)).toThrow(/gate/);
     expect(() => inboxJobFromText("---\nproject: ../other\n---\nx", "/r/a.md", "/r", 1)).toThrow(/inside/);
     expect(() => inboxJobFromText("---\ntitle: only\n---\n", "/r/a.md", "/r", 1)).toThrow(/no goal/);
   });
@@ -939,8 +890,8 @@ describe("intake", () => {
     const inbox = path.join(projectRoot, ".ade", "inbox");
     await mkdir(inbox, { recursive: true });
     const old = new Date(Date.now() - 60_000);
-    await writeFile(path.join(inbox, "good.md"), "---\ntitle: From inbox\npriority: 8\ngate: manual\n---\nWrite docs", "utf8");
-    await writeFile(path.join(inbox, "bad.md"), "---\ngate: nope\n---\nx", "utf8");
+    await writeFile(path.join(inbox, "good.md"), "---\ntitle: From inbox\npriority: 8\n---\nWrite docs", "utf8");
+    await writeFile(path.join(inbox, "bad.md"), "---\npriority: 99\n---\nx", "utf8");
     await utimes(path.join(inbox, "good.md"), old, old);
     await utimes(path.join(inbox, "bad.md"), old, old);
 
@@ -954,12 +905,12 @@ describe("intake", () => {
 
     const run = store.get(res.queued[0]!)!;
     expect(run.title).toBe("From inbox");
-    expect(run.intake).toMatchObject({ source: "inbox_folder", priority: 8, gatePolicy: "manual" });
+    expect(run.intake).toMatchObject({ source: "inbox_folder", priority: 8 });
     expect(run.intake?.inboxFile).toContain(path.join(".ade", "inbox", "processed"));
 
     expect((await readdir(inbox)).filter((f) => f.endsWith(".md"))).toEqual([]);
     const failed = await readdir(path.join(inbox, "failed"));
-    expect(await readFile(path.join(inbox, "failed", failed[0]!), "utf8")).toMatch(/not queued: row 1: gate must be one of/);
+    expect(await readFile(path.join(inbox, "failed", failed[0]!), "utf8")).toMatch(/not queued: row 1: priority must be/);
 
     // The result file is written next to the processed file when the run finishes.
     engine.cancelRun(run.id);
@@ -1085,7 +1036,6 @@ describe("job dependencies (ordered linked jobs)", () => {
       goal: "Job A",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dedupeKey: "k-a",
       externalUrl: "T-1",
       source: "rpc",
@@ -1094,7 +1044,6 @@ describe("job dependencies (ordered linked jobs)", () => {
       goal: "Job B",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dependsOn: [a.run.id, "T-1", "k-a"],
       source: "rpc",
     });
@@ -1105,8 +1054,6 @@ describe("job dependencies (ordered linked jobs)", () => {
       goal: "Done earlier",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
-      gatePolicy: "full_auto",
       configOverrides: {},
       externalUrl: "T-9",
       source: "ui",
@@ -1118,25 +1065,22 @@ describe("job dependencies (ordered linked jobs)", () => {
       goal: "Job C",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dependsOn: ["T-9"],
       source: "rpc",
     });
     expect(store.get(c.run.id)?.intake?.dependsOnRunIds).toEqual([done.run.id]);
 
     // Unknown references reject the submission and queue nothing.
-    const before = store.listUnfinished().length;
     await expect(
       engine.submitJob({
         goal: "Job X",
         projectPath: root,
         knowledgePaths: [],
-        referenceUrls: [],
         dependsOn: ["missing-ref"],
         source: "rpc",
       }),
     ).rejects.toThrow(/unknown dependency "missing-ref"/);
-    expect(store.listUnfinished()).toHaveLength(before);
+    expect(store.listSummaries().map(({ goal }) => goal)).not.toContain("Job X");
   });
 
   it("importJobs: in-file ids, forward references and sequential chains; a cycle rejects the file", async () => {
@@ -1228,17 +1172,13 @@ describe("job dependencies (ordered linked jobs)", () => {
       goal: "Job A",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
-      gatePolicy: "full_auto",
       source: "ui",
     });
     const b = await engine.submitJob({
       goal: "Job B",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dependsOn: [a.run.id],
-      gatePolicy: "full_auto",
       source: "ui",
     });
 
@@ -1270,12 +1210,11 @@ describe("job dependencies (ordered linked jobs)", () => {
     const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
     engine.setQueuePaused(true); // keep every run queued so the cancel hits parked dependents
 
-    const a = await engine.submitJob({ goal: "A", projectPath: root, knowledgePaths: [], referenceUrls: [], source: "ui" });
+    const a = await engine.submitJob({ goal: "A", projectPath: root, knowledgePaths: [], source: "ui" });
     const b = await engine.submitJob({
       goal: "B",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dependsOn: [a.run.id],
       source: "ui",
     });
@@ -1283,7 +1222,6 @@ describe("job dependencies (ordered linked jobs)", () => {
       goal: "C",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dependsOn: [b.run.id],
       source: "ui",
     });
@@ -1347,7 +1285,7 @@ describe("job dependencies (ordered linked jobs)", () => {
       return { stdout: "", stderr: "" };
     };
     const { engine, store } = await setup({
-      settings: { maxActiveRuns: 6, deliveryMode: "commit" },
+      settings: { maxActiveRuns: 6 },
       projects: depProjects(root),
       exec: execFake,
     });
@@ -1461,13 +1399,6 @@ describe("job dependencies (ordered linked jobs)", () => {
     const storeFile = path.join(dir, "runs.json");
     const now = "2026-12-20T00:00:00.000Z";
     const noGates = {
-      maxDebateRounds: 2,
-      requirePlanApproval: false,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 0,
-      onPlanTimeout: "auto_approve" as const,
-      onFinalTimeout: "auto_approve" as const,
-      autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
       executorProvider: "auto",
@@ -1477,14 +1408,13 @@ describe("job dependencies (ordered linked jobs)", () => {
     const seed = trackStore(new AdeRunStore(storeFile));
     await seed.init();
     seed.upsert(
-      persistedRun(root, { id: "run_a", title: "Predecessor", status: "queued", config: noGates, intake: { source: "rpc", priority: 5, queuedAt: now } }),
+      persistedRun(root, { id: "run_a", title: "Predecessor", status: "queued", intake: { source: "rpc", priority: 5, queuedAt: now } }),
     );
     seed.upsert(
       persistedRun(root, {
         id: "run_b",
         title: "Dependent",
         status: "queued",
-        config: noGates,
         startedAt: undefined, // a queued run has not started; the lifecycle stamps it
         intake: { source: "rpc", priority: 5, queuedAt: now, dependsOnRunIds: ["run_a"] },
       }),
@@ -1525,8 +1455,6 @@ describe("job dependencies (ordered linked jobs)", () => {
         goal,
         projectPath: root,
         knowledgePaths: [],
-        referenceUrls: [],
-        gatePolicy: "full_auto",
         source: "ui",
         ...(dependsOn ? { dependsOn } : {}),
       });
@@ -1550,25 +1478,23 @@ describe("job dependencies (ordered linked jobs)", () => {
     expect(Date.parse(rc.startedAt!)).toBeGreaterThanOrEqual(Date.parse(rb.deliverySettledAt!));
   });
 
-  it("a dependent holds no slot while its predecessor sits at an approval gate; an independent job starts anyway", async () => {
+  it("a dependent holds no slot while its predecessor waits for an answer; an independent job starts anyway", async () => {
     const dir = await makeTmpDir();
     const root = path.join(dir, "repo");
     await mkdir(root, { recursive: true });
-    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root) });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), onStep: questionFor("Gated A") });
 
-    const a = await engine.submitJob({ goal: "Gated A", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "manual", source: "ui" });
+    const a = await engine.submitJob({ goal: "Gated A", projectPath: root, knowledgePaths: [], source: "ui" });
     const b = await engine.submitJob({
       goal: "Dependent B",
       projectPath: root,
       knowledgePaths: [],
-      referenceUrls: [],
       dependsOn: [a.run.id],
-      gatePolicy: "full_auto",
       source: "ui",
     });
-    const c = await engine.submitJob({ goal: "Independent C", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui" });
+    const c = await engine.submitJob({ goal: "Independent C", projectPath: root, knowledgePaths: [], source: "ui" });
 
-    await waitFor(() => (store.get(a.run.id)?.status === "awaiting_plan_approval" ? store.get(a.run.id) : null), 8000, "A at plan gate");
+    await waitFor(() => asks(store, a.run.id), 8000, "the question of A");
     const parked = await waitFor(() => {
       const r = store.get(b.run.id);
       return r?.dependencyWait ? r : null;
@@ -1576,10 +1502,10 @@ describe("job dependencies (ordered linked jobs)", () => {
     expect(parked.status).toBe("queued");
     expect(engine.getQueueState().activeRunIds).not.toContain(b.run.id);
 
-    // With 6 slots and only a gate-held A, C runs to completion while B stays parked.
+    // With 6 slots and only a waiting A, C runs to completion while B stays parked.
     const doneC = await waitFor(() => (store.get(c.run.id)?.status === "completed" ? store.get(c.run.id) : null), 10000);
     expect(doneC.startedAt).toBeTruthy();
-    expect(store.get(a.run.id)!.status).toBe("awaiting_plan_approval");
+    expect(asks(store, a.run.id)).toBe(true);
     expect(store.get(b.run.id)!.status).toBe("queued");
     expect(engine.getQueueState().activeRunIds).not.toContain(b.run.id);
     engine.cancelRun(a.run.id); // cascades to B
@@ -1614,8 +1540,6 @@ describe("job dependencies (ordered linked jobs)", () => {
               goal: `${label}-job${i}`,
               projectPath: root,
               knowledgePaths: [],
-              referenceUrls: [],
-              gatePolicy: "full_auto",
               source: "ui",
               ...(deps.length ? { dependsOn: deps } : {}),
             }),
@@ -1682,8 +1606,6 @@ describe("job dependencies (ordered linked jobs)", () => {
             goal: `${label}-chain${i}`,
             projectPath: root,
             knowledgePaths: [],
-            referenceUrls: [],
-            gatePolicy: "full_auto",
             source: "ui",
             ...(deps ? { dependsOn: deps } : {}),
           }),
@@ -1693,8 +1615,6 @@ describe("job dependencies (ordered linked jobs)", () => {
         goal: `${label}-independent`,
         projectPath: root,
         knowledgePaths: [],
-        referenceUrls: [],
-        gatePolicy: "full_auto",
         source: "ui",
       });
       const linked = new Set(chain.map((s) => s.run.id));
@@ -1747,8 +1667,6 @@ describe("job dependencies (ordered linked jobs)", () => {
             goal: `${label}-job${i}`,
             projectPath: root,
             knowledgePaths: [],
-            referenceUrls: [],
-            gatePolicy: "full_auto",
             source: "ui",
             ...(deps ? { dependsOn: deps } : {}),
           }),
@@ -1810,9 +1728,9 @@ describe("job dependencies (ordered linked jobs)", () => {
         return undefined;
       },
     });
-    const a = await engine.submitJob({ goal: "fp3-ok-a", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui" });
-    const b = await engine.submitJob({ goal: "fp3-fail-b", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui", dependsOn: [a.run.id] });
-    const c = await engine.submitJob({ goal: "fp3-ok-c", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui", dependsOn: [b.run.id] });
+    const a = await engine.submitJob({ goal: "fp3-ok-a", projectPath: root, knowledgePaths: [], source: "ui" });
+    const b = await engine.submitJob({ goal: "fp3-fail-b", projectPath: root, knowledgePaths: [], source: "ui", dependsOn: [a.run.id] });
+    const c = await engine.submitJob({ goal: "fp3-ok-c", projectPath: root, knowledgePaths: [], source: "ui", dependsOn: [b.run.id] });
 
     await waitFor(() => store.get(b.run.id)?.status === "failed", 40000, `${label}: b failed`);
     await waitFor(() => TERMINAL.has(store.get(c.run.id)?.status ?? ""), 15000, `${label}: c terminal`);
@@ -2007,7 +1925,7 @@ describe("quality gate delivery safety (AC-7)", () => {
     updatedAt: now,
   });
 
-  it("(i) without a final gate, a failed gate means failed — no commit", async () => {
+  it("(i) a failed gate asks the person — no commit", async () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
@@ -2017,21 +1935,20 @@ describe("quality gate delivery safety (AC-7)", () => {
       executions: [doneExec(wsDir, "t1"), doneExec(wsDir, "t2")],
       gates: [failedGate(wsDir)],
     });
-    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "commit" } });
+    const { engine, store } = await restartWith(run);
     await engine.start();
     const done = await waitFor(() => {
       const r = store.get("run_resume");
-      return r?.status === "failed" ? r : null;
-    }, 6000, "failed");
-    expect(done.error).toContain("deslop");
+      return r?.pendingGate ? r : null;
+    }, 6000, "question");
+    expect(done.pendingGate?.summary).toContain("deslop");
     expect(done.delivery).toBeUndefined();
   });
 
-  it("(ii) final-gate auto_approve timeout with a failed gate keeps waiting and notifies", async () => {
+  it("(ii) an old deadline never answers for the person", async () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
-    const base = persistedRun(wsDir, {});
     const run = persistedRun(wsDir, {
       status: "awaiting_final_approval",
       pendingGate: {
@@ -2043,18 +1960,15 @@ describe("quality gate delivery safety (AC-7)", () => {
       },
       executions: [doneExec(wsDir, "t1"), doneExec(wsDir, "t2")],
       gates: [failedGate(wsDir, "e2e")],
-      config: { ...base.config, requireFinalApproval: true, approvalTimeoutMinutes: 5, onFinalTimeout: "auto_approve" },
-    });
-    const notesBefore = notifications.sent.length;
-    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "branch" } });
+          });
+    const { engine, store } = await restartWith(run);
     await engine.start();
-    // The persisted deadline fires ~1s after the gate re-opens; it must not auto-approve.
-    await new Promise((r) => setTimeout(r, 2_000));
+    await waitFor(() => engine.getQueueState().gateRunIds.includes("run_resume"), 3000, "question");
+    await new Promise((r) => setTimeout(r, 50));
     const waiting = store.get("run_resume");
     expect(waiting?.status).toBe("awaiting_final_approval");
     expect(waiting?.pendingGate?.kind).toBe("final");
     expect(waiting?.gateHistory.some((g) => g.decision === "auto_approved")).toBe(false);
-    expect(notifications.sent.slice(notesBefore).some((n) => n.title.includes("quality gate"))).toBe(true);
     // A person can still approve explicitly: that is the only way a failed gate completes.
     engine.resolveApproval({ runId: "run_resume", decision: "approve" });
     const done = await waitFor(() => {
@@ -2079,7 +1993,7 @@ describe("quality gate delivery safety (AC-7)", () => {
       gates: [failedGate(wsDir)],
       gateHistory: [],
     });
-    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "commit" }, exec });
+    const { engine, store } = await restartWith(run, { exec });
     await engine.settleDelivery("run_resume");
     const delivery = store.get("run_resume")?.delivery ?? [];
     expect(delivery.length).toBeGreaterThan(0);
@@ -2104,7 +2018,7 @@ describe("quality gate delivery safety (AC-7)", () => {
       gates: [failedGate(wsDir)],
       gateHistory: [{ kind: "final", requestedAt: now, resolvedAt: now, decision: "approved", summary: "ok" }],
     });
-    const { engine, store } = await restartWith(run, { settings: { deliveryMode: "commit" }, exec });
+    const { engine, store } = await restartWith(run, { exec });
     await engine.settleDelivery("run_resume");
     const delivery = store.get("run_resume")?.delivery ?? [];
     expect(calls.length).toBeGreaterThan(0);
@@ -2124,9 +2038,6 @@ describe("MEM-1 memory wiring", () => {
 
     const { engine, store } = await setup({
       settings: {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        graphifyEnabled: true,
         graphifyPathMappings: [{ hostPath: dir, serverPath: "/workspace" }],
       },
       projects: [
@@ -2150,8 +2061,6 @@ describe("MEM-1 memory wiring", () => {
       goal: "wire memory",
       targets: [wtTarget],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
     const done = await waitFor(
       () => {
@@ -2170,7 +2079,7 @@ describe("MEM-1 memory wiring", () => {
     expect(done.memoryContext?.graphifyProjectPath).toBe("/workspace/TCI_CLM");
     expect(
       done.logs.some((l) =>
-        l.message.includes("Hindsight bank http://localhost:8888/mcp/tci-clm/ (project)"),
+        l.message.includes("Hindsight http://localhost:8888/mcp/tci-clm/, đồ thị code có"),
       ),
     ).toBe(true);
     expect(done.docsContextSummary ?? "").toContain("graphify knowledge graph — project root");
@@ -2179,15 +2088,12 @@ describe("MEM-1 memory wiring", () => {
 
   it("falls back to the shared bank when no project root is known", async () => {
     const { engine, store, wsDir } = await setup({
-      settings: { memoryEnabled: true, hindsightEnabled: true, graphifyEnabled: true },
       projects: [],
     });
     const run = await engine.startRun({
       goal: "shared bank",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
     const done = await waitFor(
       () => {
@@ -2224,10 +2130,6 @@ describe("MEM-1 memory wiring", () => {
 
     const { engine, store } = await setup({
       settings: {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        graphifyEnabled: true,
-        deliveryMode: "branch",
         graphifyPathMappings: [{ hostPath: dir, serverPath: "/workspace" }],
       },
       projects: [],
@@ -2245,8 +2147,6 @@ describe("MEM-1 memory wiring", () => {
         },
       ],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
     const done = await waitFor(
       () => {
@@ -2267,7 +2167,7 @@ describe("MEM-1 memory wiring", () => {
     expect(done.memoryContext?.graphifyProjectPath).toBe("/workspace/TCI_CLM");
     expect(
       done.logs.some((l) =>
-        l.message.includes("Hindsight bank http://localhost:8888/mcp/tci-clm/ (project)"),
+        l.message.includes("Hindsight http://localhost:8888/mcp/tci-clm/, đồ thị code có"),
       ),
     ).toBe(true);
   }, 60000);
@@ -2366,19 +2266,13 @@ describe("ADE never retains run summaries", () => {
     fake.replies.recall = { kind: "json", value: { results: [] } };
     const { engine, store, wsDir } = await setup({
       settings: {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        graphifyEnabled: false,
         hindsightUrl: fake.url("memory"),
-        deliveryMode: "branch",
       },
     });
     const run = await engine.startRun({
       goal: "no retain",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
     await waitFor(() => store.get(run.id)?.deliverySettledAt, 8000, "delivery settled");
     await engine.settleDelivery(run.id);
@@ -2388,17 +2282,13 @@ describe("ADE never retains run summaries", () => {
     expect(store.get(run.id)?.memoryRetain).toBeUndefined();
   }, 30000);
 
-  it("failed run with coded flows: never calls retain", async () => {
+  it("a run whose final tests cannot run asks the person and never calls retain", async () => {
     const fake = await startFakeMcp();
     fakeServers.push(fake);
     fake.replies.recall = { kind: "json", value: { results: [] } };
     const { engine, store, wsDir, turns } = await setup({
       settings: {
-        memoryEnabled: true,
-        hindsightEnabled: true,
-        graphifyEnabled: false,
         hindsightUrl: fake.url("memory"),
-        deliveryMode: "branch",
       },
       flows: [
         { id: "L1", title: "Good task" },
@@ -2410,10 +2300,8 @@ describe("ADE never retains run summaries", () => {
       goal: "partial failure",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
-    await waitFor(() => store.get(run.id)?.status === "failed", 15000, "failed run");
+    await waitFor(() => store.get(run.id)?.pendingGate, 15000, "the question");
     await new Promise((r) => setTimeout(r, 300));
     expect(fake.calls.map((c) => c.name)).toEqual(["recall"]);
     expect(store.get(run.id)?.memoryRetain).toBeUndefined();
@@ -2458,6 +2346,14 @@ describe("agent memory hint", () => {
 
   const promptText = (res: unknown): string =>
     ((res as { appendSystemPrompt?: string[] }).appendSystemPrompt ?? []).join("\n");
+
+  it("tells agents that work unattended what they may not delete", async () => {
+    const dir = await makeTmpDir();
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
+    await store.init();
+    store.upsert(persistedRun(path.join(dir, "ws"), { id: "run_safe" }));
+    expect(promptText(await openHooks(store)(adeRequest("run_safe"), { paseo: {} }))).toContain("Never run a destructive command");
+  });
 
   it("names the run's bank and passes project_path only when a project graph exists", async () => {
     const dir = await makeTmpDir();
@@ -2552,11 +2448,7 @@ describe("MEM-1 recall logs", () => {
   });
 
   const memSettings = (fake: FakeMcpServer, extra: Record<string, unknown> = {}) => ({
-    memoryEnabled: true,
-    hindsightEnabled: true,
-    graphifyEnabled: false,
     hindsightUrl: fake.url("memory"),
-    deliveryMode: "branch" as const,
     ...extra,
   });
 
@@ -2569,8 +2461,6 @@ describe("MEM-1 recall logs", () => {
       goal: "empty recall",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
     const done = await waitFor(() => {
       const r = store.get(run.id);
@@ -2589,8 +2479,6 @@ describe("MEM-1 recall logs", () => {
       goal: "recall fails",
       targets: [target(wsDir)],
       knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
     });
     const done = await waitFor(() => {
       const r = store.get(run.id);

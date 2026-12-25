@@ -26,8 +26,8 @@ describe("JSON job lists", () => {
     );
     expect(list.errors).toEqual([]);
     expect(list.jobs).toEqual([
-      expect.objectContaining({ row: 1, title: "Login crash", goal: "Crash on empty password", commitType: "fix", priority: 8, gatePolicy: "manual", id: "T-1" }),
-      expect.objectContaining({ row: 2, title: "Speed up", commitType: "perf", priority: 7, referenceUrls: ["https://a.example/x"] }),
+      expect.objectContaining({ row: 1, title: "Login crash", goal: "Crash on empty password", commitType: "fix", priority: 8, id: "T-1" }),
+      expect.objectContaining({ row: 2, title: "Speed up", commitType: "perf", priority: 7 }),
       expect.objectContaining({ row: 3, goal: "Just a goal" }),
     ]);
     expect(parseJobsJson(JSON.stringify({ jobs: [{ title: "A" }] })).jobs[0]).toMatchObject({ title: "A", goal: "A" });
@@ -77,12 +77,12 @@ describe("Markdown job lists", () => {
 
   it("without frontmatter: one job per ## section, key: value lines under the heading are fields", () => {
     const res = parseJobsMarkdown(
-      "# Backlog\nignored intro\n\n## fix: Broken link\npriority: 6\n- gate: manual\n\nThe footer link 404s.\n\n```\n## not a heading\n```\n\n## Add FAQ\ntype: docs\nWrite an FAQ.\n",
+      "# Backlog\nignored intro\n\n## fix: Broken link\n- priority: 6\n\nThe footer link 404s.\n\n```\n## not a heading\n```\n\n## Add FAQ\ntype: docs\nWrite an FAQ.\n",
     );
     expect(res.errors).toEqual([]);
-    expect(res.jobs.map((j) => [j.row, j.title, j.commitType, j.priority, j.gatePolicy, j.goal])).toEqual([
-      [1, "Broken link", "fix", 6, "manual", "The footer link 404s.\n\n```\n## not a heading\n```"],
-      [2, "Add FAQ", "docs", undefined, undefined, "Write an FAQ."],
+    expect(res.jobs.map((j) => [j.row, j.title, j.commitType, j.priority, j.goal])).toEqual([
+      [1, "Broken link", "fix", 6, "The footer link 404s.\n\n```\n## not a heading\n```"],
+      [2, "Add FAQ", "docs", undefined, "Write an FAQ."],
     ]);
   });
 
@@ -156,17 +156,13 @@ describe("format detection and inbox rows", () => {
 });
 
 describe("settings v8", () => {
-  it("drops GitHub/Linear fields and moves delivery to local commits", async () => {
+  it("drops GitHub/Linear fields", async () => {
     const migrated = (await adeSettings.migrate!(
-      { deliveryMode: "pull_request", githubIssueLabel: "ade", linearApiKey: "k", maxActiveRuns: 3 },
+      { githubIssueLabel: "ade", linearApiKey: "k", maxActiveRuns: 3 },
       7,
     )) as Record<string, unknown>;
-    expect(migrated.deliveryMode).toBe("commit");
     expect(migrated.maxActiveRuns).toBe(3);
     expect(migrated).not.toHaveProperty("githubIssueLabel");
     expect(migrated).not.toHaveProperty("linearApiKey");
-    expect(((await adeSettings.migrate!({ deliveryMode: "branch" }, 7)) as Record<string, unknown>).deliveryMode).toBe("commit");
-    expect(((await adeSettings.migrate!({ deliveryMode: "branch" }, 8)) as Record<string, unknown>).deliveryMode).toBe("branch");
-    expect(adeSettingsSchema.parse({}).deliveryMode).toBe("commit");
   });
 });

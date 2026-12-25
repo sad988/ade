@@ -4,17 +4,11 @@
  * version. Runs without AnTT; `proofs.antt.test.ts` checks the model itself.
  */
 import { describe, expect, it } from "vitest";
-import {
-  mergeProjectTemplateJobConfig,
-  resolveEffectiveGatePolicy,
-  resolveRequestedGatePolicy,
-} from "../server/config-resolver";
 import { commitSubject, splitCommitPrefix } from "../server/continuous-extras";
 import { isRunGreen } from "../server/debate-engine";
 import { deliveryAllowed, gatesOk } from "../server/gates/quality-gates";
-import { mergeTemplateConfig } from "../server/jobs/job-templates";
-import { AGING_PASSES, capGatePolicy, gatePolicyConfig, type GatePolicyName, RESUME_BOOST, RunScheduler, withoutGateFields } from "../server/scheduler";
-import { CommitTypeSchema, normalizeCommitType, type GateResult, type RunConfig } from "../shared/contracts";
+import { AGING_PASSES, RESUME_BOOST, RunScheduler } from "../server/scheduler";
+import { CommitTypeSchema, normalizeCommitType, type GateResult } from "../shared/contracts";
 
 const req = (kind: "fresh" | "resume", priority: number, q: number, bypassPause = false) => ({
   kind,
@@ -113,34 +107,7 @@ describe("scheduler (proofs/src/Scheduler.antt)", () => {
   });
 });
 
-describe("gate policy (proofs/src/Gate.antt)", () => {
-  const P: GatePolicyName[] = ["manual", "review_plan", "auto_if_green", "full_auto"];
-
-  it("G10b: capGatePolicy never raises a policy and keeps one within the cap", () => {
-    for (const p of P) {
-      for (const c of P) {
-        expect(capGatePolicy(p, c)).toBe(P.indexOf(p) <= P.indexOf(c) ? p : c);
-      }
-    }
-  });
-
-  it("G6: the gate fields of a job always equal its policy's, whatever template and job override", () => {
-    const evil = {
-      requirePlanApproval: false,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 5,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "auto_approve",
-      finalAutoApproveIfGreen: true,
-      maxDebateRounds: 1,
-    };
-    for (const p of P) {
-      // the expression prepareJob uses (server/engine/job-intake.ts)
-      const cfg = { ...withoutGateFields(mergeTemplateConfig(evil as never, { requireFinalApproval: true } as never)), ...gatePolicyConfig(p) };
-      expect(cfg).toEqual({ maxDebateRounds: 1, ...gatePolicyConfig(p) });
-    }
-  });
-
+describe("accepting the result (proofs/src/Gate.antt)", () => {
   it("G7/G8: green needs every flow passed, the final tests passed and every property proved", () => {
     const board = (phases: string[], final?: string) => ({ flows: { flows: phases.map((phase) => ({ phase })), ...(final ? { final: { status: final } } : {}) } });
     expect(isRunGreen(board(["passed", "passed"], "passed") as never)).toBe(true);
@@ -152,63 +119,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
     expect(isRunGreen({ executions: [{ status: "completed", lastReviewVerdict: "APPROVED" }] } as never)).toBe(false);
   });
 
-  it("G12: the project layer cannot touch gate fields; non-gate keeps job > template > project > base", () => {
-    const evilGate = {
-      requirePlanApproval: false,
-      requireFinalApproval: false,
-      approvalTimeoutMinutes: 9,
-      onPlanTimeout: "auto_approve",
-      onFinalTimeout: "keep_waiting",
-      finalAutoApproveIfGreen: true,
-    } as const;
-    const project = { ...evilGate, maxDebateRounds: 2, maxConcurrentTasks: 1 } as Partial<RunConfig>;
-    const template = { ...evilGate, maxDebateRounds: 4, specMode: "off" } as Partial<RunConfig>;
-    const job = { ...evilGate, maxConcurrentTasks: 3 } as Partial<RunConfig>;
-    for (const p of P) {
-      // the expression prepareJob now uses (server/engine/job-intake.ts via config-resolver)
-      const overrides = {
-        ...mergeProjectTemplateJobConfig({ job, template, project }),
-        ...gatePolicyConfig(p),
-      };
-      // gate fields come only from the policy; timeout actions are not set by it
-      expect(overrides).not.toHaveProperty("onPlanTimeout");
-      expect(overrides).not.toHaveProperty("onFinalTimeout");
-      expect(overrides).toMatchObject(gatePolicyConfig(p));
-      expect(overrides.maxDebateRounds).toBe(4); // template beats project (job unset)
-      expect(overrides.maxConcurrentTasks).toBe(3); // job beats project and template
-      expect(overrides.specMode).toBe("off");
-    }
-    // job beats template beats project for a field only the project and job set
-    const merged = mergeProjectTemplateJobConfig({
-      project: { docMaxFiles: 10 },
-      template: { docMaxFiles: 20 },
-      job: { docMaxFiles: 30 },
-    });
-    expect(merged.docMaxFiles).toBe(30);
-    expect(mergeProjectTemplateJobConfig({ project: { docMaxFiles: 10 }, template: { docMaxFiles: 20 } }).docMaxFiles).toBe(20);
-    expect(mergeProjectTemplateJobConfig({ project: { docMaxFiles: 10 } }).docMaxFiles).toBe(10);
-  });
-
-  it("G13/G14: request order job > template > project > default; non-UI capped even when project asks full_auto", () => {
-    expect(resolveRequestedGatePolicy({})).toBe("review_plan");
-    expect(resolveRequestedGatePolicy({ project: "full_auto", globalDefault: "manual" })).toBe("full_auto");
-    expect(resolveRequestedGatePolicy({ template: "auto_if_green", project: "full_auto" })).toBe("auto_if_green");
-    expect(resolveRequestedGatePolicy({ job: "manual", template: "full_auto", project: "auto_if_green" })).toBe("manual");
-    for (const source of ["agent_tool", "inbox_folder", "file_import", "rpc"] as const) {
-      const { requested, effective } = resolveEffectiveGatePolicy({
-        source,
-        project: "full_auto",
-        globalDefault: "review_plan",
-        cap: "review_plan",
-      });
-      expect(requested).toBe("full_auto");
-      expect(P.indexOf(effective)).toBeLessThanOrEqual(P.indexOf("review_plan"));
-    }
-    // UI jobs are not capped
-    expect(resolveEffectiveGatePolicy({ source: "ui", project: "full_auto", cap: "manual" }).effective).toBe("full_auto");
-  });
-
-  it("G15: gates off is v8 parity; a failed gate makes a green run not green", () => {
+  it("G15: a failed gate makes a green run not green", () => {
     const greenRun = {
       flows: { flows: [{ phase: "passed" }], final: { status: "passed" } },
       formal: null,
@@ -227,7 +138,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
       at: "2026-01-01T00:00:00.000Z",
       finished,
     });
-    // No gates at all (settings v8 shape): unchanged behaviour.
+    // A project without quality commands.
     expect(isRunGreen(greenRun as never)).toBe(true);
     // Every effective result passed or skipped: still green.
     for (const status of ["passed", "skipped"] as const) {
@@ -256,7 +167,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
       finished: true,
     };
     const passed = { ...failed, status: "passed" as const };
-    // No gates, no approval: deliverable (gates-off parity).
+    // No gates, no approval: deliverable.
     expect(deliveryAllowed({ gateHistory: [] })).toBe(true);
     // Green gates: deliverable.
     expect(deliveryAllowed({ gates: [passed], gateHistory: [] })).toBe(true);
@@ -266,7 +177,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
     expect(deliveryAllowed({ gates: [failed], gateHistory: [{ kind: "final", decision: "auto_approved" }] })).toBe(false);
     // A person's approval of the final gate does.
     expect(deliveryAllowed({ gates: [failed], gateHistory: [{ kind: "final", decision: "approved" }] })).toBe(true);
-    // A plan-gate approval is not a final-gate approval.
+    // An approval of the flows, from an older version, is not a final-gate approval.
     expect(deliveryAllowed({ gates: [failed], gateHistory: [{ kind: "plan", decision: "approved" }] })).toBe(false);
     // The LAST final-gate entry decides.
     expect(

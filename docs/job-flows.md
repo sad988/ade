@@ -5,22 +5,22 @@ nó: tranh luận, chốt contract, code, test contract. Luồng nào lỗi thì
 Đây là cách chạy duy nhất.
 
 ```
-yêu cầu → phân tích → cắt nhỏ → [bạn duyệt danh sách] ─┬─ L1: tranh luận → contract → AnTT → code ─┐
+yêu cầu → phân tích → cắt nhỏ ─────────────────────────┬─ L1: tranh luận → contract → AnTT → code ─┐
                                                        ├─ L2: …                                    ├─ gom 2–3 luồng test contract
                                                        └─ L3: …                                    ┘        │
-                                        [bạn duyệt kết quả] ← test cuối, một lần ← mọi luồng đã đạt ←───────┘
+                                           báo cáo kết quả ← test cuối, một lần ← mọi luồng đã đạt ←───────┘
 ```
 
 ## Các bước
 
 1. **Phân tích và cắt nhỏ.** Proposer so tài liệu với code, ghi rõ phần đã đúng sẵn, rồi liệt kê
    luồng: câu hỏi, file, luồng cần có trước. Critic kiểm tra cách cắt một lần, Proposer sửa một lần.
-   Proposer cũng nêu lệnh test của dự án: test contract theo nhóm luồng và test cuối.
-2. **Bạn duyệt danh sách.** Đây là lần duyệt duy nhất trước khi code. Trả lời câu hỏi nghiệp vụ trong
-   ô ghi chú; có thể bỏ chọn luồng chưa muốn làm.
+   Proposer cũng nêu lệnh test của dự án, chấm độ khó từng luồng và số luồng nên chạy cùng lúc.
+2. **Không có bước duyệt danh sách.** Câu nghiệp vụ chỉ bạn trả lời được thì ADE hỏi ngay tại luồng đó;
+   các luồng khác vẫn chạy.
 3. **Tranh luận.** Mọi luồng tranh luận cùng lúc. Luồng dựa trên contract của luồng khác chờ
-   contract đó chốt rồi mới được phản biện. Số vòng tối đa là `maxDebateRounds`; hết vòng mà chưa
-   thống nhất thì luồng đó hỏi bạn.
+   contract đó chốt rồi mới được phản biện. Hết số vòng theo độ khó mà
+   chưa thống nhất thì luồng đó hỏi bạn.
 4. **Contract.** Gồm câu trả lời, đầu vào, đầu ra, lỗi, quy tắc, danh sách file và test cho từng quy
    tắc. Khi AnTT bật, tính chất của quy tắc phải được chứng minh trước khi khoá contract.
 5. **Code.** Các luồng dùng chung một worktree. Luồng khoá file của mình cho tới khi test contract
@@ -29,7 +29,31 @@ yêu cầu → phân tích → cắt nhỏ → [bạn duyệt danh sách] ─┬
    chỉ còn 1 luồng và không ai đang code thì chạy riêng. Chỉ biên dịch và test của contract.
 7. **Test cuối.** Khi mọi luồng đã đạt: unit, IT, E2E và các cổng chất lượng đang bật. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng. Sửa xong thì chạy lại cả lượt.
-8. **Bạn duyệt kết quả.** ADE chỉ commit ở máy, không push.
+8. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy và báo tên nhánh cùng mã commit. Chưa đạt, hoặc sửa
+   trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy. ADE không push.
+
+## ADE tự quyết định gì
+
+Proposer chấm độ khó và khối lượng khi cắt luồng, Critic kiểm tra lại.
+
+| Độ khó của luồng | Số vòng tranh luận | Số lần được trả về trước khi hỏi bạn |
+|---|---|---|
+| Thường | 2 | 2 |
+| Khó | 4 | 3 |
+| Rất khó | 6 | 4 |
+
+Số agent làm cùng lúc: Proposer chọn từ 1 đến 16 theo khối lượng, không nêu thì là 6.
+
+Cố định cho mọi job, không có ô cài đặt:
+
+- Mỗi job Git có worktree riêng; kết quả là nhánh và commit ở máy.
+- Agent tự chủ trong phạm vi job, quyền trong phạm vi được duyệt tự động.
+- Lệnh phá hủy bị chặn. Ngoại lệ là dọn cache, file build và tài liệu thừa trong worktree của chính job, và
+  worktree của job đã hoàn thành, đã commit hết. ADE chỉ chặn được lệnh mà agent xin quyền; agent ở chế độ tự
+  chủ ít khi xin, nên quy tắc này còn nằm trong chỉ dẫn của agent.
+- Tài liệu đọc vào một job: tối đa 25 file, 12.000 ký tự mỗi file, 60.000 ký tự tổng.
+- Hindsight và Graphify luôn dùng. Dự án chưa có thì ADE tạo trước khi chạy (`mem register`, `graphify update`);
+  không tạo được thì ghi cảnh báo và job vẫn chạy.
 
 ## Khi có vấn đề
 
@@ -38,21 +62,21 @@ yêu cầu → phân tích → cắt nhỏ → [bạn duyệt danh sách] ─┬
 | Test contract lỗi | Cất code của luồng đó thành bản vá, trả file, đưa log về tranh luận. Luồng khác đi tiếp |
 | Lỗi biên dịch trong lượt test chung | Cất code của luồng gây lỗi, chạy lại các luồng còn lại |
 | Không rõ luồng nào gây lỗi | Chạy lại từng luồng một |
-| Luồng bị trả về lần thứ 3 | Hỏi bạn, kèm log. Luồng khác vẫn chạy |
+| Luồng bị trả về quá số lần theo độ khó | Hỏi bạn, kèm log. Luồng khác vẫn chạy |
 | Contract đổi sau khi đã khoá | Chỉ test lại các luồng dùng contract đó |
 | Hai contract trái nhau | Chỉ mở lại các luồng liên quan |
 | Đang code mới thấy cần thêm file | File rảnh thì cấp thêm. File bận thì cất code, nhả khoá, xếp hàng lại |
 | Agent hỏng hoặc hết quota mọi model | Luồng đó hỏi bạn |
-| Test cuối lỗi mà không do luồng nào | Chờ bạn quyết định ở cổng kết quả; không có cổng thì job thất bại |
+| Test cuối lỗi mà không do luồng nào | Hỏi bạn về kết quả |
 
 Trả lời câu hỏi ngay tại luồng trong màn chi tiết, hoặc trong thread của luồng trên forum. Khi mọi luồng
 còn lại đều đang chờ bạn, job nhả chỗ cho job khác.
 
 ## Worktree và commit
 
-- Có `autoCreateWorktree` thì các luồng cùng thư mục đích dùng chung một worktree do ADE tạo. Luồng đạt được
+- Trong dự án Git, các luồng cùng thư mục đích dùng chung một worktree do ADE tạo. Luồng đạt được
   commit ở máy, chỉ gồm file của luồng đó; file bí mật bị bỏ qua.
-- Không có worktree riêng thì ADE không commit và không cất code trong thư mục của bạn. Code lỗi nằm lại và
+- Dự án không dùng Git thì ADE không commit và không cất code trong thư mục của bạn. Code lỗi nằm lại và
   file vẫn bị khoá cho tới khi luồng đó sửa xong.
 - Bản vá nằm trong `~/.paseo/ade-flow-cache/<run id>/` và bị xoá cùng lượt chạy.
 
@@ -65,17 +89,14 @@ từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nh�
 
 | Cài đặt | Ý nghĩa |
 |---|---|
-| `maxDebateRounds` | Số vòng tranh luận tối đa của mỗi luồng, tính lại khi luồng quay về |
-| `scalingMode`, `maxAutoConcurrency`, `maxConcurrentTasks` | Số agent làm cùng lúc trong một job |
-| `specMode: off` | Không viết đặc tả chung |
 | `verificationMode: antt`, `maxProofAttempts` | Chứng minh contract, xem `docs/formal-verification.md` |
 
-Các con số cố định nằm trong `shared/flows.ts`: gom 2 đến 3 luồng một lượt test, trả về tối đa 2 lần.
+Các con số cố định nằm trong `shared/flows.ts`: độ khó, số luồng chạy cùng lúc, gom 2 đến 3 luồng một lượt test.
 
 ## Dữ liệu và mã nguồn
 
 - `run.flows`: trạng thái từng luồng, contract, lượt test, test cuối. `run.tasksPlan` và `run.executions` giữ
   một mục cho mỗi luồng.
-- `run.timings`: thời gian cắt luồng, chờ duyệt và thời điểm bắt đầu code.
+- `run.timings`: thời gian cắt luồng và thời điểm bắt đầu code.
 - `server/flows/schedule.ts` quyết định luồng nào được làm gì tiếp; `runner.ts` chạy các bước; `job.ts` nối với
   Paseo, git và AnTT.

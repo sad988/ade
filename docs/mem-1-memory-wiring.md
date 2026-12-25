@@ -1,5 +1,8 @@
 # MEM-1 — ADE memory wiring: root cause, fix, and activation
 
+> Since settings v14 memory has no switches: `hindsightBankMode`, `hindsightBankUrl`, `hindsightAllowBankInit` and the
+> on/off settings below are gone. ADE makes a missing bank entry and code graph itself (`server/memory-provision.ts`).
+
 Covers run `ade-mxzjy5gg-vuu6k` (task-3). Scope: Graphify `/mcp` default,
 per-project Hindsight bank, honest recall/retain logging, agent-facing
 `project_path` hint, UI/docs, the reply-mechanism repro, and the read-only

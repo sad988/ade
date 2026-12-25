@@ -23,12 +23,11 @@ afterEach(async () => {
   await Promise.all(tmpDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
-describe("memory default enabled", () => {
-  it("enables memory by default in settings schema and resolver", () => {
-    const defaults = adeSettingsSchema.parse({});
-    expect(defaults.memoryEnabled).toBe(true);
-    expect(resolveMemoryConfig(null).enabled).toBe(true);
-    expect(resolveMemoryConfig(null, { enabled: false }).enabled).toBe(false);
+describe("memory", () => {
+  it("is on without any settings", () => {
+    const memory = resolveMemoryConfig(null);
+    expect(memory.hindsightUrl).toMatch(/^http/);
+    expect(memory.graphifyUrl).toMatch(/^http/);
   });
 });
 
@@ -66,7 +65,7 @@ describe("suggestRoleModels", () => {
 });
 
 describe("ProjectPrefsStore", () => {
-  it("persists deduplicated document paths and URLs per project across reloads", async () => {
+  it("persists deduplicated document paths per project across reloads", async () => {
     const dir = await makeTmpDir();
     const filePath = path.join(dir, "ade-project-prefs.json");
     const store = new ProjectPrefsStore(filePath);
@@ -77,53 +76,31 @@ describe("ProjectPrefsStore", () => {
       projectName: "ade",
       rootPath: "/Users/test/projects/ade",
       knowledgePaths: ["/docs/arch", "/docs/arch", "  /docs/memory  "],
-      referenceUrls: ["https://example.com/spec", "https://example.com/spec"],
     });
     expect(saved.knowledgePaths).toEqual(["/docs/arch", "/docs/memory"]);
-    expect(saved.referenceUrls).toEqual(["https://example.com/spec"]);
     await store.flush();
 
     const reloaded = new ProjectPrefsStore(filePath);
     await reloaded.init();
     const fetched = reloaded.get("prj_ade");
     expect(fetched?.knowledgePaths).toEqual(["/docs/arch", "/docs/memory"]);
-    expect(fetched?.referenceUrls).toEqual(["https://example.com/spec"]);
     expect(reloaded.findByRootPath("/Users/test/projects/ade")?.projectId).toBe("prj_ade");
   });
 
-  it("treats null leaves as clear-override and preserves untouched fields", async () => {
+  it("clears a role set to null and keeps the others", async () => {
     const dir = await makeTmpDir();
     const store = new ProjectPrefsStore(path.join(dir, "prefs.json"));
     await store.init();
-
     store.save({
       projectId: "prj_ade",
       projectName: "ade",
       rootPath: "/tmp/ade",
-      execution: {
-        gatePolicy: "full_auto",
-        autoGuardPermissions: false,
-        autoCreateWorktree: true,
-      },
-      memory: { hindsightUrl: "http://hs:1/mcp", hindsightBankUrl: "http://bank:2/mcp" },
-      debate: { maxDebateRounds: 5 },
+      models: { critic: "claude/opus", executor: "devin/swe-2" },
     });
 
-    // Partial save: null clears the named overrides, omitted keys are preserved.
-    const saved = store.save({
-      projectId: "prj_ade",
-      execution: { gatePolicy: null, autoCreateWorktree: false },
-      memory: { hindsightBankUrl: null },
-      debate: { specMode: "off" },
-    });
-
-    expect(saved.execution?.gatePolicy).toBeUndefined();
-    expect(saved.execution?.autoGuardPermissions).toBe(false); // untouched, preserved
-    expect(saved.execution?.autoCreateWorktree).toBe(false); // boolean always written
-    expect(saved.memory?.hindsightUrl).toBe("http://hs:1/mcp"); // untouched
-    expect(saved.memory?.hindsightBankUrl).toBeUndefined(); // cleared
-    expect(saved.debate?.maxDebateRounds).toBe(5); // untouched
-    expect(saved.debate?.specMode).toBe("off");
+    const saved = store.save({ projectId: "prj_ade", models: { critic: null } });
+    expect(saved.models?.critic).toBeUndefined();
+    expect(saved.models?.executor).toBe("devin/swe-2");
     await store.flush();
   });
 });
@@ -184,7 +161,6 @@ describe("AdeDebateEngine startRun with projectTargets", () => {
       ],
       primaryProjectId: "prj_ade",
       knowledgePaths: ["/repo/memory"],
-      referenceUrls: ["https://example.com/rfc"],
     });
 
     engine.dispose();
@@ -209,7 +185,6 @@ describe("AdeDebateEngine startRun with projectTargets", () => {
 
     const savedPref = prefs.get("prj_ade");
     expect(savedPref?.knowledgePaths).toEqual(["/repo/memory"]);
-    expect(savedPref?.referenceUrls).toEqual(["https://example.com/rfc"]);
     expect(prefs.get("prj_mem")).toBeNull();
   });
 });
