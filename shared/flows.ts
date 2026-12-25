@@ -13,15 +13,12 @@ export const MIN_BATCH_FLOWS = 2;
 /** How hard a flow is, judged by the agent that cuts the job up. */
 export const FlowDifficultySchema = z.enum(["normal", "hard", "very_hard"]);
 export type FlowDifficulty = z.infer<typeof FlowDifficultySchema>;
-/**
- * What the difficulty allows before a person is asked: debate rounds until both sides agree, and
- * times failed tests send the flow back to its debate.
- */
-export const FLOW_LIMITS: Record<FlowDifficulty, { rounds: number; returns: number }> = {
-  normal: { rounds: 2, returns: 2 },
-  hard: { rounds: 4, returns: 3 },
-  very_hard: { rounds: 6, returns: 4 },
-};
+/** Debate rounds until both sides agree; then a person is asked. */
+export const DEBATE_ROUNDS: Record<FlowDifficulty, number> = { normal: 2, hard: 4, very_hard: 6 };
+/** A flow that fails in a new way each time makes progress, so it may come back this often before a person is asked. */
+export const MAX_RETURNS = 8;
+/** The same failure so many times in a row is no progress: a person is asked. */
+export const MAX_SAME_FAILURES = 3;
 export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
 
 /** Agents at work at the same time when the job does not say. */
@@ -37,6 +34,8 @@ export const FlowCheckStepSchema = z.object({
   cwd: z.string().default(""),
   /** Kept within 1 minute and 4 hours; an odd estimate is no reason to refuse the whole reply. */
   timeoutMinutes: z.number().default(15).transform((minutes) => Math.min(MAX_STEP_MINUTES, Math.max(1, minutes))),
+  /** Stopped after so many minutes without output and without CPU use. Only for a command that waits silently for longer than usual. */
+  stallMinutes: z.number().min(1).max(MAX_STEP_MINUTES).optional(),
 });
 export type FlowCheckStep = z.infer<typeof FlowCheckStepSchema>;
 
@@ -96,6 +95,33 @@ export const FlowPhaseSchema = z.enum([
 ]);
 export type FlowPhase = z.infer<typeof FlowPhaseSchema>;
 
+/** A question to the person: short, with the answers to choose from and the one ADE advises. */
+export const PersonQuestionSchema = z.object({
+  /** One sentence. */
+  text: z.string(),
+  options: z.array(z.object({ answer: z.string().min(1), effect: z.string().default("") })).default([]),
+  /** The `answer` of the advised option. */
+  recommended: z.string().optional(),
+  reason: z.string().optional(),
+  /** Evidence for who wants to look closer; not needed to answer. */
+  details: z.string().optional(),
+});
+export type PersonQuestion = z.infer<typeof PersonQuestionSchema>;
+
+/** What the person tells a running job. It holds for every later step of the flows it is for. */
+export const DirectiveSchema = z.object({
+  id: z.string(),
+  at: z.string(),
+  text: z.string(),
+  /** Absent: the whole job. */
+  flowId: z.string().optional(),
+  /** Set once the flows it changes were sent back. */
+  appliedAt: z.string().optional(),
+  /** What came of it. */
+  outcome: z.string().optional(),
+});
+export type Directive = z.infer<typeof DirectiveSchema>;
+
 export const FlowEventSchema = z.object({ at: z.string(), text: z.string() });
 
 export const FlowStateSchema = z.object({
@@ -109,6 +135,8 @@ export const FlowStateSchema = z.object({
   round: z.number().int().positive().default(1),
   /** Times tests sent it back since a person last answered. */
   returns: z.number().int().nonnegative().default(0),
+  /** The last failure and how many times in a row it came. */
+  failure: z.object({ key: z.string(), times: z.number().int().positive() }).optional(),
   /** Agreed only once `version` counts it; before that it is the draft under discussion. */
   contract: FlowContractSchema.optional(),
   /** Times a contract was locked. */
@@ -119,7 +147,7 @@ export const FlowStateSchema = z.object({
   concerns: z.array(z.string()).default([]),
   /** Why the flow is back in the debate: test output, a person's note, a clash with another contract. */
   evidence: z.string().optional(),
-  question: z.object({ text: z.string(), askedAt: z.string() }).optional(),
+  question: PersonQuestionSchema.extend({ askedAt: z.string() }).optional(),
   answers: z.array(z.string()).default([]),
   /** Its files hold code that is not committed yet, so nobody else may edit them. */
   holdsFiles: z.boolean().default(false),
@@ -127,6 +155,8 @@ export const FlowStateSchema = z.object({
   patches: z.array(z.string()).default([]),
   /** Another flow showed that this contract is wrong; it goes back as soon as its current step ends. */
   recall: z.string().optional(),
+  /** The recall is an instruction of the person, not a clash of contracts. */
+  directed: z.boolean().optional(),
   /** Non-blocking remarks of the Critic, for the coder. */
   remarks: z.array(z.string()).default([]),
   /** Flows whose unfinished code broke its last test run. */
@@ -175,6 +205,8 @@ export const FlowBoardSchema = z.object({
   flows: z.array(FlowStateSchema).default([]),
   batches: z.array(FlowBatchSchema).default([]),
   final: FlowFinalSchema.optional(),
+  /** Times ADE let flows go on that all waited for each other. */
+  unblocked: z.number().int().nonnegative().default(0),
   /** False once a checkpoint commit failed: failed code then stays in place with its files locked. */
   checkpoints: z.boolean().default(true),
 });

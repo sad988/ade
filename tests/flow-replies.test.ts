@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type FlowPlan, parseAssignment, parseCodeReport, parseContractReview, parseFlowPlan, type Parsed, replyGist } from "../server/flows/replies";
 import type { WorkspaceTargetInput } from "../shared/contracts";
-import { block, contractReply, type FakeFlow, flowsReply } from "./support/fake-job";
+import { block, contractReply, type FakeFlow, flowsReply, QUESTION } from "./support/fake-job";
 
 const target = (cwd: string, extra: Partial<WorkspaceTargetInput> = {}): WorkspaceTargetInput => ({
   workspaceId: `wks_${cwd.slice(1)}`,
@@ -26,7 +26,7 @@ describe("parseFlowPlan", () => {
   it("reads flows, cleans their files and drops what does not belong", () => {
     const plan = planOf(
       read("app", [{ id: "L 1", title: "A", files: ["./src/a.ts", "/app/tests/"], dependsOn: ["L-1", "L2"] }, { id: "L2", title: "B" }], {
-        questions: [{ flow: "L-1", text: "Who may reject?" }, ""],
+        questions: [{ flow: "L-1", ...QUESTION }, ""],
         alreadyDone: ["REQ-4"],
         checks: { groups: [{ id: "g", flows: ["L-1", "L2"], test: { name: "t", argv: ["vitest", "{tests}"] } }], final: [{ name: "unit", argv: ["npm", "test"] }] },
       }),
@@ -39,7 +39,7 @@ describe("parseFlowPlan", () => {
       dependsOn: ["L2"],
       acceptanceCriteria: ["Done"],
     });
-    expect(plan).toMatchObject({ questions: [{ flow: "L-1", text: "Who may reject?" }], alreadyDone: ["REQ-4"], spec: null });
+    expect(plan).toMatchObject({ questions: [{ flow: "L-1", question: QUESTION }], alreadyDone: ["REQ-4"], spec: null });
   });
 
   it("takes the specification", () => {
@@ -93,11 +93,22 @@ describe("answers during the debate, the code and the final tests", () => {
   });
 
   it("reads what a coder is missing; a plain report is fine", () => {
-    expect(parseCodeReport("Coded and compiled.", "/app")).toEqual({ needFiles: [], contractProblem: "" });
-    expect(parseCodeReport(block("ade_code", { needFiles: ["/app/src/b.ts"], contractProblem: "R1 is impossible" }), "/app")).toEqual({
+    expect(parseCodeReport("Coded and compiled.", "/app", "L1")).toEqual({ needFiles: [], contractProblem: "", modelRemark: "" });
+    expect(parseCodeReport(block("ade_code", { needFiles: ["/app/src/b.ts"], contractProblem: "R1 is impossible" }), "/app", "L1")).toEqual({
       needFiles: ["src/b.ts"],
       contractProblem: "R1 is impossible",
+      modelRemark: "",
     });
+  });
+
+  it.each([
+    ["formal/flows/L11/ nằm trong files nhưng là mô hình đã chứng minh, chỉ đọc; không sửa", true],
+    ["Contract yêu cầu sửa approveFlag trong formal/flows/L11 cho khớp cấp 0. Phần code và test đã xong.", true],
+    ["R3 cannot hold, see formal/flows/L11/Model.antt", false],
+    ["formal/flows/L1/ belongs to another flow", false],
+  ])("does not send a flow back because of its read-only model: %s", (contractProblem, onlyModel) => {
+    const report = parseCodeReport(block("ade_code", { needFiles: ["formal/flows/L11/"], contractProblem }), "/app", "L11");
+    expect(report).toEqual({ needFiles: [], contractProblem: onlyModel ? "" : contractProblem, modelRemark: onlyModel ? contractProblem : "" });
   });
 
   it("wants a place for every failure of the final tests", () => {

@@ -1,5 +1,5 @@
 /** Codes one flow whose contract is locked. */
-import { boardOf, type FlowContext, flowOf, planOf, plansOf, putAside, sendBack, update } from "./context";
+import { boardOf, type FlowContext, flowOf, planOf, plansOf, putAside, sendBack, sendBackRecalled, update } from "./context";
 import { promptInput } from "./debate";
 import { tasksConflict } from "./workspace/files";
 import { codePrompt, type CodePromptInput } from "./prompts";
@@ -49,7 +49,9 @@ export async function code(ctx: FlowContext, id: string, start: { hadCode: boole
         ctx.signal,
       ),
     );
-    const { needFiles, contractProblem } = parseCodeReport(raw, planOf(ctx, id).targetCwd);
+    const { needFiles, contractProblem, modelRemark } = parseCodeReport(raw, planOf(ctx, id).targetCwd, id);
+    // The model is not the coder's to change. The tests decide whether the code does what the contract says.
+    if (modelRemark) update(ctx, id, (flow) => flow.remarks.push(modelRemark), "Coder lưu ý về mô hình AnTT; code vẫn đi tiếp, test contract quyết định.");
     if (contractProblem) {
       return sendBack(ctx, id, `The coder says the contract cannot be met as written:\n${contractProblem}`, { why: "Contract không làm được như đã viết" });
     }
@@ -74,7 +76,7 @@ export async function code(ctx: FlowContext, id: string, start: { hadCode: boole
   }
 
   const { recall } = flowOf(ctx, id);
-  if (recall) return sendBack(ctx, id, recall, { why: "Contract trái với luồng khác" });
+  if (recall) return sendBackRecalled(ctx, id);
   update(ctx, id, (flow) => {
     flow.phase = "queued";
     flow.blockedBy = [];

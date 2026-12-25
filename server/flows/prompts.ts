@@ -24,11 +24,24 @@ export const retryPrompt = (problem: string): string =>
 // Splitting the job
 // ---------------------------------------------------------------------------
 
+const QUESTION_EXAMPLE = {
+  text: "Who may reject a cancellation request?",
+  options: [
+    { answer: "Every approver", effect: "level 2 is not needed" },
+    { answer: "Level 2 only", effect: "level 1 has to pass it on" },
+  ],
+  recommended: "Level 2 only",
+  reason: "The approval of the same request works like this",
+};
+
+const QUESTION_RULE =
+  "The person decides in a few seconds: one plain sentence in `text` (at most 240 characters, no file names, ids or background), 2 or 3 `options` that can really be chosen, each with its effect in a few words, and always your own advice in `recommended` with one sentence in `reason`. What only helps to look closer goes into `details`.";
+
 const PLAN_EXAMPLE = {
   summary: "What is wrong or missing today, and how the flows cover it",
   spec: { title: "...", markdown: "## Requirements\n- REQ-1: ..." },
   alreadyDone: ["REQ-4: the code does this already (src/x.ts)"],
-  questions: [{ flow: "L1", text: "A business decision the documents leave open, the options and their effect" }],
+  questions: [{ flow: "L1", ...QUESTION_EXAMPLE }],
   parallel: 6,
   setup: "",
   flows: [
@@ -81,13 +94,25 @@ const PLAN_RULES = [
   "Every `cwd` in `checks` is relative to the worktree of the flows. Commands must not push, deploy or reach anything outside this machine.",
   "`setup`: what must happen once in a fresh worktree before the code compiles (submodules, dependencies, generated files), as an instruction to an agent; empty when nothing is needed.",
   "`difficulty` of every flow decides how often it may be debated and come back from failed tests: `normal` (one clear rule, code like what is there), `hard` (several rules or states that affect each other, unclear documents, risky code) or `very_hard` (concurrency, money, permissions across modules, a change of data). Most flows are `normal`.",
+  "`stallMinutes` of a command, optional: ADE stops a command that neither writes anything nor uses the processor for 15 minutes. Give a higher number only when the command really waits silently for longer, for example for a slow container.",
   "`parallel`: how many agents work at the same time, 1 to 16. Judge by the amount and weight of the work: about one per flow that can go on without another, less when flows share files or their tests are heavy for one machine.",
-  "`questions`: only business decisions the documents leave open and nobody may guess. That flow waits until the person has answered, the others go on; nobody approves the list. When several flows need the answer, ask it in a base flow they depend on.",
+  "`questions`: only business decisions the documents leave open and nobody may guess. That flow waits until the person has answered, the others go on; nobody approves the list. When several flows need the answer, ask it in a base flow they depend on. " + QUESTION_RULE,
 ];
+
+/** What the person said while the job ran, for the whole job and for one flow. */
+export function directionsFor(run: Pick<AdeRun, "directives">, flowId?: string): string {
+  const own = run.directives?.filter((directive) => !directive.flowId || !flowId || directive.flowId === flowId) ?? [];
+  if (own.length === 0) return "";
+  return section(
+    "Directions of the person",
+    `They come before the goal, the documents and every contract; a later one comes before an earlier one.\n${list(own.map((directive) => (directive.flowId && !flowId ? `(${directive.flowId}) ${directive.text}` : directive.text)))}`,
+  );
+}
 
 const planContext = (run: AdeRun): string =>
   join(
     section("Goal", run.goal),
+    directionsFor(run),
     section("Workspaces", list(run.targets.map((t) => `${t.cwd} (${t.projectName}${t.targetRole === "docs_only" ? ", documents only" : ""})`))),
     section("Documents", run.docsContextSummary.slice(0, MAX_CONTEXT)),
     run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
@@ -126,9 +151,10 @@ export function splitReviewPrompt(run: AdeRun, plan: string): string {
   );
 }
 
-export function splitRevisionPrompt(concerns: readonly string[]): string {
+export function splitRevisionPrompt(run: AdeRun, concerns: readonly string[]): string {
   return join(
     section("The check found", list(concerns)),
+    directionsFor(run),
     "Correct the flows. When a point is wrong, say why in `summary`. Reply with the complete `<ade_flows>` block again.",
   );
 }
@@ -178,6 +204,7 @@ function flowContext(input: FlowPromptInput): string {
   const others = board.flows.filter((other) => other.id !== flow.id).map((other) => `${other.id}: ${plans.get(other.id)?.title}`);
   return join(
     section("Goal of the whole job", run.goal),
+    directionsFor(run, flow.id),
     section(`Your flow: ${flow.id} "${plan.title}"`, plan.description),
     section("Acceptance criteria", list(plan.acceptanceCriteria)),
     section(
@@ -201,7 +228,7 @@ const CONTRACT_EXAMPLE = {
   files: ["src/a.ts", "tests/a.test.ts"],
   tests: [{ selector: "what replaces {tests} to run it", covers: ["R1", "FP-1"] }],
   formalProperties: [{ id: "FP-1", statement: "...", theorem: "reject-needs-approver", requirementIds: ["REQ-1"], codeRefs: ["src/a.ts#mayReject"] }],
-  businessQuestion: "",
+  businessQuestion: null,
 };
 
 const contractRules = (formal: boolean): string[] => [
@@ -212,7 +239,7 @@ const contractRules = (formal: boolean): string[] => [
   ...(formal
     ? ["`formalProperties`: what AnTT proves about the rule, on a small model. One to three properties that matter (who may, never both, always ends). Only when the flow has no rule at all (a label, a colour): leave the list empty and give `noProofReason`."]
     : ["Leave `formalProperties` empty."]),
-  "`businessQuestion`: only a decision the documents and the person have not taken and that you must not take. Give the options and their effect. Otherwise leave it empty.",
+  "`businessQuestion`: only a decision the documents and the person have not taken and that you must not take. Otherwise `null`. Its form: " + JSON.stringify(QUESTION_EXAMPLE) + ". " + QUESTION_RULE,
 ];
 
 export function draftPrompt(input: FlowPromptInput & { formal: boolean }): string {
@@ -240,6 +267,7 @@ function evidenceSection(flow: FlowState): string {
 export function redraftPrompt(input: FlowPromptInput): string {
   return join(
     section("The Critic objects", list(input.flow.concerns)),
+    directionsFor(input.run, input.flow.id),
     section("Contracts already locked", otherContracts(input)),
     section("Answers of the person", list(input.flow.answers)),
     "Correct the contract. When an objection is wrong, keep your point and say why in `answer`. Reply with the complete `<ade_contract>` block again.",
@@ -250,22 +278,22 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
   const { flow, fresh, formal } = input;
   return join(
     fresh ? "You are the Critic of one small flow of a job. You check its contract against the documents and the real code." : "The Proposer sends a new version.",
-    fresh ? flowContext(input) : section("Contracts already locked", otherContracts(input)),
+    fresh ? flowContext(input) : join(directionsFor(input.run, flow.id), section("Contracts already locked", otherContracts(input))),
     fresh ? section("Why this flow is back in the debate", flow.evidence?.slice(0, MAX_EVIDENCE)) : "",
     section("Contract to check", contractText(flow)),
     fresh && section("Rules the contract must follow", list(contractRules(formal))),
     [
-      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a property that says nothing. Give the exact correction.",
+      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a property that says nothing. Give the exact correction.",
       "Everything else is `minor`: it goes to the coder and does not hold the flow up. Look only at this flow.",
       "`reopen`: only when a LOCKED contract of another flow contradicts this one and the other one is wrong.",
-      "`businessQuestion`: only when you both would have to guess a business decision.",
+      `\`businessQuestion\`: only when you both would have to guess a business decision, otherwise \`null\`. Its form: ${JSON.stringify(QUESTION_EXAMPLE)}. ${QUESTION_RULE}`,
     ].join("\n"),
     fresh && READ_ONLY,
     `Reply with exactly one block, an empty \`concerns\` list when you agree:\n${json("ade_contract_review", {
       summary: "...",
       concerns: [{ severity: "blocking", text: "..." }],
       reopen: [{ id: "L2", reason: "..." }],
-      businessQuestion: "",
+      businessQuestion: null,
     })}`,
   );
 }
@@ -292,7 +320,8 @@ const CODE_RULES = [
   "Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: they run once at the end.",
   "Never run git commands that change state (add, commit, stash, checkout, restore, reset, clean). Reading (status, diff, log) is fine.",
   "Keep files compiling after every edit where you can: a test run of another flow may read them.",
-  'When a file outside the contract must change, do not touch it. When the contract cannot be met as written, stop. In both cases end your reply with <ade_code>{ "needFiles": ["path"], "contractProblem": "" }</ade_code>.',
+  'When a file outside the contract must change, do not touch it. When the contract cannot be met as written, stop. In both cases end your reply with <ade_code>{ "needFiles": ["path"], "contractProblem": "", "modelRemark": "" }</ade_code>.',
+  "The AnTT model (`flows/<flow>/`) is read-only and never a reason to stop, also when a file list or a rule names it. Finish the code and the tests, and write what does not fit the model into `modelRemark`, not into `contractProblem`.",
   "End with a short report: what changed and what is left.",
 ];
 
@@ -345,20 +374,32 @@ export function setupPrompt(input: { cwd: string; setup: string; builds: readonl
 // Who has to fix it
 // ---------------------------------------------------------------------------
 
+const ASSIGN_OPENING = {
+  tests: "Every flow of a job passed its own tests, but the final tests of the whole job failed. Find out which flow caused each failure.",
+  note: "The person looked at the finished job and wants changes. Decide which flow each change belongs to.",
+  directive:
+    "The person directs a job that is still running. Every flow gets the direction for its next steps anyway. Decide which flows have a contract or code that goes against it now and must go back.",
+} as const;
+
 export function assignPrompt(input: {
+  run: Pick<AdeRun, "directives">;
   board: FlowBoard;
   plans: Plans;
   cwd: string;
   problems: string;
-  /** `note`: a person asks for changes; `tests`: the final tests failed. */
-  kind: "note" | "tests";
+  /** `note`: a person asks for changes to the result; `directive`: to the running job; `tests`: the final tests failed. */
+  kind: "note" | "directive" | "tests";
 }): string {
-  const { board, plans, cwd, problems, kind } = input;
-  const flows = board.flows.map((flow) => `### ${flow.id} "${plans.get(flow.id)?.title}"\nFiles: ${flow.contract?.files.join(", ")}\n${flow.contract?.answer}`);
+  const { run, board, plans, cwd, problems, kind } = input;
+  const flows = board.flows.map((flow) => {
+    const plan = plans.get(flow.id);
+    const { answer, rules, files } = flow.contract ?? { answer: plan?.description ?? "", rules: [], files: plan?.files ?? [] };
+    const details = kind === "directive" ? `\n${rules.map(({ id, text }) => `${id}: ${text}`).join("\n")}` : "";
+    return `### ${flow.id} "${plan?.title}"${kind === "directive" ? ` (${flow.phase})` : ""}\nFiles: ${files.join(", ")}\n${answer}${details}`;
+  });
   return join(
-    kind === "tests"
-      ? "Every flow of a job passed its own tests, but the final tests of the whole job failed. Find out which flow caused each failure."
-      : "The person looked at the finished job and wants changes. Decide which flow each change belongs to.",
+    ASSIGN_OPENING[kind],
+    kind === "tests" ? directionsFor(run) : "",
     section(kind === "tests" ? "Failures" : "What the person wrote", problems),
     section("Flows", flows.join("\n")),
     [
@@ -367,7 +408,9 @@ export function assignPrompt(input: {
       ...(kind === "tests"
         ? ["- `open`: failures no flow caused, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure."]
         : ["- `newFlow`: a change no flow covers, written as one question plus what is wanted. Otherwise empty.",
-            "- `open`: what needs no change in the code, such as only running the final tests again."]),
+            kind === "directive"
+              ? "- `open`: one short sentence when no flow goes against it, or about a part that needs no change. A flow whose contract already fits stays out of `flows`."
+              : "- `open`: what needs no change in the code, such as only running the final tests again."]),
     ].join("\n"),
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_assign", {
       flows: [{ id: "L3", reason: "..." }],

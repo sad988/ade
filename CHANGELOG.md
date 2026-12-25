@@ -8,13 +8,24 @@ release: [docs/releasing.md](docs/releasing.md).
 
 Settings schema: v14.
 
+### Added
+
+- A running job, or one flow of it, can be directed (`ade.runs.direct`). Every later step reads the direction; flows that go against
+  it go back to their debate, and work no flow covers becomes a new flow.
+- A failed job can go on from where it stopped (`ade.runs.continue`); flows that passed stay as they are.
+- A check command that hangs (no output, no CPU use) is reported after 5 minutes and stopped after 15. Linux only.
+
 ### Changed
 
 - **One way to run a job: small flows.** A job is cut into flows of one question each. Every flow is debated,
   agreed as a contract, proved with AnTT, coded and tested on its own, and only a failed flow goes back to its
   debate. See [docs/job-flows.md](docs/job-flows.md).
 - **ADE decides how a job runs; there is nothing to set.** The agent that cuts the job rates each flow (2 debate rounds,
-  4 or 6 for a hard one; 2 to 4 returns) and says how many run side by side (1 to 16).
+  4 or 6 for a hard one) and says how many run side by side (1 to 16).
+- A flow goes on by itself while its failures change. ADE asks when the same failure came 3 times in a row, or after 8 returns. Hung
+  tests do not count.
+- Questions to the person are one short sentence with 2 or 3 options and a recommendation; evidence is in the details.
+- Stopping or reloading the plugin normally no longer counts towards the restart limit of a job.
 - **No approval steps.** A green result is accepted, committed on a local branch and reported with branch and commit. ADE asks
   only what it cannot decide: a business question at its flow, or a result that is not green or touches files of another job.
   This also holds for jobs from agents and files.
@@ -41,7 +52,8 @@ Settings schema: v14.
 - Two flows that hold the same file no longer stop the job: one that is back in its debate or waits to be coded lets the other go on.
 - A merge the setup left open is committed before the code of a flow is committed or put aside. Before, Git refused and ADE
   stopped releasing files for the rest of the job.
-- A flow is no longer sent back because its read-only AnTT model was listed among the files to change.
+- A flow is no longer sent back because of its read-only AnTT model, whatever the coder says about it; the tests decide.
+- A job whose flows all wait for each other lets one of them go first instead of failing.
 - "Change this" on a result, sent before a restart, is carried out instead of being replaced by automatic approval.
 - A thread on the forum closes when its flow passed.
 

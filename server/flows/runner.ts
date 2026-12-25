@@ -1,10 +1,12 @@
 /** Runs the flows of a job, until the final tests are through. */
-import type { FlowBoard, FlowDifficulty, FlowState } from "../../shared/flows";
+import type { Directive, FlowBoard, FlowDifficulty, FlowPhase, FlowState } from "../../shared/flows";
 import { assign, finalTests, joinGroup, setUp, testBatch } from "./checks";
 import { code, takeFiles } from "./code";
-import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, plansOf, release, sendBack, update } from "./context";
+import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
+import { brokenStepQuestion } from "./questions";
 import { draft, prove, review } from "./debate";
-import { flowsToCode, flowsToRelease, mayReview, nextBatch } from "./schedule";
+import { dependencies, flowsToCode, flowsToRelease, isCoded, mayReview, nextBatch, ownerOf } from "./schedule";
+import { tasksConflict } from "./workspace/files";
 
 const ANSWER_POLL_MS = 2_000;
 
@@ -78,13 +80,19 @@ async function applyNote(ctx: FlowContext, note: string): Promise<void> {
     });
   }
   for (const remark of open) ctx.deps.log("info", `Không cần sửa code: ${remark}`);
-  if (!extra) return;
+  if (extra) addFlow(ctx, extra, note);
+}
+
+/** Work no flow covers. Returns the id of the new flow. */
+function addFlow(ctx: FlowContext, extra: string, note: string): string {
   const now = ctx.deps.now();
+  let added = "";
   ctx.deps.mutate((run) => {
     const taken = new Set(run.tasksPlan.map(({ id }) => id));
     let number = run.tasksPlan.length + 1;
     while (taken.has(`L${number}`)) number += 1;
     const id = `L${number}`;
+    added = id;
     const { targetCwd, targetWorkspaceId } = run.tasksPlan[0]!;
     const title = extra.split("\n")[0]!.slice(0, 80);
     run.tasksPlan.push({
@@ -113,7 +121,117 @@ async function applyNote(ctx: FlowContext, note: string): Promise<void> {
       updatedAt: now,
     });
   });
+  return added;
 }
+
+// ---------------------------------------------------------------------------
+// Directions of the person
+// ---------------------------------------------------------------------------
+
+const newDirectives = (ctx: FlowContext): Directive[] => ctx.deps.getRun().directives?.filter(({ appliedAt }) => !appliedAt) ?? [];
+
+/** Sends one flow back with a direction, as soon as its current step ends. */
+function direct(ctx: FlowContext, id: string, text: string, atWork: boolean): void {
+  const flow = flowOf(ctx, id);
+  if (flow.phase === "asking") return answer(ctx, id, text);
+  // Its next draft reads every direction anyway.
+  if (flow.phase === "drafting" && !atWork) return;
+  update(
+    ctx,
+    id,
+    (f) => {
+      f.recall = [f.directed ? f.recall : "", `The person directs: ${text}`].filter(Boolean).join("\n\n");
+      f.directed = true;
+    },
+    "Bạn chỉ đạo: làm lại theo hướng mới khi bước hiện tại xong.",
+  );
+}
+
+async function applyDirective(ctx: FlowContext, directive: Directive, isAtWork: (id: string) => boolean): Promise<void> {
+  const { text, flowId } = directive;
+  const changed: string[] = [];
+  let outcome = "";
+  if (flowId && boardOf(ctx).flows.some(({ id }) => id === flowId)) {
+    direct(ctx, flowId, text, isAtWork(flowId));
+    changed.push(flowId);
+  } else {
+    try {
+      const { flows, open, newFlow: extra } = await assign(ctx, "directive", text);
+      for (const { id, reason } of flows) {
+        direct(ctx, id, `${text}\n\nWhat goes against it: ${reason}`, isAtWork(id));
+        changed.push(id);
+      }
+      const added = extra ? addFlow(ctx, extra, text) : "";
+      outcome = [changed.length > 0 ? `${changed.join(", ")} làm lại.` : "", added ? `Thêm luồng ${added}.` : "", ...open].filter(Boolean).join(" ");
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      outcome = `Chưa rà được luồng đã làm (${reason}). Các bước sau vẫn theo chỉ đạo này.`;
+    }
+  }
+  const now = ctx.deps.now();
+  ctx.deps.mutate((run) => {
+    const stored = run.directives?.find(({ id }) => id === directive.id);
+    if (stored) Object.assign(stored, { appliedAt: now, outcome: outcome || `${changed.join(", ")} làm lại theo chỉ đạo.` });
+    // Flows that go back make the last result void. While flows are being fixed the count of the final tests goes on.
+    if (run.flows?.final && run.flows.final.status !== "fixing" && run.flows.flows.some(({ phase, recall }) => phase !== "passed" || recall)) delete run.flows.final;
+  });
+  ctx.deps.log("info", `Đã nhận chỉ đạo${flowId ? ` cho ${flowId}` : ""}. ${outcome}`.trim());
+}
+
+// ---------------------------------------------------------------------------
+// Flows that all wait
+// ---------------------------------------------------------------------------
+
+/** After so many times a person looks at it: something keeps bringing the flows into the same place. */
+const MAX_UNBLOCKED = 5;
+
+/** Nobody is at work and nobody asks, so one flow has to go on although it waits for another. */
+async function unblock(ctx: FlowContext): Promise<{ code?: string; review?: string }> {
+  const { flows, unblocked } = boardOf(ctx);
+  const waiting = flows.filter(({ phase }) => phase !== "passed");
+  const states = waiting.map(({ id, phase }) => `${id}: ${phase}`).join(", ");
+  const first = (phase: FlowPhase) => waiting.find((flow) => flow.phase === phase);
+  const plans = plansOf(ctx);
+  // Best is a flow whose base has its code, then a contract others wait for.
+  const free = waiting.find((flow) => flow.phase === "ready" && dependencies(flow, boardOf(ctx), plans).every(isCoded));
+  const stuck = free ?? first("reviewing") ?? first("ready") ?? first("queued");
+  if (!stuck || unblocked >= MAX_UNBLOCKED) {
+    const { id } = stuck ?? waiting[0] ?? flows[0]!;
+    askPerson(ctx, id, {
+      text: "Các luồng chờ nhau và ADE chưa tự gỡ được. Làm lại luồng này từ đầu không?",
+      options: [
+        { answer: "Làm lại luồng này từ đầu", effect: "các luồng khác giữ nguyên" },
+        { answer: "Bỏ phần đang vướng, làm phần còn lại", effect: "luồng này thu hẹp contract" },
+      ],
+      recommended: "Làm lại luồng này từ đầu",
+      reason: "các luồng khác đang chờ file hoặc contract của nó",
+      details: states,
+    });
+    return {};
+  }
+  ctx.deps.mutate((run) => {
+    run.flows!.unblocked += 1;
+  });
+  ctx.deps.log("warn", `Các luồng chờ nhau (${states}). ADE cho ${stuck.id} đi trước.`);
+  if (stuck.phase === "reviewing") return { review: stuck.id };
+  if (stuck.phase === "ready") {
+    // Nobody is coding, so the files are only held by flows that wait themselves.
+    for (const other of waiting) {
+      if (other.id === stuck.id || !other.holdsFiles || !tasksConflict(ownerOf(stuck, plans), ownerOf(other, plans))) continue;
+      await (other.phase === "queued" ? release(ctx, other.id) : putAside(ctx, other.id));
+    }
+    return { code: stuck.id };
+  }
+  update(ctx, stuck.id, (flow) => {
+    flow.phase = "ready";
+    flow.blockedBy = [];
+  }, "Các luồng chờ nhau: làm tiếp từ bước code.");
+  return { code: stuck.id };
+}
+
+/** Phases in which nothing runs that would send a recalled flow back itself. */
+const RECALLABLE: readonly FlowPhase[] = ["reviewing", "proving", "ready", "queued", "passed"];
 
 const finished = (board: FlowBoard): boolean =>
   (board.final?.status === "passed" || board.final?.status === "failed") && board.flows.every((flow) => flow.phase === "passed");
@@ -154,18 +272,21 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     begin(id, step, (error) => {
       const message = error instanceof Error ? error.message : String(error);
       deps.log("warn", `${id}: ${message}`);
-      askPerson(ctx, id, `Bước này bị lỗi: ${message}\n\nTrả lời để thử lại, kèm hướng dẫn nếu cần.`);
+      askPerson(ctx, id, brokenStepQuestion(message));
     });
 
   function schedule(): void {
     const board = boardOf(ctx);
     if (!board.setupDone && !working.has("setup")) begin("setup", () => setUp(ctx), stop);
+    // The final tests would run on code that changes under them; what is said meanwhile counts right after them.
+    const directive = working.has("final") || working.has("direct") ? undefined : newDirectives(ctx)[0];
+    if (directive) begin("direct", () => applyDirective(ctx, directive, (id) => working.has(id)), stop);
     for (const flow of board.flows) {
       if (working.has(flow.id)) continue;
-      const { id, phase, recall } = flow;
-      if (recall && ["ready", "queued", "passed"].includes(phase)) {
-        beginFlow(id, () => sendBack(ctx, id, recall, { why: "Contract trái với luồng khác" }));
-      } else if (phase === "drafting") beginFlow(id, () => draft(ctx, id));
+      const { id, phase, recall, directed } = flow;
+      if (directed && recall && phase === "asking") answer(ctx, id, recall);
+      else if (recall && RECALLABLE.includes(phase)) beginFlow(id, () => sendBackRecalled(ctx, id));
+      else if (phase === "drafting") beginFlow(id, () => draft(ctx, id));
       else if (phase === "reviewing" && mayReview(flow, board, plansOf(ctx))) beginFlow(id, () => review(ctx, id));
       else if (phase === "proving") beginFlow(id, () => prove(ctx, id));
     }
@@ -211,7 +332,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     return any;
   }
 
-  const poll = () =>
+  const wait = () =>
     new Promise<void>((resolve) => {
       const done = () => {
         clearTimeout(timer);
@@ -223,21 +344,30 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       if (signal.aborted) done();
     });
 
+  let pending: Promise<void> | undefined;
+  /** One timer at a time, however often the loop comes by. */
+  const poll = () => (pending ??= wait().finally(() => (pending = undefined)));
+
   while (!signal.aborted && fatal === undefined) {
     takeAnswers();
     schedule();
-    if (finished(boardOf(ctx)) && working.size === 0) return;
+    if (finished(boardOf(ctx)) && working.size === 0 && newDirectives(ctx).length === 0) return;
     const asking = boardOf(ctx).flows.some(({ phase }) => phase === "asking");
     if (working.size > 0) {
-      await Promise.race([...working.values(), ...(asking ? [poll()] : [])]);
+      // Answers and directions of the person come in between.
+      await Promise.race([...working.values(), poll()]);
     } else if (asking) {
       deps.log("info", "Mọi việc còn lại đang đợi bạn trả lời.");
       await deps.whileIdle(async () => {
-        while (!signal.aborted && !takeAnswers()) await poll();
+        while (!signal.aborted && !takeAnswers() && newDirectives(ctx).length === 0) await poll();
       });
     } else {
-      const states = boardOf(ctx).flows.map((flow) => `${flow.id}: ${flow.phase}`).join(", ");
-      throw new Error(`Các luồng đang chờ nhau nên không đi tiếp được (${states}).`);
+      const { code: toCode, review: toReview } = await unblock(ctx);
+      if (toReview) beginFlow(toReview, () => review(ctx, toReview));
+      if (toCode) {
+        const start = takeFiles(ctx, toCode);
+        beginFlow(toCode, () => code(ctx, toCode, start));
+      }
     }
   }
   // Agents and commands get the abort signal; wait until none of them writes any more.

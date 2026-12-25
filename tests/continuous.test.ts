@@ -713,6 +713,21 @@ describe("restart recovery", () => {
     expect(store.get("run_resume")?.error).toMatch(/Interrupted by restarts 2 times/);
   });
 
+  it("does not count a restart after the plugin was stopped normally", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const { engine, store } = await restartWith(persistedRun(wsDir, { status: "debating", resumeCount: 1, stoppedNormally: true }), {
+      settings: { maxResumeAttempts: 1 },
+    });
+    await engine.start();
+    expect(store.get("run_resume")).toMatchObject({ resumeCount: 1 });
+    expect(store.get("run_resume")?.stoppedNormally).toBeUndefined();
+    expect(store.get("run_resume")?.status).not.toBe("failed");
+    engine.dispose();
+    expect(store.get("run_resume")?.stoppedNormally).toBe(true);
+  });
+
   it("applies a gate decision recorded before the restart instead of re-opening the gate", async () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");

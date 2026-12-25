@@ -8,7 +8,7 @@ import {
   type WorkspaceTargetInput,
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
-import { DEFAULT_PARALLEL, FlowBoardSchema, type FlowCheckStep, type FlowState } from "../../shared/flows";
+import { DEFAULT_PARALLEL, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
 import { commitTypeForRun, type ExecFn } from "../continuous-extras";
 import type { AnttConfig } from "../formal";
@@ -22,6 +22,7 @@ import type { FlowContext, FlowDeps, FlowTurn } from "./context";
 import { splitJob } from "./debate";
 import { type FileOwner, ownedDiff } from "./workspace/files";
 import { mergedFormal, newFormalState, type ProofHost, prove, recheckProofs } from "./proofs";
+import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
 import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
@@ -117,8 +118,10 @@ export class FlowJob {
 
   private savePlan(plan: FlowPlan & { remarks: string[] }): void {
     const now = new Date().toISOString();
-    const questions = new Map<string, string>();
-    for (const { flow, text } of plan.questions) questions.set(flow, [questions.get(flow), text].filter(Boolean).join("\n\n"));
+    const questions = new Map<string, PersonQuestion>();
+    for (const flow of new Set(plan.questions.map((entry) => entry.flow))) {
+      questions.set(flow, joinedQuestion(plan.questions.filter((entry) => entry.flow === flow).map(({ question }) => question)));
+    }
     this.mutate((run) => {
       run.consensusReached = true;
       run.agreedPlanSummary = planText(plan);
@@ -130,7 +133,7 @@ export class FlowJob {
         flows: plan.tasks.map(({ id }): FlowState => {
           const flow = newFlow(id, now, plan.difficulty.get(id));
           const question = questions.get(id);
-          return question ? { ...flow, phase: "asking", question: { text: question, askedAt: now } } : flow;
+          return question ? { ...flow, phase: "asking", question: { ...question, askedAt: now } } : flow;
         }),
       });
       run.executions = [];
@@ -375,7 +378,7 @@ export class FlowJob {
     });
   }
 
-  private ask(flowId: string, question: string): void {
+  private ask(flowId: string, question: PersonQuestion): void {
     const run = this.run();
     const title = run.tasksPlan.find(({ id }) => id === flowId)?.title ?? flowId;
     const threadId = forumThreadIdForTask(flowId);
@@ -386,11 +389,11 @@ export class FlowJob {
       agentId: null,
       kind: "status",
       summary: `${flowId} cần bạn trả lời`,
-      body: question,
+      body: questionText(question),
     });
     this.host.notify({
       title: `ADE cần bạn trả lời: ${flowId} · ${title}`,
-      body: `${run.title}: ${question.split("\n")[0]!.slice(0, 160)}`,
+      body: `${run.title}: ${questionLine(question).slice(0, 240)}`,
       key: `ade-ask-${this.runId}-${flowId}`,
     });
   }
@@ -401,7 +404,7 @@ function planText({ summary, questions, alreadyDone, remarks, checks, setup }: F
   const command = ({ name, argv, cwd }: FlowCheckStep) => `${name}: \`${argv.join(" ")}\`${cwd ? ` (trong ${cwd})` : ""}`;
   return [
     summary,
-    list("Câu hỏi cho bạn", questions.map(({ flow, text }) => `${flow}: ${text}`)),
+    list("Câu hỏi cho bạn", questions.map(({ flow, question }) => `${flow}: ${questionLine(question)}`)),
     list("Đã đúng sẵn, không làm lại", alreadyDone),
     list("Lưu ý khi kiểm tra cách cắt", remarks),
     list("Test contract, 2 đến 3 luồng một lượt", checks.groups.map((group) => `${group.flows.join(", ")}: ${[...group.build, group.test].map(command).join("; ")}`)),

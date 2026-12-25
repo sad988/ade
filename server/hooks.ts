@@ -34,6 +34,7 @@ import {
 } from "./gates/quality-gates";
 import { finishedTreesOf, isAllowedCleanup, ownTreesOf } from "./engine/cleanup-guard";
 import { resultLines } from "./engine/run-delivery";
+import { questionLine } from "./flows/questions";
 import type { AdeRunStore } from "./store";
 
 type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
@@ -359,7 +360,7 @@ export function describeRunForAgent(
     `Status: ${run.status}${position >= 0 ? ` (position ${position + 1} in queue)` : ""}${run.pendingGate ? " — waiting for the person to decide about the result in the ADE screen" : ""}`,
   ];
   const asking = run.status === "executing" ? (run.flows?.flows.filter(({ phase }) => phase === "asking") ?? []) : [];
-  for (const { id, question } of asking) lines.push(`Waiting for the person's answer about ${id}: ${question?.text.split("\n")[0] ?? ""}`);
+  for (const { id, question } of asking) lines.push(`Waiting for the person's answer about ${id}: ${question ? questionLine(question) : ""}`);
   if (depNames.length > 0) {
     lines.push(`Waiting on: ${depNames.join(", ")}`);
   }

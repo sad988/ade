@@ -1,11 +1,12 @@
 /** The debates: how the job is cut into flows, and the contract of each flow. */
 import path from "node:path";
 import type { AdeRun } from "../../shared/contracts";
-import { FLOW_LIMITS, type FlowState } from "../../shared/flows";
+import { DEBATE_ROUNDS, type FlowState } from "../../shared/flows";
 import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
 import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
+import { disagreementQuestion } from "./questions";
 import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan } from "./replies";
 import { allDependents, isLocked } from "./schedule";
 
@@ -16,7 +17,7 @@ import { allDependents, isLocked } from "./schedule";
 /** One proposal, one check, one correction: the flows get their own debates later. */
 export async function splitJob(ctx: FlowContext): Promise<FlowPlan & { remarks: string[] }> {
   const run = ctx.deps.getRun();
-  const read = (raw: string) => parseFlowPlan(raw, run.targets);
+  const read = (raw: string, last: boolean) => parseFlowPlan(raw, run.targets, { last });
   const ask = (label: string, prompt: string) =>
     askAgent(ctx, { role: "proposer", flowId: null, label, prompt: () => prompt }, read);
 
@@ -24,11 +25,11 @@ export async function splitJob(ctx: FlowContext): Promise<FlowPlan & { remarks: 
   const review = await askAgent(
     ctx,
     { role: "critic", flowId: null, label: "Kiểm tra cách cắt", prompt: () => splitReviewPrompt(run, planText(plan)) },
-    parseContractReview,
+    (raw, last) => parseContractReview(raw, { last }),
   );
   const remarks = review.minor;
   if (review.blocking.length === 0) return { ...plan, remarks };
-  const revision = splitRevisionPrompt(review.blocking);
+  const revision = splitRevisionPrompt(ctx.deps.getRun(), review.blocking);
   const corrected = await askAgent(
     ctx,
     {
@@ -99,7 +100,7 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
       // A later round only answers the Critic; a return or a new agent needs the whole picture.
       prompt: (fresh) => (fresh || flow.round === 1 ? draftPrompt({ ...input, formal: ctx.formal }) : redraftPrompt(input)),
     },
-    (raw) => parseContract(raw, planOf(ctx, id).targetCwd, { formal: ctx.formal, formalFiles: formalDirectory(ctx, id) }),
+    (raw, last) => parseContract(raw, planOf(ctx, id).targetCwd, { formal: ctx.formal, formalFiles: formalDirectory(ctx, id), last }),
   );
   const formal = await formalFor(ctx, flow, reply);
   update(ctx, id, (f) => {
@@ -123,7 +124,7 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
       label: `${roundLabel(flow)} · Phản biện`,
       prompt: (fresh) => reviewPrompt({ ...input, formal: ctx.formal, fresh: fresh || flow.round === 1 }),
     },
-    parseContractReview,
+    (raw, last) => parseContractReview(raw, { last }),
   );
   if (reply.question) return askPerson(ctx, id, reply.question);
 
@@ -137,17 +138,19 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
       continue;
     }
     recalled.push(other);
-    update(ctx, other, (f) => (f.recall = `Contract này trái với ${id}: ${reason}`));
+    update(ctx, other, (f) => {
+      const clash = `Contract này trái với ${id}: ${reason}`;
+      f.recall = f.directed ? `${f.recall}\n\n${clash}` : clash;
+    });
     ctx.deps.mutate((run) => {
       const plan = run.tasksPlan.find((candidate) => candidate.id === id);
       if (plan && !plan.dependsOn.includes(other)) plan.dependsOn.push(other);
     });
   }
   if (blocking.length > 0) {
-    if (flow.round >= FLOW_LIMITS[flow.difficulty].rounds) {
-      const text = blocking.map((concern) => `- ${concern}`).join("\n");
+    if (flow.round >= DEBATE_ROUNDS[flow.difficulty]) {
       update(ctx, id, (f) => (f.concerns = blocking));
-      return askPerson(ctx, id, `Hai bên chưa thống nhất sau ${flow.round} vòng. Bạn chọn hướng nào?\n\nĐề xuất: ${flow.contract?.answer}\n\nPhản đối:\n${text}`);
+      return askPerson(ctx, id, disagreementQuestion({ rounds: flow.round, proposal: flow.contract?.answer ?? "", objections: blocking }));
     }
     return update(
       ctx,
@@ -176,7 +179,7 @@ export async function prove(ctx: FlowContext, id: string): Promise<void> {
     const issues = await ctx.deps.prove(id, ctx.signal);
     if (issues.length > 0) {
       const evidence = `AnTT could not prove the properties of this contract:\n${issues.map((issue) => `- ${issue}`).join("\n")}\n\nEither the rule is wrong, or the property says more than the rule guarantees.`;
-      return sendBack(ctx, id, evidence, { why: "AnTT chưa chứng minh được" });
+      return sendBack(ctx, id, evidence, { why: "AnTT chưa chứng minh được", failure: issues });
     }
   }
   lockContract(ctx, id);

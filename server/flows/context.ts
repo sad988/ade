@@ -1,11 +1,13 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import { FLOW_LIMITS, type FlowBoard, type FlowPhase, type FlowState } from "../../shared/flows";
+import { type FlowBoard, type FlowPhase, type FlowState, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
-import type { CommandResult } from "./workspace/command";
+import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
+import { failureKey } from "./judge";
 import { retryPrompt } from "./prompts";
+import { stuckQuestion } from "./questions";
 import { dependents, ownerOf, type Plans } from "./schedule";
 
 export type FlowRole = "proposer" | "critic" | "executor" | "reviewer";
@@ -30,7 +32,7 @@ export interface FlowDeps {
   turn: (turn: FlowTurn, signal: AbortSignal) => Promise<string>;
   /** Directory the flow is coded in; creates the job's worktree the first time. */
   directory: (flowId: string) => Promise<string>;
-  command: (argv: readonly string[], options: { cwd: string; timeoutMs: number; signal: AbortSignal }) => Promise<CommandResult>;
+  command: (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
   programExists: (program: string, cwd: string) => Promise<boolean>;
   /** Null when the code is written in the person's own checkout: nothing is committed or undone there. */
   checkpoints: (cwd: string) => Promise<Checkpoints | null>;
@@ -41,7 +43,7 @@ export interface FlowDeps {
   /** The configured quality gates on the finished job. */
   qualityGates: (signal: AbortSignal) => Promise<string[]>;
   /** Puts a question to the person. */
-  ask: (flowId: string, question: string) => void;
+  ask: (flowId: string, question: PersonQuestion) => void;
   /** New answers of the person to a flow, or "". Each is returned once. */
   takeAnswers: (flowId: string) => string;
   /** Runs `wait` while nothing but answers can move the job on, so other jobs may use the slot. */
@@ -108,25 +110,25 @@ export function update(ctx: FlowContext, id: string, change: (flow: FlowState, r
   if (event) ctx.deps.log("info", `${id}: ${event}`);
 }
 
-/** Asks an agent and reads the reply; an unreadable one is sent back once. */
-export async function askAgent<T>(ctx: FlowContext, turn: FlowTurn, read: (raw: string) => Parsed<T>): Promise<T> {
-  const first = read(await ctx.slots(() => ctx.deps.turn(turn, ctx.signal)));
+/** Asks an agent and reads the reply; an unreadable one is sent back once. `last` takes what is usable of the second one. */
+export async function askAgent<T>(ctx: FlowContext, turn: FlowTurn, read: (raw: string, last: boolean) => Parsed<T>): Promise<T> {
+  const first = read(await ctx.slots(() => ctx.deps.turn(turn, ctx.signal)), false);
   if (first.ok) return first.value;
   ctx.deps.log("warn", `${turn.label}: câu trả lời chưa dùng được, yêu cầu gửi lại. ${first.problem}`);
   // An agent that took over has not seen the question, so it gets that as well.
   const again = (fresh: boolean) => (fresh ? `${turn.prompt(true)}\n\n` : "") + retryPrompt(first.problem);
-  const second = read(await ctx.slots(() => ctx.deps.turn({ ...turn, prompt: again }, ctx.signal)));
+  const second = read(await ctx.slots(() => ctx.deps.turn({ ...turn, prompt: again }, ctx.signal)), true);
   if (second.ok) return second.value;
   throw new Error(`${turn.label}: câu trả lời của agent không dùng được sau 2 lần. ${second.problem}`);
 }
 
-export function askPerson(ctx: FlowContext, id: string, question: string): void {
+export function askPerson(ctx: FlowContext, id: string, question: PersonQuestion): void {
   update(
     ctx,
     id,
     (flow) => {
       flow.phase = "asking";
-      flow.question = { text: question, askedAt: ctx.deps.now() };
+      flow.question = { ...question, askedAt: ctx.deps.now() };
     },
     "Cần bạn trả lời để đi tiếp.",
   );
@@ -141,6 +143,8 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
       flow.answers.push(`${flow.question?.text ? `(${flow.question.text.split("\n")[0]}) ` : ""}${text}`);
       delete flow.question;
       delete flow.recall;
+      delete flow.directed;
+      delete flow.failure;
       flow.phase = "drafting";
       flow.round = 1;
       flow.returns = 0;
@@ -199,26 +203,43 @@ export function stopCheckpoints(ctx: FlowContext, error: unknown): void {
   ctx.deps.log("warn", `Không commit hoặc cất code theo từng luồng được: ${message}. Từ đây luồng lỗi giữ khoá file cho đến khi sửa xong.`);
 }
 
-/** Sends a flow back into its own debate with the evidence; asks the person after too many returns. */
-export async function sendBack(ctx: FlowContext, id: string, evidence: string, options: { why: string; counts?: boolean }): Promise<void> {
+/**
+ * Sends a flow back into its own debate with the evidence. It goes on by itself as long as the failures change; a person is asked
+ * when the same one keeps coming or after very many returns.
+ */
+export async function sendBack(
+  ctx: FlowContext,
+  id: string,
+  evidence: string,
+  options: {
+    why: string;
+    /** False when the flow is not to blame: a hung command, a wish of the person. */
+    counts?: boolean;
+    /** What failed, to recognise the same failure; false when nothing failed. */
+    failure?: readonly string[] | false;
+  },
+): Promise<void> {
   await putAside(ctx, id);
-  const counts = options.counts ?? true;
-  const limit = FLOW_LIMITS[flowOf(ctx, id).difficulty].returns;
-  const returns = flowOf(ctx, id).returns + (counts ? 1 : 0);
+  const { why, counts = true, failure = [evidence] } = options;
+  const before = flowOf(ctx, id);
+  const returns = before.returns + (counts ? 1 : 0);
+  const key = failure ? failureKey(why, failure) : undefined;
+  const times = key !== undefined && before.failure?.key === key ? before.failure.times + 1 : 1;
   const change = (flow: FlowState) => {
     flow.evidence = evidence;
     flow.concerns = [];
     flow.round = 1;
+    flow.returns = returns;
     flow.blockedBy = [];
     delete flow.recall;
+    delete flow.directed;
+    if (key === undefined) delete flow.failure;
+    else flow.failure = { key, times };
   };
-  if (returns > limit) {
+  const same = times >= MAX_SAME_FAILURES;
+  if (same || returns > MAX_RETURNS) {
     update(ctx, id, change);
-    askPerson(
-      ctx,
-      id,
-      `Luồng này đã quay về tranh luận ${limit} lần mà vẫn chưa đạt (${options.why}). Bạn muốn xử lý thế nào?\n\nBằng chứng lần cuối:\n${evidence.slice(0, 3000)}`,
-    );
+    askPerson(ctx, id, stuckQuestion({ why, times: same ? times : MAX_RETURNS, same, evidence }));
     return;
   }
   update(
@@ -226,11 +247,17 @@ export async function sendBack(ctx: FlowContext, id: string, evidence: string, o
     id,
     (flow) => {
       change(flow);
-      flow.returns = returns;
       flow.phase = "drafting";
     },
-    `${options.why}: quay về tranh luận${counts ? ` (lần ${returns}/${limit})` : ""}.`,
+    `${why}: quay về tranh luận${counts ? ` (lần ${returns})` : ""}.`,
   );
+}
+
+/** Sends a recalled flow back: another contract contradicts it, or the person directs it. */
+export function sendBackRecalled(ctx: FlowContext, id: string): Promise<void> {
+  const { recall = "", directed, evidence } = flowOf(ctx, id);
+  if (!directed) return sendBack(ctx, id, recall, { why: "Contract trái với luồng khác" });
+  return sendBack(ctx, id, evidence ? `${recall}\n\nBefore that:\n${evidence}` : recall, { why: "Bạn chỉ đạo", counts: false, failure: false });
 }
 
 /** Locks the contract. Flows that passed with another version of it are tested again. */

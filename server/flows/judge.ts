@@ -1,4 +1,5 @@
 /** Reads the output of a failed command: which flow caused it. */
+import { createHash } from "node:crypto";
 import path from "node:path";
 
 export interface CommandOutput {
@@ -42,6 +43,13 @@ export function errorLines(output: string): string[] {
 const normalized = (line: string): string => line.replace(/\d+/g, "#").replace(/\s+/g, " ");
 
 export const baselineOf = (output: string): string[] => [...new Set(errorLines(output).map(normalized))];
+
+/** Tells whether two failures are the same one. */
+export const failureKey = (kind: string, lines: readonly string[]): string =>
+  createHash("sha256")
+    .update(JSON.stringify([kind, [...new Set(lines.map(normalized))].sort()]))
+    .digest("hex")
+    .slice(0, 16);
 
 /** Errors that were not there before the job. */
 export function newErrors(output: string, baseline: readonly string[]): string[] {

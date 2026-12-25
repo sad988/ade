@@ -33,6 +33,7 @@ const OPENINGS: readonly [string, JobStep][] = [
   ["You may now also change", "code"],
   ["Every flow of a job passed its own tests", "assign"],
   ["The person looked at the finished job", "assign"],
+  ["The person directs a job", "assign"],
 ];
 
 export function stepOf(prompt: string, title: string): JobStep {
@@ -76,9 +77,20 @@ export function flowsReply(cwd: string, flows: readonly FakeFlow[] = DEFAULT_FLO
   });
 }
 
+/** A question to the person in the form ADE accepts. */
+export const QUESTION = {
+  text: "Who may reject?",
+  options: [
+    { answer: "Level 1", effect: "faster" },
+    { answer: "Level 2", effect: "safer" },
+  ],
+  recommended: "Level 2",
+  reason: "Like approval",
+};
+
 /** For `onStep`: the first flow of a job with this goal waits for the person's answer. */
 export const questionFor = (goal: string) => (step: JobStep, prompt: string): string | undefined =>
-  step === "split" && prompt.includes(goal) ? flowsReply("", undefined, { questions: [{ flow: "L1", text: "Who may reject?" }] }) : undefined;
+  step === "split" && prompt.includes(goal) ? flowsReply("", undefined, { questions: [{ flow: "L1", ...QUESTION }] }) : undefined;
 
 export function contractReply(files: string[], extra: Record<string, unknown> = {}): string {
   return block("ade_contract", {

@@ -1,6 +1,6 @@
 /** Proves the properties of one contract with AnTT, and checks all proofs again at the end. */
-import type { AdeRun } from "../../shared/contracts";
-import { type FormalProperty, type FormalState, formatTraceabilityTable } from "../../shared/formal";
+import type { AdeRun } from "../../../shared/contracts";
+import { type FormalProperty, type FormalState, formatTraceabilityTable } from "../../../shared/formal";
 import {
   type AnttConfig,
   applyVerification,
@@ -11,10 +11,10 @@ import {
   finalKernelRecheck,
   initialPropertyStates,
   verifyFormalProject,
-} from "../formal";
-import { runProcess } from "../process-runner";
-import { contractText } from "./prompts";
-import { proverFixPrompt, proverPrompt } from "./prover-prompts";
+} from "../../formal";
+import { runProcess } from "../../process-runner";
+import { contractText } from "../prompts";
+import { proverFixPrompt, proverPrompt } from "./prompts";
 
 const MAX_CHECKS = 30;
 

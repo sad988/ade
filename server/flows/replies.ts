@@ -9,11 +9,13 @@ import {
   type FlowDifficulty,
   FlowDifficultySchema,
   MAX_PARALLEL,
+  type PersonQuestion,
 } from "../../shared/flows";
 import type { FormalProperty } from "../../shared/formal";
 import { normalizeFormalProperties } from "../formal";
 import { argvExe, DANGEROUS_ARGV } from "../process-runner";
 import { normalizeTaskFiles } from "./workspace/files";
+import { readQuestion } from "./questions";
 import { dependencyCycle } from "./schedule";
 import { extractTaggedOrJson } from "./text";
 
@@ -61,7 +63,7 @@ export interface FlowPlan {
   checks: FlowChecks;
   setup: string;
   /** Business decisions the documents leave open; the flow waits for the person's answer. */
-  questions: { flow: string; text: string }[];
+  questions: { flow: string; question: PersonQuestion }[];
   difficulty: Map<string, FlowDifficulty>;
   /** Agents at work at the same time. */
   parallel: number;
@@ -116,7 +118,7 @@ function parallelOf(value: unknown): number {
   return wanted > 0 ? Math.min(MAX_PARALLEL, wanted) : DEFAULT_PARALLEL;
 }
 
-export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[]): Parsed<FlowPlan> {
+export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[], options: { last?: boolean } = {}): Parsed<FlowPlan> {
   const obj = tagged(raw, "ade_flows");
   if (!obj) return missing("ade_flows");
   if (!Array.isArray(obj.flows) || obj.flows.length === 0) return fail("`flows` must list at least one flow.");
@@ -138,10 +140,12 @@ export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInpu
   const cycle = dependencyCycle(tasks);
   if (cycle.length > 0) return fail(`These flows wait for each other in a circle: ${cycle.join(", ")}.`);
   const questions = (Array.isArray(obj.questions) ? obj.questions : [])
-    .map((entry) => ({ flow: text(record(entry).flow).replace(/[^\w-]/g, "-"), text: typeof entry === "string" ? entry.trim() : text(record(entry).text) }))
-    .filter((question) => question.text);
+    .map((entry) => ({ flow: text(record(entry).flow).replace(/[^\w-]/g, "-"), ...readQuestion(entry) }))
+    .flatMap(({ flow, question, problem }) => (question ? [{ flow, question, problem }] : []));
   const homeless = questions.find(({ flow }) => !ids.includes(flow));
-  if (homeless) return fail(`\`questions\`: name in \`flow\` the flow that needs the answer to "${homeless.text.slice(0, 80)}".`);
+  if (homeless) return fail(`\`questions\`: name in \`flow\` the flow that needs the answer to "${homeless.question.text.slice(0, 80)}".`);
+  const unclear = options.last ? undefined : questions.find((entry) => entry.problem);
+  if (unclear) return fail(`\`questions\`, ${unclear.flow}: ${unclear.problem}`);
   const checks = FlowChecksSchema.safeParse(obj.checks ?? {});
   if (!checks.success) return fail(`checks: ${issuesOf(checks.error)}`);
   const problem = checksProblem(checks.data, ids);
@@ -154,7 +158,7 @@ export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInpu
       tasks,
       checks: checks.data,
       setup: text(obj.setup),
-      questions,
+      questions: questions.map(({ flow, question }) => ({ flow, question })),
       difficulty,
       parallel: parallelOf(obj.parallel),
       alreadyDone: texts(obj.alreadyDone),
@@ -170,10 +174,10 @@ export interface ContractDraft {
   contract: FlowContract;
   properties: FormalProperty[];
   /** A business decision only a person can take. */
-  question: string;
+  question: PersonQuestion | null;
 }
 
-export function parseContract(raw: string, targetCwd: string, options: { formal: boolean; formalFiles: string }): Parsed<ContractDraft> {
+export function parseContract(raw: string, targetCwd: string, options: { formal: boolean; formalFiles: string; last?: boolean }): Parsed<ContractDraft> {
   const obj = tagged(raw, "ade_contract");
   if (!obj) return missing("ade_contract");
   const files = normalizeTaskFiles(obj.files, targetCwd);
@@ -193,7 +197,9 @@ export function parseContract(raw: string, targetCwd: string, options: { formal:
   if (options.formal && properties.length === 0 && !noProofReason) {
     return fail("List `formalProperties` for the rules of this flow, or say in `noProofReason` why there is nothing to prove.");
   }
-  return { ok: true, value: { contract: contract.data, properties, question: text(obj.businessQuestion) } };
+  const { question, problem } = readQuestion(obj.businessQuestion);
+  if (problem && !options.last) return fail(`\`businessQuestion\`: ${problem}`);
+  return { ok: true, value: { contract: contract.data, properties, question } };
 }
 
 export interface ContractReview {
@@ -202,13 +208,15 @@ export interface ContractReview {
   minor: string[];
   /** Locked contracts of other flows that contradict this one and are the wrong side. */
   reopen: { id: string; reason: string }[];
-  question: string;
+  question: PersonQuestion | null;
 }
 
-export function parseContractReview(raw: string): Parsed<ContractReview> {
+export function parseContractReview(raw: string, options: { last?: boolean } = {}): Parsed<ContractReview> {
   const obj = tagged(raw, "ade_contract_review");
   if (!obj) return missing("ade_contract_review");
   if (!Array.isArray(obj.concerns)) return fail("`concerns` must be a list; use [] when you agree.");
+  const { question, problem } = readQuestion(obj.businessQuestion);
+  if (problem && !options.last) return fail(`\`businessQuestion\`: ${problem}`);
   const concerns = obj.concerns.map((entry) => (typeof entry === "string" ? { text: entry } : record(entry)));
   const of = (minor: boolean) =>
     concerns.filter((concern) => (text(concern.severity).toLowerCase() === "minor") === minor).map((c) => text(c.text)).filter(Boolean);
@@ -221,7 +229,7 @@ export function parseContractReview(raw: string): Parsed<ContractReview> {
       reopen: (Array.isArray(obj.reopen) ? obj.reopen : [])
         .map((entry) => ({ id: text(record(entry).id), reason: text(record(entry).reason) }))
         .filter(({ id, reason }) => id && reason),
-      question: text(obj.businessQuestion),
+      question,
     },
   };
 }
@@ -235,12 +243,23 @@ export interface CodeReport {
   needFiles: string[];
   /** Why the contract cannot be met as written. */
   contractProblem: string;
+  /** What the coder thinks of the AnTT model, which is not theirs to change. */
+  modelRemark: string;
 }
 
 /** The block is optional: a coder without problems only writes a report. */
-export function parseCodeReport(raw: string, targetCwd: string): CodeReport {
+export function parseCodeReport(raw: string, targetCwd: string, flowId: string): CodeReport {
   const obj = tagged(raw, "ade_code") ?? {};
-  return { needFiles: normalizeTaskFiles(obj.needFiles, targetCwd) ?? [], contractProblem: text(obj.contractProblem) };
+  const problem = text(obj.contractProblem);
+  const model = `flows/${flowId}/`;
+  const ofModel = (file: string) => file.includes(model);
+  // Some coders still report the read-only model as a problem of the contract. A text that also names a rule is about more.
+  const onlyModel = new RegExp(`flows/${flowId}(?![\\w-])`).test(problem) && !/\bR\d+\b/.test(problem);
+  return {
+    needFiles: (normalizeTaskFiles(obj.needFiles, targetCwd) ?? []).filter((file) => !ofModel(file)),
+    contractProblem: onlyModel ? "" : problem,
+    modelRemark: [text(obj.modelRemark), onlyModel ? problem : ""].filter(Boolean).join("\n"),
+  };
 }
 
 export interface Assignment {

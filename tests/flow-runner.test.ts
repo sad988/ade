@@ -194,12 +194,14 @@ describe("a job of flows", () => {
     expect(w.flow("L2").returns).toBe(1);
   });
 
-  it("asks the person after two returns, lets the others go on and continues with the answer", async () => {
+  it("asks the person when the same failure keeps coming, lets the others go on and continues with the answer", async () => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
     failing(w, "L1", 3);
     w.deps.ask = (id, question) => {
       w.asked.push(id);
-      expect(question).toContain("2 lần");
+      expect(question.text).toBe("Cùng một lỗi lặp lại 3 lần (Test contract lỗi). Làm tiếp thế nào?");
+      expect(question.options.map(({ answer }) => answer)).toContain(question.recommended);
+      expect(question.details).toContain("FAIL tests/L1.test.ts > rule");
       setTimeout(() => w.answers.set(id, "use the old rule"), 20);
     };
     await w.start();
@@ -208,6 +210,67 @@ describe("a job of flows", () => {
     expect(w.events).toContain("idle");
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
     expect(w.flow("L1").answers[0]).toContain("use the old rule");
+  });
+
+  it("goes on by itself while the failures change, but not for ever", async () => {
+    const w = world([{ id: "L1" }]);
+    let runs = 0;
+    const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    w.command.run = (argv) => (argv[0] === "vitest" ? bad(`FAIL tests/L1.test.ts > ${names[runs++]} took ${runs} ms`) : OK);
+    const controller = new AbortController();
+    w.deps.ask = (_id, question) => {
+      expect(question.text).toContain("Đã sửa 8 lần");
+      controller.abort();
+    };
+    await expect(w.start({ signal: controller.signal })).rejects.toThrow("canceled");
+    expect(runs).toBe(9);
+  });
+
+  it("does not blame a flow for tests that hang", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    let hung = false;
+    const prompts: string[] = [];
+    const propose = w.reply.proposer!;
+    w.reply.proposer = (turn, prompt) => {
+      prompts.push(prompt);
+      return propose(turn, prompt);
+    };
+    w.command.run = (argv) => {
+      if (argv[0] !== "vitest" || !argv.includes("tests/L1.test.ts") || hung) return OK;
+      hung = argv.length === 2;
+      return { ...bad("error: vitest hung"), stalled: true };
+    };
+    await w.start();
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
+    expect(prompts.at(-1)).toContain("The contract tests hung");
+  });
+
+  it("lets the tests decide when a coder only objects to the read-only model", async () => {
+    const w = world([{ id: "L1" }]);
+    w.reply.executor = () => block("ade_code", { contractProblem: "formal/flows/L1/ is read-only" });
+    await w.start();
+    expect(w.count("proposer:L1")).toBe(1);
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0, remarks: ["formal/flows/L1/ is read-only"] });
+  });
+
+  it("goes on when every flow waits for another one", async () => {
+    // ADE lost the means to put code aside after L2 was coded: L2 holds the file of L1, and L1 has to be coded before L2 is tested.
+    const now = "2026-01-01T00:00:00Z";
+    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/a.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }] };
+    const w = world([{ id: "L1" }, { id: "L2", dependsOn: ["L1"] }], {
+      checkpoints: false,
+      board: {
+        setupDone: true,
+        checkpoints: false,
+        flows: [
+          { ...newFlow("L1", now), phase: "ready", version: 1, contract },
+          { ...newFlow("L2", now), phase: "queued", holdsFiles: true, version: 1, contract },
+        ] as FlowState[],
+      },
+    });
+    await w.start();
+    expect(w.events.filter((event) => /^executor:L\d$/.test(event))).toEqual(["executor:L1"]);
+    expect(w.board).toMatchObject({ unblocked: 1, final: { status: "passed" } });
   });
 
   it("returns a flow the final tests blame, then runs all of them again", async () => {
@@ -412,5 +475,101 @@ describe("a job of flows", () => {
     w.board.checks.final[1]!.argv = ["missing"];
     await expect(w.start()).rejects.toThrow('không có chương trình của lệnh kiểm tra "e2e"');
     expect(w.count("executor:L1")).toBe(0);
+  });
+});
+
+describe("directions of the person while the job runs", () => {
+  const say = (w: ReturnType<typeof world>, text: string, flowId?: string) => {
+    w.run.directives = [...(w.run.directives ?? []), { id: `dir${w.run.directives?.length ?? 0}`, at: "2026-01-01T00:00:00Z", text, ...(flowId ? { flowId } : {}) }];
+  };
+  const promptsOf = (w: ReturnType<typeof world>) => {
+    const prompts: { id: string; role: string; text: string }[] = [];
+    for (const role of ["proposer", "critic", "executor"]) {
+      const usual = w.reply[role]!;
+      w.reply[role] = (turn, text) => {
+        prompts.push({ id: turn.flowId!, role, text });
+        return usual(turn, text);
+      };
+    }
+    return prompts;
+  };
+
+  it("sends the flow it is for back once its step is done, without counting it", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    const prompts = promptsOf(w);
+    const code = w.reply.executor!;
+    let said = false;
+    w.reply.executor = async (turn, prompt) => {
+      if (turn.flowId === "L1" && !said) {
+        said = true;
+        say(w, "Only managers", "L1");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return code(turn, prompt);
+    };
+    await w.start();
+    expect(w.count("proposer:L1")).toBe(2);
+    expect(w.count("proposer:L2")).toBe(1);
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
+    expect(prompts.filter(({ id, role }) => id === "L1" && role === "proposer").at(-1)!.text).toContain("Only managers");
+    expect(prompts.some(({ id, text }) => id === "L2" && text.includes("Only managers"))).toBe(false);
+    expect(w.run.directives![0]).toMatchObject({ outcome: "L1 làm lại theo chỉ đạo.", appliedAt: expect.any(String) });
+  });
+
+  it("asks which flows go against a direction for the whole job, and tells everybody", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }, { id: "L3", dependsOn: ["L2"] }]);
+    const prompts = promptsOf(w);
+    w.reply.reviewer = (_turn, prompt) => {
+      expect(prompt).toContain("No vehicles");
+      return block("ade_assign", { flows: [{ id: "L2", reason: "handles vehicles" }], open: [], newFlow: "Hide the menu?" });
+    };
+    say(w, "No vehicles");
+    await w.start();
+    expect(w.count("reviewer:job")).toBe(1);
+    expect(w.run.directives![0]!.outcome).toBe("L2 làm lại. Thêm luồng L4.");
+    expect(w.flow("L4").phase).toBe("passed");
+    expect(prompts.filter(({ role }) => role === "executor").every(({ text }) => text.includes("No vehicles"))).toBe(true);
+    expect(w.board.final?.status).toBe("passed");
+  });
+
+  it("takes a direction as the answer of a flow that asks", async () => {
+    const w = world([{ id: "L1" }], {});
+    failing(w, "L1", 3);
+    w.deps.ask = () => setTimeout(() => say(w, "Use the old rule", "L1"), 10);
+    await w.start();
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
+    expect(w.flow("L1").answers[0]).toContain("Use the old rule");
+  });
+
+  it("counts one said during the final tests afterwards, and tests again", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    let said = false;
+    w.command.run = (argv) => {
+      if (argv[0] === "e2e" && !said) {
+        said = true;
+        say(w, "Blue", "L2");
+      }
+      return OK;
+    };
+    await w.start();
+    expect(w.count("proposer:L2")).toBe(2);
+    expect(w.count("e2e")).toBe(2);
+    expect(w.board.final).toMatchObject({ status: "passed" });
+  });
+
+  it("keeps the finished result when nothing goes against it", async () => {
+    const w = world([{ id: "L1" }]);
+    w.reply.reviewer = () => block("ade_assign", { flows: [], open: ["Đã đúng sẵn."] });
+    let said = false;
+    w.command.run = (argv) => {
+      if (argv[0] === "e2e" && !said) {
+        said = true;
+        say(w, "No vehicles");
+      }
+      return OK;
+    };
+    await w.start();
+    expect(w.count("e2e")).toBe(1);
+    expect(w.run.directives![0]!.outcome).toBe("Đã đúng sẵn.");
   });
 });

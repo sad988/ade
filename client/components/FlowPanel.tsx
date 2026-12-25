@@ -5,7 +5,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { type AdeRun, forumPostRpc } from "../../shared/contracts";
-import { FLOW_DIFFICULTY_LABELS, FLOW_LIMITS, FLOW_PHASE_LABELS, type FlowState } from "../../shared/flows";
+import { FLOW_DIFFICULTY_LABELS, FLOW_PHASE_LABELS, MAX_RETURNS, type FlowState } from "../../shared/flows";
 import { forumThreadIdForTask } from "../../shared/forum";
 import {
   askingFlows,
@@ -146,7 +146,7 @@ function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Th
               <StatusBadge label={FLOW_DIFFICULTY_LABELS[flow.difficulty]} tone="accent" theme={theme} />
             )}
             {flow.returns > 0 ? (
-              <StatusBadge label={`Quay về ${flow.returns}/${FLOW_LIMITS[flow.difficulty].returns}`} tone="warning" theme={theme} />
+              <StatusBadge label={`Quay về ${flow.returns}/${MAX_RETURNS}`} tone="warning" theme={theme} />
             ) : null}
             {properties > 0 ? (
               <StatusBadge

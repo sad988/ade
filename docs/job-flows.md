@@ -36,11 +36,14 @@ yêu cầu → phân tích → cắt nhỏ ────────────�
 
 Proposer chấm độ khó và khối lượng khi cắt luồng, Critic kiểm tra lại.
 
-| Độ khó của luồng | Số vòng tranh luận | Số lần được trả về trước khi hỏi bạn |
-|---|---|---|
-| Thường | 2 | 2 |
-| Khó | 4 | 3 |
-| Rất khó | 6 | 4 |
+| Độ khó của luồng | Số vòng tranh luận |
+|---|---|
+| Thường | 2 |
+| Khó | 4 |
+| Rất khó | 6 |
+
+Luồng bị trả về thì tự làm tiếp khi lỗi còn thay đổi. ADE hỏi bạn khi cùng một lỗi lặp lại 3 lần liền, hoặc sau 8 lần trả về.
+Lượt test bị treo và chỉ đạo của bạn không tính vào 8 lần đó.
 
 Số agent làm cùng lúc: Proposer chọn từ 1 đến 16 theo khối lượng, không nêu thì là 6.
 
@@ -65,12 +68,29 @@ Cố định cho mọi job, không có ô cài đặt:
 | Luồng đã code giữ file mà luồng khác cần, trong khi luồng nó dựa vào chưa code | Cất code của nó, làm tiếp khi luồng kia code xong |
 | Hai luồng cùng giữ một file | Luồng đang tranh luận hoặc chờ code không chặn luồng kia. Cùng chờ code thì một luồng làm trước |
 | Bước chuẩn bị để lại merge chưa commit | Commit merge đó ở máy, rồi mới commit hoặc cất code của luồng |
-| Luồng bị trả về quá số lần theo độ khó | Hỏi bạn, kèm log. Luồng khác vẫn chạy |
+| Cùng một lỗi lặp lại 3 lần, hoặc trả về quá 8 lần | Hỏi bạn, kèm log. Luồng khác vẫn chạy |
+| Lệnh kiểm tra không có đầu ra và gần như không dùng CPU | Sau 5 phút thì ghi cảnh báo, sau 15 phút thì dừng lệnh và ghi rõ là treo. Lệnh cần chờ lâu hơn đặt `stallMinutes`. Chỉ có trên Linux |
+| Coder chỉ vướng mô hình AnTT, vốn chỉ đọc | Ghi lại lưu ý, code đi tiếp, test contract quyết định |
+| Mọi luồng đều chờ nhau | ADE cho một luồng đi trước. Sau 5 lần vẫn kẹt thì hỏi bạn |
+| Job dừng vì lỗi | Chạy tiếp được từ chỗ dừng, giữ luồng đã đạt |
 | Contract đổi sau khi đã khoá | Chỉ test lại các luồng dùng contract đó |
 | Hai contract trái nhau | Chỉ mở lại các luồng liên quan |
 | Đang code mới thấy cần thêm file | File rảnh thì cấp thêm. File bận thì cất code, nhả khoá, xếp hàng lại |
 | Agent hỏng hoặc hết quota mọi model | Luồng đó hỏi bạn |
 | Test cuối lỗi mà không do luồng nào | Hỏi bạn về kết quả |
+
+## Chỉ đạo khi job đang chạy
+
+Gửi chỉ đạo cho cả job hoặc cho một luồng (RPC `ade.runs.direct`). Mọi bước sau của các luồng liên quan đều đọc chỉ đạo, và
+chỉ đạo đứng trên yêu cầu ban đầu, tài liệu và contract.
+
+- **Cho một luồng:** luồng đó làm lại khi bước hiện tại xong. Luồng đang hỏi thì nhận chỉ đạo làm câu trả lời.
+- **Cho cả job:** một agent rà xem luồng nào đang làm trái thì đưa về tranh luận, thiếu phần nào thì thêm luồng.
+- **Đang chạy test cuối:** áp dụng ngay khi lượt test cuối xong.
+- **Đang chờ bạn quyết định về kết quả:** thành yêu cầu sửa kết quả.
+
+Câu hỏi của ADE gồm một câu ngắn, 2 đến 3 lựa chọn và một đề xuất kèm lý do. Căn cứ nằm ở phần chi tiết. Agent hỏi sai dạng
+thì phải viết lại một lần.
 
 Trả lời câu hỏi ngay tại luồng trong màn chi tiết, hoặc trong thread của luồng trên forum. Khi mọi luồng
 còn lại đều đang chờ bạn, job nhả chỗ cho job khác.
@@ -84,6 +104,8 @@ còn lại đều đang chờ bạn, job nhả chỗ cho job khác.
 - Bản vá nằm trong `~/.paseo/ade-flow-cache/<run id>/` và bị xoá cùng lượt chạy.
 
 ## Khởi động lại
+
+Tắt hoặc nạp lại plugin đúng cách không tính vào giới hạn số lần khởi động lại; chỉ lần bị ngắt đột ngột mới tính.
 
 Luồng đã đạt được giữ. Luồng đang dở làm lại bước hiện tại, và agent còn chạy từ trước được dừng trước. Lượt chạy dở dang
 từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nhỏ.

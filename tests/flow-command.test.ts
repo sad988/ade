@@ -59,3 +59,22 @@ it("stops when the job is canceled", async () => {
   expect(ok).toBe(false);
   expect(output).toContain("canceled");
 });
+
+it.skipIf(process.platform !== "linux")("stops a command that hangs, and tells before", async () => {
+  const quiet: number[] = [];
+  const watch = { stallMs: 900, quietMs: 300, watchMs: 100 };
+  const hung = await runCommand(node("console.log('start'); setInterval(() => {}, 60_000)"), {
+    cwd, timeoutMs: 20_000, signal: new AbortController().signal, ...watch, onQuiet: (ms) => quiet.push(ms),
+  });
+  expect(hung).toMatchObject({ ok: false, stalled: true });
+  expect(hung.output).toContain("hung: no output and no CPU use");
+  expect(quiet).toHaveLength(1);
+});
+
+it.skipIf(process.platform !== "linux")("leaves a silent command alone while a process of it works", async () => {
+  const busy = "const end = Date.now() + 2000; while (Date.now() < end);";
+  const child = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(busy)}]).on('close', () => process.exit(0))`;
+  const result = await runCommand(node(child), { cwd, timeoutMs: 20_000, signal: new AbortController().signal, stallMs: 900, quietMs: 600, watchMs: 100 });
+  expect(result.ok).toBe(true);
+  expect(result.stalled).toBeUndefined();
+});

@@ -9,6 +9,8 @@ import {
   createRunRpc,
   deleteProjectPrefsRpc,
   deleteRunRpc,
+  continueRunRpc,
+  directRunRpc,
   forumPostRpc,
   deleteJobTemplateRpc,
   gatesPreflightRpc,
@@ -349,6 +351,16 @@ export default function contribute(server: PluginServerContext) {
       applied: res.applied,
       ...(res.reason ? { reason: res.reason } : {}),
     };
+  });
+
+  server.handle(directRunRpc, async (input, { paseo }) => {
+    await initPromise;
+    return { run: ensureEngine(paseo).directRun(input) };
+  });
+
+  server.handle(continueRunRpc, async ({ runId }, { paseo }) => {
+    await initPromise;
+    return { run: ensureEngine(paseo).continueRun(runId) };
   });
 
   server.handle(forumPostRpc, async (input, { paseo }) => {

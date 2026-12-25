@@ -1,15 +1,14 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { FLOW_DIFFICULTY_LABELS, FLOW_LIMITS, MAX_PARALLEL } from "../../shared/flows";
+import { DEBATE_ROUNDS, FLOW_DIFFICULTY_LABELS, type FlowDifficulty, MAX_PARALLEL, MAX_RETURNS, MAX_SAME_FAILURES } from "../../shared/flows";
 
-const { normal, hard, very_hard: veryHard } = FLOW_LIMITS;
-const byDifficulty = (key: "rounds" | "returns"): string =>
-  `${FLOW_DIFFICULTY_LABELS.normal.toLowerCase()} ${normal[key]}, ${FLOW_DIFFICULTY_LABELS.hard.toLowerCase()} ${hard[key]}, ${FLOW_DIFFICULTY_LABELS.very_hard.toLowerCase()} ${veryHard[key]}`;
+const DIFFICULTIES: readonly FlowDifficulty[] = ["normal", "hard", "very_hard"];
+const rounds = DIFFICULTIES.map((difficulty) => `${FLOW_DIFFICULTY_LABELS[difficulty].toLowerCase()} ${DEBATE_ROUNDS[difficulty]}`).join(", ");
 
 /** What nobody sets by hand any more, and what decides it. */
 const AUTOMATIC_RULES: readonly { label: string; value: string }[] = [
-  { label: "Vòng tranh luận", value: `theo độ khó của luồng: ${byDifficulty("rounds")}` },
-  { label: "Số lần sửa lại khi test lỗi", value: `theo độ khó của luồng: ${byDifficulty("returns")}; quá số này thì hỏi bạn` },
+  { label: "Vòng tranh luận", value: `theo độ khó của luồng: ${rounds}` },
+  { label: "Số lần sửa lại khi test lỗi", value: `tự làm tiếp khi lỗi thay đổi; hỏi bạn khi cùng một lỗi lặp lại ${MAX_SAME_FAILURES} lần hoặc sau ${MAX_RETURNS} lần sửa` },
   { label: "Số agent làm cùng lúc", value: `agent phân tích quyết định theo khối lượng, từ 1 đến ${MAX_PARALLEL}` },
   { label: "Duyệt", value: "tự động; chỗ nào không tự quyết được thì tạo câu hỏi cho bạn" },
   { label: "Worktree và quyền", value: "luôn dùng worktree riêng; agent tự chủ, tự duyệt quyền trong phạm vi job" },

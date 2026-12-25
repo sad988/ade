@@ -9,6 +9,7 @@ import {
   planOf,
   plansOf,
   sendBack,
+  sendBackRecalled,
   stopCheckpoints,
   update,
   withoutCheckpoints,
@@ -27,8 +28,11 @@ async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: re
     cwd: path.join(root, step.cwd),
     timeoutMs: step.timeoutMinutes * 60_000,
     signal: ctx.signal,
+    ...(step.stallMinutes ? { stallMs: step.stallMinutes * 60_000 } : {}),
+    onQuiet: (quietMs) => ctx.deps.log("warn", `"${step.name}" đã ${Math.round(quietMs / 60_000)} phút không có đầu ra và gần như không dùng CPU, có thể đang treo.`),
   });
   if (ctx.signal.aborted) throw new Error("Run canceled.");
+  if (result.stalled) ctx.deps.log("warn", `Đã dừng "${step.name}" vì treo.`);
   if (result.unavailable) throw new Error(`Không chạy được lệnh kiểm tra "${step.name}": ${commandText(step)}. ${result.output.slice(0, 500)}`);
   return result;
 }
@@ -102,24 +106,24 @@ async function firstFailure(
   root: string,
   group: FlowCheckGroup,
   flows: readonly FlowState[],
-): Promise<{ text: string; lines: string[] } | null> {
-  const report = (step: FlowCheckStep, output: string, lines: string[]) => ({ text: `$ ${commandText(step)}\n${excerpt(output)}`, lines });
+): Promise<{ text: string; lines: string[]; stalled: boolean } | null> {
+  const report = (step: FlowCheckStep, output: string, lines: string[], stalled = false) => ({ text: `$ ${commandText(step)}\n${excerpt(output)}`, lines, stalled });
   for (const [index, step] of group.build.entries()) {
     const result = await run(ctx, root, step);
     if (result.ok) continue;
     const baseline = boardOf(ctx).baseline[baselineKey(group, index)] ?? [];
     const lines = newErrors(result.output, baseline);
     // Without any error line the reason is unknown, unless the build failed like that before.
-    if (lines.length > 0 || baseline.length === 0) return report(step, lines.join("\n") || result.output, lines);
+    if (lines.length > 0 || baseline.length === 0) return report(step, lines.join("\n") || result.output, lines, result.stalled);
   }
   const argv = testArguments(group, flows.flatMap((flow) => flow.contract?.tests.map(({ selector }) => selector) ?? []));
   const result = await run(ctx, root, group.test, argv);
-  return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []));
+  return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []), result.stalled);
 }
 
 async function pass(ctx: FlowContext, id: string): Promise<void> {
   const flow = flowOf(ctx, id);
-  if (flow.recall) return sendBack(ctx, id, flow.recall, { why: "Contract trái với luồng khác" });
+  if (flow.recall) return sendBackRecalled(ctx, id);
   let commits: FlowState["commits"] = [];
   if (flow.holdsFiles && boardOf(ctx).checkpoints) {
     try {
@@ -187,7 +191,19 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
     const guilty = verdict.failed.length > 0 ? verdict.failed : tested;
     failed.push(...guilty);
     for (const id of guilty) {
-      await sendBack(ctx, id, `The contract tests failed.\n\n${failure.text}`, { why: "Test contract lỗi" });
+      if (failure.stalled) {
+        // The flow may be right: a hung command says something about the environment first.
+        await sendBack(ctx, id, `The contract tests hung and were stopped. Find out what they wait for before you change any rule.\n\n${failure.text}`, {
+          why: "Test contract bị treo",
+          counts: false,
+          failure: [],
+        });
+        continue;
+      }
+      await sendBack(ctx, id, `The contract tests failed.\n\n${failure.text}`, {
+        why: "Test contract lỗi",
+        failure: failure.lines.length > 0 ? failure.lines : [failure.text],
+      });
     }
     const needed = allDependents(guilty, boardOf(ctx), plansOf(ctx));
     const stuck = guilty.filter((id) => flowOf(ctx, id).holdsFiles);
@@ -220,7 +236,7 @@ export async function testBatch(ctx: FlowContext, batchId: string, ids: readonly
 // Final tests
 // ---------------------------------------------------------------------------
 
-export async function assign(ctx: FlowContext, kind: "note" | "tests", problems: string): Promise<Assignment> {
+export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tests", problems: string): Promise<Assignment> {
   const { flows } = boardOf(ctx);
   const cwd = await ctx.deps.directory(flows[0]!.id);
   return askAgent(
@@ -229,7 +245,7 @@ export async function assign(ctx: FlowContext, kind: "note" | "tests", problems:
       role: "reviewer",
       flowId: null,
       label: kind === "tests" ? "Tìm luồng gây lỗi" : "Chia góp ý theo luồng",
-      prompt: () => assignPrompt({ board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind }),
+      prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind }),
     },
     (raw) => parseAssignment(raw, flows.map(({ id }) => id)),
   );

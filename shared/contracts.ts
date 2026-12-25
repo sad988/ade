@@ -1,4 +1,4 @@
-import { FlowBoardSchema } from "./flows";
+import { DirectiveSchema, FlowBoardSchema } from "./flows";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
@@ -439,6 +439,8 @@ export const AdeRunSchema = z.object({
       }),
     )
     .optional(),
+  /** What the person told the job while it ran, newest last. */
+  directives: z.array(DirectiveSchema).optional(),
   /** The flows of the job; set when it has been cut up. */
   flows: FlowBoardSchema.optional(),
   /** Quality gate results (deslop / e2e / spec), one entry per evaluation. */
@@ -454,6 +456,8 @@ export const AdeRunSchema = z.object({
     .optional(),
   /** How many times the run was resumed after a restart. */
   resumeCount: z.number().int().nonnegative().optional(),
+  /** The plugin was stopped in the normal way while the run was at work, which is no sign of a problem with it. */
+  stoppedNormally: z.boolean().optional(),
   /** Provider/model each role was switched to by quota fallback (role → providerModel id). */
   roleOverrides: z.record(z.string(), z.string()).optional(),
   /**
@@ -842,6 +846,25 @@ export const forumPostRpc = defineRpc({
   output: z.object({
     post: ForumPostSchema,
   }),
+});
+
+/** Tells a running job, or one flow of it, what to do differently. */
+export const directRunRpc = defineRpc({
+  name: "ade.runs.direct",
+  input: z.object({
+    runId: z.string(),
+    /** Absent: the whole job. */
+    flowId: z.string().optional(),
+    text: z.string().trim().min(1).max(4000),
+  }),
+  output: z.object({ run: AdeRunSchema }),
+});
+
+/** Goes on with a failed job; flows that passed stay as they are. */
+export const continueRunRpc = defineRpc({
+  name: "ade.runs.continue",
+  input: z.object({ runId: z.string() }),
+  output: z.object({ run: AdeRunSchema }),
 });
 
 export const QueueStateSchema = z.object({

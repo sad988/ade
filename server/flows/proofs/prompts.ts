@@ -1,5 +1,5 @@
 /** What the agent that proves a contract with AnTT is told. */
-import type { FormalPropertyState } from "../../shared/formal";
+import type { FormalPropertyState } from "../../../shared/formal";
 
 function formatPropertyList(properties: readonly FormalPropertyState[]): string {
   return properties

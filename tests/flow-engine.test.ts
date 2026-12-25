@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { modelDirectory } from "../server/flows/job";
 import { forumThreadIdForTask } from "../shared/forum";
-import { block, contractReply, type FakeFlow, flowsReply } from "./support/fake-job";
+import { block, contractReply, type FakeFlow, flowsReply, QUESTION } from "./support/fake-job";
 import { type JobEngine, jobEngine, type JobEngineOptions } from "./support/job-engine";
 
 const jobs: JobEngine[] = [];
@@ -21,7 +21,7 @@ describe("a job with flows", () => {
       flows: flows(3),
       onStep: ({ step, title, prompt }) =>
         step === "contract" && title.includes("L2 ·") && !prompt.includes("Level 2 decides")
-          ? contractReply(["src/L2.ts"], { businessQuestion: "Who may reject?" })
+          ? contractReply(["src/L2.ts"], { businessQuestion: QUESTION })
           : undefined,
     });
     const id = await job.start();
@@ -33,7 +33,7 @@ describe("a job with flows", () => {
     expect(job.engine.getQueueState().activeRunIds).not.toContain(id);
 
     const threadId = forumThreadIdForTask("L2");
-    expect(waiting.forum.posts.filter((post) => post.threadId === threadId).at(-1)).toMatchObject({ authorRole: "system", body: "Who may reject?" });
+    expect(waiting.forum.posts.filter((post) => post.threadId === threadId).at(-1)).toMatchObject({ authorRole: "system", body: "Who may reject?\n\n- Level 1: faster\n- **Level 2** (đề xuất): safer\n\nVì sao: Like approval" });
     job.engine.postHumanReply({ runId: id, threadId, body: "Level 2 decides" });
     const done = await job.settled(id);
     expect(done.status).toBe("completed");
@@ -44,7 +44,7 @@ describe("a job with flows", () => {
 
   it("asks what only the person can decide while the other flows go on", async () => {
     const [first, second] = flows(2) as [FakeFlow, FakeFlow];
-    const job = await open({ flows: [first, second], onStep: ({ step }, appDir) => (step === "split" ? flowsReply(appDir, [first, second], { questions: [{ flow: "L1", text: "Who may reject?" }] }) : undefined) });
+    const job = await open({ flows: [first, second], onStep: ({ step }, appDir) => (step === "split" ? flowsReply(appDir, [first, second], { questions: [{ flow: "L1", ...QUESTION }] }) : undefined) });
     const id = await job.start();
     const asked = await job.waitFor(id, (run) => run.flows?.flows[1]?.phase === "passed", "the flow without a question");
     expect(asked.flows!.flows[0]!.phase).toBe("asking");
@@ -78,6 +78,61 @@ describe("a job with flows", () => {
     const done = await job.settled(await job.start());
     expect(done.status).toBe("completed");
     expect(most).toBe(limit);
+  });
+});
+
+describe("a person at the job", () => {
+  it("directs a running job and refuses what cannot be directed", async () => {
+    const job = await open({
+      flows: flows(2),
+      onStep: ({ step, title, prompt }) => (step === "contract" && title.includes("L2 ·") && !prompt.includes("Level 2 decides") ? contractReply(["src/L2.ts"], { businessQuestion: QUESTION }) : undefined),
+    });
+    const id = await job.start();
+    await job.waitFor(id, (run) => run.flows?.flows.map(({ phase }) => phase).join() === "passed,asking", "the question");
+    expect(() => job.engine.directRun({ runId: id, flowId: "L9", text: "x" })).toThrow("L9");
+    expect(job.engine.directRun({ runId: id, flowId: "L2", text: "Level 2 decides" }).directives).toMatchObject([{ flowId: "L2", text: "Level 2 decides" }]);
+    const done = await job.settled(id);
+    expect(done.status).toBe("completed");
+    expect(done.directives![0]!.appliedAt).toBeDefined();
+    expect(() => job.engine.directRun({ runId: id, text: "more" })).toThrow("đã kết thúc");
+  });
+
+  it("changes a result that waits for a decision", async () => {
+    let broken = true;
+    const job = await open({
+      flows: flows(1),
+      onCommand: ([program]) => (program === "final-tests" && broken ? "port in use" : undefined),
+      onStep: ({ step, prompt }) => (step === "assign" && prompt.includes("The person looked") ? block("ade_assign", { flows: [{ id: "L1", reason: "blue" }], open: [] }) : undefined),
+    });
+    const id = await job.start();
+    await job.waitFor(id, ({ pendingGate }) => pendingGate !== null, "the decision");
+    broken = false;
+    job.engine.directRun({ runId: id, text: "Make it blue" });
+    const done = await job.settled(id);
+    expect(done.status).toBe("completed");
+    expect(job.turns.filter(({ step }) => step === "assign")).toHaveLength(2);
+    expect(job.turns.filter(({ step }) => step === "contract").at(-1)!.prompt).toContain("Make it blue");
+  });
+
+  it("goes on with a failed job and keeps the flows that passed", async () => {
+    let missing = true;
+    const job = await open({
+      flows: flows(2),
+      onCommand: ([program]) => {
+        if (program === "final-tests" && missing) throw new Error("no such program");
+        return undefined;
+      },
+    });
+    const id = await job.start();
+    expect((await job.settled(id)).status).toBe("failed");
+    expect(() => job.engine.directRun({ runId: id, text: "x" })).toThrow("Chạy tiếp");
+    missing = false;
+    job.engine.continueRun(id);
+    const done = await job.settled(id);
+    expect(done).toMatchObject({ status: "completed", resumeCount: 0 });
+    expect(done.error).toBeUndefined();
+    expect(job.turns.filter(({ step }) => step === "code")).toHaveLength(2);
+    expect(() => job.engine.continueRun(id)).toThrow("dừng vì lỗi");
   });
 });
 

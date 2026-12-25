@@ -327,6 +327,11 @@ export class AdeDebateEngine {
 
   dispose(): void {
     // Stopping the plugin must not cancel work: runs stay in their phase and resume on next start.
+    for (const runId of this.activeAbortControllers.keys()) {
+      this.store.mutate(runId, (run) => {
+        run.stoppedNormally = true;
+      });
+    }
     this.disposing = true;
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals.length = 0;
@@ -557,8 +562,9 @@ export class AdeDebateEngine {
     const onlyAsks = run.flows?.flows.every(({ phase }) => phase === "asking" || phase === "passed") && !run.flows.final;
     const wasWorking =
       run.status === "reading_docs" || run.status === "debating" || (run.status === "executing" && !onlyAsks);
-    const attempts = (run.resumeCount ?? 0) + (wasWorking && run.interruptedAt ? 1 : 0);
-    if (wasWorking && run.interruptedAt && attempts > this.maxResumeAttempts) {
+    const crashed = wasWorking && run.interruptedAt !== undefined && !run.stoppedNormally;
+    const attempts = (run.resumeCount ?? 0) + (crashed ? 1 : 0);
+    if (crashed && attempts > this.maxResumeAttempts) {
       this.store.mutate(runId, (r) => {
         r.status = "failed";
         r.error = `Interrupted by restarts ${attempts} times (limit ${this.maxResumeAttempts}); not resumed again.`;
@@ -600,13 +606,14 @@ export class AdeDebateEngine {
         delete r.decidedGate;
       }
       if (point === "start") delete r.activeRevision;
-      if (wasWorking && r.interruptedAt) r.resumeCount = attempts;
+      if (crashed) r.resumeCount = attempts;
+      delete r.stoppedNormally;
       if (r.interruptedAt) {
         r.logs.push({
           id: makeId("log"),
           timestamp: now,
           level: "info",
-          message: `Resuming after restart at phase "${point}"${wasWorking ? ` (attempt ${attempts}/${this.maxResumeAttempts})` : ""}.`,
+          message: `Resuming after restart at phase "${point}"${crashed ? ` (attempt ${attempts}/${this.maxResumeAttempts})` : ""}.`,
         });
       }
     });
@@ -615,6 +622,54 @@ export class AdeDebateEngine {
     this.activeAbortControllers.set(runId, controller);
     void this.executeRunLifecycle(runId, controller.signal, point);
     return true;
+  }
+
+  /** Goes on with a failed run. Flows that passed stay as they are. */
+  continueRun(runId: string): AdeRun {
+    const run = this.store.get(runId);
+    if (!run) throw new Error(`Run ${runId} not found.`);
+    if (run.status !== "failed") throw new Error("Chỉ chạy tiếp được job đã dừng vì lỗi.");
+    if (run.worktreesArchivedAt) throw new Error("Worktree của job này đã được dọn nên không chạy tiếp được. Hãy tạo job mới.");
+    this.store.mutate(runId, (r) => {
+      r.status = r.flows ? "executing" : "reading_docs";
+      r.resumeCount = 0;
+      delete r.error;
+      delete r.interruptedAt;
+      delete r.stoppedNormally;
+    });
+    this.store.appendLog(runId, "info", "Bạn cho job chạy tiếp từ chỗ dừng.");
+    this.resumeRun(runId);
+    return this.store.get(runId) ?? run;
+  }
+
+  /** Tells a running job, or one flow of it, what to do differently. */
+  directRun(input: { runId: string; flowId?: string | undefined; text: string }): AdeRun {
+    const { runId, flowId } = input;
+    const text = input.text.trim();
+    const run = this.store.get(runId);
+    if (!run) throw new Error(`Run ${runId} not found.`);
+    if (!text) throw new Error("Chỉ đạo đang trống.");
+    if (run.status === "failed") throw new Error("Job đã dừng vì lỗi. Bấm Chạy tiếp trước, rồi gửi chỉ đạo.");
+    if (TERMINAL_STATUSES.has(run.status)) throw new Error("Job đã kết thúc. Hãy tạo job mới cho phần cần làm.");
+    if (flowId && !run.tasksPlan.some(({ id }) => id === flowId)) throw new Error(`Job này không có luồng ${flowId}.`);
+    const now = new Date().toISOString();
+    const atGate = run.status === "awaiting_final_approval";
+    // The result is on the table already: a direction means changing it.
+    if (atGate) this.resolveApproval({ runId, decision: "revise", note: flowId ? `${flowId}: ${text}` : text });
+    this.store.mutate(runId, (r) => {
+      r.directives = [
+        ...(r.directives ?? []),
+        {
+          id: makeId("dir"),
+          at: now,
+          text,
+          ...(flowId ? { flowId } : {}),
+          ...(atGate ? { appliedAt: now, outcome: "Đã chuyển thành yêu cầu sửa kết quả." } : {}),
+        },
+      ];
+    });
+    this.store.appendLog(runId, "info", `Bạn chỉ đạo ${flowId ?? "cả job"}: ${text.split("\n")[0]!.slice(0, 160)}`);
+    return this.store.get(runId) ?? run;
   }
 
   /** Circuit breaker: count consecutive failures and pause the queue at the configured threshold. */
@@ -1675,6 +1730,7 @@ export class AdeDebateEngine {
         } else {
           await job.execute({ resumed, revisionNote }, signal);
           resumed = false;
+          revisionNote = undefined;
           this.store.mutate(runId, (r) => {
             delete r.activeRevision;
           });
@@ -1685,6 +1741,9 @@ export class AdeDebateEngine {
 
         const postExecRun = this.store.get(runId);
         if (!postExecRun) return;
+
+        // Said after the last flow was done, for example while the proofs were checked again.
+        if (!resumeGate && !postExecRun.decidedGate && postExecRun.directives?.some(({ appliedAt }) => !appliedAt)) continue;
 
         const failedCount = postExecRun.executions.filter((e) => e.status === "failed").length;
         const completedCount = postExecRun.executions.filter((e) => e.status === "completed").length;
