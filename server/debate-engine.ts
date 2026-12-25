@@ -45,6 +45,7 @@ import {
   buildFormalizerFixPrompt,
   buildFormalizerPrompt,
   buildFormalReviewerSection,
+  buildFullProposalRetryPrompt,
   buildProverFixPrompt,
   buildProverPrompt,
   buildPartExecutorPrompt,
@@ -57,10 +58,12 @@ import {
   MAX_PROMPT_SPEC_CHARS,
   parseCritiqueOutput,
   parseProposalOutput,
+  type ProposalChanges,
   parseReviewOutput,
   resolveTaskParts,
   verdictToDebateBadge,
 } from "./debate-parser";
+import { type ProposalOptions, readProposalDoc, resolveProposalTurn } from "./debate-patch";
 import { mergeUniqueStrings, resolveUserPath, scanDocumentation } from "./docs-reader";
 import {
   type AnttConfig,
@@ -139,10 +142,12 @@ import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-
 import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/agent-turn";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
+import { minorConcernsGateSection, minorConcernsPromptSection } from "./engine/minor-concerns";
 import { mergeRunConfig, readSettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
 import { RunDelivery } from "./engine/run-delivery";
 import { RunDependencies } from "./engine/run-dependencies";
 import { makeId, runShortId } from "./engine/run-ids";
+import { addDebateTurn, markDebate, markFirstCode, markPlanGate, markProof } from "./engine/run-timings";
 import { RunWorkspaces } from "./engine/run-workspaces";
 
 const execFileAsync = promisify(execFile);
@@ -223,13 +228,30 @@ export function mayStartTask(depStates: readonly TaskDependencyState[]): boolean
   return depStates.every((d) => d.status === "completed" || (d.status === "failed" && d.formal === true));
 }
 
+/** Debate state carried across the passes of one plan phase. */
+interface DebateState {
+  proposerAgent?: PaseoAgentHandle;
+  criticAgent?: PaseoAgentHandle;
+  /** Complete, merged proposal (raw text only when the reply was unreadable). */
+  latestProposalText: string;
+  latestCriticFeedback: string;
+  /** The Synthesizer replaced the plan, so the live Proposer has not seen the text it must patch. */
+  planUnseenByProposer?: boolean;
+}
+
+const isReadableProposal = (text: string): boolean => text.trim().length > 0 && readProposalDoc(text) !== null;
+
 /** Debate state rebuilt from stored messages (resuming at the plan gate after a restart). */
-function debateStateFromHistory(run: AdeRun): { latestProposalText: string; latestCriticFeedback: string } {
-  const last = (role: DebateMessage["role"]) =>
-    [...run.debateMessages].reverse().find((m) => m.role === role && m.status === "completed" && m.fullText.trim());
+function debateStateFromHistory(run: AdeRun): DebateState {
+  const completed = run.debateMessages.filter((m) => m.status === "completed" && m.fullText.trim()).reverse();
+  const plan = completed.find(
+    (m) =>
+      m.role === "proposer" ||
+      (m.role === "synthesizer" && (Boolean(m.mergedProposalText) || isReadableProposal(m.fullText))),
+  );
   return {
-    latestProposalText: last("proposer")?.fullText ?? "",
-    latestCriticFeedback: last("critic")?.fullText ?? "",
+    latestProposalText: plan?.mergedProposalText ?? plan?.fullText ?? "",
+    latestCriticFeedback: completed.find((m) => m.role === "critic")?.fullText ?? "",
   };
 }
 
@@ -304,6 +326,8 @@ export class AdeDebateEngine {
   private disposing = false;
   private maxResumeAttempts = 3;
   private pauseQueueAfterFailures = 3;
+  /** Runs whose first code start predates timings, so it must not be recorded as "now". */
+  private readonly unknownFirstCode = new Set<string>();
   /** providerModel → cooldown-until for models that reported quota exhaustion (in memory only). */
   private readonly exhaustedModels = new ExhaustedModels();
   /** runId → roleOverrides key → launch picked at swap time (providerModel + modeId). */
@@ -1725,6 +1749,7 @@ export class AdeDebateEngine {
     this.store.mutate(runId, (run) => {
       run.status = kind === "plan" ? "awaiting_plan_approval" : "awaiting_final_approval";
       run.pendingGate = gate;
+      if (kind === "plan") markPlanGate(run, "requested", gate.requestedAt);
       run.logs.push({
         id: makeId("log"),
         timestamp: now,
@@ -1771,10 +1796,12 @@ export class AdeDebateEngine {
           return;
         }
         this.store.mutate(runId, (r) => {
+          const resolvedAt = new Date().toISOString();
+          if (kind === "plan") markPlanGate(r, "resolved", resolvedAt);
           if (r.pendingGate) {
             r.gateHistory.push({
               ...r.pendingGate,
-              resolvedAt: new Date().toISOString(),
+              resolvedAt,
               decision: recordedDecision,
               note: result.note,
             });
@@ -2037,30 +2064,31 @@ export class AdeDebateEngine {
       if (resumeFrom === "start" || resumeFrom === "plan_gate") {
         let skipDebate = resumeFrom === "plan_gate";
         let humanFeedbackNote: string | undefined;
-        const debateState: {
-          proposerAgent?: PaseoAgentHandle;
-          criticAgent?: PaseoAgentHandle;
-          latestProposalText: string;
-          latestCriticFeedback: string;
-        } = skipDebate
+        const debateState: DebateState = skipDebate
           ? debateStateFromHistory(initialRun)
           : { latestProposalText: "", latestCriticFeedback: "" };
 
         for (;;) {
           let resumeGate: ApprovalGate | null = null;
+          let planWarning: string | null = null;
           if (skipDebate) {
             resumeGate = this.store.get(runId)?.pendingGate ?? null;
             skipDebate = false;
           } else {
-            await this.runDebateLoop(
-              runId,
-              launches,
-              memoryCfg,
-              debateState,
-              humanFeedbackNote,
-              signal,
-              effectiveSpecMode,
-            );
+            this.store.mutate(runId, (r) => markDebate(r, "started", new Date().toISOString()));
+            try {
+              planWarning = await this.runDebateLoop(
+                runId,
+                launches,
+                memoryCfg,
+                debateState,
+                humanFeedbackNote,
+                signal,
+                effectiveSpecMode,
+              );
+            } finally {
+              this.store.mutate(runId, (r) => markDebate(r, "finished", new Date().toISOString()));
+            }
             this.store.mutate(runId, (r) => {
               delete r.activeRevision;
             });
@@ -2075,14 +2103,23 @@ export class AdeDebateEngine {
             break;
           }
 
-          const planBaseSummary =
-            currentRun.agreedPlanSummary || `Plan with ${currentRun.tasksPlan.length} task(s) ready.`;
+          const planBaseSummary = [
+            currentRun.agreedPlanSummary || `Plan with ${currentRun.tasksPlan.length} task(s) ready.`,
+            planWarning ? `⚠ ${planWarning}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n");
           const planWithSpec =
             effectiveSpecMode !== "off" && currentRun.spec?.markdown.trim()
               ? `${planBaseSummary}\n\n## Specification: ${currentRun.spec.title}\n${capSpecMarkdown(currentRun.spec.markdown, MAX_PROMPT_SPEC_CHARS)}`
               : planBaseSummary;
-          const formalGateSection = this.formalPlanGateSection(currentRun);
-          const planGateSummary = formalGateSection ? `${planWithSpec}\n\n${formalGateSection}` : planWithSpec;
+          const planGateSummary = [
+            planWithSpec,
+            this.formalPlanGateSection(currentRun),
+            minorConcernsGateSection(currentRun.minorConcerns),
+          ]
+            .filter(Boolean)
+            .join("\n\n");
 
           const gateDecision = await this.waitForGate(
             runId,
@@ -3588,25 +3625,33 @@ export class AdeDebateEngine {
     return summary;
   }
 
+  /** A revision may drop plan units on purpose, but never without a trace in the log. */
+  private logRemovedUnits(runId: string, author: string, changes: ProposalChanges | null): void {
+    const removed = [...(changes?.removed ?? []), ...(changes?.removedRequirementIds ?? [])];
+    if (removed.length > 0) {
+      this.store.appendLog(runId, "warn", `${author} đã bỏ khỏi kế hoạch: ${removed.join(", ")}.`);
+    }
+  }
+
+  /** One debate pass. Returns a warning for the plan gate when the plan rests on a kept earlier proposal. */
   private async runDebateLoop(
     runId: string,
     launches: Record<"proposer" | "critic" | "synthesizer" | "executor" | "reviewer", ResolvedRoleLaunch>,
     memory: ResolvedMemoryConfig,
-    state: {
-      proposerAgent?: PaseoAgentHandle;
-      criticAgent?: PaseoAgentHandle;
-      latestProposalText: string;
-      latestCriticFeedback: string;
-    },
+    state: DebateState,
     humanFeedbackNote: string | undefined,
     signal: AbortSignal,
     specModeOverride?: "embedded" | "off",
-  ): Promise<void> {
+  ): Promise<string | null> {
     const run = this.store.get(runId);
-    if (!run) return;
+    if (!run) return null;
 
     const effectiveSpecMode = specModeOverride ?? run.config.specMode ?? "embedded";
     const formalOn = run.config.verification?.mode === "antt";
+    const proposalOptions: ProposalOptions = { specMode: effectiveSpecMode, formal: formalOn };
+    let planWarning: string | null = null;
+    // Kept across passes so the Critic settles each one instead of it vanishing on a revision.
+    let openMinorConcerns = [...(run.minorConcerns ?? [])];
     const initialSpecSeed =
       effectiveSpecMode !== "off" && run.spec?.markdown.trim()
         ? { title: run.spec.title, markdown: run.spec.markdown }
@@ -3615,6 +3660,7 @@ export class AdeDebateEngine {
     this.store.mutate(runId, (r) => {
       r.status = "debating";
       r.consensusReached = false;
+      delete r.minorConcerns;
     });
     this.ensureBaseThreads(runId);
     let lastDebatePostId: string | undefined;
@@ -3685,6 +3731,8 @@ export class AdeDebateEngine {
       const debateReplies = formatHumanReplies(
         this.store.takeUnconsumedHumanPosts(runId, DEBATE_THREAD_ID),
       );
+      // The complete proposal a patch may be merged into; "" while none is readable.
+      const baseProposalText = isReadableProposal(state.latestProposalText) ? state.latestProposalText : "";
       const baseProposerPrompt =
         round === 1 && !state.latestProposalText
           ? buildProposerInitialPrompt({
@@ -3699,6 +3747,7 @@ export class AdeDebateEngine {
               round,
               criticFeedback: state.latestCriticFeedback || "Refine the plan.",
               userNote: round === startRound ? humanFeedbackNote : undefined,
+              allowPatch: baseProposalText !== "",
               specMode: effectiveSpecMode,
               formal: formalOn,
             });
@@ -3706,13 +3755,22 @@ export class AdeDebateEngine {
       const resumedContext =
         proposerIsFresh && state.latestProposalText
           ? `## Context (session resumed after a restart)\n### Goal\n${run.goal}\n\n### Documentation brief\n${run.docsContextSummary.slice(0, 12_000)}\n\n### Your previous proposal\n${state.latestProposalText}\n\n`
-          : "";
+          : state.planUnseenByProposer
+            ? `## Current Plan\nThe Moderator finalized this plan after your last proposal. It replaces that proposal: revise this text.\n\n${state.latestProposalText}\n\n`
+            : "";
+      let proposalInPrompt = resumedContext !== "";
       const proposerPrompt = `${resumedContext}${
         debateReplies ? `${baseProposerPrompt}\n\n${debateReplies}` : baseProposerPrompt
       }`;
 
       const proposalPostId = makeId("post");
-      const { text: proposalText, parsed: parsedProposal } = await this.forumTurn(
+      const {
+        raw: proposalRaw,
+        text: proposalText,
+        merged: mergedProposal,
+        changes: proposalChanges,
+        parsed: parsedProposal,
+      } = await this.forumTurn(
         runId,
         {
           id: proposalPostId,
@@ -3725,7 +3783,7 @@ export class AdeDebateEngine {
           summary: `Round ${round}: drafting proposal…`,
         },
         async () => {
-          const { text } = await this.runRoleTurnWithFallback(runId, proposerSlot, {
+          const turnOptions: Parameters<typeof this.runRoleTurnWithFallback>[2] = {
             role: "proposer",
             counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "critic").providerModel),
             workspace: debateWs,
@@ -3738,7 +3796,9 @@ export class AdeDebateEngine {
                   : "",
                 `Debate round ${round}; you are the Proposer.`,
                 state.latestProposalText
-                  ? `Previous agent's last proposal:\n${state.latestProposalText.slice(0, 4000)}`
+                  ? proposalInPrompt
+                    ? ""
+                    : `Previous agent's last proposal:\n${state.latestProposalText}`
                   : state.latestCriticFeedback
                     ? `Latest critic feedback:\n${state.latestCriticFeedback.slice(0, 2000)}`
                     : "",
@@ -3778,7 +3838,57 @@ export class AdeDebateEngine {
                 }
               });
             },
-          });
+          };
+          let { text: raw } = await this.runRoleTurnWithFallback(runId, proposerSlot, turnOptions);
+          let turn = resolveProposalTurn(raw, baseProposalText, proposalOptions);
+          if (turn.kind === "invalid" && baseProposalText) {
+            this.store.appendLog(
+              runId,
+              "warn",
+              `Vòng ${round}: không ghép được phần sửa của Proposer (${turn.errors.join("; ")}). Giữ nguyên đề xuất trước và yêu cầu gửi lại bản đầy đủ một lần.`,
+            );
+            proposalInPrompt = true;
+            const rejectedReply = raw;
+            ({ text: raw } = await this.runRoleTurnWithFallback(runId, proposerSlot, {
+              ...turnOptions,
+              // A new model taking over here saw neither the feedback nor the rejected revision.
+              handoffContext: () =>
+                [
+                  turnOptions.handoffContext?.() ?? "",
+                  state.latestCriticFeedback ? `Critic feedback to address:\n${state.latestCriticFeedback}` : "",
+                  round === startRound && humanFeedbackNote ? `Human guidance:\n${humanFeedbackNote}` : "",
+                  debateReplies,
+                  `The revision you intended (ADE could not apply this reply):\n${rejectedReply}`,
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              prompt: buildFullProposalRetryPrompt({
+                round,
+                errors: turn.errors,
+                currentProposalText: baseProposalText,
+                specMode: effectiveSpecMode,
+                formal: formalOn,
+              }),
+            }));
+            turn = resolveProposalTurn(raw, baseProposalText, proposalOptions);
+          }
+          let merged: string | undefined;
+          let changes: ProposalChanges | null = null;
+          planWarning = null;
+          if (turn.kind !== "invalid") {
+            merged = turn.text;
+            changes = turn.changes;
+            this.logRemovedUnits(runId, `Vòng ${round}: Proposer`, changes);
+          } else if (baseProposalText) {
+            merged = baseProposalText;
+            changes = { added: [], changed: [], removed: [], removedRequirementIds: [] };
+            planWarning = `Vòng ${round}: bản gửi lại của Proposer vẫn không dùng được (${turn.errors.join("; ")}). Giữ nguyên đề xuất trước, các góp ý của vòng này chưa được áp dụng.`;
+            this.store.appendLog(runId, "warn", `${planWarning} Critic sẽ xem lại đề xuất được giữ.`);
+          } else {
+            this.store.appendLog(runId, "warn", `Vòng ${round}: đề xuất của Proposer có vấn đề (${turn.errors.join("; ")}).`);
+          }
+          // Without a readable proposal the raw reply is used as is.
+          const text = merged ?? raw;
           const parsed = parseProposalOutput(
             text,
             run.targets,
@@ -3786,15 +3896,16 @@ export class AdeDebateEngine {
             runSlug,
             { specMode: effectiveSpecMode, formal: formalOn },
           );
-          return { text, value: { text, parsed } };
+          return { text: raw, value: { raw, text, merged, changes, parsed } };
         },
         ({ parsed }) => ({
-          summary: `Round ${round}: ${summarizeForForum(parsed.summary)} (${parsed.tasks.length} task(s))`,
+          summary: `Round ${round}: ${planWarning ? "(giữ đề xuất trước) " : ""}${summarizeForForum(parsed.summary)} (${parsed.tasks.length} task(s))`,
           verdict: round === 1 ? "PROPOSAL" : "PLAN_READY",
         }),
       );
       lastDebatePostId = proposalPostId;
       state.latestProposalText = proposalText;
+      delete state.planUnseenByProposer;
       latestProposal = parsedProposal;
 
       this.store.mutate(runId, (r) => {
@@ -3805,8 +3916,10 @@ export class AdeDebateEngine {
           msg.status = "completed";
           msg.verdict = round === 1 ? "PROPOSAL" : "PLAN_READY";
           msg.summary = latestProposal.summary;
-          msg.fullText = proposalText;
+          msg.fullText = proposalRaw;
+          if (mergedProposal !== undefined) msg.mergedProposalText = mergedProposal;
           msg.finishedAt = new Date().toISOString();
+          addDebateTurn(r, "proposer", msg.createdAt, msg.finishedAt);
         }
       });
 
@@ -3849,6 +3962,8 @@ export class AdeDebateEngine {
         goal: run.goal,
         contextBrief: isFirstCriticTurn ? run.docsContextSummary : undefined,
         proposalText,
+        changes: proposalChanges,
+        openMinorConcerns,
         specMode: effectiveSpecMode,
         formal: formalOn,
       });
@@ -3879,7 +3994,7 @@ export class AdeDebateEngine {
                   ? `Specification (${run.spec.title}):\n${capSpecMarkdown(run.spec.markdown, 4000)}`
                   : "",
                 `Debate round ${round}; you are the Critic reviewing the Proposer's plan.`,
-                `Proposal under review:\n${proposalText.slice(0, 6000)}`,
+                "The complete proposal under review is included below.",
                 state.latestCriticFeedback
                   ? `Previous agent's last critique:\n${state.latestCriticFeedback.slice(0, 3000)}`
                   : "",
@@ -3940,8 +4055,21 @@ export class AdeDebateEngine {
           msg.summary = parsedCritique.summary;
           msg.fullText = criticText;
           msg.finishedAt = new Date().toISOString();
+          addDebateTurn(r, "critic", msg.createdAt, msg.finishedAt);
         }
+        if (parsedCritique.minorConcerns.length > 0) r.minorConcerns = parsedCritique.minorConcerns;
+        else delete r.minorConcerns;
       });
+      const repeated = new Set(parsedCritique.minorConcerns.map((c) => c.text.trim()));
+      const settled = openMinorConcerns.filter((c) => !repeated.has(c.text.trim()));
+      if (settled.length > 0) {
+        this.store.appendLog(
+          runId,
+          "info",
+          `Vòng ${round}: Critic không nêu lại góp ý nhỏ của lượt trước: ${settled.map((c) => c.text).join("; ")}.`,
+        );
+      }
+      openMinorConcerns = parsedCritique.minorConcerns;
 
       this.store.appendLog(
         runId,
@@ -3964,10 +4092,14 @@ export class AdeDebateEngine {
 
     if (!consensus) {
       const updatedRun = this.store.get(runId)!;
+      // Only the latest proposal is spelled out in full; earlier turns keep their raw (often patch) replies.
+      const latestProposerMsg = updatedRun.debateMessages.findLast(
+        (m) => m.role === "proposer" && m.status === "completed",
+      );
       const transcript = updatedRun.debateMessages
         .map(
           (m) =>
-            `### [Round ${m.round} - ${m.role.toUpperCase()} (${m.provider})]\nVerdict: ${m.verdict ?? "N/A"}\n${m.fullText}`,
+            `### [Round ${m.round} - ${m.role.toUpperCase()} (${m.provider})]\nVerdict: ${m.verdict ?? "N/A"}\n${m === latestProposerMsg ? (m.mergedProposalText ?? m.fullText) : m.fullText}`,
         )
         .join("\n\n---\n\n");
 
@@ -4001,7 +4133,8 @@ export class AdeDebateEngine {
       });
 
       const synthPostId = makeId("post");
-      const { text: synthText, parsed: parsedPlan } = await this.forumTurn(
+      const baseProposalText = isReadableProposal(state.latestProposalText) ? state.latestProposalText : "";
+      const { text: synthText, merged: mergedPlan, parsed: parsedPlan } = await this.forumTurn(
         runId,
         {
           id: synthPostId,
@@ -4032,7 +4165,7 @@ export class AdeDebateEngine {
                   ? `Specification (${run.spec.title}):\n${capSpecMarkdown(run.spec.markdown, 4000)}`
                   : "",
                 "You are the Synthesizer locking the final agreed plan after the debate.",
-                `Debate transcript (tail):\n${transcript.slice(-6000)}`,
+                "The complete debate transcript, with the latest proposal in full, is included below.",
               ]
                 .filter(Boolean)
                 .join("\n\n"),
@@ -4069,14 +4202,31 @@ export class AdeDebateEngine {
               });
             },
           });
+          const turn = resolveProposalTurn(text, baseProposalText, proposalOptions);
+          let merged: string | undefined;
+          if (turn.kind !== "invalid") {
+            merged = turn.text;
+            this.logRemovedUnits(runId, "Synthesizer", turn.changes);
+            state.latestProposalText = merged;
+            state.planUnseenByProposer = true;
+            planWarning = null;
+          } else if (baseProposalText) {
+            merged = baseProposalText;
+            const synthWarning = `Không dùng được bản tổng hợp của Synthesizer (${turn.errors.join("; ")}). Giữ nguyên đề xuất đã ghép gần nhất; hãy kiểm tra các góp ý còn mở trước khi duyệt.`;
+            this.store.appendLog(runId, "warn", synthWarning);
+            planWarning = [planWarning, synthWarning].filter(Boolean).join("\n\n");
+          } else {
+            planWarning = `Bản tổng hợp của Synthesizer có vấn đề (${turn.errors.join("; ")}). Hãy kiểm tra kỹ trước khi duyệt.`;
+            this.store.appendLog(runId, "warn", planWarning);
+          }
           const parsed = parseProposalOutput(
-            text,
+            merged ?? text,
             run.targets,
             run.config.autoCreateWorktree,
             runSlug,
             { specMode: effectiveSpecMode, formal: formalOn },
           );
-          return { text, value: { text, parsed } };
+          return { text, value: { text, merged, parsed } };
         },
         ({ parsed }) => ({
           summary: `${summarizeForForum(parsed.summary)} (${parsed.tasks.length} task(s))`,
@@ -4098,7 +4248,9 @@ export class AdeDebateEngine {
           msg.verdict = "PLAN_READY";
           msg.summary = parsedPlan.summary;
           msg.fullText = synthText;
+          if (mergedPlan !== undefined) msg.mergedProposalText = mergedPlan;
           msg.finishedAt = new Date().toISOString();
+          addDebateTurn(r, "synthesizer", msg.createdAt, msg.finishedAt);
         }
       });
     }
@@ -4161,6 +4313,7 @@ export class AdeDebateEngine {
         `Persisted specification "${info.title}" (v${info.version}, ${info.length} chars).`,
       );
     }
+    return planWarning;
   }
 
   private async runWorkspaceExecutions(
@@ -4174,6 +4327,11 @@ export class AdeDebateEngine {
     const run = this.store.get(runId);
     if (!run) return;
     const resume = options.resume === true && run.executions.length > 0;
+    // Code of a run from before timings existed started at an unknown time: record nothing.
+    const codeAlreadyStarted = run.executions.some(
+      (ex) => ex.executorAgentId && run.tasksPlan.find((t) => t.id === ex.taskId)?.kind !== "formal",
+    );
+    if (codeAlreadyStarted && !run.timings?.firstCodeStartedAt) this.unknownFirstCode.add(runId);
 
     this.store.mutate(runId, (r) => {
       r.status = "executing";
@@ -4326,6 +4484,8 @@ export class AdeDebateEngine {
       }
       for (const task of toStart) {
         pendingTaskIds.delete(task.id);
+        const isProof = task.kind === "formal";
+        if (isProof) this.store.mutate(runId, (r) => markProof(r, "started", new Date().toISOString()));
         const promise = (task.kind === "formal" ? this.executeFormalTask.bind(this) : this.executeSingleTask.bind(this))({
           runId,
           task,
@@ -4337,6 +4497,7 @@ export class AdeDebateEngine {
           ...(gateContexts.get(task.id) ? { gateContext: gateContexts.get(task.id) } : {}),
           signal,
         }).finally(() => {
+          if (isProof) this.store.mutate(runId, (r) => markProof(r, "finished", new Date().toISOString()));
           inFlightPromises.delete(task.id);
         });
         inFlightPromises.set(task.id, promise);
@@ -4557,7 +4718,8 @@ export class AdeDebateEngine {
                   : "\n\nAn earlier attempt at this task may not have finished. Inspect `git status` / `git diff` first, keep work that is correct, and complete everything that is still missing."
               }`
             : "");
-      const basePrompt = formalExecSection ? `${corePrompt}\n\n${formalExecSection}` : corePrompt;
+      const minorSection = minorConcernsPromptSection(run.minorConcerns, task, run.tasksPlan);
+      const basePrompt = [corePrompt, minorSection, formalExecSection].filter(Boolean).join("\n\n");
 
       // Revisions of started tasks run as a single part; otherwise execute the planned parts in order.
       const parts = revisionNote && !neverStarted
@@ -4642,6 +4804,16 @@ export class AdeDebateEngine {
             openIssues: issuesForPart,
             humanReplies: humanReplies.map((r) => r.body),
           });
+          // The first part already carries the section through basePrompt.
+          if (i > 0 && minorSection) partPrompt = `${partPrompt}\n\n${minorSection}`;
+        }
+
+        if (i === 0 && !this.unknownFirstCode.has(runId)) {
+          let firstCodeLine: string | null = null;
+          this.store.mutate(runId, (r) => {
+            firstCodeLine = markFirstCode(r, new Date().toISOString());
+          });
+          if (firstCodeLine) this.store.appendLog(runId, "info", firstCodeLine);
         }
 
         const partPostId = makeId("post");
@@ -4762,7 +4934,7 @@ export class AdeDebateEngine {
                   summary: `Reviewing part ${i + 1}/${parts.length}: ${part.title}…`,
                 },
                 async () => {
-                  const partReviewPrompt = buildPartReviewerPrompt({
+                  const basePartReviewPrompt = buildPartReviewerPrompt({
                     goal: run.goal,
                     taskTitle: task.title,
                     taskDescription: task.description,
@@ -4774,6 +4946,7 @@ export class AdeDebateEngine {
                     diffStat: snapshotDiff,
                     spec: activeSpec,
                   });
+                  const partReviewPrompt = [basePartReviewPrompt, minorSection].filter(Boolean).join("\n\n");
                   const { text } = await this.runRoleTurnWithFallback(runId, reviewerSlot, {
                     role: "reviewer",
                     counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "executor").providerModel),
@@ -4914,6 +5087,7 @@ export class AdeDebateEngine {
                   activeSpec
                     ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
                     : "",
+                  minorSection,
                   `Outstanding issues:\n${lateIssues.map((issue) => `- ${issue}`).join("\n")}`,
                   latestExecOutput
                     ? `Previous agent's last output:\n${latestExecOutput.slice(0, 4000)}`
@@ -5026,7 +5200,7 @@ export class AdeDebateEngine {
           diffStat: diff.diffStat,
           spec: activeSpec,
         });
-        const reviewPrompt = formalReviewSection ? `${baseReviewPrompt}\n\n${formalReviewSection}` : baseReviewPrompt;
+        const reviewPrompt = [baseReviewPrompt, minorSection, formalReviewSection].filter(Boolean).join("\n\n");
 
         const reviewPostId = makeId("post");
         const { text: reviewText, parsed: reviewerVerdict } = await this.forumTurn(
@@ -5215,6 +5389,7 @@ export class AdeDebateEngine {
                     activeSpec
                       ? `Specification (${activeSpec.title}):\n${capSpecMarkdown(activeSpec.markdown, 4000)}`
                       : "",
+                    minorSection,
                     `Reviewer feedback:\n${fixPrompt.slice(0, 4000)}`,
                     latestExecOutput
                       ? `Previous agent's last output:\n${latestExecOutput.slice(0, 4000)}`

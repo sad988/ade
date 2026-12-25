@@ -53,7 +53,10 @@ export const DebateMessageSchema = z.object({
   status: z.enum(["running", "completed", "failed"]),
   verdict: DebateVerdictSchema.optional(),
   summary: z.string(),
+  /** The agent's raw reply; a proposer reply may hold only an `<ade_patch>` delta. */
   fullText: z.string(),
+  /** Complete proposal after merging (proposer/synthesizer); prefer it over `fullText`. */
+  mergedProposalText: z.string().optional(),
   createdAt: z.string(),
   finishedAt: z.string().optional(),
 });
@@ -427,6 +430,35 @@ export const RunConfigSchema = z.object({
 });
 export type RunConfig = z.infer<typeof RunConfigSchema>;
 
+/** Non-blocking plan-review remark still open at consensus; carried to executor and reviewer. */
+export const MinorConcernSchema = z.object({
+  text: z.string(),
+  taskIds: z.array(z.string()).optional(),
+  requirementIds: z.array(z.string()).optional(),
+});
+export type MinorConcern = z.infer<typeof MinorConcernSchema>;
+
+/** Phase timings of a run. Timestamps are ISO strings, durations are milliseconds. */
+export const RunTimingsSchema = z.object({
+  debateStartedAt: z.string().optional(),
+  debateFinishedAt: z.string().optional(),
+  /** Accumulated wall time of every debate pass (a plan revision adds a pass). */
+  debateMs: z.number().optional(),
+  proposerMs: z.number().optional(),
+  criticMs: z.number().optional(),
+  synthesizerMs: z.number().optional(),
+  planGateRequestedAt: z.string().optional(),
+  planGateResolvedAt: z.string().optional(),
+  planGateWaitMs: z.number().optional(),
+  proofStartedAt: z.string().optional(),
+  proofFinishedAt: z.string().optional(),
+  /** Time code tasks could not start because the AnTT proof task was running. */
+  proofWaitMs: z.number().optional(),
+  firstCodeStartedAt: z.string().optional(),
+  startToFirstCodeMs: z.number().optional(),
+});
+export type RunTimings = z.infer<typeof RunTimingsSchema>;
+
 export const AdeRunSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -448,6 +480,8 @@ export const AdeRunSchema = z.object({
   currentRound: z.number().int().nonnegative(),
   consensusReached: z.boolean(),
   debateMessages: z.array(DebateMessageSchema),
+  minorConcerns: z.array(MinorConcernSchema).optional(),
+  timings: RunTimingsSchema.optional(),
   agreedPlanSummary: z.string(),
   tasksPlan: z.array(WorkspaceTaskPlanSchema),
   executions: z.array(WorkspaceTaskExecutionSchema),

@@ -1,6 +1,7 @@
 import {
   type DebateVerdict,
   firstExecutionTarget,
+  type MinorConcern,
   isExecutionTarget,
   type SpecMode,
   type SpecSeed,
@@ -32,10 +33,22 @@ export interface ParsedProposal {
   warnings: string[];
 }
 
+/** Units that differ between two proposals. Labels are `spec:<heading>`, `task:<id>`, `property:<id>`. */
+export interface ProposalChanges {
+  added: string[];
+  changed: string[];
+  removed: string[];
+  /** REQ-* ids present before and absent after. */
+  removedRequirementIds: string[];
+}
+
 export interface ParsedCritique {
   verdict: "CONSENSUS" | "CONCERNS";
   summary: string;
+  /** Texts of the blocking concerns. */
   concerns: string[];
+  /** Non-blocking concerns; they never open another debate round. */
+  minorConcerns: MinorConcern[];
   suggestions: string[];
 }
 
@@ -47,6 +60,15 @@ export interface ParsedReview {
   conformance?: Record<string, "ok" | "mismatch">;
 }
 
+/** Every opening/closing tag pairing, shortest first per opening tag, so quoted tags cannot hide the block. */
+function taggedSpans(raw: string, tagName: string): string[] {
+  const closings = [...raw.matchAll(new RegExp(`</${tagName}>`, "gi"))].map((m) => m.index);
+  return [...raw.matchAll(new RegExp(`<${tagName}>`, "gi"))].flatMap((m) => {
+    const start = m.index + m[0].length;
+    return closings.filter((end) => end > start).map((end) => raw.slice(start, end).trim());
+  });
+}
+
 function extractTaggedOrJson(raw: string, tagName: string): unknown | null {
   const tagRegex = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, "i");
   const tagMatch = raw.match(tagRegex);
@@ -54,6 +76,7 @@ function extractTaggedOrJson(raw: string, tagName: string): unknown | null {
 
   const candidates: string[] = [];
   if (candidate) candidates.push(candidate);
+  if (tagName === "ade_critic") candidates.push(...taggedSpans(raw, tagName).filter((x) => x && x !== candidate));
 
   const fencedMatches = raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi);
   for (const m of fencedMatches) {
@@ -435,24 +458,66 @@ export function parseProposalOutput(
   };
 }
 
+function normalizeIdList(raw: unknown, normalize: (id: string) => string): string[] {
+  const items = Array.isArray(raw) ? raw : [raw];
+  const ids = items.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+  return Array.from(new Set(ids.map((id) => normalize(id.trim()))));
+}
+
+/** Split critic concerns by severity; anything not clearly `minor` is blocking. */
+function splitConcerns(raw: unknown): { blocking: string[]; minor: MinorConcern[] } {
+  const blocking: string[] = [];
+  const minor: MinorConcern[] = [];
+  const entries = Array.isArray(raw) ? raw : [raw];
+  for (const entry of entries) {
+    if (entry === null || entry === undefined) continue;
+    if (typeof entry === "string") {
+      if (entry.trim()) blocking.push(entry);
+      continue;
+    }
+    if (typeof entry !== "object" || Array.isArray(entry)) {
+      blocking.push(JSON.stringify(entry));
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.text !== "string") {
+      blocking.push(JSON.stringify(entry));
+      continue;
+    }
+    const text = obj.text.trim();
+    const isMinor = typeof obj.severity === "string" && obj.severity.trim().toLowerCase() === "minor";
+    if (!isMinor) {
+      blocking.push(text || JSON.stringify(entry));
+    } else if (text) {
+      // Same id normalization as normalizeTaskList, so the concern still finds its task.
+      const taskIds = normalizeIdList(obj.taskIds, (id) => id.replace(/[^a-zA-Z0-9_-]/g, "-"));
+      const requirementIds = normalizeIdList(obj.requirementIds, (id) => id.toUpperCase());
+      minor.push({
+        text,
+        ...(taskIds.length > 0 ? { taskIds } : {}),
+        ...(requirementIds.length > 0 ? { requirementIds } : {}),
+      });
+    }
+  }
+  return { blocking, minor };
+}
+
 export function parseCritiqueOutput(rawText: string): ParsedCritique {
   const parsed = extractTaggedOrJson(rawText, "ade_critic");
   if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
     const rawVerdict = typeof obj.verdict === "string" ? obj.verdict.toUpperCase() : "";
-    const verdict: "CONSENSUS" | "CONCERNS" =
-      rawVerdict === "CONSENSUS" || rawVerdict === "APPROVED" ? "CONSENSUS" : "CONCERNS";
+    const { blocking: concerns, minor: minorConcerns } = splitConcerns(obj.concerns);
+    const agreed = rawVerdict === "CONSENSUS" || rawVerdict === "APPROVED" || minorConcerns.length > 0;
+    const verdict: "CONSENSUS" | "CONCERNS" = agreed && concerns.length === 0 ? "CONSENSUS" : "CONCERNS";
     const summary =
       typeof obj.summary === "string" && obj.summary.trim()
         ? obj.summary.trim()
         : rawText.slice(0, 400).trim();
-    const concerns = Array.isArray(obj.concerns)
-      ? obj.concerns.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-      : [];
     const suggestions = Array.isArray(obj.suggestions)
       ? obj.suggestions.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
-    return { verdict, summary, concerns, suggestions };
+    return { verdict, summary, concerns, minorConcerns, suggestions };
   }
 
   const looksConsensus = /\bCONSENSUS\b/i.test(rawText) && !/\bCONCERNS\b/i.test(rawText);
@@ -460,6 +525,7 @@ export function parseCritiqueOutput(rawText: string): ParsedCritique {
     verdict: looksConsensus ? "CONSENSUS" : "CONCERNS",
     summary: rawText.slice(0, 400).trim() || "Critique completed.",
     concerns: [],
+    minorConcerns: [],
     suggestions: [],
   };
 }
@@ -612,10 +678,78 @@ function buildProposerInitialPromptBase(input: {
   ].join("\n");
 }
 
+function buildPatchInstruction(isSpecEmbedded: boolean, formal: boolean): string {
+  const units = [
+    isSpecEmbedded ? "spec sections (by heading)" : "",
+    "tasks (by `id`)",
+    formal ? "formal properties (by `id`)" : "",
+  ].filter(Boolean);
+  const fields = [
+    '  "summary": "Updated executive summary; omit when unchanged"',
+    isSpecEmbedded
+      ? [
+          '  "spec": {',
+          '    "title": "Omit when unchanged",',
+          '    "sections": [',
+          '      { "op": "replace", "heading": "Constraints", "markdown": "Complete new section body" },',
+          '      { "op": "add", "heading": "Rollback", "markdown": "Section body" },',
+          '      { "op": "remove", "heading": "Obsolete Section" }',
+          "    ]",
+          "  }",
+        ].join("\n")
+      : "",
+    [
+      '  "tasks": [',
+      '    { "op": "replace", "id": "task-1", "task": { "id": "task-1", "title": "...", "...": "every other task field" } },',
+      '    { "op": "add", "task": { "id": "task-4", "title": "...", "...": "every other task field" } },',
+      '    { "op": "remove", "id": "task-2" }',
+      "  ]",
+    ].join("\n"),
+    formal
+      ? [
+          '  "formalProperties": [',
+          '    { "op": "replace", "id": "FP-1", "property": { "id": "FP-1", "statement": "...", "...": "every other property field" } },',
+          '    { "op": "add", "property": { "id": "FP-3", "statement": "...", "...": "every other property field" } },',
+          '    { "op": "remove", "id": "FP-2" }',
+          "  ]",
+        ].join("\n")
+      : "",
+  ].filter(Boolean);
+  return [
+    "Respond briefly to each concern: accept valid points or refute them with evidence. Fix every blocking concern; handle minor ones only when the fix is cheap.",
+    "",
+    "### Output Format",
+    `Do NOT repeat the whole proposal. End with one \`<ade_patch>...</ade_patch>\` JSON block that contains only the changed units: ${units.join(", ")}. ADE merges it into your previous proposal and keeps every unit you do not mention exactly as it was. Shape (omit any field you do not change):`,
+    "<ade_patch>",
+    "{",
+    fields.join(",\n"),
+    "}",
+    "</ade_patch>",
+    "",
+    "Rules:",
+    "- `op` is `add`, `replace` or `remove`. `replace` and `remove` must name an existing unit; `add` must use a new one. Mention each unit at most once.",
+    "- `replace` swaps the whole unit: send the complete task" +
+      (formal ? " or property" : "") +
+      (isSpecEmbedded ? " object, or the complete section body," : " object,") +
+      " not just the edited fields. ADE rejects a replacement that leaves out a field the unit had; use `null` or `[]` to clear one.",
+    ...(isSpecEmbedded
+      ? [
+          "- `heading` is the exact text after `## `; `markdown` is the section body without that `## ` line. Keep requirement IDs stable, and keep tasks traceable to them.",
+        ]
+      : []),
+    "- When you remove or rename a task, also replace the tasks whose `dependsOn` names it.",
+    "- If you change nothing, send a patch with only `summary`.",
+    "- ADE rejects the whole patch if any entry is invalid or names an unknown unit.",
+    "- For a large rewrite you may send a complete `<ade_proposal>{...}</ade_proposal>` instead. Never send both.",
+  ].join("\n");
+}
+
 export function buildProposerRevisionPrompt(input: {
   round: number;
   criticFeedback: string;
   userNote?: string;
+  /** True when a readable previous proposal exists, so an `<ade_patch>` may be sent. */
+  allowPatch?: boolean;
   specMode?: SpecMode;
   formal?: boolean;
 }): string {
@@ -626,15 +760,57 @@ export function buildProposerRevisionPrompt(input: {
     "### Critic Feedback",
     input.criticFeedback,
     "",
-    isSpecEmbedded
-      ? "Respond directly to each concern: accept valid points, refute with evidence if needed, and output an updated `<ade_proposal>{...}</ade_proposal>` JSON block including the revised `spec` (Goal, Scope, Non-Goals, Constraints, Architecture Notes, Requirement IDs, Acceptance Criteria) and traceable `tasks`."
-      : "Respond directly to each concern: accept valid points, refute with evidence if needed, and output an updated `<ade_proposal>{...}</ade_proposal>` JSON block.",
+    input.allowPatch
+      ? buildPatchInstruction(isSpecEmbedded, input.formal === true)
+      : isSpecEmbedded
+        ? "Respond directly to each concern: accept valid points, refute with evidence if needed, and output an updated `<ade_proposal>{...}</ade_proposal>` JSON block including the revised `spec` (Goal, Scope, Non-Goals, Constraints, Architecture Notes, Requirement IDs, Acceptance Criteria) and traceable `tasks`."
+        : "Respond directly to each concern: accept valid points, refute with evidence if needed, and output an updated `<ade_proposal>{...}</ade_proposal>` JSON block.",
   ]
     .filter(Boolean)
     .join("\n");
-  return input.formal
+  return input.formal && !input.allowPatch
     ? `${base}\nKeep \`formalProperties\` in the JSON (revise them as the critique requires).`
     : base;
+}
+
+/** One-time retry after an unreadable or unmergeable revision: asks for the complete proposal. */
+export function buildFullProposalRetryPrompt(input: {
+  round: number;
+  errors: readonly string[];
+  currentProposalText: string;
+  specMode?: SpecMode;
+  formal?: boolean;
+}): string {
+  const isSpecEmbedded = input.specMode !== "off";
+  return [
+    `## Debate Round ${input.round} — Resend The Complete Proposal`,
+    "ADE could not use your last reply, so nothing from it was applied:",
+    ...input.errors.map((e) => `- ${e}`),
+    "",
+    "### Current Proposal (still in force)",
+    input.currentProposalText,
+    "",
+    "### Instructions",
+    "Apply the revision you intended to the current proposal and output it as exactly one complete `<ade_proposal>{...}</ade_proposal>` JSON block. Do NOT send an `<ade_patch>`.",
+    isSpecEmbedded
+      ? "Include `summary`, the whole revised `spec` (`{ title, markdown }`: Goal, Scope, Non-Goals, Constraints, Architecture Notes, Requirement IDs, Acceptance Criteria) and every traceable task in `tasks`."
+      : "Include `summary` and every task in `tasks`.",
+    ...(input.formal ? ["Include the complete `formalProperties` array."] : []),
+    "Keep everything you do not mean to change: whatever is missing from this block is removed from the plan.",
+  ].join("\n");
+}
+
+function formatChangesSection(changes: ProposalChanges): string {
+  const list = (label: string, items: readonly string[]) =>
+    `- ${label}: ${items.length > 0 ? items.map((i) => `\`${i}\``).join(", ") : "(none)"}`;
+  return [
+    "## Changes In This Revision",
+    list("Added", changes.added),
+    list("Changed", changes.changed),
+    list("Removed", changes.removed),
+    list("Requirement IDs no longer present", changes.removedRequirementIds),
+    "Focus on these units and on whether earlier blocking concerns are resolved, but still check the whole merged proposal above: a change can break a unit that was not touched. Removing a requirement the User Goal needs is a blocking concern.",
+  ].join("\n");
 }
 
 export function buildCriticPrompt(input: {
@@ -642,7 +818,12 @@ export function buildCriticPrompt(input: {
   maxRounds: number;
   goal: string;
   contextBrief?: string;
+  /** The complete, already merged proposal. */
   proposalText: string;
+  /** What this revision changed; absent in round 1. */
+  changes?: ProposalChanges | null;
+  /** Minor concerns still open after the previous Critic turn. */
+  openMinorConcerns?: readonly MinorConcern[];
   specMode?: SpecMode;
   formal?: boolean;
 }): string {
@@ -654,7 +835,17 @@ export function buildCriticPrompt(input: {
   if (input.contextBrief) {
     parts.push("", "## User Goal", input.goal, "", input.contextBrief);
   }
-  parts.push("", "## Current Proposal to Critique", input.proposalText, "", "## Instructions");
+  parts.push("", "## Current Proposal to Critique", input.proposalText);
+  if (input.changes) parts.push("", formatChangesSection(input.changes));
+  if (input.openMinorConcerns?.length) {
+    parts.push(
+      "",
+      "## Minor Concerns From The Previous Pass",
+      "Check each one against the current proposal. Repeat every one that is still open in `concerns` with the same text; ADE drops the ones you leave out as resolved.",
+      ...input.openMinorConcerns.map((c) => `- ${JSON.stringify({ ...c, severity: "minor" })}`),
+    );
+  }
+  parts.push("", "## Instructions");
 
   if (isSpecEmbedded) {
     parts.push(
@@ -669,15 +860,25 @@ export function buildCriticPrompt(input: {
 
   parts.push(
     "- Identify missing edge cases, wrong workspace paths, ungrounded assumptions, missing verification steps, or overly risky actions.",
+    "- Give every concern a `severity`:",
+    "  - `blocking`: it would make execution wrong, miss a requirement, be unsafe, or leave the result unverifiable.",
+    "  - `minor`: a real improvement that execution can safely proceed without. It does not open another round; ADE passes it to the executor and reviewer.",
+    "  - Never downgrade a concern to `minor` just to finish the debate early. When unsure, use `blocking`.",
     isSpecEmbedded
-      ? '- If the spec and proposal are complete, unambiguous, aligned with documentation, traceable, and ready for execution, set `verdict` to `"CONSENSUS"`. Otherwise set `"CONCERNS"` with specific actionable points.'
-      : '- If the proposal is solid, safe, aligned with documentation, and ready for execution, set `verdict` to `"CONSENSUS"`. Otherwise set `"CONCERNS"` with specific actionable points.',
+      ? '- If the spec and proposal are complete, unambiguous, aligned with documentation, traceable, and ready for execution with no blocking concern, set `verdict` to `"CONSENSUS"` (minor concerns may still be listed). Otherwise set `"CONCERNS"` with specific actionable points.'
+      : '- If the proposal is solid, safe, aligned with documentation, and ready for execution with no blocking concern, set `verdict` to `"CONSENSUS"` (minor concerns may still be listed). Otherwise set `"CONCERNS"` with specific actionable points.',
+    "- `taskIds` and `requirementIds` are optional: name the tasks and requirements the concern is about.",
     "- End your response with `<ade_critic>...</ade_critic>` JSON:",
     "```json",
     "{",
     '  "verdict": "CONSENSUS or CONCERNS",',
     '  "summary": "Brief verdict summary",',
-    '  "concerns": ["Specific concern 1"],',
+    '  "concerns": [',
+    isSpecEmbedded
+      ? '    { "text": "Specific concern 1", "severity": "blocking", "taskIds": ["task-1"], "requirementIds": ["REQ-1"] },'
+      : '    { "text": "Specific concern 1", "severity": "blocking", "taskIds": ["task-1"] },',
+    '    { "text": "Specific concern 2", "severity": "minor", "taskIds": ["task-2"] }',
+    "  ],",
     '  "suggestions": ["Concrete fix 1"]',
     "}",
     "```",
