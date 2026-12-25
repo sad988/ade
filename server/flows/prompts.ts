@@ -15,7 +15,7 @@ const join = (...parts: (string | false | undefined)[]): string => parts.filter(
 const json = (tag: string, example: unknown): string => `<${tag}>\n${JSON.stringify(example, null, 2)}\n</${tag}>`;
 
 const LANGUAGE = "Write all text a person reads in the language of the goal. Keep ids, paths, code and commands as they are.";
-const READ_ONLY = "Read whatever you need, but change nothing: no edits, no git commands that change state, no test runs.";
+const READ_ONLY = "Read whatever you need, but change nothing: no edits, no git commands that change state, no test runs. Answer directly in text: nobody approves a plan or a question here, so do not call tools like ExitPlanMode or AskUserQuestion.";
 
 export const retryPrompt = (problem: string): string =>
   `ADE could not use your reply: ${problem}\n\nSend the complete reply again in the required form. Do not repeat your analysis.`;

@@ -280,7 +280,8 @@ export class JobAgents {
         message.fullText = text;
         if (verdict) message.verdict = verdict;
         message.finishedAt = new Date().toISOString();
-        addDebateTurn(run, debater!, startedAt, message.finishedAt);
+        // The timings are about cutting the job up; debates of flows overlap each other.
+        if (!flowId) addDebateTurn(run, debater!, startedAt, message.finishedAt);
       });
       return text;
     } catch (error) {
