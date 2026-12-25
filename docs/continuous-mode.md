@@ -20,22 +20,22 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
  ──────                          ─────────────────                    ───────────────────
  Quick add (Queue view)  ┐                                            acquire slot
  ade_submit_job tool     ├─► submitJob ─► queued run ─► RunScheduler ─► materialize worktree (jobs)
- .ade/inbox/*.md         │   (project,    (intake:     (maxActiveRuns,  docs → debate
+ .ade/inbox/*.md         │   (project,    (intake:     (maxActiveRuns,  docs → split into flows
  ade.jobs.submit RPC     ┘    gate policy, priority,    resume-first,   release slot ⇢ plan gate ⇢ re-acquire
-                              dedupe)      gatePolicy)  priority, FIFO) execute (+review)
+                              dedupe)      gatePolicy)  priority, FIFO) flows → final tests
                                                                         auto-approve if green │ final gate
                                                                         release slot, record outcome
 ```
 
-- **Scheduler** (`server/scheduler.ts`): at most `maxActiveRuns` runs hold a slot. `maxActiveRuns` is the queue's "hàng chạy" — the `x/y đang chạy` counter in the Queue view counts *runs*, not the tasks inside a run; the tasks of one run are capped separately by `maxConcurrentTasks` / `maxAutoConcurrency` (`1–16`, default `6`). Waiters are ordered by a score, highest first: priority (0–9), plus 10 for runs that already started (returning from a gate or resumed after a restart), plus 1 for every 2 times the waiter was passed over; then queue time. So started runs go first and priority decides among equals, but ageing bounds every wait: runs cycling through gates or a stream of higher-priority jobs cannot keep a job waiting forever. A paused queue starts no fresh run; started runs keep going. A run waiting at a gate holds no slot. `acquire` is idempotent (one waiter per run). Lowering `maxActiveRuns` evicts nobody: active runs drain first.
+- **Scheduler** (`server/scheduler.ts`): at most `maxActiveRuns` runs hold a slot. `maxActiveRuns` is the queue's "hàng chạy" — the `x/y đang chạy` counter in the Queue view counts *runs*, not the agents inside a run; those are capped separately by `maxConcurrentTasks` / `maxAutoConcurrency` (`1–16`, default `6`). Waiters are ordered by a score, highest first: priority (0–9), plus 10 for runs that already started (returning from a gate or resumed after a restart), plus 1 for every 2 times the waiter was passed over; then queue time. So started runs go first and priority decides among equals, but ageing bounds every wait: runs cycling through gates or a stream of higher-priority jobs cannot keep a job waiting forever. A paused queue starts no fresh run; started runs keep going. A run waiting at a gate holds no slot. `acquire` is idempotent (one waiter per run). Lowering `maxActiveRuns` evicts nobody: active runs drain first.
   - **Dependency wait happens before `acquire`**: a run with unresolved `dependsOn` predecessors is parked in `waitForRunDependencies` while still `queued` — it holds no slot and never reaches the scheduler until every predecessor completed *and* its delivery settled (see "Ordered linked jobs"). The wait itself ignores a paused queue; the `acquire` that follows it respects the pause.
   - Formally checked in AnTT (`proofs/`, checked by `npm test` when AnTT is available; model and differential test against `RunScheduler`, 12,000 random steps): no step starts a run past the limit; the started waiter has the highest score among those allowed to start; a run at a gate holds no slot; no slot stays free while an eligible run waits; and a waiting run with base score *b* (priority + 10 if resumed) starts within 2·(20 − *b*) + (queue length after that phase) starts. The bound counts starts, not time, and is not first-come-first-served: a higher-scoring run that arrives before a waiter has aged still goes ahead of it.
 - **Resumable lifecycle** (`executeRunLifecycle(runId, signal, resumeFrom)`): phases `start | plan_gate | execute | final_gate`, derived from persisted state by `resumePointFor`.
-  - `start`: running posts are marked failed. With `planFlow: classic` the debate starts again from round 1. With `staged`, `run.planStages` is kept: locked parts are not run again, and an unfinished part starts its current round again from the saved draft (`docs/plan-debate.md`). `speedMode: fast` always uses `classic` (`docs/fast-mode.md`).
-  - `plan_gate` / `final_gate`: the persisted gate is re-opened with its original deadline. A deadline that passed while ADE was down fires after 1 s. A decision sent before the gate is back is kept (`earlyDecisions`) and applied when it re-opens. Revising a resumed plan gives the new proposer its previous proposal.
-  - `execute`: completed tasks stay completed and their outputs feed dependents. The other tasks run again in their existing workspace, using their existing executor agent when Paseo still has it, with a "resumed after a restart" note. With `speedMode: fast` the review of the whole job then starts over.
+  - `start`: running posts are marked failed and the job is cut into flows again. Runs from before the flows also start here.
+  - `plan_gate` / `final_gate`: the persisted gate is re-opened with its original deadline. A deadline that passed while ADE was down fires after 1 s. A decision sent before the gate is back is kept (`earlyDecisions`) and applied when it re-opens. 
+  - `execute`: passed flows stay passed. The others repeat their current step in the same worktree; agents still at work from before the restart are stopped first.
   - Gate decisions are persisted (`decidedGate`) until the run acts on them. An approval given while the run waits for a slot survives a restart and is applied, not asked again. Approving the final gate needs no slot.
-  - An interrupted revision is persisted (`activeRevision`). A final-gate revision re-runs every task with the note; with `speedMode: fast` one executor applies it in the shared worktree and the whole review runs again. A plan revision is handed to the restarted debate as a human forum reply.
+  - An interrupted revision is persisted (`activeRevision`). A final-gate revision goes to the flows it is about, or becomes a new flow; the final tests then run again. A plan revision cuts the job again with the note.
   - Early decisions apply only to the same gate (kind + `requestedAt`). If the gate does not come back, the decision is dropped and the run asks again.
   - `maxResumeAttempts` limits how often a working run is resumed. Gate waits do not count.
 - **Plugin stop ≠ cancel**: `dispose()` aborts lifecycles without changing run status or gate state, so the next start resumes them. A disposed engine never resumes runs, even if its `start()` was still in flight.
@@ -73,7 +73,6 @@ One file holds one or many jobs. The same fields work in every format; names are
 | `priority` | prio | 0–9, `P0`–`P9`, or `low` (2) / `medium` (5) / `high` (8) / `urgent` (9) |
 | `gate` | gatepolicy, policy | `manual`, `review_plan`, `auto_if_green`, `full_auto` |
 | `labels` | tags | a commit type and `p0`…`p9` among the labels are used |
-| `speed` | `speedMode` | `standard` or `fast` (`docs/fast-mode.md`) |
 | `template`, `project`, `by`, `urls`, `id` | path; author, reporter; links; key, ref, issue, ticket | `id` is kept as the commit's `Refs:` and makes re-importing the same row a no-op while its run is active |
 | `dependsOn` | after, depends, blockedby, requires | run ids this job must wait for (ordered linked jobs — see below); a list, max 50 |
 
@@ -135,18 +134,15 @@ Resume re-enters the same wait, so nothing waits forever across restarts; the wa
 
 ## Job templates
 
-Templates are presets for a job: gate policy, priority, debate/review depth (`configOverrides`), standing instructions appended to the goal, and extra docs/URLs. Every intake channel accepts one: `template` in the agent tool, `template:` in inbox frontmatter, the chip row in Quick add, and `template` in the RPC. Explicit job settings override the template's, except the gate fields (approvals, timeouts, auto-approve): those always come from the job's gate policy, so a template cannot turn a `manual` job into one without gates.
-
-Job files (`speed`) and `ade_submit_job` (`speedMode`) can also choose fast mode directly (`docs/fast-mode.md`); other `configOverrides` need a template.
+Templates are presets for a job: gate policy, priority, debate depth (`configOverrides`), standing instructions appended to the goal, and extra docs/URLs. Every intake channel accepts one: `template` in the agent tool, `template:` in inbox frontmatter, the chip row in Quick add, and `template` in the RPC. Explicit job settings override the template's, except the gate fields (approvals, timeouts, auto-approve): those always come from the job's gate policy, so a template cannot turn a `manual` job into one without gates.
 
 Four templates are built in:
 
 | Template | Gate policy | Config |
 |---|---|---|
-| Fast | `review_plan` | fast mode: 1 debate round, parallel tasks, one review of the whole job |
-| Quick fix | `auto_if_green` | 1 debate round, 1 review |
-| Feature | `review_plan` | 3 rounds, 2 reviews |
-| Chore | `full_auto` | priority 3 |
+| Quick fix | `auto_if_green` | 1 debate round per flow |
+| Feature | `review_plan` | up to 3 rounds per flow |
+| Chore | `full_auto` | 1 debate round per flow, priority 3 |
 | Formal proof | `manual` | AnTT verification on |
 
 User templates live in `~/.paseo/ade-job-templates.json`, either global or limited to one project. Save one from Quick add; long-press a chip to delete it. RPCs: `ade.templates.list/save/delete`.
@@ -176,9 +172,9 @@ Queued jobs get their worktree workspace only when they get a slot. The branch t
 | `auto_if_green` | none | auto-approved when green, otherwise waits |
 | `full_auto` | none | none |
 
-"Green" (`isRunGreen`): every task completed, every code task's last review `APPROVED`, and every formal property proved. With reviews off (`maxReviewCycles` 0) a code task is never green, so the final gate waits for you.
+"Green" (`isRunGreen`): every flow passed its contract tests, the final tests passed, every formal property is proved, and every enabled quality gate passed.
 
-Without a final gate (`full_auto`), a run counts as completed only when every task completed. A partial result (a task failed, or no task ran) ends `failed`: it counts for the circuit breaker, is not committed, and its finished tasks stay in their worktrees for you to inspect.
+Without a final gate (`full_auto`), a run counts as completed only when it is green. Anything else ends `failed`: it counts for the circuit breaker, is not committed, and its flows stay in the worktree for you to inspect.
 
 **Limit for jobs from agents and files** (`intakeMaxGatePolicy`, default `review_plan`): jobs from `ade_submit_job`, `ade_import_jobs`, job files and the inbox may not ask for more automation than this. A `full_auto` or `auto_if_green` request (also through a template such as Quick fix or Chore) is lowered to the cap and the run log says so. Quick add in the Queue view (it sends `source: "ui"`) is not limited; `ade.jobs.submit` calls without a `source` count as `rpc` and are capped. RPC clients run on this machine and are trusted (they can also call `ade.runs.create`); the cap protects against agents and job files. This keeps an agent steered by text it read from queuing work that skips human approval.
 
@@ -200,7 +196,7 @@ Runs created from the New Run form keep the existing timeout behaviour.
 | 0.1 Scheduler (slots, priority, gates release slots) | done; `maxActiveRuns` default raised to 6 (v9) |
 | Ordered linked jobs (`dependsOn` / `sequential`, delivery settle, predecessor commit merge) | done |
 | Quota fallback to another model | done (see OVERVIEW.md, "Quota fallback") |
-| 0.2 Phase checkpoints / resume after restart | done (classic debate restarts from round 1, staged debate continues from its unfinished parts; execution resumes per task) |
+| 0.2 Phase checkpoints / resume after restart | done (an unfinished split starts over; the flows resume one by one) |
 | 0.3 Durable gates (re-open, deadlines, early decisions) | done |
 | 0.4 Engine bootstrap without the app | done (hooks + RPC); confirmed live 12-22 (first hook/RPC after restart) |
 | 0.5 Per-run files, debounced writes, archive | done |
@@ -220,7 +216,7 @@ Runs created from the New Run form keep the existing timeout behaviour.
 
 ## Known limits
 
-- Classic debate progress is not checkpointed per round: a restart during the debate restarts it from round 1, keeping the history. The staged flow keeps locked parts and repeats only the interrupted round of each unfinished part.
-- Agents that were mid-turn when the plugin stopped keep running in the daemon. ADE does not adopt their result; it re-runs the task.
+- A restart while the job is being cut into flows starts that step over.
+- Agents that were mid-turn when the plugin stopped keep running in the daemon. ADE does not adopt their result; it stops them and repeats the step.
 - Archiving a worktree can drop uncommitted changes. Keep `autoArchiveWorktreesDays` at 0 unless results are committed or merged by then.
 - Bootstrap relies on the `paseo` object from hook contexts staying usable after the hook returns. The docs call it the "existing SDK connected to this daemon", and the engine already reused the RPC one this way. Confirm it live (checklist item 2).

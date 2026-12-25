@@ -1,19 +1,16 @@
-# Quality gates: deslop, e2e, AnTT spec gate, and agent-driven setup
+# Quality gates: deslop, e2e, and agent-driven setup
 
-ADE can run **output-testing gates** on every code task, next to the existing
-reviewer and (optional) AnTT proof flow. All of it lives behind `ade-config`
-schema **v9**; every gate is **off by default**, and a run with every gate off
-behaves exactly like v8.
+ADE can run **output-testing gates** together with the final tests of a job
+(`docs/job-flows.md`). Every gate is **off by default**.
 
 | Gate | What it checks | Setting |
 |---|---|---|
-| **deslop** | No *new* lint debt relative to the task's execution base (`deslop-please`) | `qualityGates.deslop.enabled` |
-| **e2e** | One configured argv command exits 0 in the task's execution cwd | `qualityGates.e2e.enabled` |
-| **AnTT spec** | A read-only formalizer turns the agreed properties into `Spec.antt` statements before the plan gate | `formalSpecGate` (needs `verificationMode: antt`) |
+| **deslop** | No *new* lint debt relative to the commit the worktree started from (`deslop-please`) | `qualityGates.deslop.enabled` |
+| **e2e** | One configured argv command exits 0 in the worktree | `qualityGates.e2e.enabled` |
 
 New settings (v9): `qualityGates.deslop {enabled, binaryPath, lang, ignoreLints[],
 timeoutSeconds}`, `qualityGates.e2e {enabled, command[], commandSource, timeoutSeconds}`,
-`formalSpecGate`, `maxGateAttempts` (`1–6`, default `2`), `setupAllowedRoots[]`,
+`setupAllowedRoots[]`,
 `setupPermissionTimeoutMinutes` (default `15`), `setupAutoApply` (default `false`).
 
 ## Setup: preflight, the installer agent, and applying the result
@@ -134,41 +131,22 @@ or misconfiguration → `error` (never green).
   `ionice`, `taskset` and `env -S`/`--split-string` are refused outright because
   their payload cannot be verified statically.
 
-## The gate loop inside the review cycle
+## When the gates run
 
-For each code task, quality gates run **inside the holistic review loop**, right
-after the reviewer's `APPROVED` and `checkTaskConformance`, still `APPROVED`:
-
-```
-reviewer APPROVED → conformance → deslop → e2e → (all pass) APPROVED
-                                          └─ any fail/error → CHANGES_REQUESTED
-                                             with the gate's issues → fix turn
-                                             → next review cycle re-runs gates
-```
-
-- A gate failure rewrites `parsedReview` to `CHANGES_REQUESTED` with the gate's
-  issues, so the existing fix turn and re-review handle it like reviewer
-  feedback. Each gate result is posted to the task thread as a `verification`
-  post with verdict `GATE_PASSED` / `GATE_FAILED`.
-- **Budget** (`nextReviewBound` / `gateCycleBound`): the loop bound starts at
-  `maxReviewCycles` and grows by **one** cycle at a time only when the last cycle
-  failed *solely* because of a gate (`gateOnly`) and fewer than `maxGateAttempts`
-  gate attempts were used. The bound never exceeds
-  `maxReviewCycles + maxGateAttempts - 1`, so gate fixes stay within
-  `maxGateAttempts - 1` extra cycles. Reviewer-requested changes never extend it.
-- **Reviews off** (`maxReviewCycles = 0`): each gate runs **once** after the task
-  completes — recorded, but with no fix turn; the result still counts for
-  green/delivery.
-- Formal tasks (`kind: "formal"`) are skipped.
+Once every flow of the job passed, after the unit, integration and end-to-end
+steps the Proposer listed. Each directory is checked once. Findings go to the flow that
+caused them, like failed tests; when it is fixed, all final tests and gates run again. A
+finding no flow caused waits for a person at the final gate. Each result is posted as a
+`verification` post with verdict `GATE_PASSED` / `GATE_FAILED`.
 
 ## Green, timeout and delivery
 
-- `isRunGreen` = the v8 conditions (every task completed, every code review
-  `APPROVED`, every formal property `proved`) **∧ `gatesOk`**. `gatesOk` takes the
+- `isRunGreen` = every flow passed, the final tests passed, every formal property
+  `proved`, **∧ `gatesOk`**. `gatesOk` takes the
   *latest* result per `(gate, taskId, cwd)`: every effective result must be
-  `passed` or `skipped`. With all gates off the list is empty → v8 parity.
+  `passed` or `skipped`. With all gates off the list is empty.
 - **No final gate** (`requireFinalApproval` off): the run is `completed` only
-  when every task completed **and** `gatesOk`; otherwise it is `failed` — a
+  when it is green; otherwise it is `failed` — a
   failed gate is never silently accepted or committed.
 - **Final-gate timeout**: with `onFinalTimeout: auto_approve`, a timeout while
   `¬gatesOk` does **not** auto-approve — the gate keeps waiting and a
@@ -195,53 +173,6 @@ by `tests/formal/quality-gates.formal.test.ts` (FP-1/FP-2/FP-4),
 `tests/formal/gate-setup.formal.test.ts` (FP-5) and `tests/proofs-model.test.ts`
 (G15/G16).
 
-## The AnTT spec gate (`formalSpecGate`)
-
-Optional, only with `verificationMode: antt`. After consensus and **before** the
-plan gate, a read-only **formalizer** agent (`plan` mode, cwd = primary
-workspace, labels `ade/role=formalizer`, `ade/formal=true`) turns the agreed
-natural-language properties into precise AnTT statements. Details:
-[`docs/formal-verification.md` → "AnTT spec gate"](formal-verification.md).
-
-In short: the formalizer writes only via `ade_spec_write {content}` into a
-per-run spec project (`$PASEO_HOME/ade-antt-cache/<runId>/spec/`); ADE checks it
-with holes allowed (`requiredModule = <lib>.Spec`), fingerprints every full
-target before/after each turn (any change fails the gate, nothing restored), and
-shows the accepted `Spec.antt` at the plan gate — its hash is covered by
-`approvedHash`. On approval it is copied into `<formalDir>/src/Spec.antt` and the
-prover fills the holes. Outcomes post as `SPEC_READY` / `SPEC_FAILED`; failure or
-a provider without plan mode skips with a notice and keeps the
-natural-language properties.
-
-## Bypass audit: where "fully automatic" setup still needs a person
-
-The installer runs in an asking mode precisely because some setup steps cannot
-be proven safe statically. `classifySetupPermission` sends them to the Paseo
-prompt (`needs_bypass`); the audit table below records what was confirmed. Cases
-marked **unconfirmed** still need a live observation — see
-`docs/quality-gates-live-checklist.md`.
-
-| # | Case | Classifier signal | Verdict | Evidence |
-|---|---|---|---|---|
-| a | `sudo`, `su`, `doas`, `pkexec`, system package managers (`apt`, `dnf`, `pacman`, `apk`, `brew`, …) — anywhere in the command, including inside wrappers (`env sudo …`, `xargs sudo …`, `(sudo …)`), substitutions (`$(sudo …)`, backticks) and `sh -c` payloads | `privileged` token | `needs_bypass` | Unit: `tests/quality-gates.test.ts` "(a) needs_bypass: sudo / system packages". Live: partial — the `privileged` path confirmed via `python3 -c 'print(1)'` → needs_bypass → deny after 1 min (2026-12-22 16:53Z); literal `sudo`/package-manager invocations unconfirmed — the installer declined to attempt them under its own hard rules. |
-| b | Writes outside the classifier's roots — `setupAllowedRoots` + the session's `projectPath` (PATH directories count only later, at apply-time verification): redirect targets (`>/etc/x`, `>>~/.bashrc`), `--flag=path`/`VAR=path` values, unresolvable `$`/`~user` expansions, user-level installers without an in-root destination (`cargo install`, `go install`, `pip install`, `pip --user`, `npm -g`, `yarn global`, `pipx`, `uv tool/pip`, `rustup` mutations, `npx`/`bunx`/`npm exec`/`dlx`, `git config --global`) | `pathOutside` / `privileged` token | `needs_bypass` | Unit: "(b) needs_bypass: writes outside the allowed roots" (in-root destinations like `--prefix /repo/vendor` stay `auto`). Live: `echo ade-probe > /tmp/ade-outside-probe.txt` → needs_bypass → deny after 1 min (2026-12-22 16:52–16:53Z). |
-| c | Remote script download/execution: `curl`/`wget`/`aria2c`, a URL handed to a shell, process substitution `bash <(curl …)` | `remoteScript` token | `needs_bypass` | Unit: "(c) needs_bypass: remote script download". Live: `curl -sI https://example.com` → needs_bypass → deny after 1 min (2026-12-22 16:50–16:51Z). |
-| d | Any request that is not `kind === "tool"` (plan exits, questions, edits-as-tool-external, MCP calls without shell commands) | `isTool = false` | `needs_bypass` | Unit: "(d) needs_bypass: not a tool call" (destructive still `deny`s). Live: `Write` (non-tool request) → needs_bypass → deny after 1 min (2026-12-22 16:53:57→16:54:57Z). |
-| e | Paths resolved relative to the command's cwd: the classifier flags `cp f /etc/hosts` from `/repo` even though the *run-level* auto-approver only checked agent/run roots — the signal the old hook lacked | `pathOutside` token | `needs_bypass` | Unit: "(e) the classifier flags out-of-root paths relative to the command cwd". Live: partial — the `pathOutside` verdict confirmed live via the absolute out-of-root write in row (b); the cwd-relative resolution itself unconfirmed live. |
-| f | `agentPermissionMode: autonomous`/`guarded` still let read-only roles (proposer/critic/synthesizer/reviewer/formalizer) launch in `plan` mode when the provider has one — a mode that can still surface permission requests; only the executor (or any role on a provider without `plan`) is pinned to an unattended mode that never asks | `pickModeForRole` | n/a (mode selection) | Unit: `pickModeForRole` ("(f)" executor → unattended; read-only roles → `plan` when offered). Live: installer launched in asking mode `auto` although claude offers `bypassPermissions` (audit launch line, 2026-12-22 16:48Z); during run `ade-mxyyuxz5-qvre8` a plan-mode Critic's `ExitPlanMode` request was auto-answered "no human in the loop" (run log 17:17:26Z) — plan mode does surface requests, which the run auto-approves. Per-role `pickModeForRole` selection itself remains unit-tested. |
-| g | Destructive commands (`rm -rf`, `git push --force`, `git reset --hard`, `git clean -fd`, `mkfs`, `dd if=`) — including wrapped/substituted forms | `destructive` token | `deny` (no prompt) | Unit: "(g) deny: destructive commands". Live: `git -C <project> reset --hard HEAD` → deny, no prompt (2026-12-22 16:58:31Z, post-fix; pre-fix the same command auto-approved — the `git -C` evasion was found live and fixed). |
-| h | Providers exposing **only** unattended modes cannot run the installer at all (`pickAskingLaunch` finds no asking, edit-capable mode → session `refused`); conversely a provider with only unattended modes gives every role that mode | `pickAskingLaunch` / `pickModeForRole` | session refused / unattended mode | Unit: "(h) a provider with only unattended modes cannot ask". Live: with all sandbox providers disabled, `ade.gates.setup` → session `refused`, "no enabled provider exposes an asking (non-unattended) mode" (2026-12-22 17:01:39Z). |
-
-Additional `needs_bypass` triggers beyond (a)–(h), all fail-closed: interpreter
-eval flags (`python3 -c`, `node -e`, `perl -ne`, `deno eval`, …), `eval`,
-unverifiable wrappers (`xargs`, `busybox`, `chrt`, `ionice`, `taskset`,
-`env -S`), `cd`/`pushd` to an unparseable target, and **outward** programs with
-no path token at all — `ssh`, `scp`, `rsync`, `sftp`, `nc`, `systemctl`,
-`service`, `kill`/`pkill`, `crontab`, `git push`. Known `auto` gap (accepted per
-spec): build helpers like `make install` or `python3 setup.py install` can write
-outside the roots without a path-like token; the installer prompt's hard rules
-and the allowed-roots audit trail are the mitigation.
-
 ## Recommendations (not implemented)
 
 - **`guarded` ≡ `autonomous` for permission purposes**: `pickModeForRole` returns
@@ -249,10 +180,6 @@ and the allowed-roots audit trail are the mitigation.
   read-only roles still get `plan` (which can ask), executors get the unattended
   mode. If a user expects `guarded` to intercept more than `autonomous`, only
   `provider_default` changes what agents ask; the naming oversells the difference.
-- **Conformance denylist**: agent-written `testCommand`s/`differential` commands
-  run on the server outside Paseo prompts; the current argv denylist covers the
-  obvious cases but a stronger review (or sandboxing) is worthwhile for
-  untrusted repositories.
 - **Timeout policy for review/formal failures**: `onFinalTimeout: auto_approve`
   still auto-approves when only *review* or *formal* checks failed (only quality
   gates block it). Extending the block to those is a possible follow-up.

@@ -6,6 +6,28 @@ release: [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+Settings schema: v13.
+
+### Changed
+
+- **One way to run a job: small flows.** A job is cut into flows of one question each. Every flow is debated,
+  agreed as a contract, proved with AnTT, coded and tested on its own, and only a failed flow goes back to its
+  debate. See [docs/job-flows.md](docs/job-flows.md).
+- You approve the list of flows once, before any code. A flow that needs a decision asks you while the others go on.
+- ADE runs contract tests for 2 or 3 flows together, and unit, integration and end-to-end tests once at the end.
+- "Green" now means: every flow passed, the final tests passed, every property proved, every quality gate passed.
+- Unfinished runs from an earlier version start again with cutting the job into flows.
+
+### Removed
+
+- Plan flow (`classic` / `staged`), speed mode (`standard` / `fast`), review cycles, parts of a task, the synthesizer
+  role, the AnTT spec gate, conformance modes and `maxGateAttempts`. Settings are migrated; the `speed` column of job
+  files is no longer read.
+
+### Fixed
+
+- A thread on the forum closes when its flow passed.
+
 ## [0.1.0] - 2026-12-25
 
 First numbered version. Settings schema: v10. Requires Paseo 0.21.5 or later.

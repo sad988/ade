@@ -105,8 +105,8 @@ Six config groups (`server/project-prefs.ts`, `ProjectPrefsStore`):
 
 1. **Knowledge base & shared document paths** — `knowledgePaths`, `referenceUrls`.
 2. **Debate loop** (`debate`) — `maxDebateRounds` (`1–6`), `specMode` (`embedded`/`off`).
-3. **Execution & semi-auto gates** (`execution`) — `maxReviewCycles` (`0–4`),
-   `scalingMode` (`auto`/`fixed`), `planFlow` (`classic`/`staged`), `speedMode` (`standard`/`fast`, see `docs/fast-mode.md`), `maxConcurrentTasks` (`1–8`), `maxAutoConcurrency` (`1–16`),
+3. **Execution & semi-auto gates** (`execution`) — `scalingMode` (`auto`/`fixed`),
+   `maxConcurrentTasks` (`1–8`), `maxAutoConcurrency` (`1–16`),
    `autoCreateWorktree`, `gatePolicy` (`manual`/`review_plan`/`auto_if_green`/`full_auto`),
    `agentPermissionMode`, `autoApprovePermissions`, `autoGuardPermissions`, `deliveryMode`
    (`commit`/`branch`). Note: `autoApprovePermissions`, `autoGuardPermissions`, and
@@ -118,8 +118,7 @@ Six config groups (`server/project-prefs.ts`, `ProjectPrefsStore`):
    `hindsightBankMode` (`per_project` default / `shared`), `hindsightBankUrl?`
    (explicit opt-in override only), `hindsightAllowBankInit` (default `false`),
    `graphifyEnabled`, `graphifyUrl`, `scope` (`all_roles`/`debate_only`/`execution_only`).
-6. **Per-role models** (`models`) — `proposer`, `critic`, `synthesizer`, `executor`,
-   `reviewer`; each accepts `"auto"`, a legacy string id (`"provider/model"` or a provider
+6. **Per-role models** (`models`) — `proposer`, `critic`, `executor`, `reviewer`; each accepts `"auto"`, a legacy string id (`"provider/model"` or a provider
    name), or the `RoleSuggestionSchema` object `{ providerId, provider?, model? }`.
 
 **Partial-update save.** `ade.projects.prefs.save` takes `ProjectPrefsSaveInputSchema`: every
