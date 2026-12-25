@@ -27,6 +27,7 @@ import {
 import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../lib/queue-helpers";
 import { progressRatio } from "../lib/run-board-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
+import { IntegrationTestsOption } from "./IntegrationTestsOption";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
 import {
   ActionButton,
@@ -374,6 +375,8 @@ export function QueueView({
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [templateName, setTemplateName] = useState("");
   const [commitType, setCommitType] = useState<CommitType | null>(null);
+  /** Null: as the template says. */
+  const [integrationChoice, setIntegrationChoice] = useState<boolean | null>(null);
   const [importText, setImportText] = useState("");
   const [importFormat, setImportFormat] = useState<JobFileFormat | null>(null);
   const [importSequential, setImportSequential] = useState(false);
@@ -384,7 +387,10 @@ export function QueueView({
     queryFn: () => listTemplates(projectId ? { projectId } : {}),
   });
   const templates = templatesQuery.data?.templates ?? [];
+  const templateConfig = templates.find((t) => t.id === templateId)?.configOverrides ?? {};
+  const integrationTests = integrationChoice ?? templateConfig.integrationTests ?? false;
   const applyTemplate = (t: JobTemplate | null) => {
+    setIntegrationChoice(null);
     setTemplateId(t?.id ?? null);
     if (t?.priority !== undefined) setPriorityValue(t.priority);
     setCommitType(t?.commitType ?? null);
@@ -411,6 +417,7 @@ export function QueueView({
         priority,
         ...(templateId ? { template: templateId } : {}),
         ...(commitType ? { commitType } : {}),
+        configOverrides: { integrationTests },
         ...(parseDependsOnInput(dependsOnText).length > 0 ? { dependsOn: parseDependsOnInput(dependsOnText) } : {}),
         knowledgePaths: [],
         source: "ui",
@@ -418,6 +425,7 @@ export function QueueView({
     onSuccess: ({ run }) => {
       setGoal("");
       setDependsOnText("");
+      setIntegrationChoice(null);
       toast.show(`Đã thêm "${run.title}" vào hàng đợi${projectName ? ` cho ${projectName}` : ""}`, { variant: "success" });
       refreshQueue();
     },
@@ -450,7 +458,7 @@ export function QueueView({
         priority,
         instructions: "",
         knowledgePaths: [],
-        configOverrides: templates.find((t) => t.id === templateId)?.configOverrides ?? {},
+        configOverrides: { ...templateConfig, integrationTests },
       }),
     onSuccess: ({ template }) => {
       setTemplateName("");
@@ -666,6 +674,7 @@ export function QueueView({
               : "Tự động: lấy theo mẫu, nếu không thì đoán từ nội dung (fix cho lỗi, docs, chore, … còn lại là feat). Commit tại máy, không bao giờ push."}
           </Text>
         </View>
+        <IntegrationTestsOption value={integrationTests} onChange={setIntegrationChoice} theme={theme} />
         <View style={{ gap: 6 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Chạy sau (tùy chọn)</Text>
           <TextInput

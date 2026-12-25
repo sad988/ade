@@ -50,6 +50,7 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
     executions: jobs.map(({ id }) => ({ taskId: id, title: id, description: "", targetCwd: "/repo", executionCwd: "/work", status: "pending", reviewCycles: 0 })),
     targets: [{ cwd: "/repo" }],
     goal: "goal",
+    config: {},
   } as unknown as AdeRun;
 
   const events: string[] = [];

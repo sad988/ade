@@ -554,6 +554,12 @@ export function registerAdeHooks(
       commitType: z.string().max(20).optional().describe(
         "Conventional Commits type for ADE's local commit: feat, fix (a bug), chore, docs, refactor, test, perf, style, build, ci. Default: from the template, else inferred.",
       ),
+      integrationTests: z
+        .boolean()
+        .optional()
+        .describe(
+          "Run the project's integration tests (IT) once at the end of the job. Default: from the template, else no. Set it only when the user asks for integration tests; the flows of a job never run them.",
+        ),
       dependsOn: z
         .array(z.string().min(1).max(200))
         .max(50)
@@ -576,6 +582,7 @@ export function registerAdeHooks(
             projectPath: input.projectPath ?? agent.cwd,
             ...(input.priority !== undefined ? { priority: input.priority } : {}),
             ...(input.template ? { template: input.template } : {}),
+            ...(input.integrationTests !== undefined ? { configOverrides: { integrationTests: input.integrationTests } } : {}),
             ...(commitType ? { commitType } : {}),
             ...(input.dependsOn?.length ? { dependsOn: input.dependsOn } : {}),
             knowledgePaths: [],
@@ -597,7 +604,7 @@ export function registerAdeHooks(
     name: "ade_import_jobs",
     title: "Import jobs into ADE",
     description:
-      "Queue every job listed in a JSON, CSV or Markdown file (one job per array item / row / `## ` section; fields title, goal or description, type such as feat/fix/chore, priority). All rows are validated first; if any is invalid nothing is queued. Use when the user gives ADE a file of issues or tasks.",
+      "Queue every job listed in a JSON, CSV or Markdown file (one job per array item / row / `## ` section; fields title, goal or description, type such as feat/fix/chore, priority, integrationTests yes/no). All rows are validated first; if any is invalid nothing is queued. Use when the user gives ADE a file of issues or tasks.",
     input: z.object({
       path: z.string().min(1).describe("Path of the job file on this machine (absolute, or relative to this agent's working directory)."),
       projectPath: z

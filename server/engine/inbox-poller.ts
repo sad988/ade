@@ -101,6 +101,7 @@ export class InboxPoller {
               ...(job.priority !== undefined ? { priority: job.priority } : {}),
               ...(job.commitType ? { commitType: job.commitType } : {}),
               ...(job.template ? { template: job.template } : {}),
+              ...(job.integrationTests !== undefined ? { configOverrides: { integrationTests: job.integrationTests } } : {}),
               knowledgePaths: [],
               submittedBy: job.submittedBy ?? "inbox folder",
               dedupeKey: job.dedupeKey,

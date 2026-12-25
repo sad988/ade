@@ -762,6 +762,7 @@ export function RunDetailView({
                 run.intake?.externalUrl ? `tham chiếu ${run.intake.externalUrl}` : null,
                 run.intake?.templateName || run.intake?.templateId ? `mẫu ${run.intake.templateName ?? run.intake.templateId}` : null,
                 run.intake?.commitType ? `loại commit ${run.intake.commitType}` : null,
+                run.config.integrationTests ? "có chạy test IT" : null,
                 ...(run.delivery ?? []).map((d) =>
                   d.excluded?.length ? `không commit ${d.excluded.length} file nhạy cảm/quá lớn: ${d.excluded.slice(0, 5).join(", ")}` : null,
                 ),

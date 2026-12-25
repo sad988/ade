@@ -8,7 +8,15 @@ release: [docs/releasing.md](docs/releasing.md).
 
 Settings schema: v14.
 
+### Added
+
+- Integration tests are an option when a job is created: in the forms, `ade_submit_job`, job files and templates
+  (`integrationTests`). Off by default; the result says when they did not run.
+
 ### Changed
+
+- **Mandatory: a flow tests only its contract**, with AnTT and fast unit tests. ADE refuses integration and end-to-end tests
+  in the contract tests of a flow.
 
 - **One way to run a job: small flows.** A job is cut into flows of one question each. Every flow is debated,
   agreed as a contract, proved with AnTT, coded and tested on its own, and only a failed flow goes back to its
@@ -21,7 +29,7 @@ Settings schema: v14.
 - **Memory is always on.** A project without a Hindsight bank entry or a code graph gets both before its first job.
 - Destructive commands are denied except for cleanup: caches, build output and surplus documents in a worktree of the job, and
   worktrees of completed, committed jobs. Unattended agents are also told this rule.
-- ADE runs contract tests for 2 or 3 flows together, and unit, integration and end-to-end tests once at the end.
+- ADE runs contract tests for 2 or 3 flows together, and unit and end-to-end tests once at the end.
 - "Green" now means: every flow passed, the final tests passed, every property proved, every quality gate passed.
 - Unfinished runs from an earlier version start again with cutting the job into flows.
 

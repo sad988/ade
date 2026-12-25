@@ -16,7 +16,7 @@ import { allDependents, isLocked } from "./schedule";
 /** One proposal, one check, one correction: the flows get their own debates later. */
 export async function splitJob(ctx: FlowContext): Promise<FlowPlan & { remarks: string[] }> {
   const run = ctx.deps.getRun();
-  const read = (raw: string) => parseFlowPlan(raw, run.targets);
+  const read = (raw: string) => parseFlowPlan(raw, run.targets, { integrationTests: run.config.integrationTests });
   const ask = (label: string, prompt: string) =>
     askAgent(ctx, { role: "proposer", flowId: null, label, prompt: () => prompt }, read);
 

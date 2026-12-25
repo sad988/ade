@@ -29,6 +29,9 @@ export const DEFAULT_PARALLEL = 6;
 export const MAX_PARALLEL = 16;
 const MAX_STEP_MINUTES = 240;
 
+/** What a final test command runs. */
+export const FlowTestKindSchema = z.enum(["unit", "integration", "e2e", "other"]);
+
 /** One command, without a shell. */
 export const FlowCheckStepSchema = z.object({
   name: z.string().min(1),
@@ -37,6 +40,8 @@ export const FlowCheckStepSchema = z.object({
   cwd: z.string().default(""),
   /** Kept within 1 minute and 4 hours; an odd estimate is no reason to refuse the whole reply. */
   timeoutMinutes: z.number().default(15).transform((minutes) => Math.min(MAX_STEP_MINUTES, Math.max(1, minutes))),
+  /** Final tests only. */
+  kind: FlowTestKindSchema.optional().catch(undefined),
 });
 export type FlowCheckStep = z.infer<typeof FlowCheckStepSchema>;
 

@@ -345,6 +345,8 @@ export const RunConfigSchema = z.object({
       maxProofAttempts: z.number().int().min(1).max(6).optional(),
     })
     .optional(),
+  /** Run the integration tests (IT) in the final tests of the job. Flows never run them. Absent: no. */
+  integrationTests: z.boolean().optional(),
 });
 export type RunConfig = z.infer<typeof RunConfigSchema>;
 

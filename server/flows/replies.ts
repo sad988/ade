@@ -15,6 +15,7 @@ import { normalizeFormalProperties } from "../formal";
 import { argvExe, DANGEROUS_ARGV } from "../process-runner";
 import { normalizeTaskFiles } from "./workspace/files";
 import { dependencyCycle } from "./schedule";
+import { isIntegrationStep, slowTest } from "./workspace/test-kinds";
 import { extractTaggedOrJson } from "./text";
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; problem: string };
@@ -69,7 +70,7 @@ export interface FlowPlan {
   alreadyDone: string[];
 }
 
-function checksProblem(checks: FlowChecks, ids: readonly string[]): string | null {
+function checksProblem(checks: FlowChecks, ids: readonly string[], integrationTests: boolean): string | null {
   const steps = [...checks.groups.flatMap((group) => [...group.build, group.test]), ...checks.final];
   const banned = steps.find((step) => DANGEROUS_ARGV.some((re) => re.test(argvExe(step.argv))));
   if (banned) return `checks: the command \`${banned.argv.join(" ")}\` is not allowed.`;
@@ -79,7 +80,15 @@ function checksProblem(checks: FlowChecks, ids: readonly string[]): string | nul
   if (blind) return `checks: the test command of group "${blind.id}" needs a "{tests}" argument.`;
   const untested = ids.filter((id) => checks.groups.filter((group) => group.flows.includes(id)).length !== 1);
   if (untested.length > 0) return `checks: every flow belongs to exactly one group; check ${untested.join(", ")}.`;
-  if (checks.final.length === 0) return "checks: `final` must list the unit, integration and end-to-end test commands of the project.";
+  const slow = checks.groups.flatMap((group) => [...group.build, group.test]).find((step) => slowTest(step.argv));
+  if (slow) {
+    return `checks: \`${slow.argv.join(" ")}\` runs integration or end-to-end tests. \`groups\` run contract tests only: fast unit tests without a database, browser or network.`;
+  }
+  const unwanted = integrationTests ? undefined : checks.final.find(isIntegrationStep);
+  if (unwanted) {
+    return `checks: \`${unwanted.argv.join(" ")}\` in \`final\` runs integration tests, which the person did not choose for this job. Leave them out; when one command runs unit and integration tests, use the one that runs only the unit tests.`;
+  }
+  if (checks.final.length === 0) return "checks: `final` must list the commands for the final tests of the project.";
   return null;
 }
 
@@ -116,7 +125,7 @@ function parallelOf(value: unknown): number {
   return wanted > 0 ? Math.min(MAX_PARALLEL, wanted) : DEFAULT_PARALLEL;
 }
 
-export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[]): Parsed<FlowPlan> {
+export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[], options: { integrationTests?: boolean | undefined } = {}): Parsed<FlowPlan> {
   const obj = tagged(raw, "ade_flows");
   if (!obj) return missing("ade_flows");
   if (!Array.isArray(obj.flows) || obj.flows.length === 0) return fail("`flows` must list at least one flow.");
@@ -144,7 +153,7 @@ export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInpu
   if (homeless) return fail(`\`questions\`: name in \`flow\` the flow that needs the answer to "${homeless.text.slice(0, 80)}".`);
   const checks = FlowChecksSchema.safeParse(obj.checks ?? {});
   if (!checks.success) return fail(`checks: ${issuesOf(checks.error)}`);
-  const problem = checksProblem(checks.data, ids);
+  const problem = checksProblem(checks.data, ids, options.integrationTests === true);
   if (problem) return fail(problem);
   return {
     ok: true,
@@ -187,6 +196,10 @@ export function parseContract(raw: string, targetCwd: string, options: { formal:
   });
   if (!contract.success) return fail(issuesOf(contract.error));
   const { rules, tests, noProofReason } = contract.data;
+  const slow = tests.filter(({ selector }) => slowTest([selector])).map(({ selector }) => selector);
+  if (slow.length > 0) {
+    return fail(`\`tests\`: ${slow.join(", ")} is an integration or end-to-end test. A flow is tested with AnTT and unit tests only, without a database, browser or network.`);
+  }
   const covered = new Set(tests.flatMap((test) => test.covers.map((id) => id.toUpperCase())));
   const uncovered = [...rules, ...properties].map(({ id }) => id).filter((id) => !covered.has(id.toUpperCase()));
   if (uncovered.length > 0) return fail(`No test covers ${uncovered.join(", ")}: name each id in the \`covers\` of a test.`);

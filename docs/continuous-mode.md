@@ -52,7 +52,7 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
 |---|---|---|---|
 | Queue view → Quick add | ADE screen → Queue card | picked from Paseo projects | priority, commit type, `dependsOn` (run ids to wait for) |
 | Queue view → Import job file | paste a JSON / CSV / Markdown job list, or a file path on the host | the project picked in Quick add, or each row's `project` | RPC `ade.jobs.import`; `sequential` chains the rows; see "Job files" |
-| Agent tool `ade_submit_job` | ask any Paseo agent "give this to ADE…" | agent's cwd (or `projectPath`) | optional `commitType`, `dependsOn`; `ade_job_status` reports progress ("Waiting on: …"); ADE's own agents never get these tools (`submitToolScope`) |
+| Agent tool `ade_submit_job` | ask any Paseo agent "give this to ADE…" | agent's cwd (or `projectPath`) | optional `commitType`, `dependsOn`, `integrationTests`; `ade_job_status` reports progress ("Waiting on: …"); ADE's own agents never get these tools (`submitToolScope`) |
 | Agent tool `ade_import_jobs` | ask an agent "import backlog.csv into ADE" | the project containing the file (or `projectPath`) | same parser and rules as the Import box; `sequential` chains the rows |
 | Inbox folder | `<project>/.ade/inbox/*.{md,json,csv}` | the project root (or each row's `project` sub-path) | polled every `inboxPollSeconds`. The jobs are written to disk before the file moves to `processed/` (`<file>.result.json` lists each job's run as it finishes). A file with any invalid row goes to `failed/` with the reasons (appended to Markdown, `<file>.ade.txt` for JSON/CSV) and nothing from it is queued. Add `.ade/` to `.gitignore` |
 | RPC `ade.jobs.submit` | other plugins / tooling | `projectId` or `projectPath` | `dedupeKey` returns the existing unfinished run instead of queuing twice; `dependsOn` for ordered linked jobs |
@@ -73,6 +73,7 @@ One file holds one or many jobs. The same fields work in every format; names are
 | `priority` | prio | 0–9, `P0`–`P9`, or `low` (2) / `medium` (5) / `high` (8) / `urgent` (9) |
 | `labels` | tags | a commit type and `p0`…`p9` among the labels are used |
 | `template`, `project`, `by`, `id` | path; author, reporter; key, ref, issue, ticket | `id` is kept as the commit's `Refs:` and makes re-importing the same row a no-op while its run is active |
+| `integrationTests` | it, testit, integrationtest | `yes` / `no`: run the integration tests once at the end of the job; default from the template, else no |
 | `dependsOn` | after, depends, blockedby, requires | run ids this job must wait for (ordered linked jobs — see below); a list, max 50 |
 
 ```json

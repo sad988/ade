@@ -190,6 +190,7 @@ export class JobIntake {
           ...(job.priority !== undefined ? { priority: job.priority } : {}),
           ...(job.commitType ? { commitType: job.commitType } : {}),
           ...(job.template ? { template: job.template } : {}),
+          ...(job.integrationTests !== undefined ? { configOverrides: { integrationTests: job.integrationTests } } : {}),
           knowledgePaths: [],
           submittedBy: job.submittedBy ?? input.submittedBy ?? (filePath ? path.basename(filePath) : "file import"),
           ...(job.id ? { dedupeKey: `job:${sourceKey}:${job.id}`, externalUrl: job.id } : {}),

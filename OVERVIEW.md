@@ -9,7 +9,7 @@ ADE Autonomous Debate turns a requirement into tested code across Paseo workspac
    - **Debate** of the one question, 2 rounds, or 4 to 6 for a hard flow, ending in a **contract**: inputs, outputs, errors, rules, files, and a test per rule. With AnTT on, the rules are proved before the contract is locked.
    - **Code** in one shared worktree. A flow locks its files until its contract tests passed; a flow that needs the same file waits.
    - **Contract tests**, run by ADE for 2 or 3 coded flows together. A failed flow goes back to its own debate with its code put aside; the others go on. After 2 returns (3 or 4 for a hard flow) it asks you.
-5. Final tests, once every flow passed: unit, integration, end-to-end and the enabled quality gates. Each failure goes back to the flow that caused it.
+5. Final tests, once every flow passed: unit, end-to-end and the enabled quality gates, plus integration tests when the job was created with them. Each failure goes back to the flow that caused it.
 6. Result: ADE accepts it when everything passed, commits it on a local branch and reports the branch and commit. Otherwise it asks you: accept, change or cancel. Worktrees remain for inspection and are archived with **Archive ADE Worktrees**.
 
 What ADE decides per job, and what is fixed: `docs/job-flows.md`, "ADE tự quyết định gì".
