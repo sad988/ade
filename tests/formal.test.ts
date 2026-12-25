@@ -377,6 +377,9 @@ describe("formal: a job", () => {
       expect(run.error).toBeUndefined();
       expect(run.status).toBe("completed");
       expect(stepsOf(job.turns)).toEqual(["split", "split-review", "contract", "review", "prove", "prove", "code"]);
+      // The model is read-only for the coder, so it is not among the files to change.
+      expect(run.flows!.flows[0]!.contract!.files).toContain("formal/flows/L1/");
+      expect(job.turns.at(-1)!.prompt).not.toContain("formal/flows/L1/");
 
       const formal = run.flows!.flows[0]!.formal!;
       expect(formal.root).toBe(path.join(job.appDir, "formal", "flows", "L1"));

@@ -36,6 +36,9 @@ Settings schema: v14.
 
 ### Fixed
 
+- Flows no longer wait for each other in a circle: a coded flow whose base has no code yet puts its code aside when it holds a
+  file others need or breaks their tests. Before, the same contract tests ran again and again.
+- A flow is no longer sent back because its read-only AnTT model was listed among the files to change.
 - "Change this" on a result, sent before a restart, is carried out instead of being replaced by automatic approval.
 - A thread on the forum closes when its flow passed.
 

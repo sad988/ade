@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ownsFile, patternDirectory } from "../server/flows/workspace/files";
 import { baselineOf, errorLines, judge, newErrors, type Suspect } from "../server/flows/judge";
-import { dependencyCycle, flowsToCode, mayReview, nextBatch } from "../server/flows/schedule";
+import { dependencyCycle, flowsToCode, flowsToRelease, mayReview, nextBatch } from "../server/flows/schedule";
 import type { WorkspaceTaskPlan } from "../shared/contracts";
 import { type FlowBoard, FlowBoardSchema, type FlowPhase } from "../shared/flows";
 
@@ -12,6 +12,7 @@ interface Spec {
   dependsOn?: string[];
   holdsFiles?: boolean;
   blockedBy?: string[];
+  patches?: string[];
   since?: string;
 }
 
@@ -71,6 +72,40 @@ describe("coding", () => {
   });
 });
 
+describe("a flow and the code it builds on", () => {
+  const files = ["src/flags.ts"];
+  const base: Spec = { id: "L3", phase: "ready", files };
+
+  it("waits for that code when both change a file or its own code was put aside", () => {
+    const coded = (more: Partial<Spec>) => ids(flowsToCode(...world([{ ...base, phase: "drafting" }, { id: "L10", phase: "ready", dependsOn: ["L3"], ...more }])));
+    expect(coded({ files })).toEqual([]);
+    expect(coded({ patches: ["L10.patch"] })).toEqual([]);
+    expect(coded({})).toEqual(["L10"]);
+  });
+
+  it("gives its files back when it cannot be tested before the flow that needs them", () => {
+    const specs: Spec[] = [
+      base,
+      { id: "L10", phase: "queued", files, dependsOn: ["L3"], holdsFiles: true },
+      { id: "L1", phase: "queued", holdsFiles: true, blockedBy: ["L10"] },
+    ];
+    expect(ids(flowsToRelease(...world(specs)))).toEqual(["L10"]);
+    // Testing L1 again would only fail in the same way.
+    expect(nextBatch(...world(specs))).toEqual([]);
+    expect(flowsToRelease(...world([{ ...base, phase: "passed" }, ...specs.slice(1)]))).toEqual([]);
+  });
+});
+
+it("breaks a circle of two flows that hold each other's base back", () => {
+  const specs: Spec[] = [
+    { id: "L0", phase: "ready", files: ["src/s1.ts"] },
+    { id: "L1", phase: "ready", files: ["src/s2.ts"] },
+    { id: "L3", phase: "queued", files: ["src/s1.ts"], dependsOn: ["L1"], holdsFiles: true },
+    { id: "L5", phase: "queued", files: ["src/s2.ts"], dependsOn: ["L0"], holdsFiles: true },
+  ];
+  expect(ids(flowsToRelease(...world(specs)))).toEqual(["L3", "L5"]);
+});
+
 describe("test runs", () => {
   const queued = (id: string, more: Partial<Spec> = {}): Spec => ({ id, phase: "queued", ...more });
 
@@ -94,7 +129,11 @@ describe("test runs", () => {
     expect(nextBatch(...world([queued("L1"), queued("L2"), { id: "L3", phase: "testing" }]))).toEqual([]);
     expect(nextBatch(...world([queued("L2", { dependsOn: ["L1"] }), { id: "L1", phase: "drafting" }]))).toEqual([]);
     expect(ids(nextBatch(...world([queued("L2", { dependsOn: ["L1"] }), queued("L1")])))).toEqual(["L2", "L1"]);
-    expect(nextBatch(...world([queued("L2", { blockedBy: ["L1"] }), { id: "L1", phase: "drafting" }]))).toEqual([]);
+    const blocked = queued("L2", { blockedBy: ["L1"] });
+    expect(nextBatch(...world([blocked, { id: "L1", phase: "drafting", holdsFiles: true }]))).toEqual([]);
+    // What broke the run was put aside.
+    expect(ids(nextBatch(...world([blocked, { id: "L1", phase: "drafting" }])))).toEqual(["L2"]);
+    expect(ids(nextBatch(...world([blocked, queued("L1", { holdsFiles: true })])))).toEqual(["L2", "L1"]);
   });
 });
 

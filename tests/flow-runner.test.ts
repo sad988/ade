@@ -289,6 +289,65 @@ describe("a job of flows", () => {
     expect(w.board.final?.status).toBe("passed");
   });
 
+  it("goes on when a coded flow blocks the one it builds on", async () => {
+    // As stored by a version that let L10 code first: it holds the file L3 needs, and breaks the tests of L1.
+    const now = "2026-01-01T00:00:00Z";
+    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/shared.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }] };
+    const w = world([{ id: "L1" }, { id: "L3", files: ["src/shared.ts"] }, { id: "L10", files: ["src/shared.ts"], dependsOn: ["L3"] }], {
+      board: {
+        setupDone: true,
+        flows: [
+          { ...newFlow("L1", now), phase: "queued", holdsFiles: true, version: 1, contract: { ...contract, files: ["src/L1.ts"] }, blockedBy: ["L10"] },
+          { ...newFlow("L3", now), phase: "ready", version: 1, contract },
+          { ...newFlow("L10", now), phase: "queued", holdsFiles: true, version: 1, contract },
+        ] as FlowState[],
+      },
+    });
+    await w.start();
+    expect(w.events.filter((event) => /^(aside|commit|executor:L\d+$)/.test(event))).toEqual([
+      "aside L10",
+      "executor:L3",
+      "commit L3",
+      "commit L1",
+      "executor:L10",
+      "commit L10",
+    ]);
+  });
+
+  it("finishes whatever flows build on each other, share files and break each other's build", async () => {
+    let seed = Number(process.env.ADE_FLOW_SEED ?? 7);
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let round = 0; round < Number(process.env.ADE_FLOW_ROUNDS ?? 60); round += 1) {
+      const jobs = Array.from({ length: 6 }, (_, index) => ({
+        id: `L${index}`,
+        files: [...new Set([`src/L${index}.ts`, `src/s${random(4)}.ts`])],
+        dependsOn: Array.from({ length: index }, (_, before) => `L${before}`).filter(() => random(3) === 0),
+      })).sort(() => random(3) - 1);
+      const w = world(jobs, { checkpoints: random(4) > 0 });
+      const uncoded = (id: string): boolean =>
+        jobs.find((job) => job.id === id)!.dependsOn.some((base) => !["queued", "testing", "passed"].includes(w.flow(base).phase) || uncoded(base));
+      const returns = new Map(jobs.map(({ id }) => [id, random(3)]));
+      let runs = 0;
+      w.command.run = (argv) => {
+        if ((runs += 1) > 400) throw new Error("The same tests run forever.");
+        // Code that uses what does not exist yet does not compile, for anyone in the folder.
+        const broken = w.board.flows.find((flow) => flow.holdsFiles && uncoded(flow.id));
+        if (argv[0] === "tsc" && broken) return bad(`src/${broken.id}.ts: error TS2304`);
+        const guilty = argv[0] === "vitest" && jobs.find(({ id }) => argv.includes(`tests/${id}.test.ts`) && returns.get(id)! > 0);
+        if (!guilty) return OK;
+        returns.set(guilty.id, returns.get(guilty.id)! - 1);
+        return bad(`FAIL tests/${guilty.id}.test.ts > rule`);
+      };
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), 5000);
+      const done = w.start({ signal: stop.signal }).finally(() => clearTimeout(timer));
+      await done.catch((error: unknown) => {
+        throw new Error(`round ${round}: ${String(error)} ${JSON.stringify(jobs)} ${w.events.slice(-30).join(" | ")}`, { cause: error });
+      });
+      expect(w.board.flows.map(({ phase }) => phase), `round ${round}: ${JSON.stringify(jobs)}`).toEqual(jobs.map(() => "passed"));
+    }
+  }, 60_000);
+
   it("ignores build errors that were there before the job", async () => {
     const w = world([{ id: "L1" }]);
     w.command.run = (argv) => (argv[0] === "tsc" ? bad("src/old.ts(3,1): error TS1: old") : OK);

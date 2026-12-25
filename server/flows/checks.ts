@@ -11,6 +11,7 @@ import {
   sendBack,
   stopCheckpoints,
   update,
+  withoutCheckpoints,
 } from "./context";
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
@@ -40,6 +41,7 @@ export async function setUp(ctx: FlowContext): Promise<void> {
   const first = flows[0];
   if (!first) throw new Error("Job này không có luồng nào.");
   const cwd = await ctx.deps.directory(first.id);
+  if (!(await ctx.deps.checkpoints(cwd))) withoutCheckpoints(ctx);
   if (setup) {
     const builds = checks.groups.flatMap((group) => [...group.build, group.test]).map(commandText);
     await ctx.slots(() =>
@@ -169,8 +171,8 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
       for (const id of tested) await pass(ctx, id);
       continue;
     }
-    // Whoever is still unfinished may have broken the shared worktree.
-    const unfinished = boardOf(ctx).flows.filter((flow) => !ids.includes(flow.id) && flow.holdsFiles);
+    // Whoever else has code in the shared worktree may have broken it, also a flow of this batch that has to wait now.
+    const unfinished = boardOf(ctx).flows.filter((flow) => !tested.includes(flow.id) && flow.holdsFiles);
     const suspects = (list: readonly FlowState[]) => list.map((flow) => suspectOf(ctx, flow, root, group));
     const verdict = judge(failure.lines, suspects(flows), suspects(unfinished));
     if (verdict.failed.length === 0 && verdict.outside.length > 0) {

@@ -297,16 +297,19 @@ const CODE_RULES = [
 ];
 
 export function codePrompt(input: CodePromptInput): string {
-  const { flow, properties, minorConcerns, misfits, hasEarlierCode, moreFiles, cwd } = input;
+  const { properties, minorConcerns, misfits, hasEarlierCode, moreFiles, cwd } = input;
   if (moreFiles) {
     return `You may now also change ${moreFiles.join(", ")}. Finish the flow. The rules stay the same.`;
   }
+  // The model belongs to the flow too, but a coder who finds it among the files to change reports a contradiction.
+  const files = input.flow.contract?.files.filter((file) => !file.endsWith(`flows/${input.flow.id}/`)) ?? [];
+  const flow = { ...input.flow, ...(input.flow.contract ? { contract: { ...input.flow.contract, files } } : {}) };
   const root = flow.formal?.root;
   return join(
     "You code one small flow of a job. Its contract is agreed and locked.",
     flowContext(input),
     section("Contract", contractText(flow)),
-    section("Files you may change, relative to the target directory", list(flow.contract?.files ?? [])),
+    section("Files you may change, relative to the target directory", list(files)),
     properties.length > 0 &&
       section(
         "Proved model",

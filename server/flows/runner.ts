@@ -2,9 +2,9 @@
 import type { FlowBoard, FlowDifficulty, FlowState } from "../../shared/flows";
 import { assign, finalTests, joinGroup, setUp, testBatch } from "./checks";
 import { code, takeFiles } from "./code";
-import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, plansOf, sendBack, update } from "./context";
+import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, plansOf, release, sendBack, update } from "./context";
 import { draft, prove, review } from "./debate";
-import { flowsToCode, mayReview, nextBatch } from "./schedule";
+import { flowsToCode, flowsToRelease, mayReview, nextBatch } from "./schedule";
 
 const ANSWER_POLL_MS = 2_000;
 
@@ -174,7 +174,9 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       const start = takeFiles(ctx, id);
       beginFlow(id, () => code(ctx, id, start));
     }
-    if (!working.has("batch")) {
+    const waitsInVain = flowsToRelease(boardOf(ctx), plansOf(ctx));
+    if (!working.has("batch")) for (const { id } of waitsInVain.filter(idle)) beginFlow(id, () => release(ctx, id));
+    if (!working.has("batch") && waitsInVain.length === 0) {
       const batch = nextBatch(boardOf(ctx), plansOf(ctx)).filter(idle).map(({ id }) => id);
       if (batch.length > 0) startBatch(batch);
     }

@@ -62,6 +62,7 @@ Cố định cho mọi job, không có ô cài đặt:
 | Test contract lỗi | Cất code của luồng đó thành bản vá, trả file, đưa log về tranh luận. Luồng khác đi tiếp |
 | Lỗi biên dịch trong lượt test chung | Cất code của luồng gây lỗi, chạy lại các luồng còn lại |
 | Không rõ luồng nào gây lỗi | Chạy lại từng luồng một |
+| Luồng đã code giữ file mà luồng khác cần, trong khi luồng nó dựa vào chưa code | Cất code của nó, làm tiếp khi luồng kia code xong |
 | Luồng bị trả về quá số lần theo độ khó | Hỏi bạn, kèm log. Luồng khác vẫn chạy |
 | Contract đổi sau khi đã khoá | Chỉ test lại các luồng dùng contract đó |
 | Hai contract trái nhau | Chỉ mở lại các luồng liên quan |

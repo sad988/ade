@@ -43,9 +43,25 @@ export function allDependents(ids: readonly string[], board: FlowBoard, plans: P
   return found;
 }
 
+/** Everything a flow builds on, directly or not, that has no complete code yet. */
+function uncodedBase(flow: FlowState, board: FlowBoard, plans: Plans): FlowState[] {
+  return board.flows.filter((other) => !isCoded(other) && allDependents([other.id], board, plans).has(flow.id));
+}
+
 /** The Critic compares a draft with the contracts it builds on, so those come first. */
 export function mayReview(flow: FlowState, board: FlowBoard, plans: Plans): boolean {
   return flow.phase === "reviewing" && dependencies(flow, board, plans).every(isLocked);
+}
+
+/**
+ * A flow is coded against the contracts it builds on, also before their code exists. Not so when both change a file, when its
+ * code was put aside already, or when nothing can be put aside: it would hold up the very flow it waits for.
+ */
+function mayStartCode(flow: FlowState, board: FlowBoard, plans: Plans): boolean {
+  const base = uncodedBase(flow, board, plans);
+  if (base.length === 0) return true;
+  if (!board.checkpoints || flow.patches.length > 0) return false;
+  return !base.some((other) => tasksConflict(ownerOf(flow, plans), ownerOf(other, plans)));
 }
 
 /** Flows that may start coding now, the ones most others wait for first. No two of them share a file. */
@@ -56,6 +72,7 @@ export function flowsToCode(board: FlowBoard, plans: Plans): FlowState[] {
   const chosen: FlowState[] = [];
   const ready = board.flows.filter((flow) => flow.phase === "ready").sort((a, b) => waiting(b) - waiting(a));
   for (const flow of ready) {
+    if (!mayStartCode(flow, board, plans)) continue;
     const others = [...busy, ...chosen].filter((other) => other.id !== flow.id);
     if (others.some((other) => tasksConflict(ownerOf(flow, plans), ownerOf(other, plans)))) continue;
     chosen.push(flow);
@@ -63,17 +80,34 @@ export function flowsToCode(board: FlowBoard, plans: Plans): FlowState[] {
   return chosen;
 }
 
+/**
+ * Coded flows whose code must be put aside: it cannot work before the code it builds on, and until then it breaks the tests of
+ * others or holds a file another flow needs now. Waiting instead can be waiting in a circle.
+ */
+export function flowsToRelease(board: FlowBoard, plans: Plans): FlowState[] {
+  if (!board.checkpoints) return [];
+  return board.flows.filter((flow) => {
+    if (flow.phase !== "queued" || !flow.holdsFiles) return false;
+    if (uncodedBase(flow, board, plans).length === 0) return false;
+    return board.flows.some(
+      (other) =>
+        (other.phase === "queued" && other.blockedBy.includes(flow.id)) ||
+        (other.phase === "ready" && mayStartCode(other, board, plans) && tasksConflict(ownerOf(flow, plans), ownerOf(other, plans))),
+    );
+  });
+}
+
 /** Flows for the next test run: 2 or 3 that are coded, or a single one when nobody is coding. */
 export function nextBatch(board: FlowBoard, plans: Plans): FlowState[] {
   if (board.flows.some((flow) => flow.phase === "testing")) return [];
-  const byId = new Map(board.flows.map((flow) => [flow.id, flow]));
+  const mayTest = (flow: FlowState, asked: readonly FlowState[] = []): boolean => {
+    if (flow.phase !== "queued" || uncodedBase(flow, board, plans).length > 0) return false;
+    const seen = [...asked, flow];
+    // Code that broke an earlier run is out of the way once it was put aside, passed, or can be judged itself.
+    return board.flows.every((other) => !flow.blockedBy.includes(other.id) || !other.holdsFiles || seen.includes(other) || mayTest(other, seen));
+  };
   const testable = board.flows
-    .filter(
-      (flow) =>
-        flow.phase === "queued" &&
-        dependencies(flow, board, plans).every(isCoded) &&
-        flow.blockedBy.every((id) => !byId.has(id) || isCoded(byId.get(id)!)),
-    )
+    .filter((flow) => mayTest(flow))
     .sort((a, b) => a.since.localeCompare(b.since));
   if (testable.length >= MIN_BATCH_FLOWS) return testable.slice(0, MAX_BATCH_FLOWS);
   const coding = board.flows.some((flow) => flow.phase === "coding") || flowsToCode(board, plans).length > 0;

@@ -155,7 +155,7 @@ export async function putAside(ctx: FlowContext, id: string): Promise<void> {
   if (!flow.holdsFiles || !boardOf(ctx).checkpoints) return;
   const cwd = await ctx.deps.directory(id);
   const checkpoints = await ctx.deps.checkpoints(cwd);
-  if (!checkpoints) return;
+  if (!checkpoints) return withoutCheckpoints(ctx);
   try {
     const { targetCwd, files = [] } = ownerOf(flow, plansOf(ctx));
     // The model is nobody else's file, and a proof that still holds is kept.
@@ -170,12 +170,32 @@ export async function putAside(ctx: FlowContext, id: string): Promise<void> {
   }
 }
 
-/** From here on the code of a failed flow stays where it is and keeps its files locked. */
-export function stopCheckpoints(ctx: FlowContext, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
+/** Puts coded work aside until the code it builds on exists. */
+export async function release(ctx: FlowContext, id: string): Promise<void> {
+  await putAside(ctx, id);
+  if (flowOf(ctx, id).holdsFiles) return;
+  update(
+    ctx,
+    id,
+    (flow) => {
+      flow.phase = "ready";
+      flow.blockedBy = [];
+    },
+    "Cất code, đợi luồng nó dựa vào code xong rồi làm tiếp.",
+  );
+}
+
+/** Code in this folder is neither committed nor put aside. */
+export function withoutCheckpoints(ctx: FlowContext): void {
   ctx.deps.mutate((run) => {
     if (run.flows) run.flows.checkpoints = false;
   });
+}
+
+/** From here on the code of a failed flow stays where it is and keeps its files locked. */
+export function stopCheckpoints(ctx: FlowContext, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  withoutCheckpoints(ctx);
   ctx.deps.log("warn", `Không commit hoặc cất code theo từng luồng được: ${message}. Từ đây luồng lỗi giữ khoá file cho đến khi sửa xong.`);
 }
 
