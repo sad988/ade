@@ -56,7 +56,6 @@ describe("ProjectPrefsSchema", () => {
       ...BASE_PREF,
       debate: { maxDebateRounds: 4, specMode: "off" },
       execution: {
-        maxReviewCycles: 2,
         scalingMode: "auto",
         maxConcurrentTasks: 4,
         maxAutoConcurrency: 8,
@@ -126,7 +125,7 @@ describe("ProjectPrefsStore partial save", () => {
       rootPath: "/repo/demo",
       knowledgePaths: ["/docs/a"],
       debate: { maxDebateRounds: 5, specMode: "embedded" },
-      execution: { gatePolicy: "manual", maxReviewCycles: 3, deliveryMode: "commit" },
+      execution: { gatePolicy: "manual", maxConcurrentTasks: 3, deliveryMode: "commit" },
       docScan: { docMaxFiles: 40 },
       memory: { hindsightEnabled: false, hindsightAllowBankInit: true },
       models: { executor: { providerId: "devin/swe-2", provider: "devin", model: "swe-2" } },
@@ -142,7 +141,7 @@ describe("ProjectPrefsStore partial save", () => {
     });
     expect(after.knowledgePaths).toEqual(["/docs/b"]);
     expect(after.debate).toEqual({ maxDebateRounds: 5, specMode: "embedded" });
-    expect(after.execution).toEqual({ gatePolicy: "manual", maxReviewCycles: 3, deliveryMode: "commit" });
+    expect(after.execution).toEqual({ gatePolicy: "manual", maxConcurrentTasks: 3, deliveryMode: "commit" });
     expect(after.docScan).toEqual({ docMaxFiles: 40 });
     expect(after.memory?.hindsightEnabled).toBe(false);
     expect(after.memory?.hindsightAllowBankInit).toBe(true);
@@ -162,15 +161,15 @@ describe("ProjectPrefsStore partial save", () => {
       projectId: "prj_1",
       projectName: "demo",
       rootPath: "/repo/demo",
-      execution: { gatePolicy: "manual", maxReviewCycles: 3, deliveryMode: "commit" },
+      execution: { gatePolicy: "manual", maxConcurrentTasks: 3, deliveryMode: "commit" },
       memory: { hindsightEnabled: true, hindsightUrl: "http://h/", hindsightAllowBankInit: true },
     });
     const after = store.save({
       projectId: "prj_1",
-      execution: { maxReviewCycles: 1 },
+      execution: { maxConcurrentTasks: 1 },
       memory: { hindsightEnabled: false },
     });
-    expect(after.execution).toEqual({ gatePolicy: "manual", maxReviewCycles: 1, deliveryMode: "commit" });
+    expect(after.execution).toEqual({ gatePolicy: "manual", maxConcurrentTasks: 1, deliveryMode: "commit" });
     expect(after.memory).toMatchObject({
       hindsightEnabled: false,
       hindsightUrl: "http://h/",
@@ -233,7 +232,7 @@ describe("config-resolver", () => {
     const pref = ProjectPrefsSchema.parse({
       ...BASE_PREF,
       debate: { maxDebateRounds: 4, specMode: "off" },
-      execution: { maxReviewCycles: 1, scalingMode: "fixed", planFlow: "staged", speedMode: "fast", maxConcurrentTasks: 2, maxAutoConcurrency: 4, autoCreateWorktree: false, agentPermissionMode: "guarded" },
+      execution: { scalingMode: "fixed", maxConcurrentTasks: 2, maxAutoConcurrency: 4, autoCreateWorktree: false, agentPermissionMode: "guarded" },
       docScan: { docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 },
       memory: { enabled: false, hindsightEnabled: true, hindsightUrl: "http://h/", graphifyEnabled: true, graphifyUrl: "http://g/", scope: "execution_only" },
       models: {
@@ -246,10 +245,7 @@ describe("config-resolver", () => {
     expect(cfg).toMatchObject({
       maxDebateRounds: 4,
       specMode: "off",
-      maxReviewCycles: 1,
       scalingMode: "fixed",
-      planFlow: "staged",
-      speedMode: "fast",
       maxConcurrentTasks: 2,
       maxAutoConcurrency: 4,
       autoCreateWorktree: false,
@@ -274,64 +270,6 @@ describe("config-resolver", () => {
     for (const f of ["gatePolicy", "autoApprovePermissions", "autoGuardPermissions", "deliveryMode", "hindsightBankUrl", "hindsightAllowBankInit"]) {
       expect(cfg).not.toHaveProperty(f);
     }
-  });
-
-  it("planFlow: settings < project < template < job, absent stays absent", () => {
-    const base = { planFlow: "classic" } as RunConfig;
-    const project = projectPrefsToRunConfig(
-      ProjectPrefsSchema.parse({ ...BASE_PREF, execution: { planFlow: "staged" } }),
-    );
-    const flow = (layers: Parameters<typeof mergeProjectTemplateJobConfig>[0], from = base) =>
-      mergeRunConfig(from, mergeProjectTemplateJobConfig(layers)).planFlow;
-
-    expect(flow({})).toBe("classic");
-    expect(flow({ project })).toBe("staged");
-    expect(flow({ project, template: { planFlow: "classic" } })).toBe("classic");
-    expect(flow({ project, template: { planFlow: "classic" }, job: { planFlow: "staged" } })).toBe("staged");
-    // A project without the field keeps the global setting.
-    const unset = projectPrefsToRunConfig(ProjectPrefsSchema.parse(BASE_PREF));
-    expect(unset).not.toHaveProperty("planFlow");
-    expect(flow({ project: unset }, { planFlow: "staged" } as RunConfig)).toBe("staged");
-    // Runs created before the field existed do not gain it.
-    expect(mergeRunConfig({} as RunConfig, { maxDebateRounds: 2 })).not.toHaveProperty("planFlow");
-  });
-
-  it("speedMode: settings < project < template < job, absent stays absent", () => {
-    const base = { speedMode: "standard" } as RunConfig;
-    const project = projectPrefsToRunConfig(
-      ProjectPrefsSchema.parse({ ...BASE_PREF, execution: { speedMode: "fast" } }),
-    );
-    const speed = (layers: Parameters<typeof mergeProjectTemplateJobConfig>[0], from = base) =>
-      mergeRunConfig(from, mergeProjectTemplateJobConfig(layers)).speedMode;
-
-    expect(speed({})).toBe("standard");
-    expect(speed({ project })).toBe("fast");
-    expect(speed({ project, template: { speedMode: "standard" } })).toBe("standard");
-    expect(speed({ project, template: { speedMode: "standard" }, job: { speedMode: "fast" } })).toBe("fast");
-    const unset = projectPrefsToRunConfig(ProjectPrefsSchema.parse(BASE_PREF));
-    expect(unset).not.toHaveProperty("speedMode");
-    expect(speed({ project: unset }, { speedMode: "fast" } as RunConfig)).toBe("fast");
-    expect(mergeRunConfig({} as RunConfig, { maxDebateRounds: 2 })).not.toHaveProperty("speedMode");
-  });
-
-  it("a saved speedMode is cleared with null", async () => {
-    const store = new ProjectPrefsStore(path.join(await makeTmpDir(), "prefs.json"));
-    await store.init();
-    store.save({ ...BASE_PREF, execution: { speedMode: "fast", maxReviewCycles: 1 } });
-    expect(store.save({ projectId: "prj_1", execution: { maxReviewCycles: 2 } }).execution?.speedMode).toBe("fast");
-    const cleared = store.save({ projectId: "prj_1", execution: { speedMode: null } });
-    expect(cleared.execution).toEqual({ maxReviewCycles: 2 });
-    await store.flush();
-  });
-
-  it("a saved planFlow is cleared with null", async () => {
-    const store = new ProjectPrefsStore(path.join(await makeTmpDir(), "prefs.json"));
-    await store.init();
-    store.save({ ...BASE_PREF, execution: { planFlow: "staged", maxReviewCycles: 1 } });
-    expect(store.save({ projectId: "prj_1", execution: { maxReviewCycles: 2 } }).execution?.planFlow).toBe("staged");
-    const cleared = store.save({ projectId: "prj_1", execution: { planFlow: null } });
-    expect(cleared.execution).toEqual({ maxReviewCycles: 2 });
-    await store.flush();
   });
 
   it("resolveRoleProviderIds: job > template > project > global > auto", () => {
@@ -438,9 +376,9 @@ describe("formal conformance (formal/src/Lib.antt)", () => {
       onFinalTimeout: "auto_approve",
       finalAutoApproveIfGreen: true,
     } as const;
-    const nonGateJob = { maxDebateRounds: 1, maxReviewCycles: 0, docMaxFiles: 5 } as Partial<RunConfig>;
+    const nonGateJob = { maxDebateRounds: 1, maxConcurrentTasks: 1, docMaxFiles: 5 } as Partial<RunConfig>;
     const nonGateTemplate = { maxDebateRounds: 6, specMode: "off" } as Partial<RunConfig>;
-    const nonGateProject = { maxReviewCycles: 4, docMaxFiles: 90 } as Partial<RunConfig>;
+    const nonGateProject = { maxConcurrentTasks: 4, docMaxFiles: 90 } as Partial<RunConfig>;
 
     for (const p of ALL_POLICIES) {
       for (const source of ALL_SOURCES) {
@@ -460,7 +398,7 @@ describe("formal conformance (formal/src/Lib.antt)", () => {
         expect(configOverrides).not.toHaveProperty("onFinalTimeout");
         // non-gate precedence job > template > project
         expect(configOverrides.maxDebateRounds).toBe(1);
-        expect(configOverrides.maxReviewCycles).toBe(0);
+        expect(configOverrides.maxConcurrentTasks).toBe(1);
         expect(configOverrides.docMaxFiles).toBe(5);
         expect(configOverrides.specMode).toBe("off");
       }

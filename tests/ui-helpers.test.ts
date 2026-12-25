@@ -19,11 +19,11 @@ import type {
   WorkspaceTaskExecution,
   WorkspaceTaskPlan,
 } from "../shared/contracts";
+import { storedFlows } from "./support/fake-job";
 
 function makeConfig(overrides: Partial<RunConfig> = {}): RunConfig {
   return {
     maxDebateRounds: 3,
-    maxReviewCycles: 1,
     requirePlanApproval: true,
     requireFinalApproval: true,
     approvalTimeoutMinutes: 0,
@@ -32,7 +32,6 @@ function makeConfig(overrides: Partial<RunConfig> = {}): RunConfig {
     autoCreateWorktree: true,
     proposerProvider: "p",
     criticProvider: "p",
-    synthesizerProvider: "p",
     executorProvider: "p",
     reviewerProvider: "p",
     ...overrides,
@@ -69,7 +68,6 @@ function makeTask(id: string): WorkspaceTaskPlan {
     title: `Task ${id}`,
     description: "",
     targetCwd: "/tmp/x",
-    useWorktree: false,
     acceptanceCriteria: [],
     dependsOn: [],
   };
@@ -145,15 +143,19 @@ describe("withAlpha", () => {
 
 describe("run lanes", () => {
   it("maps every run status to exactly one lane", () => {
-    expect(runLaneOf("awaiting_plan_approval")).toBe("needs_action");
-    expect(runLaneOf("awaiting_final_approval")).toBe("needs_action");
-    expect(runLaneOf("queued")).toBe("active");
-    expect(runLaneOf("reading_docs")).toBe("active");
-    expect(runLaneOf("debating")).toBe("active");
-    expect(runLaneOf("executing")).toBe("active");
-    expect(runLaneOf("completed")).toBe("done");
-    expect(runLaneOf("failed")).toBe("stopped");
-    expect(runLaneOf("canceled")).toBe("stopped");
+    expect(runLaneOf({ status: "awaiting_plan_approval" })).toBe("needs_action");
+    expect(runLaneOf({ status: "awaiting_final_approval" })).toBe("needs_action");
+    expect(runLaneOf({ status: "queued" })).toBe("active");
+    expect(runLaneOf({ status: "reading_docs" })).toBe("active");
+    expect(runLaneOf({ status: "debating" })).toBe("active");
+    expect(runLaneOf({ status: "executing" })).toBe("active");
+    expect(runLaneOf({ status: "completed" })).toBe("done");
+    expect(runLaneOf({ status: "failed" })).toBe("stopped");
+    expect(runLaneOf({ status: "canceled" })).toBe("stopped");
+  });
+
+  it("puts a run with a question for the person among those that need action", () => {
+    expect(runLaneOf({ status: "executing", askingCount: 1 })).toBe("needs_action");
   });
 
   it("counts runs per lane", () => {
@@ -197,7 +199,7 @@ describe("pipelineStagesForRun", () => {
   it("marks every stage pending for a queued run with manual gates", () => {
     const run = makeRun({ status: "queued", intake: makeIntake("manual") });
     const stages = pipelineStagesForRun(run);
-    expect(stages.map((s) => s.id)).toEqual(["docs", "debate", "plan_gate", "execute", "final_gate"]);
+    expect(stages.map((s) => s.id)).toEqual(["docs", "debate", "plan_gate", "execute", "final_tests", "final_gate"]);
     expect(stages.every((s) => s.status === "pending")).toBe(true);
   });
 
@@ -255,7 +257,7 @@ describe("pipelineStagesForRun", () => {
   it("marks all required stages done for a completed run", () => {
     const run = makeRun({ status: "completed", intake: makeIntake("review_plan") });
     const stages = pipelineStagesForRun(run);
-    expect(stages.filter((s) => s.status === "done")).toHaveLength(5);
+    expect(stages.filter((s) => s.status === "done")).toHaveLength(6);
   });
 
   it("infers a mid-execution failure from executions", () => {
@@ -300,15 +302,21 @@ describe("pipelineStagesForRun", () => {
     expect(stage(run, "execute")).toBe("pending");
   });
 
-  it("marks the final gate failed when execution finished but the run failed", () => {
-    const run = makeRun({
-      status: "failed",
-      intake: makeIntake("manual"),
-      tasksPlan: [makeTask("task-1")],
-      executions: [makeExec("task-1", "completed")],
-      gateHistory: [makeGate("plan", "approved")],
-    });
-    expect(stage(run, "execute")).toBe("done");
-    expect(stage(run, "final_gate")).toBe("failed");
+  it("follows the final tests, and goes back to the flows when they find a failure", () => {
+    const at = (phase: "passed" | "drafting", final: "running" | "passed" | "fixing", status: RunStatus) =>
+      makeRun({
+        status,
+        intake: makeIntake("manual"),
+        executions: [makeExec("L1", phase === "passed" ? "completed" : "executing")],
+        gateHistory: [makeGate("plan", "approved")],
+        ...storedFlows([makeTask("L1")], phase, { final: { status: final, round: 1, steps: [], open: [] } }),
+      });
+    expect(stage(at("passed", "running", "executing"), "final_tests")).toBe("active");
+    expect(stage(at("drafting", "fixing", "executing"), "execute")).toBe("active");
+    expect(stage(at("drafting", "fixing", "executing"), "final_tests")).toBe("pending");
+    expect(stage(at("passed", "running", "canceled"), "final_tests")).toBe("canceled");
+    expect(stage(at("passed", "passed", "canceled"), "final_gate")).toBe("canceled");
+    const flows = pipelineStagesForRun(at("drafting", "fixing", "executing")).find(({ id }) => id === "execute");
+    expect(flows?.meta).toBe("0/1 đạt · 1 tranh luận");
   });
 });

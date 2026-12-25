@@ -102,7 +102,6 @@ export function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>):
 
   return {
     maxDebateRounds: overrides.maxDebateRounds ?? base.maxDebateRounds,
-    maxReviewCycles: overrides.maxReviewCycles ?? base.maxReviewCycles,
     requirePlanApproval: overrides.requirePlanApproval ?? base.requirePlanApproval,
     requireFinalApproval: overrides.requireFinalApproval ?? base.requireFinalApproval,
     approvalTimeoutMinutes: overrides.approvalTimeoutMinutes ?? base.approvalTimeoutMinutes,
@@ -111,7 +110,6 @@ export function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>):
     autoCreateWorktree: overrides.autoCreateWorktree ?? base.autoCreateWorktree,
     proposerProvider: overrides.proposerProvider ?? base.proposerProvider,
     criticProvider: overrides.criticProvider ?? base.criticProvider,
-    synthesizerProvider: overrides.synthesizerProvider ?? base.synthesizerProvider,
     executorProvider: overrides.executorProvider ?? base.executorProvider,
     reviewerProvider: overrides.reviewerProvider ?? base.reviewerProvider,
     ...(overrides.docMaxFiles !== undefined
@@ -148,16 +146,6 @@ export function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>):
       ? { specMode: overrides.specMode }
       : base.specMode !== undefined
         ? { specMode: base.specMode }
-        : {}),
-    ...(overrides.planFlow !== undefined
-      ? { planFlow: overrides.planFlow }
-      : base.planFlow !== undefined
-        ? { planFlow: base.planFlow }
-        : {}),
-    ...(overrides.speedMode !== undefined
-      ? { speedMode: overrides.speedMode }
-      : base.speedMode !== undefined
-        ? { speedMode: base.speedMode }
         : {}),
     ...(overrides.agentPermissionMode !== undefined
       ? { agentPermissionMode: overrides.agentPermissionMode }

@@ -64,7 +64,7 @@ describe("memory config resolution", () => {
 
 describe("buildAgentMcpServers", () => {
   it("returns hindsight+graphify for all roles when scope is all_roles", () => {
-    for (const role of ["proposer", "critic", "synthesizer", "executor", "reviewer"] as const) {
+    for (const role of ["proposer", "critic", "executor", "reviewer"] as const) {
       const servers = buildAgentMcpServers(baseMemory, role);
       expect(servers?.hindsight).toEqual({ type: "http", url: "http://localhost:8888/mcp/memory/" });
       expect(servers?.graphify).toEqual({ type: "http", url: "http://localhost:8889/mcp" });

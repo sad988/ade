@@ -1,13 +1,12 @@
+import { FlowBoardSchema } from "./flows";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   ForumPostSchema,
   ForumStateSchema,
   ScalingModeSchema,
-  TaskPartSchema,
 } from "./forum";
 import {
-  ConformanceModeSchema,
   FormalStateSchema,
   VerificationModeSchema,
 } from "./formal";
@@ -43,33 +42,20 @@ export const DebateVerdictSchema = z.enum([
 ]);
 export type DebateVerdict = z.infer<typeof DebateVerdictSchema>;
 
-/** Parts of a plan debated separately when `planFlow` is `staged`. */
-export const PlanPieceIdSchema = z.enum(["requirements", "formal", "tasks", "cross_check"]);
-export type PlanPieceId = z.infer<typeof PlanPieceIdSchema>;
-
-/** `fast`: one plan round, tasks in parallel in one shared worktree, one review of the whole job. */
-export const SpeedModeSchema = z.enum(["standard", "fast"]);
-export type SpeedMode = z.infer<typeof SpeedModeSchema>;
-
-export const PlanFlowSchema = z.enum(["classic", "staged"]);
-export type PlanFlow = z.infer<typeof PlanFlowSchema>;
-
 export const DebateMessageSchema = z.object({
   id: z.string(),
   round: z.number().int().positive(),
   role: DebateRoleSchema,
-  /** Plan part this turn belongs to (staged flow only). */
-  piece: PlanPieceIdSchema.optional(),
+  /** The flow this turn belongs to; absent while the job is being cut up. */
+  flowId: z.string().optional(),
   agentId: z.string().nullable(),
   provider: z.string(),
   title: z.string(),
   status: z.enum(["running", "completed", "failed"]),
   verdict: DebateVerdictSchema.optional(),
   summary: z.string(),
-  /** The agent's raw reply; a proposer reply may hold only an `<ade_patch>` delta. */
+  /** The agent's raw reply. */
   fullText: z.string(),
-  /** Complete proposal after merging (proposer/synthesizer); prefer it over `fullText`. */
-  mergedProposalText: z.string().optional(),
   createdAt: z.string(),
   finishedAt: z.string().optional(),
 });
@@ -82,16 +68,11 @@ export const WorkspaceTaskPlanSchema = z.object({
   description: z.string(),
   targetCwd: z.string(),
   targetWorkspaceId: z.string().optional(),
-  useWorktree: z.boolean(),
-  branchName: z.string().optional(),
   acceptanceCriteria: z.array(z.string()),
   dependsOn: z.array(z.string()),
-  parts: z.array(TaskPartSchema).max(6).optional(),
-  /** "formal": AnTT model + proofs task (prover); default "code". */
-  kind: z.enum(["code", "formal"]).optional(),
-  /** Spec requirement ids this task implements (used to link formal properties). */
+  /** Requirements of the specification this flow covers. */
   requirementIds: z.array(z.string()).optional(),
-  /** Fast mode: files, `dir/` prefixes or globs only this task may edit, relative to `targetCwd`. */
+  /** Files, `dir/` prefixes or globs this flow edits, relative to `targetCwd`. */
   files: z.array(z.string()).optional(),
 });
 
@@ -130,10 +111,6 @@ export const WorkspaceTaskExecutionSchema = z.object({
   lastReviewOutput: z.string().optional(),
   diffStat: z.string().optional(),
   diffFiles: z.array(z.string()).optional(),
-  partsTotal: z.number().int().nonnegative().optional(),
-  partsCompleted: z.number().int().nonnegative().optional(),
-  currentPartId: z.string().optional(),
-  openIssues: z.number().int().nonnegative().optional(),
   error: z.string().optional(),
   updatedAt: z.string(),
 });
@@ -261,7 +238,6 @@ export type {
 export const RoleSuggestionRoleSchema = z.enum([
   "proposer",
   "critic",
-  "synthesizer",
   "executor",
   "reviewer",
 ]);
@@ -412,7 +388,6 @@ export type RunIntake = z.infer<typeof RunIntakeSchema>;
 
 export const RunConfigSchema = z.object({
   maxDebateRounds: z.number().int().min(1).max(6),
-  maxReviewCycles: z.number().int().min(0).max(4),
   requirePlanApproval: z.boolean(),
   requireFinalApproval: z.boolean(),
   approvalTimeoutMinutes: z.number().int().min(0).max(120).default(5),
@@ -421,7 +396,6 @@ export const RunConfigSchema = z.object({
   autoCreateWorktree: z.boolean(),
   proposerProvider: z.string(),
   criticProvider: z.string(),
-  synthesizerProvider: z.string(),
   executorProvider: z.string(),
   reviewerProvider: z.string(),
   docMaxFiles: z.number().int().min(5).max(100).optional(),
@@ -431,81 +405,18 @@ export const RunConfigSchema = z.object({
   scalingMode: ScalingModeSchema.optional(),
   maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
   specMode: SpecModeSchema.optional(),
-  /** Absent means `classic`. */
-  planFlow: PlanFlowSchema.optional(),
-  /** Absent means `standard`. */
-  speedMode: SpeedModeSchema.optional(),
   agentPermissionMode: AgentPermissionModeSchema.optional(),
   memory: MemoryRunConfigSchema.optional(),
-  /** Final gate auto-approves when every task completed with an APPROVED review (otherwise waits, no timeout). */
+  /** Final gate auto-approves when every flow and the final tests passed (otherwise waits, no timeout). */
   finalAutoApproveIfGreen: z.boolean().optional(),
   verification: z
     .object({
       mode: VerificationModeSchema,
       maxProofAttempts: z.number().int().min(1).max(6).optional(),
-      conformanceMode: ConformanceModeSchema.optional(),
     })
     .optional(),
 });
 export type RunConfig = z.infer<typeof RunConfigSchema>;
-
-/** Non-blocking plan-review remark still open at consensus; carried to executor and reviewer. */
-export const MinorConcernSchema = z.object({
-  text: z.string(),
-  taskIds: z.array(z.string()).optional(),
-  requirementIds: z.array(z.string()).optional(),
-});
-export type MinorConcern = z.infer<typeof MinorConcernSchema>;
-
-export const PlanPieceSchema = z.object({
-  id: PlanPieceIdSchema,
-  status: z.enum(["pending", "drafting", "reviewing", "revising", "locked", "needs_reopen"]),
-  /** Rounds used since the part was last opened. */
-  round: z.number().int().nonnegative(),
-  /** Incremented each time the part is locked. */
-  version: z.number().int().nonnegative(),
-  lockedBy: z.enum(["consensus", "synthesizer"]).optional(),
-  openConcerns: z.array(z.string()),
-  minorConcerns: z.array(MinorConcernSchema),
-  /** While reopened: the only existing task/property ids that may change. Absent = all of them. */
-  reopenedIds: z.array(z.string()).optional(),
-});
-export type PlanPiece = z.infer<typeof PlanPieceSchema>;
-
-/** Why locked requirements are opened again. No requirement ids = could not tell which, open everything. */
-export const PlanReopenSchema = z.object({
-  by: z.enum(["formal", "tasks", "cross_check", "human"]),
-  requirementIds: z.array(z.string()),
-  reason: z.string(),
-});
-export type PlanReopen = z.infer<typeof PlanReopenSchema>;
-
-/** Progress of a staged plan debate; enough to resume only the unfinished parts after a restart. */
-export const PlanStagesSchema = z.object({
-  pieces: z.array(PlanPieceSchema),
-  /** Whole plan so far as `<ade_proposal>` text; parts not drafted yet are empty. */
-  draftText: z.string(),
-  /** A reopening that is not finished yet. */
-  pendingReopen: PlanReopenSchema.optional(),
-  /** Accepted requests of the later parts that have not been acted on yet. */
-  requestedReopens: z.array(PlanReopenSchema).optional(),
-  /** Automatic requirement reopenings used (limit 1 per run; human ones do not count). */
-  autoReopens: z.number().int().nonnegative(),
-  /** Automatic repairs of tasks/properties after a failed cross-check (limit 1 per run). */
-  crossRepairs: z.number().int().nonnegative(),
-  /** Problems left for the person at the plan gate. */
-  unresolved: z.array(z.string()),
-});
-export type PlanStages = z.infer<typeof PlanStagesSchema>;
-
-/** Fast mode: progress of the one review that covers the whole job. */
-export const FastReviewStateSchema = z.object({
-  status: z.enum(["reviewing", "fixing", "confirming", "approved", "changes_requested"]),
-  /** Problems not known to be solved yet. */
-  issues: z.array(z.string()),
-  updatedAt: z.string(),
-});
-export type FastReviewState = z.infer<typeof FastReviewStateSchema>;
 
 /** Phase timings of a run. Timestamps are ISO strings, durations are milliseconds. */
 export const RunTimingsSchema = z.object({
@@ -515,21 +426,11 @@ export const RunTimingsSchema = z.object({
   debateMs: z.number().optional(),
   proposerMs: z.number().optional(),
   criticMs: z.number().optional(),
-  synthesizerMs: z.number().optional(),
   planGateRequestedAt: z.string().optional(),
   planGateResolvedAt: z.string().optional(),
   planGateWaitMs: z.number().optional(),
-  proofStartedAt: z.string().optional(),
-  proofFinishedAt: z.string().optional(),
-  /** Time code tasks could not start because the AnTT proof task was running. */
-  proofWaitMs: z.number().optional(),
   firstCodeStartedAt: z.string().optional(),
   startToFirstCodeMs: z.number().optional(),
-  /** Fast mode: accumulated wall time of the parallel code phase and of the whole-job review. */
-  codeMs: z.number().optional(),
-  fastReviewMs: z.number().optional(),
-  /** Wall time per plan part (staged flow). `formal` and `tasks` overlap, so never add these up. */
-  pieceMs: z.partialRecord(PlanPieceIdSchema, z.number()).optional(),
 });
 export type RunTimings = z.infer<typeof RunTimingsSchema>;
 
@@ -554,8 +455,6 @@ export const AdeRunSchema = z.object({
   currentRound: z.number().int().nonnegative(),
   consensusReached: z.boolean(),
   debateMessages: z.array(DebateMessageSchema),
-  minorConcerns: z.array(MinorConcernSchema).optional(),
-  planStages: PlanStagesSchema.optional(),
   timings: RunTimingsSchema.optional(),
   agreedPlanSummary: z.string(),
   tasksPlan: z.array(WorkspaceTaskPlanSchema),
@@ -566,20 +465,6 @@ export const AdeRunSchema = z.object({
   forum: ForumStateSchema.default({ threads: [], posts: [] }),
   /** Formal verification state (AnTT model proofs); null when verification is off. */
   formal: FormalStateSchema.nullable().optional(),
-  /** AnTT spec gate (formalSpecGate): the formalizer's read-only pass that turns the approved
-   *  natural-language properties into holed `Spec.antt` statements before the plan gate. */
-  specGate: z
-    .object({
-      status: z.enum(["running", "ready", "failed", "skipped"]).optional(),
-      agentId: z.string().optional(),
-      attempts: z.number().int().nonnegative().default(0),
-      notice: z.string().optional(),
-      /** sha256 of the accepted Spec.antt source (tamper evidence for the plan gate). */
-      specHash: z.string().optional(),
-      /** The accepted Spec.antt source, shown in the plan gate as the 'AnTT statements'. */
-      specSource: z.string().optional(),
-    })
-    .optional(),
   /** Continuous Mode: where the job came from and its queue priority. */
   intake: RunIntakeSchema.optional(),
   /** Queue jobs: projects whose worktree workspaces are created when the run gets a slot. */
@@ -629,9 +514,8 @@ export const AdeRunSchema = z.object({
       }),
     )
     .optional(),
-  fastReview: FastReviewStateSchema.optional(),
-  /** Fast mode: the configured values its fixed settings replaced, for running the job again. */
-  configBeforeFast: RunConfigSchema.partial().optional(),
+  /** The flows of the job; set when it has been cut up. */
+  flows: FlowBoardSchema.optional(),
   /** Quality gate results (deslop / e2e / spec), one entry per evaluation. */
   gates: z.array(GateResultSchema).optional(),
   /** Stamped once the delivery step ran for a completed run (every deliveryMode); dependents may start. */
@@ -690,6 +574,8 @@ export const AdeRunSummarySchema = z.object({
   taskCount: z.number().int().nonnegative(),
   completedTaskCount: z.number().int().nonnegative(),
   hasPendingGate: z.boolean(),
+  /** Flows waiting for an answer from the person. */
+  askingCount: z.number().int().positive().optional(),
   sourceRunId: z.string().optional(),
   spec: SpecDocumentSchema.nullable().optional(),
   inputsUpdatedAt: z.string().optional(),

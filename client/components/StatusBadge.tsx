@@ -99,11 +99,11 @@ export function runStatusMeta(status: string): { label: string; tone: BadgeTone 
     case "reading_docs":
       return { label: "Đọc tài liệu", tone: "accent" };
     case "debating":
-      return { label: "Đang tranh luận", tone: "accent" };
+      return { label: "Phân tích & cắt luồng", tone: "accent" };
     case "awaiting_plan_approval":
-      return { label: "Chờ duyệt kế hoạch", tone: "warning" };
+      return { label: "Chờ duyệt luồng", tone: "warning" };
     case "executing":
-      return { label: "Đang thực thi", tone: "accent" };
+      return { label: "Đang làm các luồng", tone: "accent" };
     case "awaiting_final_approval":
       return { label: "Duyệt kết quả", tone: "warning" };
     case "completed":

@@ -36,6 +36,7 @@ import { relativeTime } from "../lib/queue-helpers";
 import { CreateTicketModal } from "./CreateTicketModal";
 import { MobileKanban } from "./mobile-kanban";
 import { useQueueState } from "./QueueView";
+import { askingLabel } from "../lib/run-board-helpers";
 import { StatusBadge, type BadgeTone } from "./StatusBadge";
 
 type Theme = PluginHostProps["theme"];
@@ -110,7 +111,7 @@ function RunCardBody({
   const smSize = theme.fontSize?.sm ?? 12;
   const project = runProjectLabel(run);
   const progress =
-    run.taskCount > 0 ? `${run.completedTaskCount}/${run.taskCount} tác vụ` : null;
+    run.taskCount > 0 ? `${run.completedTaskCount}/${run.taskCount} luồng` : null;
   return (
     <View style={{ gap: 6 }}>
       <Text
@@ -133,6 +134,7 @@ function RunCardBody({
             theme={theme}
           />
         ) : null}
+        {run.askingCount ? <StatusBadge label={askingLabel(run.askingCount)} tone="warning" theme={theme} /> : null}
         {queueBadges?.map((b) => (
           <StatusBadge key={b.label} label={b.label} tone={b.tone} theme={theme} />
         ))}

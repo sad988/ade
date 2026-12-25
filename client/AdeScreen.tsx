@@ -34,6 +34,7 @@ import {
   countRunsByLane,
   filterRuns,
   progressRatio,
+  askingLabel,
   runLaneOf,
   RUN_LANES,
   RUN_LANE_LABELS,
@@ -173,6 +174,7 @@ export function AdeScreen(props: PluginScreenProps) {
     return (
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, flexShrink: 1 }}>
         <StatusBadge label={position ? `${meta.label} #${position}` : meta.label} tone={meta.tone} theme={theme} />
+        {item.askingCount ? <StatusBadge label={askingLabel(item.askingCount)} tone="warning" theme={theme} /> : null}
         {item.intakeSource ? (
           <StatusBadge label={`P${item.priority ?? 5} · ${item.intakeSource.replace("_", " ")}`} theme={theme} />
         ) : null}
@@ -193,7 +195,7 @@ export function AdeScreen(props: PluginScreenProps) {
         <ProgressBar
           ratio={progressRatio(item.completedTaskCount, item.taskCount)}
           theme={theme}
-          color={laneColor(runLaneOf(item.status))}
+          color={laneColor(runLaneOf(item))}
           height={5}
         />
       </View>
@@ -203,7 +205,7 @@ export function AdeScreen(props: PluginScreenProps) {
     const rel = relativeTime(item.updatedAt);
     return (
       <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-        {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} tác vụ
+        {item.targetNames.join(", ")} · {item.completedTaskCount}/{item.taskCount} luồng
         {rel ? ` · ${rel}` : ""}
       </Text>
     );
@@ -302,7 +304,7 @@ export function AdeScreen(props: PluginScreenProps) {
 
   const renderRunCard = (item: AdeRunSummary) => {
     const isSelected = !isFormActive && selectedRunId === item.id;
-    const runLane = runLaneOf(item.status);
+    const runLane = runLaneOf(item);
     return (
       <Pressable
         key={item.id}
@@ -328,9 +330,6 @@ export function AdeScreen(props: PluginScreenProps) {
             }}
           >
             {renderRunBadges(item)}
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-              Vòng {item.currentRound}/{item.maxRounds}
-            </Text>
           </View>
           <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "600" }}>
             {item.title}
@@ -373,15 +372,13 @@ export function AdeScreen(props: PluginScreenProps) {
             theme={theme}
             dot
           />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            Vòng {item.currentRound}/{item.maxRounds}
-          </Text>
         </View>
         <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "600" }}>
           {item.title}
         </Text>
-        {item.intakeSource || item.formalTotal ? (
+        {item.intakeSource || item.formalTotal || item.askingCount ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {item.askingCount ? <StatusBadge label={askingLabel(item.askingCount)} tone="warning" theme={theme} /> : null}
             {item.intakeSource ? (
               <StatusBadge label={`P${item.priority ?? 5} · ${item.intakeSource.replace("_", " ")}`} theme={theme} />
             ) : null}
@@ -416,7 +413,7 @@ export function AdeScreen(props: PluginScreenProps) {
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: spacing.md }}>
         {RUN_LANES.map((l) => {
-          const laneRuns = visibleRuns.filter((r) => runLaneOf(r.status) === l);
+          const laneRuns = visibleRuns.filter((r) => runLaneOf(r) === l);
           const colors = toneColors(theme, LANE_TONE[l]);
           return (
             <View key={l} style={{ width: 260, gap: spacing.sm }}>

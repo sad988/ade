@@ -63,6 +63,7 @@ export function runsDirFor(filePath: string): string {
 
 export function toRunSummary(run: AdeRun): AdeRunSummary {
   const completedTaskCount = run.executions.filter((t) => t.status === "completed").length;
+  const asking = run.status === "executing" ? (run.flows?.flows.filter((flow) => flow.phase === "asking").length ?? 0) : 0;
   return {
     id: run.id,
     title: run.title,
@@ -78,6 +79,7 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
     taskCount: run.executions.length > 0 ? run.executions.length : run.tasksPlan.length,
     completedTaskCount,
     hasPendingGate: run.pendingGate !== null,
+    ...(asking > 0 ? { askingCount: asking } : {}),
     sourceRunId: run.sourceRunId,
     spec: run.spec ?? null,
     inputsUpdatedAt: run.inputsUpdatedAt,
@@ -392,7 +394,7 @@ export class AdeRunStore {
       ) {
         return run;
       }
-      if (run.specGate?.agentId === agentId) {
+      if (run.flows?.agentIds.includes(agentId)) {
         return run;
       }
     }

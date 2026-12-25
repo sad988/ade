@@ -1,0 +1,296 @@
+/** Everything ADE runs itself: the setup, the shared test runs of flows and the final tests. */
+import path from "node:path";
+import type { FlowCheckGroup, FlowCheckStep, FlowState } from "../../shared/flows";
+import {
+  askAgent,
+  boardOf,
+  type FlowContext,
+  flowOf,
+  planOf,
+  plansOf,
+  sendBack,
+  stopCheckpoints,
+  update,
+} from "./context";
+import type { CommandResult } from "./workspace/command";
+import { ownsFile } from "./workspace/files";
+import { baselineOf, excerpt, judge, newErrors, type Suspect } from "./judge";
+import { assignPrompt, setupPrompt } from "./prompts";
+import { type Assignment, parseAssignment } from "./replies";
+import { allDependents, ownerOf } from "./schedule";
+
+const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
+
+async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
+  const result = await ctx.deps.command(argv, {
+    cwd: path.join(root, step.cwd),
+    timeoutMs: step.timeoutMinutes * 60_000,
+    signal: ctx.signal,
+  });
+  if (ctx.signal.aborted) throw new Error("Run canceled.");
+  if (result.unavailable) throw new Error(`Không chạy được lệnh kiểm tra "${step.name}": ${commandText(step)}. ${result.output.slice(0, 500)}`);
+  return result;
+}
+
+const baselineKey = (group: FlowCheckGroup, index: number): string => `${group.id}/${index}`;
+
+/** Prepares the worktree and notes the build errors that are there before anybody codes. */
+export async function setUp(ctx: FlowContext): Promise<void> {
+  const { checks, setup, flows } = boardOf(ctx);
+  const first = flows[0];
+  if (!first) throw new Error("Job này không có luồng nào.");
+  const cwd = await ctx.deps.directory(first.id);
+  if (setup) {
+    const builds = checks.groups.flatMap((group) => [...group.build, group.test]).map(commandText);
+    await ctx.slots(() =>
+      ctx.deps.turn(
+        { role: "executor", flowId: null, label: "Chuẩn bị môi trường", prompt: () => setupPrompt({ cwd, setup, builds }) },
+        ctx.signal,
+      ),
+    );
+  }
+  // Better now than after an hour of work.
+  for (const step of [...checks.groups.flatMap((group) => [...group.build, group.test]), ...checks.final]) {
+    if (await ctx.deps.programExists(step.argv[0]!, path.join(cwd, step.cwd))) continue;
+    throw new Error(`Máy này không có chương trình của lệnh kiểm tra "${step.name}": ${commandText(step)}`);
+  }
+  const baseline: Record<string, string[]> = {};
+  for (const group of checks.groups) {
+    const root = await ctx.deps.directory(group.flows.find((id) => flows.some((flow) => flow.id === id)) ?? first.id);
+    for (const [index, step] of group.build.entries()) {
+      const result = await run(ctx, root, step);
+      if (result.ok) continue;
+      baseline[baselineKey(group, index)] = baselineOf(result.output);
+      ctx.deps.log("warn", `"${step.name}" đã có lỗi từ trước khi code; chỉ lỗi mới được tính cho luồng.`);
+    }
+  }
+  ctx.deps.mutate((r) => {
+    if (!r.flows) return;
+    r.flows.baseline = baseline;
+    r.flows.setupDone = true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Contract tests
+// ---------------------------------------------------------------------------
+
+function suspectOf(ctx: FlowContext, flow: FlowState, root: string, group: FlowCheckGroup): Suspect {
+  const owner = ownerOf(flow, plansOf(ctx));
+  const bases = [...new Set([root, ...[...group.build, group.test].map((step) => path.join(root, step.cwd))])];
+  return {
+    id: flow.id,
+    tests: flow.contract?.tests.map(({ selector }) => selector) ?? [],
+    owns: (file) => bases.some((base) => ownsFile(owner, root, path.resolve(base, file))),
+  };
+}
+
+export function testArguments(group: FlowCheckGroup, selectors: readonly string[]): string[] {
+  const tests = [...new Set(selectors)];
+  return group.test.argv.flatMap((arg) => {
+    if (!arg.includes("{tests}")) return [arg];
+    if (group.testJoin === undefined && arg === "{tests}") return tests;
+    return [arg.replace("{tests}", tests.join(group.testJoin ?? " "))];
+  });
+}
+
+/** Output and error lines of the first command that failed; null when everything passed. */
+async function firstFailure(
+  ctx: FlowContext,
+  root: string,
+  group: FlowCheckGroup,
+  flows: readonly FlowState[],
+): Promise<{ text: string; lines: string[] } | null> {
+  const report = (step: FlowCheckStep, output: string, lines: string[]) => ({ text: `$ ${commandText(step)}\n${excerpt(output)}`, lines });
+  for (const [index, step] of group.build.entries()) {
+    const result = await run(ctx, root, step);
+    if (result.ok) continue;
+    const baseline = boardOf(ctx).baseline[baselineKey(group, index)] ?? [];
+    const lines = newErrors(result.output, baseline);
+    // Without any error line the reason is unknown, unless the build failed like that before.
+    if (lines.length > 0 || baseline.length === 0) return report(step, lines.join("\n") || result.output, lines);
+  }
+  const argv = testArguments(group, flows.flatMap((flow) => flow.contract?.tests.map(({ selector }) => selector) ?? []));
+  const result = await run(ctx, root, group.test, argv);
+  return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []));
+}
+
+async function pass(ctx: FlowContext, id: string): Promise<void> {
+  const flow = flowOf(ctx, id);
+  if (flow.recall) return sendBack(ctx, id, flow.recall, { why: "Contract trái với luồng khác" });
+  let commits: FlowState["commits"] = [];
+  if (flow.holdsFiles && boardOf(ctx).checkpoints) {
+    try {
+      const checkpoints = await ctx.deps.checkpoints(await ctx.deps.directory(id));
+      if (checkpoints) commits = await checkpoints.commit(ownerOf(flow, plansOf(ctx)), ctx.deps.commitMessage(id));
+    } catch (error) {
+      stopCheckpoints(ctx, error);
+    }
+  }
+  update(
+    ctx,
+    id,
+    (f) => {
+      f.phase = "passed";
+      f.holdsFiles = false;
+      f.blockedBy = [];
+      f.commits.push(...commits);
+      delete f.evidence;
+      for (const property of f.formal?.properties ?? []) {
+        const tests = f.contract!.tests.filter(({ covers }) => covers.some((name) => name.toUpperCase() === property.id.toUpperCase()));
+        property.conformance = "property_tested";
+        property.conformanceEvidence = tests.map(({ selector }) => selector);
+      }
+    },
+    `Test contract đạt${commits.length > 0 ? `, commit ${commits.map(({ sha }) => sha.slice(0, 7)).join(", ")}` : ""}. Đợi test cuối.`,
+  );
+}
+
+const requeue = (ctx: FlowContext, id: string, blockedBy: readonly string[], why: string): void =>
+  update(
+    ctx,
+    id,
+    (flow) => {
+      flow.phase = "queued";
+      flow.blockedBy = [...blockedBy];
+    },
+    why,
+  );
+
+/** Tests the flows of one group until each of them passed, went back or waits for another flow. */
+async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly string[]): Promise<string[]> {
+  const root = await ctx.deps.directory(ids[0]!);
+  const failed: string[] = [];
+  let runs: string[][] = [[...ids]];
+  for (let tested = runs.shift(); tested; tested = runs.shift()) {
+    const flows = tested.map((id) => flowOf(ctx, id));
+    const failure = await firstFailure(ctx, root, group, flows);
+    if (!failure) {
+      for (const id of tested) await pass(ctx, id);
+      continue;
+    }
+    // Whoever is still unfinished may have broken the shared worktree.
+    const unfinished = boardOf(ctx).flows.filter((flow) => !ids.includes(flow.id) && flow.holdsFiles);
+    const suspects = (list: readonly FlowState[]) => list.map((flow) => suspectOf(ctx, flow, root, group));
+    const verdict = judge(failure.lines, suspects(flows), suspects(unfinished));
+    if (verdict.failed.length === 0 && verdict.outside.length > 0) {
+      for (const id of tested) requeue(ctx, id, verdict.outside, `Code dở của ${verdict.outside.join(", ")} làm hỏng lượt test, đợi luồng đó xong rồi test lại.`);
+      continue;
+    }
+    if (verdict.failed.length === 0 && tested.length > 1) {
+      ctx.deps.log("info", `Không rõ luồng nào gây lỗi trong lượt test ${tested.join(" + ")}, test lại từng luồng.`);
+      runs = [...tested.map((id) => [id]), ...runs];
+      continue;
+    }
+    const guilty = verdict.failed.length > 0 ? verdict.failed : tested;
+    failed.push(...guilty);
+    for (const id of guilty) {
+      await sendBack(ctx, id, `The contract tests failed.\n\n${failure.text}`, { why: "Test contract lỗi" });
+    }
+    const needed = allDependents(guilty, boardOf(ctx), plansOf(ctx));
+    const stuck = guilty.filter((id) => flowOf(ctx, id).holdsFiles);
+    const again: string[] = [];
+    for (const id of tested.filter((other) => !guilty.includes(other))) {
+      if (needed.has(id) || stuck.length > 0) requeue(ctx, id, guilty, `Đợi ${guilty.join(", ")} sửa xong rồi test lại.`);
+      else again.push(id);
+    }
+    if (again.length > 0) runs.unshift(again);
+  }
+  return failed;
+}
+
+export async function testBatch(ctx: FlowContext, batchId: string, ids: readonly string[]): Promise<void> {
+  const { checks } = boardOf(ctx);
+  const groups = checks.groups
+    .map((group) => ({ group, ids: ids.filter((id) => group.flows.includes(id)) }))
+    .filter((entry) => entry.ids.length > 0);
+  // Different tools (Maven, Vitest) do not disturb each other.
+  const failed = await Promise.all(groups.map((entry) => testGroup(ctx, entry.group, entry.ids)));
+  ctx.deps.mutate((r) => {
+    const batch = r.flows?.batches.find((candidate) => candidate.id === batchId);
+    if (!batch) return;
+    batch.finishedAt = ctx.deps.now();
+    batch.failedIds = failed.flat();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Final tests
+// ---------------------------------------------------------------------------
+
+export async function assign(ctx: FlowContext, kind: "note" | "tests", problems: string): Promise<Assignment> {
+  const { flows } = boardOf(ctx);
+  const cwd = await ctx.deps.directory(flows[0]!.id);
+  return askAgent(
+    ctx,
+    {
+      role: "reviewer",
+      flowId: null,
+      label: kind === "tests" ? "Tìm luồng gây lỗi" : "Chia góp ý theo luồng",
+      prompt: () => assignPrompt({ board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind }),
+    },
+    (raw) => parseAssignment(raw, flows.map(({ id }) => id)),
+  );
+}
+
+/** Runs every final command, then sends each failure to the flow that caused it. */
+export async function finalTests(ctx: FlowContext): Promise<void> {
+  const { checks, final: earlier, flows } = boardOf(ctx);
+  const root = await ctx.deps.directory(flows[0]!.id);
+  ctx.deps.mutate((r) => {
+    r.flows!.final = {
+      status: "running",
+      round: (earlier?.round ?? 0) + 1,
+      steps: checks.final.map(({ name }) => ({ name, status: "pending" })),
+      open: [],
+    };
+  });
+  ctx.deps.log("info", `Mọi luồng đã đạt. Bắt đầu test cuối: ${checks.final.map(({ name }) => name).join(", ")}.`);
+  const setStep = (index: number, change: { status: "running" | "passed" | "failed"; durationMs?: number }) =>
+    ctx.deps.mutate((r) => {
+      Object.assign(r.flows!.final!.steps[index]!, change);
+    });
+
+  const failures: string[] = [];
+  for (const [index, step] of checks.final.entries()) {
+    setStep(index, { status: "running" });
+    // All of them, also after a failure: one round of fixing should see every problem.
+    const result = await run(ctx, root, step);
+    setStep(index, { status: result.ok ? "passed" : "failed", durationMs: result.durationMs });
+    if (!result.ok) failures.push(`### ${step.name}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
+  }
+  failures.push(...(await ctx.deps.qualityGates(ctx.signal)));
+  if (failures.length === 0) {
+    ctx.deps.mutate((r) => {
+      r.flows!.final!.status = "passed";
+    });
+    ctx.deps.log("info", "Test cuối đạt hết.");
+    return;
+  }
+
+  const { flows: guilty, open } = await assign(ctx, "tests", failures.join("\n\n")).catch((error: unknown) => {
+    if (ctx.signal.aborted) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`] };
+  });
+  ctx.deps.mutate((r) => {
+    r.flows!.final!.status = guilty.length > 0 ? "fixing" : "failed";
+    r.flows!.final!.open = open;
+  });
+  for (const id of new Set(guilty.map((entry) => entry.id))) {
+    const reasons = guilty.filter((entry) => entry.id === id).map(({ reason }) => reason);
+    await sendBack(ctx, id, `The final tests of the whole job failed because of this flow:\n${reasons.join("\n\n")}`, { why: "Test cuối lỗi" });
+  }
+}
+
+/** The group a flow added later is tested with: the one whose directory holds its files. */
+export function joinGroup(ctx: FlowContext, id: string): void {
+  const files = [...(flowOf(ctx, id).contract?.files ?? []), ...(planOf(ctx, id).files ?? [])];
+  ctx.deps.mutate((r) => {
+    const groups = r.flows!.checks.groups;
+    if (groups.some((group) => group.flows.includes(id))) return;
+    const depth = (group: FlowCheckGroup) => (files.some((file) => file.startsWith(group.test.cwd)) ? group.test.cwd.length : -1);
+    const best = [...groups].sort((a, b) => depth(b) - depth(a))[0];
+    best?.flows.push(id);
+  });
+}

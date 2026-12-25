@@ -4,13 +4,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server";
 import { AdeDebateEngine } from "../server/debate-engine";
-import { normalizeTaskList, parseProposalOutput } from "../server/debate-parser";
 import { formatContextBrief } from "../server/docs-reader";
 import { registerAdeHooks } from "../server/hooks";
 import { pickModeForRole, resolveRoleLaunches } from "../server/provider-selector";
 import { AdeRunStore, toRunSummary } from "../server/store";
 import {
   AdeRunSchema,
+  cancelRunRpc,
   createRunRpc,
   firstExecutionTarget,
   isExecutionTarget,
@@ -21,6 +21,7 @@ import {
   type WorkspaceTargetInput,
 } from "../shared/contracts";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
+import { fakeCommands, fakeJobReply } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
 
@@ -52,8 +53,8 @@ function makeSettingsPlugin(overrides: Partial<AdeSettings> = {}) {
 
 function makeFakePaseo(wsDir: string, options?: {
   modes?: { id: string; label: string; isUnattended?: boolean }[];
-  onRunTask?: (title: string) => Promise<string>;
 }) {
+  const reply = fakeJobReply({});
   const modes = options?.modes ?? [
     { id: "plan", label: "Plan" },
     { id: "accept-edits", label: "Accept Edits" },
@@ -98,32 +99,8 @@ function makeFakePaseo(wsDir: string, options?: {
               const title = opts.title ?? "agent";
               return {
                 id: `agt_${Math.random().toString(36).slice(2, 8)}`,
-                async run() {
-                  if (title.includes("Proposer")) {
-                    return {
-                      status: "idle" as const,
-                      final: null,
-                      error: null,
-                      lastMessage: `<ade_proposal>{"summary":"Plan OK","tasks":[{"id":"t1","title":"Run step","description":"Work","targetCwd":${JSON.stringify(wsDir)},"useWorktree":false,"acceptanceCriteria":["Done"],"dependsOn":[]}]}</ade_proposal>`,
-                    };
-                  }
-                  if (title.includes("Critic")) {
-                    return {
-                      status: "idle" as const,
-                      final: null,
-                      error: null,
-                      lastMessage: `<ade_critic>{"verdict":"CONSENSUS","summary":"OK","concerns":[],"suggestions":[]}</ade_critic>`,
-                    };
-                  }
-                  const text = options?.onRunTask
-                    ? await options.onRunTask(title)
-                    : "Executed cleanly.";
-                  return {
-                    status: "idle" as const,
-                    final: null,
-                    error: null,
-                    lastMessage: text,
-                  };
+                async run(prompt: string) {
+                  return { status: "idle" as const, final: null, error: null, lastMessage: await reply(title, prompt) };
                 },
                 async waitForFinish() {
                   return { status: "idle" as const, final: null, error: null, lastMessage: "" };
@@ -170,7 +147,6 @@ function makeBaseRun(overrides: Partial<AdeRun> = {}): AdeRun {
     referenceUrls: ["https://example.com/spec"],
     config: {
       maxDebateRounds: 3,
-      maxReviewCycles: 2,
       requirePlanApproval: true,
       requireFinalApproval: true,
       approvalTimeoutMinutes: 5,
@@ -179,7 +155,6 @@ function makeBaseRun(overrides: Partial<AdeRun> = {}): AdeRun {
       autoCreateWorktree: true,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
     },
@@ -221,7 +196,6 @@ function makeBaseRun(overrides: Partial<AdeRun> = {}): AdeRun {
         description: "Do work",
         targetCwd: "/tmp/repo-a",
         targetWorkspaceId: "wks_full_1",
-        useWorktree: false,
         acceptanceCriteria: ["Pass"],
         dependsOn: [],
       },
@@ -281,13 +255,11 @@ describe("settings v4 & contracts foundation", () => {
   it("validates RunConfigSchema with all new override fields and rejects maxConcurrentTasks=0", () => {
     const valid = RunConfigSchema.parse({
       maxDebateRounds: 2,
-      maxReviewCycles: 1,
       requirePlanApproval: true,
       requireFinalApproval: false,
       autoCreateWorktree: true,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
       docMaxFiles: 50,
@@ -339,13 +311,11 @@ describe("settings v4 & contracts foundation", () => {
       referenceUrls: [],
       config: {
         maxDebateRounds: 3,
-        maxReviewCycles: 2,
         requirePlanApproval: true,
         requireFinalApproval: true,
         autoCreateWorktree: true,
         proposerProvider: "auto",
         criticProvider: "auto",
-        synthesizerProvider: "auto",
         executorProvider: "auto",
         reviewerProvider: "auto",
       },
@@ -463,10 +433,7 @@ describe("provider-selector permission modes", () => {
     expect(pickModeForRole("proposer", modesWithUnattended, "autonomous")).toBe("plan");
     expect(pickModeForRole("critic", modesWithUnattended, "guarded")).toBe("plan");
     expect(pickModeForRole("reviewer", modesWithoutPlan, "autonomous")).toBe("yolo");
-    expect(pickModeForRole("synthesizer", modesLegacyExecutor, "autonomous")).toBeUndefined();
-    // The spec-gate formalizer is read-only like the debate roles.
-    expect(pickModeForRole("formalizer", modesWithUnattended, "autonomous")).toBe("plan");
-    expect(pickModeForRole("formalizer", modesWithUnattended, "provider_default")).toBeUndefined();
+    expect(pickModeForRole("proposer", modesLegacyExecutor, "autonomous")).toBeUndefined();
 
     expect(pickModeForRole("executor", modesWithUnattended, "autonomous")).toBe("yolo");
     expect(pickModeForRole("executor", modesWithUnattended, "guarded")).toBe("yolo");
@@ -481,7 +448,6 @@ describe("provider-selector permission modes", () => {
       {
         proposer: "auto",
         critic: "auto",
-        synthesizer: "auto",
         executor: "auto",
         reviewer: "auto",
       },
@@ -489,43 +455,6 @@ describe("provider-selector permission modes", () => {
     );
     expect(launches.proposer.modeId).toBeUndefined();
     expect(launches.executor.modeId).toBeUndefined();
-  });
-});
-
-describe("debate-parser docs_only filtering", () => {
-  it("filters docs_only targets in normalizeTaskList and falls back to first execution target", () => {
-    const targets: WorkspaceTargetInput[] = [
-      {
-        workspaceId: "wks_docs",
-        cwd: "/tmp/docs-only",
-        name: "docs",
-        projectName: "docs-proj",
-        isGit: false,
-        targetRole: "docs_only",
-      },
-      {
-        workspaceId: "wks_app",
-        cwd: "/tmp/app",
-        name: "main",
-        projectName: "app-proj",
-        isGit: true,
-        targetRole: "full",
-      },
-    ];
-
-    const parsed = parseProposalOutput(
-      `<ade_proposal>{"summary":"Plan","tasks":[{"id":"t1","title":"Illegal docs write","description":"Edit docs_only","targetCwd":"/tmp/docs-only","targetWorkspaceId":"wks_docs","acceptanceCriteria":["OK"],"dependsOn":[]}]}</ade_proposal>`,
-      targets,
-      true,
-      "runslug",
-    );
-
-    expect(parsed.tasks[0]?.targetWorkspaceId).toBe("wks_app");
-    expect(parsed.tasks[0]?.targetCwd).toBe("/tmp/app");
-    expect(parsed.tasks[0]?.useWorktree).toBe(true);
-
-    const emptyTasks = normalizeTaskList([], targets, true, "runslug");
-    expect(emptyTasks[0]?.targetWorkspaceId).toBe("wks_app");
   });
 });
 
@@ -816,7 +745,7 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
   });
 });
 
-describe("debate-engine validation, worker pool, knowledgePaths, and updateRun", () => {
+describe("debate-engine validation, knowledgePaths, and updateRun", () => {
   it("validates goal, execution-eligible targets, primaryWorkspaceId, specSeed, sourceRunId, and knowledgePaths union", async () => {
     const tmpDir = await makeTmpDir();
     const wsA = path.join(tmpDir, "ws-a");
@@ -833,6 +762,7 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
     const store = new AdeRunStore(path.join(tmpDir, "runs.json"));
     await store.init();
     const engine = new AdeDebateEngine({
+      job: fakeCommands(),
       paseo: makeFakePaseo(wsB) as never,
       store,
       settings: makeSettingsPlugin({ knowledgePaths: [kbGlobal] }),
@@ -906,7 +836,6 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
         configOverrides: {
           requirePlanApproval: false,
           requireFinalApproval: false,
-          maxReviewCycles: 0,
         },
       });
       expect(runWithoutSpec.debateWorkspaceId).toBe("wks_full");
@@ -925,7 +854,6 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
         configOverrides: {
           requirePlanApproval: false,
           requireFinalApproval: false,
-          maxReviewCycles: 0,
         },
       });
       expect(runWithSpec.spec?.title).toBe("API Spec");
@@ -950,343 +878,6 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
     } finally {
       engine.dispose();
       await new Promise((r) => setTimeout(r, 20));
-      await store.flush();
-    }
-  });
-
-  it("uses bounded worker pool in runWorkspaceExecutions without wave stalls", async () => {
-    const tmpDir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(tmpDir, "runs.json"));
-    await store.init();
-
-    let inFlight = 0;
-    let maxObservedInFlight = 0;
-    const startedOrder: string[] = [];
-
-    const run = makeBaseRun({
-      id: "run_pool",
-      status: "executing",
-      targets: [
-        {
-          workspaceId: "wks_1",
-          cwd: tmpDir,
-          name: "main",
-          projectName: "pool",
-          isGit: false,
-          targetRole: "full",
-        },
-      ],
-      config: {
-        ...makeBaseRun().config,
-        maxReviewCycles: 0,
-        maxConcurrentTasks: 2,
-      },
-      tasksPlan: [
-        {
-          id: "t1",
-          title: "Fast 1",
-          description: "fast",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-        {
-          id: "t2",
-          title: "Slow 2",
-          description: "slow",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-        {
-          id: "t3",
-          title: "After Fast 1",
-          description: "after t1",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: ["t1"],
-        },
-        {
-          id: "t4",
-          title: "Independent 4",
-          description: "indep",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-      ],
-      executions: [],
-    });
-    store.upsert(run);
-
-    const engine = new AdeDebateEngine({
-      paseo: makeFakePaseo(tmpDir, {
-        onRunTask: async (title) => {
-          inFlight += 1;
-          maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
-          startedOrder.push(title);
-          const delayMs = title.includes("Slow 2") ? 80 : 15;
-          await new Promise((r) => setTimeout(r, delayMs));
-          inFlight -= 1;
-          return `Done ${title}`;
-        },
-      }) as never,
-      store,
-      settings: makeSettingsPlugin({ defaultMaxConcurrentTasks: 2 }),
-      notifications: { async send() { return { status: "sent" as const }; } } as never,
-    });
-
-    try {
-      await (engine as unknown as {
-        runWorkspaceExecutions: (...args: unknown[]) => Promise<void>;
-      }).runWorkspaceExecutions(
-        "run_pool",
-        {
-          proposer: { providerModel: "antigravity/gemini-4-hydrogen" },
-          critic: { providerModel: "antigravity/gemini-4-hydrogen" },
-          synthesizer: { providerModel: "antigravity/gemini-4-hydrogen" },
-          executor: { providerModel: "antigravity/gemini-4-hydrogen" },
-          reviewer: { providerModel: "antigravity/gemini-4-hydrogen" },
-        },
-        { enabled: false, hindsightEnabled: false, hindsightUrl: "", graphifyEnabled: false, graphifyUrl: "", scope: "all_roles" },
-        undefined,
-        new AbortController().signal,
-      );
-
-      expect(maxObservedInFlight).toBe(2);
-      const after = store.get("run_pool")!;
-      expect(after.executions).toHaveLength(4);
-      expect(after.executions.every((e) => e.status === "completed")).toBe(true);
-      expect(startedOrder.length).toBe(4);
-    } finally {
-      engine.dispose();
-      await store.flush();
-    }
-  });
-
-  it("treats absent/falsy concurrency limit as unbounded and handles empty tasks without stalling", async () => {
-    const tmpDir = await makeTmpDir();
-    const store = new AdeRunStore(path.join(tmpDir, "runs.json"));
-    await store.init();
-
-    let inFlight = 0;
-    let maxObservedInFlight = 0;
-
-    const run = makeBaseRun({
-      id: "run_unbounded",
-      status: "executing",
-      targets: [
-        {
-          workspaceId: "wks_1",
-          cwd: tmpDir,
-          name: "main",
-          projectName: "pool",
-          isGit: false,
-          targetRole: "full",
-        },
-      ],
-      config: {
-        ...makeBaseRun().config,
-        maxReviewCycles: 0,
-      },
-      tasksPlan: [
-        {
-          id: "t1",
-          title: "U1",
-          description: "u1",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-        {
-          id: "t2",
-          title: "U2",
-          description: "u2",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-        {
-          id: "t3",
-          title: "U3",
-          description: "u3",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-        {
-          id: "t4",
-          title: "U4",
-          description: "u4",
-          targetCwd: tmpDir,
-          targetWorkspaceId: "wks_1",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-      ],
-      executions: [],
-    });
-    store.upsert(run);
-
-    const engine = new AdeDebateEngine({
-      paseo: makeFakePaseo(tmpDir, {
-        onRunTask: async () => {
-          inFlight += 1;
-          maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
-          await new Promise((r) => setTimeout(r, 25));
-          inFlight -= 1;
-          return "Done";
-        },
-      }) as never,
-      store,
-      settings: {
-        async read() {
-          return {
-            status: "error" as const,
-            revision: "0",
-            error: "unavailable",
-          } as never;
-        },
-        subscribe() {
-          return () => {};
-        },
-      } as never,
-      notifications: { async send() { return { status: "sent" as const }; } } as never,
-    });
-
-    try {
-      await (engine as unknown as {
-        runWorkspaceExecutions: (...args: unknown[]) => Promise<void>;
-      }).runWorkspaceExecutions(
-        "run_unbounded",
-        {
-          proposer: { providerModel: "antigravity/gemini-4-hydrogen" },
-          critic: { providerModel: "antigravity/gemini-4-hydrogen" },
-          synthesizer: { providerModel: "antigravity/gemini-4-hydrogen" },
-          executor: { providerModel: "antigravity/gemini-4-hydrogen" },
-          reviewer: { providerModel: "antigravity/gemini-4-hydrogen" },
-        },
-        { enabled: false, hindsightEnabled: false, hindsightUrl: "", graphifyEnabled: false, graphifyUrl: "", scope: "all_roles" },
-        undefined,
-        new AbortController().signal,
-      );
-
-      expect(maxObservedInFlight).toBe(4);
-    } finally {
-      engine.dispose();
-      await store.flush();
-    }
-  });
-
-  it("never executes in a docs_only target even if a tasksPlan entry references it", async () => {
-    const tmpDir = await makeTmpDir();
-    const docsDir = path.join(tmpDir, "docs-only");
-    const execDir = path.join(tmpDir, "exec-full");
-    await mkdir(docsDir, { recursive: true });
-    await mkdir(execDir, { recursive: true });
-
-    const store = new AdeRunStore(path.join(tmpDir, "runs.json"));
-    await store.init();
-
-    const usedWorkspaceIds: string[] = [];
-    const basePaseo = makeFakePaseo(execDir);
-    const wrappedPaseo = {
-      ...basePaseo,
-      workspaces: {
-        ref(id: string) {
-          usedWorkspaceIds.push(id);
-          return basePaseo.workspaces.ref(id);
-        },
-      },
-    };
-
-    const run = makeBaseRun({
-      id: "run_docs_only_exec_guard",
-      status: "executing",
-      targets: [
-        {
-          workspaceId: "wks_docs_only",
-          cwd: docsDir,
-          name: "docs",
-          projectName: "docs",
-          isGit: false,
-          targetRole: "docs_only",
-        },
-        {
-          workspaceId: "wks_exec_full",
-          cwd: execDir,
-          name: "app",
-          projectName: "app",
-          isGit: false,
-          targetRole: "full",
-        },
-      ],
-      config: {
-        ...makeBaseRun().config,
-        maxReviewCycles: 0,
-      },
-      tasksPlan: [
-        {
-          id: "t1",
-          title: "Accidental docs_only task",
-          description: "Must fall back to execution-eligible target",
-          targetCwd: docsDir,
-          targetWorkspaceId: "wks_docs_only",
-          useWorktree: false,
-          acceptanceCriteria: ["OK"],
-          dependsOn: [],
-        },
-      ],
-      executions: [],
-    });
-    store.upsert(run);
-
-    const engine = new AdeDebateEngine({
-      paseo: wrappedPaseo as never,
-      store,
-      settings: makeSettingsPlugin(),
-      notifications: { async send() { return { status: "sent" as const }; } } as never,
-    });
-
-    try {
-      await (engine as unknown as {
-        runWorkspaceExecutions: (...args: unknown[]) => Promise<void>;
-      }).runWorkspaceExecutions(
-        "run_docs_only_exec_guard",
-        {
-          proposer: { providerModel: "antigravity/gemini-4-hydrogen" },
-          critic: { providerModel: "antigravity/gemini-4-hydrogen" },
-          synthesizer: { providerModel: "antigravity/gemini-4-hydrogen" },
-          executor: { providerModel: "antigravity/gemini-4-hydrogen" },
-          reviewer: { providerModel: "antigravity/gemini-4-hydrogen" },
-        },
-        { enabled: false, hindsightEnabled: false, hindsightUrl: "", graphifyEnabled: false, graphifyUrl: "", scope: "all_roles" },
-        undefined,
-        new AbortController().signal,
-      );
-
-      expect(usedWorkspaceIds).toEqual(["wks_exec_full"]);
-      const after = store.get("run_docs_only_exec_guard")!;
-      expect(after.executions[0]?.status).toBe("completed");
-      expect(after.executions[0]?.sourceWorkspaceId).toBe("wks_exec_full");
-      expect(after.executions[0]?.targetCwd).toBe(execDir);
-    } finally {
-      engine.dispose();
       await store.flush();
     }
   });
@@ -1316,6 +907,7 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
     store.upsert(doneRun);
 
     const engine = new AdeDebateEngine({
+      job: fakeCommands(),
       paseo: makeFakePaseo(tmpDir) as never,
       store,
       settings: makeSettingsPlugin({ knowledgePaths: ["/global/kb"] }),
@@ -1447,7 +1039,6 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
           configOverrides: {
             requirePlanApproval: false,
             requireFinalApproval: false,
-            maxReviewCycles: 0,
           },
         }),
         { paseo: makeFakePaseo(wsDir) },
@@ -1464,8 +1055,7 @@ describe("debate-engine validation, worker pool, knowledgePaths, and updateRun",
         ),
       ).rejects.toThrow();
 
-      // Wait a moment for the fake run to finish
-      await new Promise((r) => setTimeout(r, 100));
+      await handlers.get(cancelRunRpc.name)!({ runId: created.run.id }, { paseo: makeFakePaseo(wsDir) });
       const updated = (await updateHandler(
         updateRunRpc.input.parse({
           runId: created.run.id,

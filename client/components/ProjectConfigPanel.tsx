@@ -27,12 +27,6 @@ import {
   type ProjectConfigFormState,
 } from "../lib/project-config-form";
 import {
-  PLAN_FLOW_LABEL,
-  PLAN_FLOW_OPTIONS,
-  planFlowHint,
-  SPEED_MODE_LABEL,
-  SPEED_MODE_OPTIONS,
-  speedModeHint,
 } from "../lib/ade-helpers";
 import { projectBankSlugForPath } from "../../shared/project-config";
 import {
@@ -48,7 +42,6 @@ type Theme = PluginHostProps["theme"];
 const ROLE_LABELS: Record<AdeRoleName, string> = {
   proposer: "Người đề xuất",
   critic: "Người phản biện",
-  synthesizer: "Người tổng hợp",
   executor: "Người thực thi",
   reviewer: "Người đánh giá",
 };
@@ -663,31 +656,15 @@ function ProjectConfigEditor({
               theme={theme}
             />
           </Field>
-          <Field label={PLAN_FLOW_LABEL} hint={planFlowHint(form.planFlow, form.specMode)} theme={theme}>
-            <ChipRow
-              options={[{ value: "" as const, label: "Theo cài đặt chung" }, ...PLAN_FLOW_OPTIONS]}
-              value={form.planFlow}
-              onChange={(v) => set("planFlow", v)}
-              theme={theme}
-            />
-          </Field>
         </View>
       </Panel>
 
       {/* Group 3 — execution & semi-auto gates */}
       <Panel
         title="3. Thực thi & cổng duyệt bán tự động"
-        hint="Chế độ chạy, chính sách cổng, độ sâu duyệt, song song hóa, worktree, quyền agent và cách giao kết quả."
+        hint="Chính sách cổng, song song hóa, worktree, quyền agent và cách giao kết quả."
         theme={theme}
       >
-        <Field label={SPEED_MODE_LABEL} hint={speedModeHint(form.speedMode, form.planFlow)} theme={theme}>
-          <ChipRow
-            options={[{ value: "" as const, label: "Theo cài đặt chung" }, ...SPEED_MODE_OPTIONS]}
-            value={form.speedMode}
-            onChange={(v) => set("speedMode", v)}
-            theme={theme}
-          />
-        </Field>
         <Field label="Chính sách cổng duyệt" theme={theme}>
           <ChipRow
             options={GATE_POLICY_OPTIONS.map((o) => ({ value: o.value, label: o.label, hint: o.hint }))}
@@ -697,14 +674,6 @@ function ProjectConfigEditor({
           />
         </Field>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-          <NumField
-            label="Vòng duyệt tối đa mỗi tác vụ"
-            value={form.maxReviewCycles}
-            onChange={(v) => set("maxReviewCycles", v)}
-            min={0}
-            max={4}
-            theme={theme}
-          />
           <Field label="Chế độ song song" theme={theme}>
             <ChipRow
               options={SCALING_MODES}

@@ -200,7 +200,6 @@ export class JobIntake {
           ...(job.gatePolicy ? { gatePolicy: job.gatePolicy } : {}),
           ...(job.commitType ? { commitType: job.commitType } : {}),
           ...(job.template ? { template: job.template } : {}),
-          ...(job.speedMode ? { configOverrides: { speedMode: job.speedMode } } : {}),
           knowledgePaths: [],
           referenceUrls: job.referenceUrls,
           submittedBy: job.submittedBy ?? input.submittedBy ?? (filePath ? path.basename(filePath) : "file import"),

@@ -1,35 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { normalizeTaskList } from "../server/debate-parser";
-import {
-  applyFastMode,
-  fastExecutorSection,
-  fastPlanSection,
-  fastPlanWarnings,
-  normalizeTaskFiles,
-  ownedDiff,
-  tasksConflict,
-  unownedFiles,
-} from "../server/fast-plan";
-import type { RunConfig, WorkspaceTaskPlan, WorkspaceTargetInput } from "../shared/contracts";
-
-const CONFIG: RunConfig = {
-  maxDebateRounds: 4,
-  maxReviewCycles: 3,
-  requirePlanApproval: true,
-  requireFinalApproval: true,
-  approvalTimeoutMinutes: 5,
-  onPlanTimeout: "cancel",
-  onFinalTimeout: "keep_waiting",
-  autoCreateWorktree: true,
-  proposerProvider: "a",
-  criticProvider: "b",
-  synthesizerProvider: "c",
-  executorProvider: "d",
-  reviewerProvider: "e",
-  specMode: "embedded",
-  planFlow: "staged",
-  scalingMode: "fixed",
-};
+import { normalizeTaskFiles, ownedDiff, tasksConflict, unownedFiles } from "../server/flows/workspace/files";
+import type { WorkspaceTaskPlan } from "../shared/contracts";
 
 function task(id: string, files?: string[], extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan {
   return {
@@ -37,50 +8,12 @@ function task(id: string, files?: string[], extra: Partial<WorkspaceTaskPlan> = 
     title: `Title ${id}`,
     description: "",
     targetCwd: "/repo",
-    useWorktree: true,
     acceptanceCriteria: [],
     dependsOn: [],
     ...(files ? { files } : {}),
     ...extra,
   };
 }
-
-describe("applyFastMode", () => {
-  it("leaves other modes alone", () => {
-    expect(applyFastMode(CONFIG)).toBe(CONFIG);
-    const standard: RunConfig = { ...CONFIG, speedMode: "standard" };
-    expect(applyFastMode(standard)).toBe(standard);
-  });
-
-  it("fixes only its own settings", () => {
-    const fast: RunConfig = { ...CONFIG, speedMode: "fast", verification: { mode: "antt", maxProofAttempts: 2 } };
-    expect(applyFastMode(fast)).toEqual({
-      ...fast,
-      maxDebateRounds: 1,
-      planFlow: "classic",
-      maxReviewCycles: 1,
-      scalingMode: "auto",
-      maxAutoConcurrency: 6,
-    });
-    expect(fast.maxDebateRounds).toBe(4);
-  });
-
-  it.each([
-    [undefined, 6],
-    [3, 3],
-    [16, 6],
-  ])("caps concurrency %s at %s", (configured, expected) => {
-    const auto = { ...CONFIG, speedMode: "fast", scalingMode: "auto", maxAutoConcurrency: configured } as const;
-    expect(applyFastMode(auto).maxAutoConcurrency).toBe(expected);
-    // A fixed pool is a limit too, and the auto cap says nothing about it.
-    const fixed = { ...CONFIG, speedMode: "fast", maxConcurrentTasks: configured, maxAutoConcurrency: 1 } as const;
-    expect(applyFastMode(fixed).maxAutoConcurrency).toBe(expected);
-  });
-
-  it("keeps reviews off when they are off", () => {
-    expect(applyFastMode({ ...CONFIG, speedMode: "fast", maxReviewCycles: 0 }).maxReviewCycles).toBe(0);
-  });
-});
 
 describe("normalizeTaskFiles", () => {
   it("cleans entries", () => {
@@ -173,75 +106,6 @@ describe("tasksConflict", () => {
   });
 });
 
-describe("fastPlanWarnings", () => {
-  it("is silent for a good plan", () => {
-    const plan = [
-      task("contract", ["src/types.ts", "src/a.ts"]),
-      task("a", ["src/a.ts"], { dependsOn: ["contract"] }),
-      task("b", ["src/b/"], { dependsOn: ["contract"] }),
-    ];
-    expect(fastPlanWarnings(plan)).toEqual([]);
-  });
-
-  it("names tasks without files and independent tasks that collide", () => {
-    const warnings = fastPlanWarnings([task("a", ["src/x/", "p.json"]), task("b", ["src/x/y.ts", "p.json"]), task("c")]);
-    expect(warnings).toHaveLength(2);
-    expect(warnings[0]).toMatch(/dùng được nên phải chạy một mình: c\.$/);
-    expect(warnings[1]).toContain("Task a và b cùng sửa src/x/ ↔ src/x/y.ts, p.json");
-  });
-
-  it("accepts a transitive dependency between tasks that share a file but reports the depth", () => {
-    const warnings = fastPlanWarnings([
-      task("a", ["x.ts"]),
-      task("b", ["y.ts"], { dependsOn: ["a"] }),
-      task("c", ["x.ts"], { dependsOn: ["b"] }),
-    ]);
-    expect(warnings).toEqual([expect.stringContaining("3 bậc (nên tối đa 2): a → b → c")]);
-  });
-
-  it("counts code tasks only", () => {
-    const six = Array.from({ length: 6 }, (_, i) => task(`t${i}`, [`f${i}.ts`]));
-    const formal = task("formal", undefined, { kind: "formal", dependsOn: ["t0"] });
-    expect(fastPlanWarnings([...six, formal])).toEqual([]);
-    expect(fastPlanWarnings([...six, task("t6", ["f6.ts"])])).toEqual([expect.stringContaining("7 task")]);
-  });
-
-  it("terminates on cycles and unknown dependencies", () => {
-    const plan = [
-      task("a", ["a.ts"], { dependsOn: ["b", "nope"] }),
-      task("b", ["b.ts"], { dependsOn: ["a"] }),
-      task("c", ["c.ts"], { dependsOn: ["c"] }),
-    ];
-    expect(fastPlanWarnings(plan)).toEqual([]);
-  });
-});
-
-describe("prompts", () => {
-  it("shows the files field and the override to every role", () => {
-    for (const role of ["proposer", "critic", "synthesizer"] as const) {
-      const text = fastPlanSection(role);
-      expect(text).toContain('"files": ["src/a.ts", "src/feature/", "tests/a*.test.ts"]');
-      expect(text).toContain("OVERRIDE");
-    }
-    expect(fastPlanSection("critic")).toContain("only critique round");
-  });
-
-  it("tells an executor its files and who else is editing", () => {
-    const own = task("a", ["src/a.ts"]);
-    const text = fastExecutorSection(own, [own, task("b", ["src/b/"]), task("c", ["x.ts"], { targetCwd: "/repo/pkg" })]);
-    expect(text).toContain("`src/a.ts`");
-    expect(text).toContain('b "Title b": `src/b/`');
-    expect(text).toContain('c "Title c" (in /repo/pkg): `x.ts`');
-    expect(text).not.toContain("Title a");
-  });
-
-  it("tells a task without files that it runs alone", () => {
-    const text = fastExecutorSection(task("a"), [task("b", ["src/b/"])]);
-    expect(text).toContain("runs alone");
-    expect(text).not.toContain("Title b");
-  });
-});
-
 describe("ownedDiff and unownedFiles", () => {
   const status = ["M src/a.ts", "MM src/b.ts", "?? tests/x/", "R  src/old.ts -> lib/new.ts", '?? "src/m\\341\\273\\233i t\\".ts"'];
   const diff = {
@@ -293,18 +157,5 @@ describe("ownedDiff and unownedFiles", () => {
     const tasks = [task("a", ["src/a.ts", "src/old.ts"]), task("b", ["tests/x/y.test.ts"])];
     expect(unownedFiles(status, tasks)).toEqual(["src/b.ts", "lib/new.ts", 'src/mới t".ts']);
     expect(unownedFiles(status, [...tasks, task("c")])).toEqual([]);
-  });
-});
-
-describe("normalizeTaskList", () => {
-  const targets: WorkspaceTargetInput[] = [
-    { workspaceId: "w1", projectName: "Repo", name: "main", cwd: "/repo", isGit: true, targetRole: "full" },
-  ];
-  const parse = (entry: object) => normalizeTaskList([entry], targets, true, "run")[0];
-
-  it("puts usable files on the task and adds no key otherwise", () => {
-    expect(parse({ id: "a", files: ["./src/a.ts", "/repo/src/b/"] }).files).toEqual(["src/a.ts", "src/b/"]);
-    expect(parse({ id: "a" })).not.toHaveProperty("files");
-    expect(parse({ id: "a", files: ["**"] })).toEqual(parse({ id: "a" }));
   });
 });

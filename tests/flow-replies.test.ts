@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import { type FlowPlan, parseAssignment, parseCodeReport, parseContractReview, parseFlowPlan, type Parsed, replyGist } from "../server/flows/replies";
+import type { WorkspaceTargetInput } from "../shared/contracts";
+import { block, contractReply, type FakeFlow, flowsReply } from "./support/fake-job";
+
+const target = (cwd: string, extra: Partial<WorkspaceTargetInput> = {}): WorkspaceTargetInput => ({
+  workspaceId: `wks_${cwd.slice(1)}`,
+  cwd,
+  name: cwd.slice(1),
+  projectName: cwd.slice(1),
+  isGit: true,
+  targetRole: "full",
+  ...extra,
+});
+const APP = target("/app");
+const problemOf = (parsed: Parsed<unknown>) => (parsed.ok ? null : parsed.problem);
+
+describe("parseFlowPlan", () => {
+  const read = (cwd: string, flows?: FakeFlow[], extra?: Record<string, unknown>) =>
+    parseFlowPlan(flowsReply(cwd, flows, extra), [APP, target("/docs", { targetRole: "docs_only" })], { specOff: false });
+  const planOf = (parsed: Parsed<FlowPlan>) => {
+    if (!parsed.ok) throw new Error(parsed.problem);
+    return parsed.value;
+  };
+
+  it("reads flows, cleans their files and drops what does not belong", () => {
+    const plan = planOf(
+      read("app", [{ id: "L 1", title: "A", files: ["./src/a.ts", "/app/tests/"], dependsOn: ["L-1", "L2"] }, { id: "L2", title: "B" }], {
+        questions: ["Who may reject?", ""],
+        alreadyDone: ["REQ-4"],
+        checks: { groups: [{ id: "g", flows: ["L-1", "L2"], test: { name: "t", argv: ["vitest", "{tests}"] } }], final: [{ name: "unit", argv: ["npm", "test"] }] },
+      }),
+    );
+    expect(plan.tasks[0]).toMatchObject({
+      id: "L-1",
+      targetCwd: "/app",
+      targetWorkspaceId: "wks_app",
+      files: ["src/a.ts", "tests/"],
+      dependsOn: ["L2"],
+      acceptanceCriteria: ["Done"],
+    });
+    expect(plan).toMatchObject({ questions: ["Who may reject?"], alreadyDone: ["REQ-4"], spec: null });
+  });
+
+  it("takes the specification unless it is off", () => {
+    const raw = flowsReply("/app", undefined, { spec: { title: "T", markdown: "# Rules" } });
+    expect(planOf(parseFlowPlan(raw, [APP], { specOff: false })).spec).toEqual({ title: "T", markdown: "# Rules" });
+    expect(planOf(parseFlowPlan(raw, [APP], { specOff: true })).spec).toBeNull();
+  });
+
+  const twice: FakeFlow[] = [{ id: "L1", title: "A" }, { id: "L1", title: "B" }];
+  const circle: FakeFlow[] = [{ id: "L1", title: "A", dependsOn: ["L2"] }, { id: "L2", title: "B", dependsOn: ["L1"] }];
+  const checks = (test: string[], final: unknown[] = [{ name: "unit", argv: ["npm", "test"] }], flowIds = ["L1"]) => ({
+    checks: { groups: [{ id: "g", flows: flowIds, test: { name: "t", argv: test } }], final },
+  });
+  it.each<[string, Parsed<FlowPlan>, string]>([
+    ["documents are not a place for code", read("/docs"), "must be one of: /app."],
+    ["an unknown directory", read("/other"), "must be one of: /app."],
+    ["unclear files", read("/app", [{ id: "L1", title: "A", files: ["**"] }]), "`files` of L1"],
+    ["the same id twice", read("/app", twice), "Two flows have the id L1."],
+    ["a missing dependency", read("/app", [{ id: "L1", title: "A", dependsOn: ["L9"] }]), "does not exist: L9."],
+    ["a circle", read("/app", circle), "in a circle: L1, L2."],
+    ["no flows", read("/app", []), "at least one flow"],
+    ["a test command that cannot select tests", read("/app", undefined, checks(["vitest"])), '"{tests}"'],
+    ["a shell command", read("/app", undefined, checks(["sudo", "{tests}"])), "is not allowed"],
+    ["no final tests", read("/app", undefined, checks(["vitest", "{tests}"], [])), "`final`"],
+    ["final tests outside the worktree", read("/app", undefined, checks(["vitest", "{tests}"], [{ name: "e2e", argv: ["npm"], cwd: "../x" }])), "inside the worktree"],
+    ["a flow nobody tests", read("/app", undefined, checks(["vitest", "{tests}"], undefined, ["L2"])), "check L1"],
+    ["no block", parseFlowPlan('{"flows":[]}', [APP], { specOff: false }), "<ade_flows>"],
+  ])("sends back %s", (_case, parsed, problem) => {
+    expect(problemOf(parsed)).toContain(problem);
+  });
+});
+
+describe("answers during the debate, the code and the final tests", () => {
+  it("treats every concern as blocking unless it is marked minor", () => {
+    const review = parseContractReview(
+      block("ade_contract_review", {
+        summary: "s",
+        concerns: ["plain", { text: "big" }, { text: "small", severity: "Minor" }, { severity: "minor" }],
+        reopen: [{ id: "L2", reason: "contradicts" }, { id: "L3" }],
+      }),
+    );
+    expect(review).toMatchObject({ ok: true, value: { blocking: ["plain", "big"], minor: ["small"], reopen: [{ id: "L2", reason: "contradicts" }] } });
+    expect(problemOf(parseContractReview(block("ade_contract_review", { summary: "s" })))).toContain("`concerns`");
+  });
+
+  it("reads what a coder is missing; a plain report is fine", () => {
+    expect(parseCodeReport("Coded and compiled.", "/app")).toEqual({ needFiles: [], contractProblem: "" });
+    expect(parseCodeReport(block("ade_code", { needFiles: ["/app/src/b.ts"], contractProblem: "R1 is impossible" }), "/app")).toEqual({
+      needFiles: ["src/b.ts"],
+      contractProblem: "R1 is impossible",
+    });
+  });
+
+  it("wants a place for every failure of the final tests", () => {
+    const read = (value: unknown) => parseAssignment(block("ade_assign", value), ["L1"]);
+    expect(read({ flows: [{ id: "L1", reason: "null check" }] })).toEqual({ ok: true, value: { flows: [{ id: "L1", reason: "null check" }], open: [], newFlow: "" } });
+    expect(problemOf(read({ flows: [{ id: "L7", reason: "x" }] }))).toContain('"L7" does not');
+    expect(problemOf(read({ flows: [] }))).toContain("needs a place");
+  });
+
+  it("shortens an answer to one line for the lists", () => {
+    expect(replyGist(contractReply(["a.ts"]))).toEqual({ summary: "It works like this", agrees: false });
+    expect(replyGist(block("ade_contract_review", { summary: "fine", concerns: [] }))).toEqual({ summary: "fine", agrees: true });
+    expect(replyGist("Coded\n  it.<ade_code>{}</ade_code>")).toEqual({ summary: "Coded it.", agrees: false });
+  });
+});

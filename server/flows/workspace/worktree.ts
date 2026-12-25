@@ -1,4 +1,4 @@
-/** Git side of fast mode: the worktree all tasks of one target share, and which directories belong together. */
+/** The one worktree all flows of a target share. */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
@@ -25,17 +25,6 @@ async function gitLine(cwd: string, args: string[]): Promise<string | null> {
 export async function isRunWorktree(cwd: string, branchPrefix: string): Promise<boolean> {
   const branch = await gitLine(cwd, ["symbolic-ref", "--short", "HEAD"]);
   return branch !== null && branch.startsWith(branchPrefix);
-}
-
-/** Root of the git tree `cwd` is in, or `cwd` itself outside git. */
-export async function treeRoot(cwd: string): Promise<string> {
-  return (await gitLine(cwd, ["rev-parse", "--show-toplevel"])) ?? cwd;
-}
-
-/** True when one directory is or contains the other. */
-export function sameTree(a: string, b: string): boolean {
-  const [x, y] = [a, b].map((dir) => `${dir.replace(/[\\/]+$/, "").replace(/\\/g, "/")}/`);
-  return x!.startsWith(y!) || y!.startsWith(x!);
 }
 
 /**

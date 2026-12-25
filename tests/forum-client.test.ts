@@ -53,7 +53,7 @@ describe("forum client helpers (REQ-6)", () => {
     expect(laid[1]!.parent?.id).toBe("p1");
   });
 
-  it("summarizes threads with part progress, open issues and live posts", () => {
+  it("summarizes threads with their live posts", () => {
     const summaries = summarizeThreads({
       tasksPlan: [],
       executions: [
@@ -65,9 +65,6 @@ describe("forum client helpers (REQ-6)", () => {
           isWorktree: false,
           status: "executing",
           reviewCycles: 0,
-          partsTotal: 3,
-          partsCompleted: 1,
-          openIssues: 2,
           updatedAt: "2026-12-18T00:00:00Z",
         },
       ],
@@ -80,9 +77,6 @@ describe("forum client helpers (REQ-6)", () => {
       },
     });
     const task = summaries.find((s) => s.thread.id === "ta")!;
-    expect(task.partsTotal).toBe(3);
-    expect(task.partsCompleted).toBe(1);
-    expect(task.openIssues).toBe(2);
     expect(task.runningCount).toBe(1);
     expect(pickDefaultThreadId(summaries)).toBe("ta");
   });

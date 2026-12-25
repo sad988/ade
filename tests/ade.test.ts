@@ -3,15 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { AdeDebateEngine } from "../server/debate-engine";
-import {
-  parseCritiqueOutput,
-  parseProposalOutput,
-  parseReviewOutput,
-} from "../server/debate-parser";
 import { readDocSafe, scanDocumentation } from "../server/docs-reader";
 import { AdeRunStore } from "../server/store";
 import type { AdeRun, WorkspaceTargetInput } from "../shared/contracts";
 import { adeSettingsSchema } from "../shared/settings";
+import { fakeCommands, fakeJobReply } from "./support/fake-job";
 
 const sampleTargets: WorkspaceTargetInput[] = [
   {
@@ -31,73 +27,6 @@ const sampleTargets: WorkspaceTargetInput[] = [
 ];
 
 describe("ADE server core", () => {
-  it("parseProposalOutput extracts tagged JSON and normalizes target worktrees", () => {
-    const raw = `
-Here is the proposal.
-<ade_proposal>
-{
-  "summary": "Split work across repo-a and repo-b",
-  "tasks": [
-    {
-      "id": "impl_api",
-      "title": "Add API endpoint",
-      "description": "Implement /status endpoint",
-      "targetCwd": "/tmp/repo-a",
-      "useWorktree": true,
-      "branchName": "ade/api-status",
-      "acceptanceCriteria": ["Unit tests pass"],
-      "dependsOn": []
-    },
-    {
-      "id": "update_docs",
-      "title": "Update docs",
-      "description": "Document /status",
-      "targetCwd": "/tmp/repo-b",
-      "useWorktree": true,
-      "acceptanceCriteria": ["Markdown updated"],
-      "dependsOn": ["impl_api"]
-    }
-  ]
-}
-</ade_proposal>
-`;
-
-    const parsed = parseProposalOutput(raw, sampleTargets, true, "run1");
-    expect(parsed.summary).toBe("Split work across repo-a and repo-b");
-    expect(parsed.tasks).toHaveLength(2);
-    expect(parsed.tasks[0]?.useWorktree).toBe(true);
-    expect(parsed.tasks[0]?.branchName).toBe("ade/api-status");
-    // repo-b is non-git, so useWorktree must be coerced to false
-    expect(parsed.tasks[1]?.useWorktree).toBe(false);
-    expect(parsed.tasks[1]?.dependsOn).toEqual(["impl_api"]);
-  });
-
-  it("parseCritiqueOutput handles CONCERNS and CONSENSUS verdicts", () => {
-    const concerns = parseCritiqueOutput(
-      '<ade_critic>{"verdict":"CONCERNS","summary":"Missing auth check","concerns":["No token validation"],"suggestions":["Add middleware"]}</ade_critic>',
-    );
-    expect(concerns.verdict).toBe("CONCERNS");
-    expect(concerns.concerns).toEqual(["No token validation"]);
-
-    const consensus = parseCritiqueOutput(
-      '```json\n{"verdict":"CONSENSUS","summary":"All criteria covered","concerns":[],"suggestions":[]}\n```',
-    );
-    expect(consensus.verdict).toBe("CONSENSUS");
-  });
-
-  it("parseReviewOutput parses APPROVED and CHANGES_REQUESTED", () => {
-    const approved = parseReviewOutput(
-      '<ade_review>{"verdict":"APPROVED","summary":"Clean diff and tests pass","issues":[]}</ade_review>',
-    );
-    expect(approved.verdict).toBe("APPROVED");
-
-    const changes = parseReviewOutput(
-      '<ade_review>{"verdict":"CHANGES_REQUESTED","summary":"Fails lint","issues":["Unused import"]}</ade_review>',
-    );
-    expect(changes.verdict).toBe("CHANGES_REQUESTED");
-    expect(changes.issues).toEqual(["Unused import"]);
-  });
-
   it("scanDocumentation reads prioritized workspace and knowledge docs and enforces readDocSafe root", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "ade-docs-test-"));
     const wsDir = path.join(tmpDir, "ws");
@@ -159,7 +88,6 @@ Here is the proposal.
       referenceUrls: [],
       config: {
         maxDebateRounds: 3,
-        maxReviewCycles: 2,
         requirePlanApproval: true,
         requireFinalApproval: true,
         approvalTimeoutMinutes: 5,
@@ -168,7 +96,6 @@ Here is the proposal.
         autoCreateWorktree: true,
         proposerProvider: "auto",
         criticProvider: "auto",
-        synthesizerProvider: "auto",
         executorProvider: "auto",
         reviewerProvider: "auto",
       },
@@ -209,12 +136,6 @@ Here is the proposal.
 
       expect(store1.findRunByAgentId("agt_proposer_1")?.id).toBe("run_active");
 
-      // The spec-gate formalizer resolves its run through run.specGate.agentId.
-      store1.mutate("run_gate", (r) => {
-        r.specGate = { status: "running", agentId: "agt_formalizer", attempts: 1 };
-      });
-      expect(store1.findRunByAgentId("agt_formalizer")?.id).toBe("run_gate");
-
       // Continuous Mode: a restart no longer fails active runs; they keep their phase and are
       // marked interrupted so the engine can resume them.
       const store2 = new AdeRunStore(storePath);
@@ -238,31 +159,11 @@ Here is the proposal.
     const store = new AdeRunStore(path.join(tmpDir, "runs.json"));
     await store.init();
 
+    const reply = fakeJobReply({});
     const makeFakeAgent = (roleTitle: string) => ({
       id: `agt_${roleTitle}_${Math.random().toString(36).slice(2, 6)}`,
-      async run() {
-        if (roleTitle.includes("Proposer")) {
-          return {
-            status: "idle" as const,
-            final: null,
-            error: null,
-            lastMessage: `<ade_proposal>{"summary":"Plan OK","tasks":[{"id":"t1","title":"Run step","description":"Do work","targetCwd":${JSON.stringify(wsDir)},"useWorktree":false,"acceptanceCriteria":["Done"],"dependsOn":[]}]}</ade_proposal>`,
-          };
-        }
-        if (roleTitle.includes("Critic")) {
-          return {
-            status: "idle" as const,
-            final: null,
-            error: null,
-            lastMessage: `<ade_critic>{"verdict":"CONSENSUS","summary":"Agreed","concerns":[],"suggestions":[]}</ade_critic>`,
-          };
-        }
-        return {
-          status: "idle" as const,
-          final: null,
-          error: null,
-          lastMessage: "Task executed cleanly.",
-        };
+      async run(prompt: string) {
+        return { status: "idle" as const, final: null, error: null, lastMessage: await reply(roleTitle, prompt) };
       },
       async waitForFinish() {
         return { status: "idle" as const, final: null, error: null, lastMessage: "Done" };
@@ -340,6 +241,7 @@ Here is the proposal.
     };
 
     const engine = new AdeDebateEngine({
+      job: fakeCommands(),
       paseo: fakePaseo as never,
       store,
       settings,
@@ -364,7 +266,6 @@ Here is the proposal.
         referenceUrls: [],
         configOverrides: {
           maxDebateRounds: 2,
-          maxReviewCycles: 0,
           requirePlanApproval: true,
           requireFinalApproval: true,
           approvalTimeoutMinutes: 5,

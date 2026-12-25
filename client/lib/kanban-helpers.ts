@@ -386,8 +386,6 @@ function gatePolicyLabel(policy: GatePolicy | undefined): string | null {
 function describeConcurrency(exec: ProjectPrefs["execution"]): string | null {
   if (!exec) return null;
   const parts: string[] = [];
-  if (exec.speedMode) parts.push(exec.speedMode === "fast" ? "chạy nhanh" : "chạy chuẩn");
-  if (exec.maxReviewCycles !== undefined) parts.push(`${exec.maxReviewCycles} vòng duyệt`);
   if (exec.scalingMode === "auto") {
     parts.push(`song song tự động${exec.maxAutoConcurrency !== undefined ? ` ≤${exec.maxAutoConcurrency}` : ""}`);
   } else if (exec.scalingMode === "fixed") {
@@ -427,8 +425,6 @@ export function summarizeProjectPrefs(pref: ProjectPrefs | null | undefined): st
   }
   if (pref.debate?.specMode === "off") debateBits.push("không tạo đặc tả");
   else if (pref.debate?.specMode === "embedded") debateBits.push("có đặc tả");
-  if (pref.execution?.planFlow === "staged") debateBits.push("kế hoạch theo chặng");
-  else if (pref.execution?.planFlow === "classic") debateBits.push("kế hoạch một khối");
   if (debateBits.length > 0) lines.push(`Tranh luận: ${debateBits.join(", ")}`);
 
   const exec = describeConcurrency(pref.execution);
@@ -481,7 +477,7 @@ export function summarizeProjectPrefs(pref: ProjectPrefs | null | undefined): st
   const modelCount = pref.models
     ? Object.values(pref.models).filter((v) => v !== undefined && v !== "auto").length
     : 0;
-  if (modelCount > 0) lines.push(`Mô hình riêng: ${modelCount}/5 vai trò`);
+  if (modelCount > 0) lines.push(`Mô hình riêng: ${modelCount}/4 vai trò`);
 
   return lines;
 }

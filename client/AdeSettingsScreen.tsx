@@ -23,13 +23,7 @@ import { spacing } from "./lib/ui-tokens";
 import {
   type DocLimitErrors,
   graphifyPathMappingsToText,
-  PLAN_FLOW_LABEL,
-  PLAN_FLOW_OPTIONS,
-  planFlowHint,
   parseGraphifyPathMappingsText,
-  SPEED_MODE_LABEL,
-  SPEED_MODE_OPTIONS,
-  speedModeHint,
   validateAllDocLimits,
   validateDocLimitField,
 } from "./lib/ade-helpers";
@@ -368,12 +362,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
   const providerCount = providersQuery.data?.providers.length;
   const memoryIntegrationCount =
     (draft.hindsightEnabled ? 1 : 0) + (draft.graphifyEnabled ? 1 : 0);
-  const conformanceShort =
-    draft.conformanceMode === "property_tests"
-      ? "kiểm thử thuộc tính"
-      : draft.conformanceMode === "differential"
-        ? "kiểm thử vi sai"
-        : "đánh giá";
   const graphifyMappingsParsed = parseGraphifyPathMappingsText(graphifyMappingsDraft);
 
   return (
@@ -408,7 +396,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           </OverviewRow>
           <OverviewRow icon="MessagesSquare" label="Tranh luận & đặc tả" theme={theme}>
             <StatusBadge
-              label={`${draft.defaultMaxDebateRounds} vòng · ${draft.defaultMaxReviewCycles} đánh giá`}
+              label={`${draft.defaultMaxDebateRounds} vòng tranh luận`}
               tone="neutral"
               theme={theme}
             />
@@ -426,22 +414,12 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               tone={draft.specMode === "embedded" ? "accent" : "neutral"}
               theme={theme}
             />
-            <StatusBadge
-              label={draft.defaultSpeedMode === "fast" ? "Chạy nhanh" : "Chạy chuẩn"}
-              tone={draft.defaultSpeedMode === "fast" ? "accent" : "neutral"}
-              theme={theme}
-            />
-            <StatusBadge
-              label={draft.defaultPlanFlow === "staged" ? "Kế hoạch theo chặng" : "Kế hoạch một khối"}
-              tone={draft.defaultPlanFlow === "staged" ? "accent" : "neutral"}
-              theme={theme}
-            />
           </OverviewRow>
           <OverviewRow icon="BadgeCheck" label="Kiểm chứng AnTT" theme={theme}>
             <StatusBadge
               label={
                 draft.verificationMode === "antt"
-                  ? `AnTT · ${conformanceShort}`
+                  ? "AnTT"
                   : "Tắt"
               }
               tone={draft.verificationMode === "antt" ? "accent" : "neutral"}
@@ -816,7 +794,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         trailing={
           <View style={{ flexDirection: "row", gap: spacing.xs }}>
             <StatusBadge
-              label={`${draft.defaultMaxDebateRounds} vòng · ${draft.defaultMaxReviewCycles} đánh giá`}
+              label={`${draft.defaultMaxDebateRounds} vòng tranh luận`}
               tone="neutral"
               theme={theme}
             />
@@ -831,7 +809,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSelect
             label="Số vòng tranh luận tối đa mặc định"
-            hint="Số vòng giữa người đề xuất và người phản biện trước khi người tổng hợp hợp nhất kết quả (1–6)."
+            hint="Số vòng đề xuất – phản biện cho mỗi luồng trong một lần tranh luận (1–6)."
             value={String(draft.defaultMaxDebateRounds)}
             options={["1", "2", "3", "4", "5", "6"].map((n) => ({
               label: `${n} vòng`,
@@ -839,20 +817,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }))}
             onValueChange={(v) => {
               const next = { ...draft, defaultMaxDebateRounds: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Số chu kỳ đánh giá mặc định"
-            hint="Số lần sửa tối đa giữa người thực thi và người đánh giá cho mỗi tác vụ (0–4)."
-            value={String(draft.defaultMaxReviewCycles)}
-            options={["0", "1", "2", "3", "4"].map((n) => ({
-              label: `${n} chu kỳ`,
-              value: n,
-            }))}
-            onValueChange={(v) => {
-              const next = { ...draft, defaultMaxReviewCycles: Number(v) };
               setDraft(next);
               void saveAll(next);
             }}
@@ -913,28 +877,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               void saveAll(next);
             }}
           />
-          <SettingsSelect
-            label={SPEED_MODE_LABEL}
-            hint={speedModeHint(draft.defaultSpeedMode, draft.defaultPlanFlow)}
-            value={draft.defaultSpeedMode}
-            options={SPEED_MODE_OPTIONS}
-            onValueChange={(val) => {
-              const next = { ...draft, defaultSpeedMode: val as AdeSettings["defaultSpeedMode"] };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label={PLAN_FLOW_LABEL}
-            hint={planFlowHint(draft.defaultPlanFlow, draft.specMode)}
-            value={draft.defaultPlanFlow}
-            options={PLAN_FLOW_OPTIONS}
-            onValueChange={(val) => {
-              const next = { ...draft, defaultPlanFlow: val as AdeSettings["defaultPlanFlow"] };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
         </SettingsCard>
       </SettingsSection>
 
@@ -944,7 +886,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
           <StatusBadge
             label={
               draft.verificationMode === "antt"
-                ? `AnTT · ${conformanceShort}`
+                ? "AnTT"
                 : "Tắt"
             }
             tone={draft.verificationMode === "antt" ? "accent" : "neutral"}
@@ -955,7 +897,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSelect
             label="Kiểm chứng hình thức"
-            hint="AnTT chứng minh các thuộc tính đã thống nhất trên một mô hình nhỏ của thiết kế (không phải chính mã nguồn); mã được gắn với mô hình qua đánh giá và kiểm thử. Cần các tệp thực thi antt và antt-core."
+            hint="AnTT chứng minh các thuộc tính đã thống nhất trên một mô hình nhỏ của thiết kế (không phải chính mã nguồn); mã được gắn với mô hình qua test contract của từng luồng. Cần các tệp thực thi antt và antt-core."
             value={draft.verificationMode}
             options={[
               { label: "Tắt", value: "off" },
@@ -968,37 +910,12 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }}
           />
           <SettingsSelect
-            label="Mức kiểm tra mã khớp mô hình"
-            hint="Chỉ đánh giá: người đánh giá LLM so sánh mã với mô hình. Kiểm thử thuộc tính: ADE chạy các kiểm thử thuộc tính của tác vụ. Kiểm thử vi sai: so sánh thêm đầu ra của mã với dạng chuẩn của mô hình (antt nf)."
-            value={draft.conformanceMode}
-            options={[
-              { label: "Chỉ đánh giá", value: "review" },
-              { label: "Kiểm thử thuộc tính (mặc định)", value: "property_tests" },
-              { label: "Kiểm thử vi sai", value: "differential" },
-            ]}
-            onValueChange={(val) => {
-              const next = { ...draft, conformanceMode: val as AdeSettings["conformanceMode"] };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
             label="Số lần thử chứng minh tối đa"
-            hint="Số lượt của agent chứng minh trước khi tác vụ hình thức thất bại (mỗi lần thử đều qua cổng kiểm tra chứng minh của ADE)."
+            hint="Số lượt của agent chứng minh cho mỗi luồng (mỗi lần thử đều qua cổng kiểm tra chứng minh của ADE)."
             value={String(draft.maxProofAttempts)}
             options={["1", "2", "3", "4", "5", "6"].map((n) => ({ label: `${n} lần thử`, value: n }))}
             onValueChange={(v) => {
               const next = { ...draft, maxProofAttempts: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSwitch
-            label="Cổng đặc tả AnTT (Spec.antt)"
-            hint="Sau khi thống nhất, một agent chỉ-đọc (chế độ plan) viết các thuộc tính đã duyệt thành khai báo AnTT có lỗ hổng trong module Spec; ADE kiểm tra với --allow-holes, ghim chữ ký và bắt buộc mọi định lý nằm trong <lib>.Spec trước cổng duyệt kế hoạch. Cần provider có chế độ plan."
-            value={draft.formalSpecGate}
-            onValueChange={(formalSpecGate) => {
-              const next = { ...draft, formalSpecGate };
               setDraft(next);
               void saveAll(next);
             }}
@@ -1012,19 +929,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             }))}
             onValueChange={(v) => {
               const next = { ...draft, anttCheckTimeoutSeconds: Number(v) };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Thời gian chờ lệnh kiểm tra khớp mô hình"
-            value={String(draft.conformanceTimeoutSeconds)}
-            options={Array.from(new Set(["60", "300", "600", "1800", String(draft.conformanceTimeoutSeconds)])).map((n) => ({
-              label: `${Math.round(Number(n) / 60) || 1} phút`,
-              value: n,
-            }))}
-            onValueChange={(v) => {
-              const next = { ...draft, conformanceTimeoutSeconds: Number(v) };
               setDraft(next);
               void saveAll(next);
             }}
@@ -1045,7 +949,7 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
               ["anttCoreBinaryPath", "Tệp thực thi antt-core", "Đường dẫn tới antt-core (trình kiểm tra lại bằng kernel đã chứng minh).", "antt-core"],
               ["anttLibPath", "Thư viện chuẩn AnTT", "Thư mục ANTT/lib (sao chép bằng cp -rL); gắn thành std và native.", "/path/to/antt/lib"],
               ["anttSkillPath", "Tệp skill AnTT", "SKILL.md tùy chọn, đưa cho agent chứng minh làm tài liệu tham khảo (rattle/skills/antt/SKILL.md).", "/path/to/skills/antt/SKILL.md"],
-              ["formalDir", "Thư mục mô hình hình thức", "Tương đối so với workspace chính (hoặc đường dẫn tuyệt đối).", "formal"],
+              ["formalDir", "Thư mục mô hình hình thức", "Nằm trong thư mục code của job; mỗi luồng có một mô hình riêng bên trong.", "formal"],
               ["allowedAxioms", "Tiên đề được phép", "Tên đầy đủ, phân tách bằng dấu phẩy, vd. Prim.Axiom.lem. Để trống = không có.", ""],
               ["allowedNativeExtensions", "Phần mở rộng native", "Phân tách bằng dấu phẩy; omega và grind cần nat.", "nat"],
             ] as const
@@ -1195,17 +1099,6 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             options={optionsWithCurrent(draft.criticProvider)}
             onValueChange={(criticProvider) => {
               const next = { ...draft, criticProvider };
-              setDraft(next);
-              void saveAll(next);
-            }}
-          />
-          <SettingsSelect
-            label="Người tổng hợp (hợp nhất)"
-            hint="Dùng khi người đề xuất và người phản biện đi hết các vòng mà không đạt đồng thuận."
-            value={draft.synthesizerProvider}
-            options={optionsWithCurrent(draft.synthesizerProvider)}
-            onValueChange={(synthesizerProvider) => {
-              const next = { ...draft, synthesizerProvider };
               setDraft(next);
               void saveAll(next);
             }}

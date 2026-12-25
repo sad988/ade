@@ -45,17 +45,15 @@ describe("suggestRoleModels", () => {
     ];
 
     const suggestions = suggestRoleModels(localOptions);
-    expect(suggestions).toHaveLength(5);
+    expect(suggestions).toHaveLength(4);
 
     const byRole = new Map(suggestions.map((s) => [s.role, s]));
     const proposer = byRole.get("proposer")!;
     const critic = byRole.get("critic")!;
-    const synthesizer = byRole.get("synthesizer")!;
     const executor = byRole.get("executor")!;
     const reviewer = byRole.get("reviewer")!;
 
     expect(critic.provider).not.toBe(proposer.provider);
-    expect(new Set([proposer.provider, critic.provider, synthesizer.provider]).size).toBe(3);
     expect(reviewer.provider).not.toBe(executor.provider);
     expect(executor.providerId).toBe("devin/swe-2-flash-medium");
     expect(proposer.model).not.toContain("free");

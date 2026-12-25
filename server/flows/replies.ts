@@ -1,0 +1,235 @@
+/** Reads what the agents of a flow answer. Every parser returns the problem to send back when it cannot. */
+import { isExecutionTarget, type WorkspaceTargetInput, type WorkspaceTaskPlan } from "../../shared/contracts";
+import { type FlowChecks, FlowChecksSchema, type FlowContract, FlowContractSchema } from "../../shared/flows";
+import type { FormalProperty } from "../../shared/formal";
+import { normalizeFormalProperties } from "../formal";
+import { argvExe, DANGEROUS_ARGV } from "../process-runner";
+import { normalizeTaskFiles } from "./workspace/files";
+import { dependencyCycle } from "./schedule";
+import { extractTaggedOrJson } from "./text";
+
+export type Parsed<T> = { ok: true; value: T } | { ok: false; problem: string };
+
+const fail = (problem: string): { ok: false; problem: string } => ({ ok: false, problem });
+type Json = Record<string, unknown>;
+const record = (value: unknown): Json => (value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {});
+const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+const texts = (value: unknown): string[] => (Array.isArray(value) ? value.map(text).filter(Boolean) : []);
+
+/** The reply's own tag; a stray JSON block of something else is not an answer. */
+function tagged(raw: string, tag: string): Json | null {
+  if (!new RegExp(`<${tag}>`, "i").test(raw)) return null;
+  const value = extractTaggedOrJson(raw, tag);
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
+}
+const missing = (tag: string) => fail(`The reply has no readable <${tag}>{...}</${tag}> block with one JSON object.`);
+
+function issuesOf(error: { issues: readonly { path: PropertyKey[]; message: string }[] }): string {
+  return error.issues.slice(0, 5).map((issue) => `${issue.path.map(String).join(".") || "(root)"}: ${issue.message}`).join("; ");
+}
+
+/** One line for lists, and whether a review found nothing that blocks. */
+export function replyGist(raw: string): { summary: string; agrees: boolean } {
+  const flat = (value: string) => value.replace(/\s+/g, " ").trim().slice(0, 280);
+  const review = parseContractReview(raw);
+  if (review.ok) {
+    const { summary, blocking, reopen, question } = review.value;
+    return { summary: flat(blocking[0] ?? summary) || "Đồng ý.", agrees: blocking.length === 0 && reopen.length === 0 && !question };
+  }
+  const obj = tagged(raw, "ade_contract") ?? tagged(raw, "ade_flows") ?? {};
+  const said = text(obj.answer) || text(obj.summary) || raw.replace(/<(ade_\w+)>[\s\S]*?<\/\1>/g, "");
+  return { summary: flat(said) || "Xong.", agrees: false };
+}
+
+// ---------------------------------------------------------------------------
+// Splitting the job
+// ---------------------------------------------------------------------------
+
+export interface FlowPlan {
+  summary: string;
+  spec: { title: string; markdown: string } | null;
+  tasks: WorkspaceTaskPlan[];
+  checks: FlowChecks;
+  setup: string;
+  /** What the documents leave open; the person answers when approving. */
+  questions: string[];
+  /** Requirements the code meets already. */
+  alreadyDone: string[];
+}
+
+function checksProblem(checks: FlowChecks, ids: readonly string[]): string | null {
+  const steps = [...checks.groups.flatMap((group) => [...group.build, group.test]), ...checks.final];
+  const banned = steps.find((step) => DANGEROUS_ARGV.some((re) => re.test(argvExe(step.argv))));
+  if (banned) return `checks: the command \`${banned.argv.join(" ")}\` is not allowed.`;
+  const outside = steps.find((step) => /^([/\\~]|[A-Za-z]:)/.test(step.cwd) || step.cwd.split(/[/\\]/).includes(".."));
+  if (outside) return `checks: the cwd of "${outside.name}" must be a directory inside the worktree, relative to its root.`;
+  const blind = checks.groups.find((group) => !group.test.argv.some((arg) => arg.includes("{tests}")));
+  if (blind) return `checks: the test command of group "${blind.id}" needs a "{tests}" argument.`;
+  const untested = ids.filter((id) => checks.groups.filter((group) => group.flows.includes(id)).length !== 1);
+  if (untested.length > 0) return `checks: every flow belongs to exactly one group; check ${untested.join(", ")}.`;
+  if (checks.final.length === 0) return "checks: `final` must list the unit, integration and end-to-end test commands of the project.";
+  return null;
+}
+
+/** One flow of the reply as a task; a string is the problem with it. */
+function flowTask(entry: unknown, targets: readonly WorkspaceTargetInput[]): WorkspaceTaskPlan | string {
+  const flow = record(entry);
+  const id = text(flow.id).replace(/[^\w-]/g, "-");
+  const question = text(flow.question);
+  const title = text(flow.title) || question;
+  if (!id || !title) return "Every flow needs an `id`, a `title` and a `question`.";
+  const wanted = text(flow.targetCwd);
+  const target = targets.find(({ cwd, name, projectName }) => [cwd, name, projectName].includes(wanted)) ?? (wanted ? undefined : targets.length === 1 ? targets[0] : undefined);
+  if (!target) return `\`targetCwd\` of ${id} must be one of: ${targets.map(({ cwd }) => cwd).join(", ")}.`;
+  const files = normalizeTaskFiles(flow.files, target.cwd);
+  if (!files) return `\`files\` of ${id} is missing or unclear: list paths, directories ending in "/" or simple globs, relative to targetCwd.`;
+  return {
+    id,
+    title,
+    description: [question, text(flow.description)].filter(Boolean).join("\n\n"),
+    targetCwd: target.cwd,
+    targetWorkspaceId: target.workspaceId,
+    acceptanceCriteria: texts(flow.acceptanceCriteria),
+    dependsOn: [...new Set(texts(flow.dependsOn))].filter((dependency) => dependency !== id),
+    requirementIds: texts(flow.requirementIds),
+    files,
+  };
+}
+
+export function parseFlowPlan(raw: string, targets: readonly WorkspaceTargetInput[], options: { specOff: boolean }): Parsed<FlowPlan> {
+  const obj = tagged(raw, "ade_flows");
+  if (!obj) return missing("ade_flows");
+  if (!Array.isArray(obj.flows) || obj.flows.length === 0) return fail("`flows` must list at least one flow.");
+  const tasks: WorkspaceTaskPlan[] = [];
+  for (const entry of obj.flows) {
+    const task = flowTask(entry, targets.filter(isExecutionTarget));
+    if (typeof task === "string") return fail(task);
+    tasks.push(task);
+  }
+  const spec = record(obj.spec);
+  const markdown = text(spec.markdown);
+  const ids = tasks.map((task) => task.id);
+  const repeated = ids.find((id, index) => ids.indexOf(id) !== index);
+  if (repeated) return fail(`Two flows have the id ${repeated}.`);
+  const unknown = tasks.find((task) => task.dependsOn.some((dep) => !ids.includes(dep)));
+  if (unknown) return fail(`${unknown.id} depends on a flow that does not exist: ${unknown.dependsOn.join(", ")}.`);
+  const cycle = dependencyCycle(tasks);
+  if (cycle.length > 0) return fail(`These flows wait for each other in a circle: ${cycle.join(", ")}.`);
+  const checks = FlowChecksSchema.safeParse(obj.checks ?? {});
+  if (!checks.success) return fail(`checks: ${issuesOf(checks.error)}`);
+  const problem = checksProblem(checks.data, ids);
+  if (problem) return fail(problem);
+  return {
+    ok: true,
+    value: {
+      summary: text(obj.summary) || `${tasks.length} flows`,
+      spec: options.specOff || !markdown ? null : { title: text(spec.title), markdown },
+      tasks,
+      checks: checks.data,
+      setup: text(obj.setup),
+      questions: texts(obj.questions),
+      alreadyDone: texts(obj.alreadyDone),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Debate
+// ---------------------------------------------------------------------------
+
+export interface ContractDraft {
+  contract: FlowContract;
+  properties: FormalProperty[];
+  /** A business decision only a person can take. */
+  question: string;
+}
+
+export function parseContract(raw: string, targetCwd: string, options: { formal: boolean; formalFiles: string }): Parsed<ContractDraft> {
+  const obj = tagged(raw, "ade_contract");
+  if (!obj) return missing("ade_contract");
+  const files = normalizeTaskFiles(obj.files, targetCwd);
+  if (!files) return fail('`files` is missing or unclear: list paths, directories ending in "/" or simple globs, relative to targetCwd.');
+  const properties = options.formal ? normalizeFormalProperties(obj.formalProperties) : [];
+  const contract = FlowContractSchema.safeParse({
+    ...obj,
+    files: options.formal ? [...new Set([...files, options.formalFiles])] : files,
+    cause: text(obj.cause) || undefined,
+    noProofReason: text(obj.noProofReason) || undefined,
+  });
+  if (!contract.success) return fail(issuesOf(contract.error));
+  const { rules, tests, noProofReason } = contract.data;
+  const covered = new Set(tests.flatMap((test) => test.covers.map((id) => id.toUpperCase())));
+  const uncovered = [...rules, ...properties].map(({ id }) => id).filter((id) => !covered.has(id.toUpperCase()));
+  if (uncovered.length > 0) return fail(`No test covers ${uncovered.join(", ")}: name each id in the \`covers\` of a test.`);
+  if (options.formal && properties.length === 0 && !noProofReason) {
+    return fail("List `formalProperties` for the rules of this flow, or say in `noProofReason` why there is nothing to prove.");
+  }
+  return { ok: true, value: { contract: contract.data, properties, question: text(obj.businessQuestion) } };
+}
+
+export interface ContractReview {
+  summary: string;
+  blocking: string[];
+  minor: string[];
+  /** Locked contracts of other flows that contradict this one and are the wrong side. */
+  reopen: { id: string; reason: string }[];
+  question: string;
+}
+
+export function parseContractReview(raw: string): Parsed<ContractReview> {
+  const obj = tagged(raw, "ade_contract_review");
+  if (!obj) return missing("ade_contract_review");
+  if (!Array.isArray(obj.concerns)) return fail("`concerns` must be a list; use [] when you agree.");
+  const concerns = obj.concerns.map((entry) => (typeof entry === "string" ? { text: entry } : record(entry)));
+  const of = (minor: boolean) =>
+    concerns.filter((concern) => (text(concern.severity).toLowerCase() === "minor") === minor).map((c) => text(c.text)).filter(Boolean);
+  return {
+    ok: true,
+    value: {
+      summary: text(obj.summary),
+      blocking: of(false),
+      minor: of(true),
+      reopen: (Array.isArray(obj.reopen) ? obj.reopen : [])
+        .map((entry) => ({ id: text(record(entry).id), reason: text(record(entry).reason) }))
+        .filter(({ id, reason }) => id && reason),
+      question: text(obj.businessQuestion),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Code and final tests
+// ---------------------------------------------------------------------------
+
+export interface CodeReport {
+  /** Files outside the contract that must change too. */
+  needFiles: string[];
+  /** Why the contract cannot be met as written. */
+  contractProblem: string;
+}
+
+/** The block is optional: a coder without problems only writes a report. */
+export function parseCodeReport(raw: string, targetCwd: string): CodeReport {
+  const obj = tagged(raw, "ade_code") ?? {};
+  return { needFiles: normalizeTaskFiles(obj.needFiles, targetCwd) ?? [], contractProblem: text(obj.contractProblem) };
+}
+
+export interface Assignment {
+  /** What goes back to which flow. */
+  flows: { id: string; reason: string }[];
+  /** Not caused by any flow: there before the job, or the machine. */
+  open: string[];
+  /** Work no flow covers (only for a person's note). */
+  newFlow: string;
+}
+
+export function parseAssignment(raw: string, ids: readonly string[]): Parsed<Assignment> {
+  const obj = tagged(raw, "ade_assign");
+  if (!obj) return missing("ade_assign");
+  const flows = (Array.isArray(obj.flows) ? obj.flows : []).map((entry) => ({ id: text(record(entry).id), reason: text(record(entry).reason) }));
+  const unknown = flows.find(({ id, reason }) => !ids.includes(id) || !reason);
+  if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
+  const value = { flows, open: texts(obj.open), newFlow: text(obj.newFlow) };
+  if (flows.length === 0 && value.open.length === 0 && !value.newFlow) return fail("Every problem needs a place: `flows` or `open`.");
+  return { ok: true, value };
+}

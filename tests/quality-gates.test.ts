@@ -11,7 +11,6 @@ import {
   gateArgvProblem,
   gatesOk,
   isSafeGateArgv,
-  nextReviewBound,
   resolveE2eCommand,
   runE2eGate,
   tokenizeShell,
@@ -49,7 +48,7 @@ async function tmp(prefix = "ade-gates-"): Promise<string> {
 
 describe("ade-config v9 migration", () => {
   it("migrates v8 settings with every gate off", () => {
-    expect(adeSettings.version).toBe(12);
+    expect(adeSettings.version).toBe(13);
     const v8 = {
       deliveryMode: "commit",
       defaultMaxDebateRounds: 4,
@@ -62,8 +61,6 @@ describe("ade-config v9 migration", () => {
     expect(migrated.qualityGates.deslop.lang).toBe("auto");
     expect(migrated.qualityGates.e2e.enabled).toBe(false);
     expect(migrated.qualityGates.e2e.commandSource).toBe("settings");
-    expect(migrated.formalSpecGate).toBe(false);
-    expect(migrated.maxGateAttempts).toBe(2);
     expect(migrated.setupAllowedRoots).toEqual([]);
     expect(migrated.setupAutoApply).toBe(false);
   });
@@ -74,21 +71,13 @@ describe("ade-config v9 migration", () => {
         deslop: { enabled: true, binaryPath: "/opt/deslop", ignoreLints: ["long-file"], timeoutSeconds: 60 },
         e2e: { enabled: true, command: ["npm", "test"], commandSource: "manifest", timeoutSeconds: 120 },
       },
-      formalSpecGate: true,
-      maxGateAttempts: 4,
       setupAllowedRoots: ["/home/u/.local/bin"],
       setupPermissionTimeoutMinutes: 30,
       setupAutoApply: true,
     });
     expect(s.qualityGates.deslop.enabled).toBe(true);
     expect(s.qualityGates.e2e.command).toEqual(["npm", "test"]);
-    expect(s.maxGateAttempts).toBe(4);
     expect(s.setupAutoApply).toBe(true);
-  });
-
-  it("rejects out-of-range maxGateAttempts", () => {
-    expect(() => adeSettingsSchema.parse({ maxGateAttempts: 0 })).toThrow();
-    expect(() => adeSettingsSchema.parse({ maxGateAttempts: 7 })).toThrow();
   });
 });
 
@@ -157,20 +146,6 @@ describe("deslopAttribution", () => {
       counted: current,
       inherited: [],
     });
-  });
-});
-
-describe("nextReviewBound", () => {
-  it("adds one cycle only after a gate-only failure below the attempt cap", () => {
-    // maxReview 2, no extra yet, gate-only failure, 0 gate attempts used, cap 2
-    expect(nextReviewBound(2, 0, 2, true, 0)).toBe(3);
-    // not a gate-only failure: no extra cycle
-    expect(nextReviewBound(2, 0, 2, false, 0)).toBe(2);
-    // attempt cap reached: no extra cycle
-    expect(nextReviewBound(2, 0, 2, true, 2)).toBe(2);
-    // bound never exceeds maxReview + maxGate - 1
-    expect(nextReviewBound(2, 1, 2, true, 1)).toBe(3);
-    expect(nextReviewBound(0, 0, 1, true, 0)).toBe(0);
   });
 });
 

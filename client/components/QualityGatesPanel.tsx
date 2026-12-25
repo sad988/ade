@@ -428,16 +428,6 @@ export function QualityGatesSection({
           onPress={saveE2eCommand}
         />
 
-        <SettingsSelect
-          label="Số lần thử cổng chất lượng tối đa"
-          hint="Chu kỳ đánh giá bổ sung chỉ dành cho lỗi cổng (1–6)."
-          value={String(draft.maxGateAttempts)}
-          options={["1", "2", "3", "4", "5", "6"].map((n) => ({ label: `${n} lần thử`, value: n }))}
-          onValueChange={(v) => {
-            const next: AdeSettings = { ...draft, maxGateAttempts: Number(v) };
-            onChange(next);
-          }}
-        />
 
         <SettingsInput
           ref={rootsInputRef}

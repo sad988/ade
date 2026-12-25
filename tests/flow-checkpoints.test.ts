@@ -1,0 +1,101 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { defaultExec, type ExecFn } from "../server/continuous-extras";
+import { gitCheckpoints } from "../server/flows/workspace/checkpoints";
+
+const run = promisify(execFile);
+const IDENTITY = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+const exec: ExecFn = (file, args, options) => defaultExec(file, [...IDENTITY, ...args], options);
+const git = async (cwd: string, ...args: string[]) => (await run("git", [...IDENTITY, ...args], { cwd })).stdout.trim();
+
+let dir: string;
+let repo: string;
+let nested: string;
+const write = (file: string, text: string) => writeFile(path.join(repo, file), text);
+const read = (file: string) => readFile(path.join(repo, file), "utf8").catch(() => null);
+const checkpoints = () => gitCheckpoints({ cwd: repo, patchDir: path.join(dir, "patches"), exec });
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(os.tmpdir(), "ade-checkpoints-"));
+  repo = path.join(dir, "repo");
+  nested = path.join(repo, "src/api");
+  await mkdir(nested, { recursive: true });
+  await git(repo, "init", "-q");
+  await write("a.ts", "a1\n");
+  await write("b.ts", "b1\n");
+  await write(".gitignore", "src/api\n");
+  await git(repo, "add", "-A");
+  await git(repo, "commit", "-qm", "init");
+  await git(nested, "init", "-q");
+  await write("src/api/Api.java", "v1\n");
+  await git(nested, "add", "-A");
+  await git(nested, "commit", "-qm", "init");
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+const L1 = { targetCwd: "/planned/elsewhere", files: ["a.ts", "new/", "src/api/Api.java", ".env"] };
+
+it("commits only the files of the flow, in every repository, without secrets", async () => {
+  await write("a.ts", "a2\n");
+  await write("b.ts", "b2\n");
+  await write(".env", "TOKEN=x\n");
+  await mkdir(path.join(repo, "new"));
+  await write("new/file name.ts", "n\n");
+  await write("src/api/Api.java", "v2\n");
+  const commits = await checkpoints().commit(L1, "feat: L1");
+  expect(commits).toHaveLength(2);
+  expect((await git(repo, "show", "--name-only", "--format=%s", "HEAD")).split("\n").filter(Boolean)).toEqual([
+    "feat: L1",
+    "a.ts",
+    "new/file name.ts",
+  ]);
+  expect(await git(nested, "log", "-1", "--format=%s")).toBe("feat: L1");
+  // Work of others stays as it was.
+  expect(await git(repo, "status", "--porcelain")).toBe("M b.ts\n?? .env");
+  expect(await checkpoints().commit(L1, "again")).toEqual([]);
+});
+
+it("puts failed code aside and brings it back", async () => {
+  await write("a.ts", "a2\n");
+  await write("b.ts", "b2\n");
+  await mkdir(path.join(repo, "new"));
+  await write("new/n.ts", "n\n");
+  await write("src/api/Api.java", "v2\n");
+  const patches = await checkpoints().putAside(L1, "L1-1");
+  expect(patches).toHaveLength(2);
+  expect([await read("a.ts"), await read("b.ts"), await read("new/n.ts"), await read("src/api/Api.java")]).toEqual([
+    "a1\n",
+    "b2\n",
+    null,
+    "v1\n",
+  ]);
+  expect(await git(repo, "status", "--porcelain")).toBe("M b.ts");
+
+  expect(await checkpoints().bringBack(patches)).toEqual([]);
+  expect([await read("a.ts"), await read("new/n.ts"), await read("src/api/Api.java")]).toEqual(["a2\n", "n\n", "v2\n"]);
+});
+
+it("restores a deleted file and reports a patch that no longer fits", async () => {
+  await rm(path.join(repo, "a.ts"));
+  const deleted = await checkpoints().putAside(L1, "L1-1");
+  expect(await read("a.ts")).toBe("a1\n");
+  await write("a.ts", "something else\n");
+  expect(await checkpoints().bringBack(deleted)).toEqual(deleted);
+  expect(await read("a.ts")).toBe("something else\n");
+});
+
+it("refuses files that lead out of the worktree", async () => {
+  const outside = path.join(dir, "outside");
+  await mkdir(outside);
+  await git(outside, "init", "-q");
+  await symlink(outside, path.join(repo, "link"));
+  await writeFile(path.join(outside, "x.ts"), "mine\n");
+  const owner = { targetCwd: repo, files: ["link/"] };
+  await expect(checkpoints().putAside(owner, "L1-1")).rejects.toThrow("nằm ngoài worktree");
+  await expect(checkpoints().commit(owner, "x")).rejects.toThrow("nằm ngoài worktree");
+  expect(await readFile(path.join(outside, "x.ts"), "utf8")).toBe("mine\n");
+});

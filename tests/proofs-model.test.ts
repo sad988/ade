@@ -141,15 +141,15 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
     }
   });
 
-  it("G7/G8: green needs an approved review for every code task, even with reviews off; formal tasks need none", () => {
-    const base = { executions: [{ taskId: "t1", status: "completed" }], tasksPlan: [{ id: "t1", kind: "code" }], formal: null };
-    expect(isRunGreen({ ...base, config: { maxReviewCycles: 0 } } as never)).toBe(false);
-    expect(isRunGreen({ ...base, config: { maxReviewCycles: 2 } } as never)).toBe(false);
-    expect(
-      isRunGreen({ ...base, executions: [{ taskId: "t1", status: "completed", lastReviewVerdict: "APPROVED" }], config: { maxReviewCycles: 0 } } as never),
-    ).toBe(true);
-    expect(isRunGreen({ executions: [{ taskId: "f", status: "completed" }], tasksPlan: [{ id: "f", kind: "formal" }], formal: null, config: {} } as never)).toBe(true);
-    expect(isRunGreen({ executions: [], tasksPlan: [], formal: null, config: {} } as never)).toBe(false);
+  it("G7/G8: green needs every flow passed, the final tests passed and every property proved", () => {
+    const board = (phases: string[], final?: string) => ({ flows: { flows: phases.map((phase) => ({ phase })), ...(final ? { final: { status: final } } : {}) } });
+    expect(isRunGreen(board(["passed", "passed"], "passed") as never)).toBe(true);
+    expect(isRunGreen({ ...board(["passed"], "passed"), formal: { properties: [{ status: "proved" }] } } as never)).toBe(true);
+    expect(isRunGreen({ ...board(["passed"], "passed"), formal: { properties: [{ status: "pending" }] } } as never)).toBe(false);
+    for (const final of [undefined, "running", "fixing", "failed"]) expect(isRunGreen(board(["passed"], final) as never)).toBe(false);
+    expect(isRunGreen(board(["passed", "asking"], "passed") as never)).toBe(false);
+    expect(isRunGreen(board([], "passed") as never)).toBe(false);
+    expect(isRunGreen({ executions: [{ status: "completed", lastReviewVerdict: "APPROVED" }] } as never)).toBe(false);
   });
 
   it("G12: the project layer cannot touch gate fields; non-gate keeps job > template > project > base", () => {
@@ -161,9 +161,9 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
       onFinalTimeout: "keep_waiting",
       finalAutoApproveIfGreen: true,
     } as const;
-    const project = { ...evilGate, maxDebateRounds: 2, maxReviewCycles: 1 } as Partial<RunConfig>;
+    const project = { ...evilGate, maxDebateRounds: 2, maxConcurrentTasks: 1 } as Partial<RunConfig>;
     const template = { ...evilGate, maxDebateRounds: 4, specMode: "off" } as Partial<RunConfig>;
-    const job = { ...evilGate, maxReviewCycles: 3 } as Partial<RunConfig>;
+    const job = { ...evilGate, maxConcurrentTasks: 3 } as Partial<RunConfig>;
     for (const p of P) {
       // the expression prepareJob now uses (server/engine/job-intake.ts via config-resolver)
       const overrides = {
@@ -175,7 +175,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
       expect(overrides).not.toHaveProperty("onFinalTimeout");
       expect(overrides).toMatchObject(gatePolicyConfig(p));
       expect(overrides.maxDebateRounds).toBe(4); // template beats project (job unset)
-      expect(overrides.maxReviewCycles).toBe(3); // job beats project and template
+      expect(overrides.maxConcurrentTasks).toBe(3); // job beats project and template
       expect(overrides.specMode).toBe("off");
     }
     // job beats template beats project for a field only the project and job set
@@ -210,8 +210,7 @@ describe("gate policy (proofs/src/Gate.antt)", () => {
 
   it("G15: gates off is v8 parity; a failed gate makes a green run not green", () => {
     const greenRun = {
-      executions: [{ taskId: "t1", status: "completed", lastReviewVerdict: "APPROVED" }],
-      tasksPlan: [{ id: "t1", kind: "code" }],
+      flows: { flows: [{ phase: "passed" }], final: { status: "passed" } },
       formal: null,
       config: {},
     };

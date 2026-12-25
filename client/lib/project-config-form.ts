@@ -2,13 +2,11 @@ import type {
   AdeRoleName,
   AgentPermissionMode,
   GatePolicy,
-  PlanFlow,
   ProjectPrefs,
   ProjectPrefsSaveInput,
   ProviderOption,
   RoleProviderSelection,
   SpecMode,
-  SpeedMode,
 } from "../../shared/contracts";
 import { ADE_ROLE_NAMES } from "../../shared/contracts";
 
@@ -25,10 +23,7 @@ export interface ProjectConfigFormState {
   urlsText: string;
   maxDebateRounds: string;
   specMode: SpecMode | "";
-  maxReviewCycles: string;
   scalingMode: "auto" | "fixed" | "";
-  planFlow: PlanFlow | "";
-  speedMode: SpeedMode | "";
   maxConcurrentTasks: string;
   maxAutoConcurrency: string;
   autoCreateWorktree: boolean;
@@ -65,10 +60,7 @@ export function emptyProjectConfigForm(): ProjectConfigFormState {
     urlsText: "",
     maxDebateRounds: "",
     specMode: "",
-    maxReviewCycles: "",
     scalingMode: "",
-    planFlow: "",
-    speedMode: "",
     maxConcurrentTasks: "",
     maxAutoConcurrency: "",
     autoCreateWorktree: true,
@@ -92,7 +84,6 @@ export function emptyProjectConfigForm(): ProjectConfigFormState {
     models: {
       proposer: undefined,
       critic: undefined,
-      synthesizer: undefined,
       executor: undefined,
       reviewer: undefined,
     },
@@ -109,10 +100,7 @@ export function projectConfigFormFromPrefs(pref: ProjectPrefs | null): ProjectCo
   if (d?.maxDebateRounds !== undefined) f.maxDebateRounds = String(d.maxDebateRounds);
   f.specMode = d?.specMode ?? "";
   const e = pref.execution;
-  if (e?.maxReviewCycles !== undefined) f.maxReviewCycles = String(e.maxReviewCycles);
   f.scalingMode = e?.scalingMode ?? "";
-  f.planFlow = e?.planFlow ?? "";
-  f.speedMode = e?.speedMode ?? "";
   if (e?.maxConcurrentTasks !== undefined) f.maxConcurrentTasks = String(e.maxConcurrentTasks);
   if (e?.maxAutoConcurrency !== undefined) f.maxAutoConcurrency = String(e.maxAutoConcurrency);
   if (e?.autoCreateWorktree !== undefined) f.autoCreateWorktree = e.autoCreateWorktree;
@@ -162,7 +150,6 @@ export function parseConfigInt(text: string): number | undefined {
 export function projectConfigFormIssues(form: ProjectConfigFormState): string[] {
   const fields: [keyof ProjectConfigFormState, string][] = [
     ["maxDebateRounds", "Số vòng tranh luận tối đa"],
-    ["maxReviewCycles", "Vòng duyệt tối đa mỗi tác vụ"],
     ["maxConcurrentTasks", "Tác vụ đồng thời (cố định)"],
     ["maxAutoConcurrency", "Song song tự động tối đa"],
     ["docMaxFiles", "Số file tối đa"],
@@ -220,10 +207,7 @@ export function projectConfigFormToSaveInput(
       specMode: clearable(form.specMode),
     },
     execution: {
-      maxReviewCycles: parseConfigInt(form.maxReviewCycles) ?? null,
       scalingMode: clearable(form.scalingMode),
-      planFlow: clearable(form.planFlow),
-      speedMode: clearable(form.speedMode),
       maxConcurrentTasks: parseConfigInt(form.maxConcurrentTasks) ?? null,
       maxAutoConcurrency: parseConfigInt(form.maxAutoConcurrency) ?? null,
       autoCreateWorktree: form.autoCreateWorktree,

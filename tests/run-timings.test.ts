@@ -4,7 +4,6 @@ import {
   markDebate,
   markFirstCode,
   markPlanGate,
-  markProof,
 } from "../server/engine/run-timings";
 import type { AdeRun } from "../shared/contracts";
 
@@ -17,7 +16,6 @@ describe("timing windows", () => {
   it.each([
     ["debateMs", (r: AdeRun, open: boolean, now: string) => markDebate(r, open ? "started" : "finished", now)],
     ["planGateWaitMs", (r: AdeRun, open: boolean, now: string) => markPlanGate(r, open ? "requested" : "resolved", now)],
-    ["proofWaitMs", (r: AdeRun, open: boolean, now: string) => markProof(r, open ? "started" : "finished", now)],
   ] as const)("%s accumulates and tolerates restarts, strays and bad input", (key, mark) => {
     const run = makeRun();
     mark(run, false, at("10:00:00"));
@@ -45,7 +43,7 @@ describe("timing windows", () => {
     addDebateTurn(run, "proposer", at("10:00:00"), at("10:02:00"));
     addDebateTurn(run, "proposer", at("10:05:00"), at("10:06:00"));
     addDebateTurn(run, "critic", at("10:03:00"), at("10:02:00"));
-    addDebateTurn(run, "synthesizer", "bad", at("10:02:00"));
+    addDebateTurn(run, "critic", "bad", at("10:02:00"));
     expect(run.timings).toEqual({ proposerMs: 180_000, criticMs: 0 });
   });
 });
@@ -54,10 +52,10 @@ describe("markFirstCode", () => {
   it("summarises every phase once", () => {
     const run = makeRun({
       startedAt: at("10:00:00"),
-      timings: { debateMs: 414_000, proposerMs: 240_000, criticMs: 168_000, planGateWaitMs: 132_000, proofWaitMs: 342_000 },
+      timings: { debateMs: 414_000, proposerMs: 240_000, criticMs: 168_000, planGateWaitMs: 132_000 },
     });
     expect(markFirstCode(run, at("10:15:00"))).toBe(
-      "Bắt đầu code sau 15,0 phút: phản biện 6,9 (Proposer 4,0; Critic 2,8), chờ duyệt 2,2, chứng minh AnTT 5,7.",
+      "Bắt đầu code sau 15,0 phút: cắt luồng 6,9 (Proposer 4,0; Critic 2,8), chờ duyệt 2,2.",
     );
     expect(run.timings).toMatchObject({ firstCodeStartedAt: at("10:15:00"), startToFirstCodeMs: 900_000 });
     expect(markFirstCode(run, at("10:20:00"))).toBeNull();
@@ -66,8 +64,8 @@ describe("markFirstCode", () => {
 
   it("omits absent parts and falls back to createdAt", () => {
     expect(markFirstCode(makeRun(), at("09:01:30"))).toBe("Bắt đầu code sau 1,5 phút.");
-    const run = makeRun({ timings: { debateMs: 60_000, synthesizerMs: 30_000 } });
-    expect(markFirstCode(run, at("09:03:00"))).toBe("Bắt đầu code sau 3,0 phút: phản biện 1,0 (Synthesizer 0,5).");
+    const run = makeRun({ timings: { debateMs: 60_000, criticMs: 30_000 } });
+    expect(markFirstCode(run, at("09:03:00"))).toBe("Bắt đầu code sau 3,0 phút: cắt luồng 1,0 (Critic 0,5).");
   });
 
   it("ignores an unparseable time, so the next call still counts", () => {

@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import path from "node:path";
 import type { AnttOutcome } from "../shared/formal";
 
@@ -90,102 +90,6 @@ export function runProcess(
         resolve({ outcome: outcomeForExit(exitCode), exitCode, stdout: out, stderr: err, durationMs });
       },
     );
-  });
-}
-
-export interface CaptureResult {
-  /** True only when the process exited 0 without timeout, abort, truncation or spawn failure. */
-  ok: boolean;
-  exitCode: number | null;
-  /** Full stdout, up to `maxBytes` (a larger stream sets `truncated` and fails `ok`). */
-  stdout: string;
-  stderr: string;
-  truncated: boolean;
-  /** Set when the process could not be spawned at all (e.g. ENOENT). */
-  spawnError?: string;
-  durationMs: number;
-}
-
-/**
- * Run a program without a shell and stream stdout into memory up to `maxBytes` — for callers
- * (fingerprinting) that must see the FULL output: anything over the cap kills the child and
- * reports `truncated`/`ok:false` instead of silently hashing a prefix.
- */
-export function runProcessCapture(
-  file: string,
-  args: string[],
-  opts: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal; maxBytes?: number },
-): Promise<CaptureResult> {
-  const started = Date.now();
-  const maxBytes = opts.maxBytes ?? MAX_BUFFER_BYTES;
-  return new Promise((resolve) => {
-    const child = spawn(file, args, {
-      cwd: opts.cwd,
-      env: opts.env ?? process.env,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const outChunks: Buffer[] = [];
-    let outBytes = 0;
-    let stderr = "";
-    let truncated = false;
-    let failure: "timeout" | "aborted" | "truncated" | null = null;
-    let settled = false;
-
-    const done = (r: CaptureResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-      resolve(r);
-    };
-    const timer = setTimeout(() => {
-      failure = "timeout";
-      child.kill("SIGKILL");
-    }, opts.timeoutMs);
-    const onAbort = () => {
-      failure = "aborted";
-      child.kill("SIGKILL");
-    };
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-
-    child.stdout.on("data", (d: Buffer) => {
-      if (failure === "truncated") return;
-      outBytes += d.length;
-      if (outBytes > maxBytes) {
-        failure = "truncated";
-        truncated = true;
-        child.kill("SIGKILL");
-        return;
-      }
-      outChunks.push(d);
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < MAX_CAPTURE_CHARS) stderr += d.toString("utf8");
-    });
-    child.on("error", (err) => {
-      done({
-        ok: false,
-        exitCode: null,
-        stdout: "",
-        stderr: `${file}: ${err.message}`,
-        truncated,
-        spawnError: err.message,
-        durationMs: Date.now() - started,
-      });
-    });
-    child.on("close", (code) => {
-      const durationMs = Date.now() - started;
-      const note = failure ? `\n${file} ${failure === "truncated" ? `produced more than ${maxBytes} bytes` : `stopped (${failure})`}.` : "";
-      done({
-        ok: code === 0 && failure === null,
-        exitCode: typeof code === "number" ? code : null,
-        stdout: Buffer.concat(outChunks).toString("utf8"),
-        stderr: `${stderr}${note}`.trim(),
-        truncated,
-        durationMs,
-      });
-    });
   });
 }
 

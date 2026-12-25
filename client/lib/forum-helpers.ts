@@ -9,9 +9,6 @@ export interface ForumThreadSummary {
   runningCount: number;
   lastPost?: ForumPost;
   execution?: WorkspaceTaskExecution;
-  partsCompleted?: number;
-  partsTotal?: number;
-  openIssues: number;
 }
 
 export interface LaidOutPost {
@@ -69,10 +66,6 @@ export function summarizeThreads(run: Pick<AdeRun, "forum" | "executions" | "tas
       runningCount: posts.filter((p) => p.status === "running").length,
       ...(last ? { lastPost: last } : {}),
       ...(execution ? { execution } : {}),
-      ...(execution?.partsTotal !== undefined
-        ? { partsTotal: execution.partsTotal, partsCompleted: execution.partsCompleted ?? 0 }
-        : {}),
-      openIssues: execution?.openIssues ?? 0,
     };
   });
 }

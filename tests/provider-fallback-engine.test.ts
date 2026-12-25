@@ -6,6 +6,7 @@ import { AdeDebateEngine } from "../server/debate-engine";
 import { AdeRunStore } from "../server/store";
 import type { AdeRun, WorkspaceTargetInput } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";
+import { block, fakeCommands, fakeJobReply, stepOf } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
 const engines: AdeDebateEngine[] = [];
@@ -68,37 +69,8 @@ interface TurnCall {
 
 const QUOTA_TEXT = "Individual quota reached … Resets in 1m30s.";
 
-function proposalFor(wsDir: string): string {
-  return `<ade_proposal>${JSON.stringify({
-    summary: "Plan OK",
-    tasks: [
-      {
-        id: "t1",
-        title: "Run step",
-        description: "Do the step",
-        targetCwd: wsDir,
-        useWorktree: false,
-        acceptanceCriteria: ["Done"],
-        dependsOn: [],
-      },
-    ],
-  })}</ade_proposal>`;
-}
-
-function defaultTurn(call: TurnCall, wsDir: string): { text: string } {
-  if (call.title.includes("Proposer") || call.title.includes("Synthesizer")) {
-    return { text: proposalFor(wsDir) };
-  }
-  if (call.title.includes("Critic")) {
-    return {
-      text: `<ade_critic>{"verdict":"CONSENSUS","summary":"Agreed","concerns":[],"suggestions":[]}</ade_critic>`,
-    };
-  }
-  if (call.title.includes("Review")) {
-    return { text: `<ade_review>{"verdict":"APPROVED","summary":"Reviewed","issues":[]}</ade_review>` };
-  }
-  return { text: "Executed cleanly." };
-}
+const agree = fakeJobReply({});
+const defaultTurn = async ({ title, prompt }: TurnCall) => ({ text: await agree(title, prompt) });
 
 function makeFakePaseo(opts: {
   wsDir: string;
@@ -223,9 +195,10 @@ async function setup(opts: {
   const fake = makeFakePaseo({
     wsDir,
     providers: opts.providers ?? THREE_PROVIDERS,
-    onTurn: opts.onTurn ?? ((call) => defaultTurn(call, wsDir)),
+    onTurn: opts.onTurn ?? ((call) => defaultTurn(call)),
   });
   const engine = new AdeDebateEngine({
+    job: fakeCommands(),
     paseo: fake.paseo as never,
     store,
     settings: settingsWith(opts.settings) as never,
@@ -250,7 +223,6 @@ function persistedRun(wsDir: string, id: string): AdeRun {
     referenceUrls: [],
     config: {
       maxDebateRounds: 1,
-      maxReviewCycles: 0,
       requirePlanApproval: false,
       requireFinalApproval: false,
       approvalTimeoutMinutes: 0,
@@ -259,7 +231,6 @@ function persistedRun(wsDir: string, id: string): AdeRun {
       autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
     },
@@ -306,23 +277,19 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 10
 const noGates = {
   requirePlanApproval: false,
   requireFinalApproval: false,
-  maxReviewCycles: 0,
 } as const;
 
 describe("quota fallback — engine", () => {
-  it("proposer quota hit on claude retries on google (not the critic's openai), persists the override, and the next round uses it", async () => {
-    let criticCalls = 0;
+  it("proposer quota hit on claude retries on google (not the critic's openai), persists the override, and the flows use it", async () => {
+    let reviews = 0;
     const { engine, store, wsDir, turns, agents } = await setup({
       settings: noGates,
-      onTurn: (call) => {
+      onTurn: async (call) => {
         if (call.provider === "claude/opus") return { text: QUOTA_TEXT };
-        if (call.title.includes("Critic")) {
-          criticCalls += 1;
-          return {
-            text: `<ade_critic>{"verdict":"${criticCalls === 1 ? "CONCERNS" : "CONSENSUS"}","summary":"${criticCalls === 1 ? "Needs work" : "Agreed"}","concerns":[],"suggestions":[]}</ade_critic>`,
-          };
+        if (stepOf(call.prompt, call.title) === "review" && (reviews += 1) === 1) {
+          return { text: block("ade_contract_review", { summary: "Needs work", concerns: [{ text: "Say what happens on empty input" }] }) };
         }
-        return defaultTurn(call, wsDir);
+        return defaultTurn(call);
       },
     });
     const run = await engine.startRun({
@@ -335,7 +302,6 @@ describe("quota fallback — engine", () => {
         maxDebateRounds: 3,
         proposerProvider: "claude/opus",
         criticProvider: "openai/gpt-5.2",
-        synthesizerProvider: "google/gemini-3-pro",
         executorProvider: "openai/gpt-5.2",
         reviewerProvider: "google/gemini-3-pro",
       },
@@ -358,25 +324,19 @@ describe("quota fallback — engine", () => {
     const swapLogs = done.logs.filter((l) => l.level === "warn" && l.message.includes("quota exhausted on claude/opus"));
     expect(swapLogs).toHaveLength(1);
 
-    // The retried proposer turn ran on google with a handoff block; round 2 also uses google.
-    const proposerTurns = turns.filter((t) => t.title.includes("Proposer"));
-    expect(proposerTurns.length).toBeGreaterThanOrEqual(2);
-    expect(proposerTurns[0]!.provider).toBe("claude/opus");
-    expect(proposerTurns[0]!.prompt).not.toContain("Model Fallback Handoff");
-    const retried = proposerTurns.find((t) => t.provider === "google/gemini-3-pro");
-    expect(retried).toBeDefined();
-    expect(retried!.prompt).toContain("Model Fallback Handoff");
-    expect(retried!.prompt).toContain("claude/opus");
-    const round2 = done.debateMessages.find((m) => m.role === "proposer" && m.round === 2);
-    expect(round2?.provider).toBe("google/gemini-3-pro");
+    // The first turn is tried again on google, with a handoff; the debate of the flow starts there.
+    const proposerTurns = turns.filter((t) => t.title.includes("Đề xuất"));
+    expect(proposerTurns.map((t) => t.provider)).toEqual(["claude/opus", ...Array(3).fill("google/gemini-3-pro")]);
+    expect(proposerTurns.map((t) => t.prompt.includes("Model Fallback Handoff"))).toEqual([false, true, false, false]);
+    expect(proposerTurns[1]!.prompt).toContain("claude/opus");
+    const proposals = done.debateMessages.filter((m) => m.role === "proposer");
+    expect(proposals.map((m) => [m.flowId, m.round])).toEqual([[undefined, 1], ["L1", 1], ["L1", 2]]);
 
-    // The round-1 proposal post and debate message were re-attributed to the swapped agent.
-    const round1Msg = done.debateMessages.find((m) => m.role === "proposer" && m.round === 1);
-    expect(round1Msg?.provider).toBe("google/gemini-3-pro");
+    // The post and the debate message of the retried turn name the agent that answered.
     const proposalPost = done.forum.posts.find((p) => p.kind === "proposal");
     expect(proposalPost?.provider).toBe("google/gemini-3-pro");
-    expect(proposalPost?.agentId).toBe(round1Msg?.agentId);
-    expect(agents.get(round1Msg!.agentId!)?.providerModel).toBe("google/gemini-3-pro");
+    expect(proposals[0]).toMatchObject({ provider: "google/gemini-3-pro", agentId: proposalPost?.agentId });
+    expect(agents.get(proposals[0]!.agentId!)?.providerModel).toBe("google/gemini-3-pro");
   }, 20000);
 
   it("executor swap recreates the agent, updates executorAgentId/executorProvider, and the prompt carries the git note", async () => {
@@ -384,7 +344,7 @@ describe("quota fallback — engine", () => {
       settings: noGates,
       onTurn: (call) => {
         if (call.provider === "claude/opus") return { text: QUOTA_TEXT };
-        return defaultTurn(call, wsDir);
+        return defaultTurn(call);
       },
     });
     const run = await engine.startRun({
@@ -396,7 +356,6 @@ describe("quota fallback — engine", () => {
         ...noGates,
         proposerProvider: "openai/gpt-5.2",
         criticProvider: "google/gemini-3-pro",
-        synthesizerProvider: "google/gemini-3-pro",
         executorProvider: "claude/opus",
         reviewerProvider: "openai/gpt-5.2",
       },
@@ -408,13 +367,13 @@ describe("quota fallback — engine", () => {
     expect(done.status).toBe("completed");
 
     expect(done.roleOverrides?.executor).toBe("google/gemini-3-pro");
-    const ex = done.executions.find((e) => e.taskId === "t1")!;
+    const ex = done.executions.find((e) => e.taskId === "L1")!;
     expect(ex.status).toBe("completed");
     expect(ex.executorProvider).toBe("google/gemini-3-pro");
     expect(ex.executorAgentId).toBeDefined();
     expect(agents.get(ex.executorAgentId!)?.providerModel).toBe("google/gemini-3-pro");
 
-    const execTurns = turns.filter((t) => t.title.startsWith("[ADE Exec]"));
+    const execTurns = turns.filter((t) => t.title.startsWith("[ADE Code]"));
     expect(execTurns).toHaveLength(2);
     expect(execTurns[0]!.provider).toBe("claude/opus");
     const retried = execTurns[1]!;
@@ -429,7 +388,7 @@ describe("quota fallback — engine", () => {
       settings: { ...noGates, maxModelFallbacks: 0 },
       onTurn: (call) => {
         if (call.provider === "claude/opus") return { text: QUOTA_TEXT };
-        return defaultTurn(call, wsDir);
+        return defaultTurn(call);
       },
     });
     const run = await engine.startRun({
@@ -441,7 +400,6 @@ describe("quota fallback — engine", () => {
         ...noGates,
         proposerProvider: "claude/opus",
         criticProvider: "openai/gpt-5.2",
-        synthesizerProvider: "google/gemini-3-pro",
         executorProvider: "openai/gpt-5.2",
         reviewerProvider: "google/gemini-3-pro",
       },
@@ -467,7 +425,7 @@ describe("quota fallback — engine", () => {
     });
     store.upsert(persistedRun(wsDir, "run_quota_wait"));
     const ws = (paseo as unknown as { workspaces: { ref(id: string): FakeWorkspace } }).workspaces.ref("wks_full");
-    const agent = await ws.agents.create({ title: "[ADE Exec] wait", config: { provider: "solo/m1" } });
+    const agent = await ws.agents.create({ title: "[ADE Code] wait", config: { provider: "solo/m1" } });
     const controller = new AbortController();
 
     vi.useFakeTimers();
@@ -506,7 +464,7 @@ describe("quota fallback — engine", () => {
     });
     store.upsert(persistedRun(wsDir, "run_quota_far"));
     const ws = (paseo as unknown as { workspaces: { ref(id: string): FakeWorkspace } }).workspaces.ref("wks_full");
-    const agent = await ws.agents.create({ title: "[ADE Exec] far", config: { provider: "solo/m1" } });
+    const agent = await ws.agents.create({ title: "[ADE Code] far", config: { provider: "solo/m1" } });
     const controller = new AbortController();
     await expect(
       (
@@ -586,7 +544,7 @@ describe("quota fallback — engine", () => {
     });
     store.upsert(persistedRun(wsDir, "run_quota_disabled"));
     const ws = (paseo as unknown as { workspaces: { ref(id: string): FakeWorkspace } }).workspaces.ref("wks_full");
-    const agent = await ws.agents.create({ title: "[ADE Exec] disabled", config: { provider: "solo/m1" } });
+    const agent = await ws.agents.create({ title: "[ADE Code] disabled", config: { provider: "solo/m1" } });
     const controller = new AbortController();
 
     vi.useFakeTimers();
@@ -632,7 +590,7 @@ describe("quota fallback — engine", () => {
     });
     store.upsert(persistedRun(wsDir, "run_swap_fail"));
     const ws = (paseo as unknown as { workspaces: { ref(id: string): FakeWorkspace } }).workspaces.ref("wks_full");
-    const agent = await ws.agents.create({ title: "[ADE Exec] swapfail", config: { provider: "a/m1" } });
+    const agent = await ws.agents.create({ title: "[ADE Code] swapfail", config: { provider: "a/m1" } });
     const controller = new AbortController();
 
     const res = await (
@@ -649,7 +607,7 @@ describe("quota fallback — engine", () => {
       recreate: async (providerModel: string) => {
         recreates += 1;
         if (providerModel === "b/m1") throw new Error("daemon refused agent creation");
-        return ws.agents.create({ title: "[ADE Exec] swapfail", config: { provider: providerModel } });
+        return ws.agents.create({ title: "[ADE Code] swapfail", config: { provider: providerModel } });
       },
       signal: controller.signal,
       prompt: "do the thing",
@@ -687,7 +645,7 @@ describe("FP-5 fallback-swaps-bounded", () => {
       });
       store.upsert(persistedRun(wsDir, `run_fp5_${maxSwaps}`));
       const ws = (paseo as unknown as { workspaces: { ref(id: string): FakeWorkspace } }).workspaces.ref("wks_full");
-      const agent = await ws.agents.create({ title: "[ADE Exec] fp5", config: { provider: "a/m1" } });
+      const agent = await ws.agents.create({ title: "[ADE Code] fp5", config: { provider: "a/m1" } });
       const controller = new AbortController();
 
       await expect(
@@ -700,7 +658,7 @@ describe("FP-5 fallback-swaps-bounded", () => {
           workspace: ws,
           recreate: async (providerModel: string) => {
             recreates += 1;
-            return ws.agents.create({ title: "[ADE Exec] fp5", config: { provider: providerModel } });
+            return ws.agents.create({ title: "[ADE Code] fp5", config: { provider: providerModel } });
           },
           signal: controller.signal,
           prompt: "do the thing",

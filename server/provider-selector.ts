@@ -1,12 +1,11 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type {
   AgentPermissionMode,
-  DebateRole,
   ProviderOption,
   RoleSuggestion,
 } from "../shared/contracts";
 
-export type AgentRoleKind = DebateRole | "executor" | "reviewer";
+export type AgentRoleKind = "proposer" | "critic" | "executor" | "reviewer";
 
 export interface ResolvedRoleLaunch {
   providerModel: string;
@@ -52,7 +51,7 @@ export async function discoverAvailableProviders(paseo: PaseoApi): Promise<Provi
 }
 
 export function pickModeForRole(
-  role: AgentRoleKind | "formalizer",
+  role: AgentRoleKind,
   modes: { id: string; label?: string; isUnattended?: boolean }[] | undefined,
   permissionMode: AgentPermissionMode = "autonomous",
 ): string | undefined {
@@ -63,9 +62,7 @@ export function pickModeForRole(
   if (
     role === "proposer" ||
     role === "critic" ||
-    role === "synthesizer" ||
-    role === "reviewer" ||
-    role === "formalizer"
+    role === "reviewer"
   ) {
     if (ids.has("plan")) return "plan";
     const unattended = modes.find((m) => m.isUnattended === true);
@@ -118,13 +115,6 @@ export function scoreModelForRole(opt: ProviderOption, role: AgentRoleKind): num
       if (isStrongReasoning) score += 6;
       if (isFlashOrFast) score -= 5;
       break;
-    case "synthesizer":
-      if (isStrongReasoning) score += 10;
-      if (/\bhydrogen\b|\bhelium\b|\bsonnet\b|\bopus\b|\bglm-5\.4\b|\bgpt-6\b|\bswe-1-6-slow\b/.test(hay)) {
-        score += 5;
-      }
-      if (isFlashOrFast) score -= 3;
-      break;
     case "executor":
       if (isCodingSpecialist) score += 10;
       if (/\bswe-2\b|\bcodex\b|\bsonnet\b/.test(hay)) score += 6;
@@ -166,7 +156,7 @@ function pickBestOption(
 }
 
 /**
- * Recommends a diverse provider/model assignment across all 5 ADE roles using
+ * Recommends a diverse provider/model assignment across the ADE roles using
  * the CLIs and models currently ready on the local Paseo daemon.
  */
 export function suggestRoleModels(availableOptions: readonly ProviderOption[]): RoleSuggestion[] {
@@ -177,10 +167,6 @@ export function suggestRoleModels(availableOptions: readonly ProviderOption[]): 
 
   const proposerPick = pickBestOption(availableOptions, "proposer", []);
   const criticPick = pickBestOption(availableOptions, "critic", [proposerPick.option.provider]);
-  const synthesizerPick = pickBestOption(availableOptions, "synthesizer", [
-    proposerPick.option.provider,
-    criticPick.option.provider,
-  ]);
   const executorPick = pickBestOption(availableOptions, "executor", []);
   const reviewerPick = pickBestOption(availableOptions, "reviewer", [executorPick.option.provider]);
 
@@ -196,12 +182,6 @@ export function suggestRoleModels(availableOptions: readonly ProviderOption[]): 
         return distinct
           ? `Analytical review on a different CLI from ${vsLabel}`
           : "Strong analytical model for edge-case critique";
-      case "synthesizer":
-        return distinct
-          ? "Balances debate on a 3rd distinct CLI"
-          : hasMultipleProviders
-            ? "Strong structured synthesis model"
-            : "Balanced model for plan synthesis";
       case "executor":
         return "Fast coding-oriented agent for implementation";
       case "reviewer":
@@ -227,7 +207,6 @@ export function suggestRoleModels(availableOptions: readonly ProviderOption[]): 
   return [
     toSuggestion("proposer", proposerPick, ""),
     toSuggestion("critic", criticPick, "Proposer"),
-    toSuggestion("synthesizer", synthesizerPick, "Proposer/Critic"),
     toSuggestion("executor", executorPick, ""),
     toSuggestion("reviewer", reviewerPick, "Executor"),
   ];
@@ -287,7 +266,6 @@ export async function resolveRoleLaunches(
   return {
     proposer: resolveOne("proposer"),
     critic: resolveOne("critic"),
-    synthesizer: resolveOne("synthesizer"),
     executor: resolveOne("executor"),
     reviewer: resolveOne("reviewer"),
   };

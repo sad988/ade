@@ -28,6 +28,7 @@ import { BUILT_IN_TEMPLATES, JobTemplateStore, mergeTemplateConfig } from "../se
 import { AdeRunStore } from "../server/store";
 import { type AdeRun, submitJobRpc } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";
+import { fakeCommands, fakeJobReply, storedFlows } from "./support/fake-job";
 
 const execFileP = promisify(execFile);
 const tmpDirs: string[] = [];
@@ -65,7 +66,6 @@ function run(overrides: Partial<AdeRun> = {}): AdeRun {
     referenceUrls: [],
     config: {
       maxDebateRounds: 1,
-      maxReviewCycles: 1,
       requirePlanApproval: false,
       requireFinalApproval: true,
       approvalTimeoutMinutes: 0,
@@ -74,7 +74,6 @@ function run(overrides: Partial<AdeRun> = {}): AdeRun {
       autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
     },
@@ -358,30 +357,13 @@ describe("gate policy", () => {
     ).toEqual({ maxDebateRounds: 2 });
   });
 
-  it("is not green without an approved review, even with reviews turned off (AnTT cex-green-without-review)", () => {
-    const base = run({ executions: [exec("t", [], { lastReviewVerdict: "APPROVED" })] });
-    expect(isRunGreen(base)).toBe(true);
-    const noReview = run({ config: { ...base.config, maxReviewCycles: 0 }, executions: [exec("t", [])] });
-    expect(isRunGreen(noReview)).toBe(false);
-  });
-});
-
-describe("digest", () => {
-  it("summarizes the last 24h and returns null when idle", () => {
-    const now = Date.parse("2026-12-20T18:00:00.000Z");
-    expect(buildDigest([], now)).toBeNull();
-    const d = buildDigest(
-      [
-        run({ id: "1", status: "completed", updatedAt: "2026-12-20T10:00:00.000Z" }),
-        run({ id: "2", status: "failed", title: "Broken", updatedAt: "2026-12-20T11:00:00.000Z" }),
-        run({ id: "3", status: "queued" }),
-        run({ id: "4", status: "awaiting_plan_approval", title: "Needs you", pendingGate: { kind: "plan", requestedAt: "x", summary: "" } }),
-      ],
-      now,
-    );
-    expect(d?.body).toContain("1 hoàn thành, 1 thất bại, 0 đang chạy, 1 đang chờ, 1 chờ bạn duyệt");
-    expect(d?.body).toContain("⏳ Needs you");
-    expect(d?.body).toContain("✗ Broken");
+  it("is green only when every flow and the final tests passed (AnTT cex-green-without-review)", () => {
+    const task = { id: "t", title: "t", description: "", targetCwd: "/w/a", acceptanceCriteria: [], dependsOn: [] };
+    const final = { status: "passed", round: 1, steps: [] };
+    expect(isRunGreen(run(storedFlows([task], "passed", { final } as never)))).toBe(true);
+    expect(isRunGreen(run(storedFlows([task], "passed")))).toBe(false);
+    expect(isRunGreen(run(storedFlows([task], "queued", { final } as never)))).toBe(false);
+    expect(isRunGreen(run({ executions: [exec("t", [], { lastReviewVerdict: "APPROVED" })] }))).toBe(false);
   });
 });
 
@@ -402,8 +384,7 @@ describe("templates", () => {
     const reloaded = new JobTemplateStore(path.join(dir, "t.json"));
     await reloaded.init();
     expect(reloaded.resolve("Docs pass")?.instructions).toBe("Docs only");
-    expect(mergeTemplateConfig({ maxReviewCycles: 1, verification: { mode: "antt" } }, { maxReviewCycles: 3 })).toEqual({
-      maxReviewCycles: 3,
+    expect(mergeTemplateConfig({ verification: { mode: "antt" } }, { })).toEqual({
       verification: { mode: "antt" },
     });
   });
@@ -424,17 +405,12 @@ function settingsWith(overrides: Partial<AdeSettings> = {}) {
 
 function fakePaseo(wsDir: string, projectRoot: string, opts: { files?: string[] } = {}) {
   const turns: string[] = [];
+  const reply = fakeJobReply({ flows: [{ id: "t1", title: "Step", files: ["README.md"] }] });
   const agent = (title: string) => ({
     id: `agt_${Math.random().toString(36).slice(2, 8)}`,
     async run(prompt: string) {
       turns.push(`${title}\n${prompt}`);
-      const text = title.includes("Proposer")
-        ? `<ade_proposal>${JSON.stringify({ summary: "Plan OK", tasks: [{ id: "t1", title: "Step", description: "Do", targetCwd: wsDir, useWorktree: false, acceptanceCriteria: ["ok"], dependsOn: [] }] })}</ade_proposal>`
-        : title.includes("Critic")
-          ? `<ade_critic>{"verdict":"CONSENSUS","summary":"ok","concerns":[],"suggestions":[]}</ade_critic>`
-          : title.includes("Review")
-            ? `<ade_review>{"verdict":"APPROVED","summary":"ok","issues":[]}</ade_review>`
-            : "done";
+      const text = await reply(title, prompt);
       return { status: "idle" as const, final: null, error: null, lastMessage: text };
     },
     async waitForFinish() { return { status: "idle" as const, final: null, error: null, lastMessage: "" }; },
@@ -454,7 +430,7 @@ function fakePaseo(wsDir: string, projectRoot: string, opts: { files?: string[] 
         async listModels() { return { models: [] }; },
       },
       workspaces: { ref: ws, async create() { return ws("wks_created"); }, async open() { return ws("wks_open"); } },
-      agents: { ref: (id: string) => agent(`[ADE Exec] ${id}`) },
+      agents: { ref: (id: string) => agent(`[ADE Code] ${id}`) },
       projects: { async list() { return { requestId: "r", projects: [{ projectId: "prj", projectDisplayName: "repo", projectRootPath: projectRoot, projectKind: "git" as const }] }; } },
     },
   };
@@ -485,6 +461,8 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const fake = fakePaseo(wsDir, projectRoot);
     const sent: { title: string; body: string }[] = [];
     const engine = new AdeDebateEngine({
+      job: fakeCommands(),
+      flowCacheRoot: path.join(dir, "flow-cache"),
       paseo: fake.paseo as never,
       store,
       settings: settingsWith(settings) as never,
@@ -500,7 +478,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const { engine, projectRoot } = await setup();
     const { run: r } = await engine.submitJob({ goal: "Fix typo", projectPath: projectRoot, template: "Quick fix", knowledgePaths: [], referenceUrls: [], source: "ui" });
     expect(r.intake).toMatchObject({ templateId: "builtin-quick-fix", templateName: "Quick fix", gatePolicy: "auto_if_green" });
-    expect(r.config).toMatchObject({ maxDebateRounds: 1, maxReviewCycles: 1, requirePlanApproval: false, finalAutoApproveIfGreen: true });
+    expect(r.config).toMatchObject({ maxDebateRounds: 1, requirePlanApproval: false, finalAutoApproveIfGreen: true });
     expect(r.goal).toContain('Standing instructions (template "Quick fix")');
     expect(r.logs.some((l) => l.message.includes('template "Quick fix"'))).toBe(true);
     await expect(
@@ -664,7 +642,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     }, 6000);
     expect(done.delivery).toBeUndefined();
     expect(done.deliverySettledAt).toBeTruthy();
-    expect(gitCalls.filter((c) => c.startsWith("git "))).toHaveLength(0);
+    expect(gitCalls.filter((c) => /^git (add|commit|push)/.test(c))).toEqual([]);
   });
 
   it("settleDelivery is single-flight and idempotent; non-completed runs never settle", async () => {

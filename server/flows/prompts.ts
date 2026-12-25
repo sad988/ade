@@ -1,0 +1,379 @@
+/** What the agents of a job are told. Replies are read by `replies.ts`. */
+import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
+import type { FlowBoard, FlowState } from "../../shared/flows";
+import type { FormalPropertyState } from "../../shared/formal";
+import { capSpecMarkdown } from "./text";
+import { dependencies, isLocked, type Plans } from "./schedule";
+
+const MAX_CONTEXT = 24_000;
+const MAX_SPEC = 16_000;
+const MAX_EVIDENCE = 8_000;
+
+const section = (title: string, body: string | undefined): string => (body?.trim() ? `## ${title}\n${body.trim()}` : "");
+const list = (items: readonly string[]): string => items.map((item) => `- ${item}`).join("\n");
+const join = (...parts: (string | false | undefined)[]): string => parts.filter(Boolean).join("\n\n");
+const json = (tag: string, example: unknown): string => `<${tag}>\n${JSON.stringify(example, null, 2)}\n</${tag}>`;
+
+const LANGUAGE = "Write all text a person reads in the language of the goal. Keep ids, paths, code and commands as they are.";
+const READ_ONLY = "Read whatever you need, but change nothing: no edits, no git commands that change state, no test runs.";
+
+export const retryPrompt = (problem: string): string =>
+  `ADE could not use your reply: ${problem}\n\nSend the complete reply again in the required form. Do not repeat your analysis.`;
+
+// ---------------------------------------------------------------------------
+// Splitting the job
+// ---------------------------------------------------------------------------
+
+const PLAN_EXAMPLE = {
+  summary: "What is wrong or missing today, and how the flows cover it",
+  spec: { title: "...", markdown: "## Requirements\n- REQ-1: ..." },
+  alreadyDone: ["REQ-4: the code does this already (src/x.ts)"],
+  questions: ["A business decision the documents leave open"],
+  setup: "",
+  flows: [
+    {
+      id: "L1",
+      title: "Short name",
+      question: "The one question this flow answers",
+      description: "fix or new, what the document asks for, what the code does today, where",
+      targetCwd: "/exact/path",
+      files: ["src/a.ts", "tests/a.test.ts"],
+      dependsOn: [],
+      requirementIds: ["REQ-1"],
+      acceptanceCriteria: ["..."],
+    },
+  ],
+  checks: {
+    groups: [
+      {
+        id: "api",
+        flows: ["L1"],
+        build: [],
+        test: { name: "contract tests", argv: ["mvn", "-o", "-pl", "core", "-am", "test", "-Dtest={tests}", "-Dsurefire.failIfNoSpecifiedTests=false"], cwd: "src/api", timeoutMinutes: 15 },
+        testJoin: ",",
+      },
+      {
+        id: "web",
+        flows: ["L2"],
+        build: [{ name: "type check", argv: ["npx", "vue-tsc", "--noEmit"], cwd: "src/web", timeoutMinutes: 10 }],
+        test: { name: "contract tests", argv: ["npx", "vitest", "run", "{tests}"], cwd: "src/web", timeoutMinutes: 10 },
+      },
+    ],
+    final: [
+      { name: "unit", argv: ["mvn", "-o", "test"], cwd: "src/api", timeoutMinutes: 30 },
+      { name: "IT", argv: ["mvn", "-o", "verify", "-DskipUTs"], cwd: "src/api", timeoutMinutes: 60 },
+      { name: "E2E", argv: ["npx", "playwright", "test"], cwd: "src/web", timeoutMinutes: 60 },
+    ],
+  },
+};
+
+const PLAN_RULES = [
+  "First compare the goal and the documents with the real code. Sort every requirement: wrong today (fix), missing (new), already right (`alreadyDone`).",
+  "Then cut the work into flows as small as possible. A flow answers ONE question with one answer (\"Who may reject a cancellation?\"), has a contract of a few lines and can be tested without another flow being finished. Stop cutting when two parts would edit the same piece of code.",
+  "Do not solve the questions and do not design the contracts: every flow is debated on its own later. Name the question, the facts and the places in the code.",
+  "Work several flows need (a shared rule, a type, a file all of them edit) becomes a base flow the others depend on. Prefer that to letting flows share a file: flows with a common file are coded one after another.",
+  "`files`: everything the flow may create, edit or delete, tests included, relative to its `targetCwd`: exact paths, directories ending in `/`, or globs. Look at the code to find them.",
+  "`dependsOn`: only flows whose contract this flow needs to know.",
+  "`checks.groups`: how the project runs selected tests. ADE runs these commands without a shell for 2 or 3 flows at once and replaces `{tests}` with their tests. Each flow is in exactly one group. `build` holds a compile or type check only when the test command does not do it anyway. Use the versions and options this project really uses; check them in its files.",
+  "`checks.final`: the project's full unit, integration and end-to-end test commands. ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in `summary`.",
+  "Every `cwd` in `checks` is relative to the worktree of the flows. Commands must not push, deploy or reach anything outside this machine.",
+  "`setup`: what must happen once in a fresh worktree before the code compiles (submodules, dependencies, generated files), as an instruction to an agent; empty when nothing is needed.",
+  "`questions`: only business decisions the documents leave open. Say what you will assume without an answer.",
+];
+
+export interface PlanPromptInput {
+  run: AdeRun;
+  /** The person asked for changes to the list. */
+  note?: string | undefined;
+}
+
+const planContext = ({ run }: PlanPromptInput): string =>
+  join(
+    section("Goal", run.goal),
+    section("Workspaces", list(run.targets.map((t) => `${t.cwd} (${t.projectName}${t.targetRole === "docs_only" ? ", documents only" : ""})`))),
+    section("Documents", run.docsContextSummary.slice(0, MAX_CONTEXT)),
+    run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
+  );
+
+export function splitPrompt(input: PlanPromptInput): string {
+  return join(
+    "You cut a job into small flows. Other agents then debate, code and test each flow on its own, many at the same time.",
+    planContext(input),
+    section("Change request of the person", input.note),
+    section("Rules", list(PLAN_RULES)),
+    READ_ONLY,
+    `${LANGUAGE}\nReply with exactly one block:\n${json("ade_flows", PLAN_EXAMPLE)}`,
+  );
+}
+
+export function splitReviewPrompt(input: PlanPromptInput & { plan: string }): string {
+  return join(
+    "You check how a job was cut into flows, before anybody works on them.",
+    planContext(input),
+    section("Change request of the person", input.note),
+    section("The flows", input.plan),
+    section("Rules the flows must follow", list(PLAN_RULES)),
+    [
+      "Compare with the real code and report as `blocking`:",
+      "- a requirement no flow covers, or a claim in `alreadyDone` that is not true;",
+      "- a flow that hides two questions, and how to cut it;",
+      "- a missing base flow, a missing or needless dependency, a needed file nobody owns;",
+      "- a command in `checks` that does not work in this project.",
+      "Do not debate the questions themselves. Everything else is `minor`.",
+    ].join("\n"),
+    READ_ONLY,
+    `${LANGUAGE}\nReply with exactly one block, an empty list when you agree:\n${json("ade_contract_review", {
+      summary: "...",
+      concerns: [{ severity: "blocking", text: "L3 asks two questions: ..." }],
+    })}`,
+  );
+}
+
+export function splitRevisionPrompt(concerns: readonly string[]): string {
+  return join(
+    section("The check found", list(concerns)),
+    "Correct the flows. When a point is wrong, say why in `summary`. Reply with the complete `<ade_flows>` block again.",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// One flow
+// ---------------------------------------------------------------------------
+
+export interface FlowPromptInput {
+  run: AdeRun;
+  board: FlowBoard;
+  plans: Plans;
+  flow: FlowState;
+  /** Directory the code is written in. */
+  cwd: string;
+  /** Checkout to read while the worktree is still being prepared. */
+  sourceCwd?: string | undefined;
+}
+
+const planOf = ({ plans, flow }: FlowPromptInput): WorkspaceTaskPlan => plans.get(flow.id)!;
+
+/** The agreed content, without what only ADE needs. */
+export function contractText(flow: FlowState): string {
+  const { contract, formal } = flow;
+  if (!contract) return "";
+  const properties = formal?.properties.map(({ id, statement, theorem }) => ({ id, statement, theorem }));
+  return JSON.stringify({ ...contract, ...(properties?.length ? { formalProperties: properties } : {}) }, null, 2);
+}
+
+function otherContracts({ board, plans, flow }: FlowPromptInput): string {
+  const needed = new Set(dependencies(flow, board, plans).map(({ id }) => id));
+  const locked = board.flows.filter((other) => other.id !== flow.id && other.contract && isLocked(other));
+  return locked
+    .sort((a, b) => Number(needed.has(b.id)) - Number(needed.has(a.id)))
+    .map((other) => {
+      const title = `${other.id} "${plans.get(other.id)?.title}"${needed.has(other.id) ? " (this flow builds on it)" : ""}`;
+      const { answer, inputs, outputs, errors, rules } = other.contract!;
+      return `### ${title}\n${JSON.stringify(needed.has(other.id) ? { answer, inputs, outputs, errors, rules } : { answer, rules })}`;
+    })
+    .join("\n")
+    .slice(0, MAX_CONTEXT);
+}
+
+function flowContext(input: FlowPromptInput): string {
+  const { run, board, plans, flow, cwd, sourceCwd } = input;
+  const plan = planOf(input);
+  const others = board.flows.filter((other) => other.id !== flow.id).map((other) => `${other.id}: ${plans.get(other.id)?.title}`);
+  return join(
+    section("Goal of the whole job", run.goal),
+    section(`Your flow: ${flow.id} "${plan.title}"`, plan.description),
+    section("Acceptance criteria", list(plan.acceptanceCriteria)),
+    section(
+      "Code",
+      `The code is written in ${cwd}.${sourceCwd && sourceCwd !== cwd ? ` While that is still being prepared, read ${sourceCwd} instead; never change anything there.` : ""} Planned files: ${(plan.files ?? []).join(", ")}`,
+    ),
+    section("Other flows (not yours)", list(others)),
+    section("Contracts already locked", otherContracts(input)),
+    run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
+    section("The person said when approving the flows", board.approvalNote),
+    section("Answers of the person to this flow", list(flow.answers)),
+  );
+}
+
+const CONTRACT_EXAMPLE = {
+  answer: "Only a level-2 approver may ...",
+  cause: "Fixes only: why it goes wrong today",
+  inputs: ["POST /x/{id}/reject { reason: string }"],
+  outputs: ["200 { status: \"REJECTED\" }"],
+  errors: ["409 X_NOT_PENDING when it is not waiting for approval"],
+  rules: [{ id: "R1", text: "..." }],
+  files: ["src/a.ts", "tests/a.test.ts"],
+  tests: [{ selector: "what replaces {tests} to run it", covers: ["R1", "FP-1"] }],
+  formalProperties: [{ id: "FP-1", statement: "...", theorem: "reject-needs-approver", requirementIds: ["REQ-1"], codeRefs: ["src/a.ts#mayReject"] }],
+  businessQuestion: "",
+};
+
+const contractRules = (formal: boolean): string[] => [
+  "Answer only the question of this flow. Short is good: a few lines of input, output, errors and rules that somebody can code and test without asking.",
+  "Build on the locked contracts as they are; use their names exactly.",
+  "`files`: everything that must change, tests included, relative to the targetCwd of the flow. A file you forget cannot be changed. Do not list files of other flows without need: flows that share a file wait for each other.",
+  "`tests`: tests of this contract only, fast, without a database, browser or network. `selector` is what the project's test command takes. Every rule and property has a test.",
+  ...(formal
+    ? ["`formalProperties`: what AnTT proves about the rule, on a small model. One to three properties that matter (who may, never both, always ends). Only when the flow has no rule at all (a label, a colour): leave the list empty and give `noProofReason`."]
+    : ["Leave `formalProperties` empty."]),
+  "`businessQuestion`: only a decision the documents and the person have not taken and that you must not take. Give the options and their effect. Otherwise leave it empty.",
+];
+
+export function draftPrompt(input: FlowPromptInput & { formal: boolean }): string {
+  const { flow, formal } = input;
+  return join(
+    "You answer one small question of a job and write it down as a contract. A Critic checks it, then it is locked, coded and tested.",
+    flowContext(input),
+    evidenceSection(flow),
+    flow.contract && (flow.evidence || flow.concerns.length > 0) ? section("The contract so far", contractText(flow)) : "",
+    section("The Critic objects to it", list(flow.concerns)),
+    section("Rules", list(contractRules(formal))),
+    READ_ONLY,
+    `${LANGUAGE}\nReply with exactly one block:\n${json("ade_contract", CONTRACT_EXAMPLE)}`,
+  );
+}
+
+function evidenceSection(flow: FlowState): string {
+  if (!flow.evidence) return "";
+  return section(
+    "Why this flow is back in the debate",
+    `${flow.evidence.slice(0, MAX_EVIDENCE)}\n\nFind the cause first: is the rule wrong, the contract unclear, a file missing, or only the code wrong? Put the cause in \`cause\` and change the contract only as far as needed. When only the code is wrong, keep the contract and say in \`cause\` what the code must do differently.`,
+  );
+}
+
+export function redraftPrompt(input: FlowPromptInput): string {
+  return join(
+    section("The Critic objects", list(input.flow.concerns)),
+    section("Contracts already locked", otherContracts(input)),
+    section("Answers of the person", list(input.flow.answers)),
+    "Correct the contract. When an objection is wrong, keep your point and say why in `answer`. Reply with the complete `<ade_contract>` block again.",
+  );
+}
+
+export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: boolean }): string {
+  const { flow, fresh, formal } = input;
+  return join(
+    fresh ? "You are the Critic of one small flow of a job. You check its contract against the documents and the real code." : "The Proposer sends a new version.",
+    fresh ? flowContext(input) : section("Contracts already locked", otherContracts(input)),
+    fresh ? section("Why this flow is back in the debate", flow.evidence?.slice(0, MAX_EVIDENCE)) : "",
+    section("Contract to check", contractText(flow)),
+    fresh && section("Rules the contract must follow", list(contractRules(formal))),
+    [
+      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a property that says nothing. Give the exact correction.",
+      "Everything else is `minor`: it goes to the coder and does not hold the flow up. Look only at this flow.",
+      "`reopen`: only when a LOCKED contract of another flow contradicts this one and the other one is wrong.",
+      "`businessQuestion`: only when you both would have to guess a business decision.",
+    ].join("\n"),
+    fresh && READ_ONLY,
+    `Reply with exactly one block, an empty \`concerns\` list when you agree:\n${json("ade_contract_review", {
+      summary: "...",
+      concerns: [{ severity: "blocking", text: "..." }],
+      reopen: [{ id: "L2", reason: "..." }],
+      businessQuestion: "",
+    })}`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Code
+// ---------------------------------------------------------------------------
+
+export interface CodePromptInput extends FlowPromptInput {
+  properties: readonly FormalPropertyState[];
+  minorConcerns: readonly string[];
+  /** Patches of an earlier attempt that did not apply. */
+  misfits: readonly string[];
+  /** Earlier code is back in the worktree. */
+  hasEarlierCode: boolean;
+  /** Extra files the flow got since its last turn. */
+  moreFiles?: readonly string[] | undefined;
+}
+
+const CODE_RULES = [
+  "Create, edit and delete only the files of the contract. Other agents work in this same worktree right now; their half-finished code is not your problem.",
+  "Do what the contract says, no more. Write its tests with exactly the given selectors.",
+  "Do NOT compile, type check or run any test, and do not start servers or containers. ADE tests 2 or 3 flows together as soon as they are coded. Read your code again carefully instead.",
+  "Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: they run once at the end.",
+  "Never run git commands that change state (add, commit, stash, checkout, restore, reset, clean). Reading (status, diff, log) is fine.",
+  "Keep files compiling after every edit where you can: a test run of another flow may read them.",
+  'When a file outside the contract must change, do not touch it. When the contract cannot be met as written, stop. In both cases end your reply with <ade_code>{ "needFiles": ["path"], "contractProblem": "" }</ade_code>.',
+  "End with a short report: what changed and what is left.",
+];
+
+export function codePrompt(input: CodePromptInput): string {
+  const { flow, properties, minorConcerns, misfits, hasEarlierCode, moreFiles, cwd } = input;
+  if (moreFiles) {
+    return `You may now also change ${moreFiles.join(", ")}. Finish the flow. The rules stay the same.`;
+  }
+  const root = flow.formal?.root;
+  return join(
+    "You code one small flow of a job. Its contract is agreed and locked.",
+    flowContext(input),
+    section("Contract", contractText(flow)),
+    section("Files you may change, relative to the target directory", list(flow.contract?.files ?? [])),
+    properties.length > 0 &&
+      section(
+        "Proved model",
+        `${root} holds an AnTT model in which these properties are proved. Read it, never change it. Your tests must check the same properties on the real code, over many inputs:\n${list(properties.map((p) => `${p.id}: ${p.statement}`))}`,
+      ),
+    section("Remarks of the Critic", list(minorConcerns)),
+    flow.evidence &&
+      section(
+        "This flow failed before",
+        `${flow.evidence.slice(0, MAX_EVIDENCE)}\n\n${flow.contract?.cause ? `Cause found in the debate: ${flow.contract.cause}` : ""}`,
+      ),
+    hasEarlierCode && `Your earlier code is in ${cwd}. Look at \`git diff\` and the files first; keep what is right.`,
+    misfits.length > 0 && `Earlier code could not be put back because the files changed since. Read it here and carry over what is right:\n${list(misfits)}`,
+    section("Rules", list(CODE_RULES)),
+  );
+}
+
+export function setupPrompt(input: { cwd: string; setup: string; builds: readonly string[] }): string {
+  return join(
+    `Prepare the fresh worktree ${input.cwd} so that other agents can code in it.`,
+    section("What to do", input.setup),
+    section("These commands must be able to run afterwards", list(input.builds)),
+    list([
+      "Do only the preparation. Do not change, fix or format any source file, and do not commit.",
+      "Change nothing outside the worktree except caches of the package manager. Never push.",
+      "Do not run the tests.",
+      "End with one line per step: done or not, and why.",
+    ]),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Who has to fix it
+// ---------------------------------------------------------------------------
+
+export function assignPrompt(input: {
+  board: FlowBoard;
+  plans: Plans;
+  cwd: string;
+  problems: string;
+  /** `note`: a person asks for changes; `tests`: the final tests failed. */
+  kind: "note" | "tests";
+}): string {
+  const { board, plans, cwd, problems, kind } = input;
+  const flows = board.flows.map((flow) => `### ${flow.id} "${plans.get(flow.id)?.title}"\nFiles: ${flow.contract?.files.join(", ")}\n${flow.contract?.answer}`);
+  return join(
+    kind === "tests"
+      ? "Every flow of a job passed its own tests, but the final tests of the whole job failed. Find out which flow caused each failure."
+      : "The person looked at the finished job and wants changes. Decide which flow each change belongs to.",
+    section(kind === "tests" ? "Failures" : "What the person wrote", problems),
+    section("Flows", flows.join("\n")),
+    [
+      `The code is in ${cwd}. Read the failing tests and the code; compare with the state before the job (git log, git diff). ${READ_ONLY}`,
+      "- `flows`: each flow that must work again, with the cause and the exact evidence (test name, message). It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows.",
+      ...(kind === "tests"
+        ? ["- `open`: failures no flow caused, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure."]
+        : ["- `newFlow`: a change no flow covers, written as one question plus what is wanted. Otherwise empty.",
+            "- `open`: what needs no change in the code, such as only running the final tests again."]),
+    ].join("\n"),
+    `${LANGUAGE}\nReply with exactly one block:\n${json("ade_assign", {
+      flows: [{ id: "L3", reason: "..." }],
+      open: [],
+      newFlow: "",
+    })}`,
+  );
+}

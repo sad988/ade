@@ -7,7 +7,6 @@ import { Pressable, Text, View } from "react-native";
 import { type AdeRun, forumPostRpc } from "../../shared/contracts";
 import type { ForumPost, ForumPostKind, ForumThreadKind } from "../../shared/forum";
 import { isTerminalRunStatus } from "../lib/ade-helpers";
-import { progressRatio } from "../lib/run-board-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
 import {
   forumRoleLabel,
@@ -26,7 +25,6 @@ import {
   EmptyState,
   FilterChip,
   MetricPill,
-  ProgressBar,
   StatusDot,
   toneColors,
   type UiTone,
@@ -74,19 +72,16 @@ function ThreadListItem({
   active,
   theme,
   onPress,
-  verbosity,
 }: {
   summary: ForumThreadSummary;
   active: boolean;
   theme: Theme;
   onPress: () => void;
-  verbosity: Verbosity;
 }) {
   const smSize = theme.fontSize?.sm ?? 12;
   const { thread } = summary;
   const kind = THREAD_KIND_META[thread.kind];
   const kindColors = toneColors(theme, kind.tone);
-  const showDetails = verbosity !== "simple";
 
   return (
     <Pressable
@@ -124,16 +119,6 @@ function ThreadListItem({
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
             <StatusBadge label={forumThreadStatusLabel(thread.status)} tone={forumThreadTone(thread.status)} theme={theme} />
-            {showDetails && summary.partsTotal !== undefined ? (
-              <StatusBadge
-                label={`Phần ${summary.partsCompleted ?? 0}/${summary.partsTotal}`}
-                tone="neutral"
-                theme={theme}
-              />
-            ) : null}
-            {showDetails && summary.openIssues > 0 ? (
-              <StatusBadge label={`${summary.openIssues} vấn đề còn mở`} tone="warning" theme={theme} />
-            ) : null}
             {summary.runningCount > 0 ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <StatusDot color={theme.colors.accent} pulse />
@@ -222,18 +207,6 @@ function ThreadChipStrip({
 }
 
 function ThreadMetrics({ summary, theme }: { summary: ForumThreadSummary; theme: Theme }) {
-  const smSize = theme.fontSize?.sm ?? 12;
-  const partsTotal = summary.partsTotal;
-  const partsCompleted = summary.partsCompleted ?? 0;
-  const hasParts = partsTotal !== undefined && partsTotal > 0;
-  const ratio = hasParts ? progressRatio(partsCompleted, partsTotal) : undefined;
-  const progressColor =
-    hasParts && partsCompleted >= partsTotal
-      ? theme.colors.statusSuccess
-      : summary.openIssues > 0
-        ? theme.colors.statusWarning
-        : theme.colors.accent;
-
   return (
     <View
       style={{
@@ -250,29 +223,7 @@ function ThreadMetrics({ summary, theme }: { summary: ForumThreadSummary; theme:
         {summary.runningCount > 0 ? (
           <MetricPill icon="Activity" label={runningLabel(summary.runningCount)} theme={theme} tone="accent" />
         ) : null}
-        {summary.openIssues > 0 ? (
-          <MetricPill icon="AlertCircle" label={`${summary.openIssues} vấn đề mở`} theme={theme} tone="warning" />
-        ) : null}
-        {hasParts ? (
-          <MetricPill
-            icon="ListChecks"
-            label={`Phần ${partsCompleted}/${partsTotal}`}
-            theme={theme}
-            tone={partsCompleted >= partsTotal ? "success" : "accent"}
-          />
-        ) : null}
       </View>
-      {ratio !== undefined ? (
-        <View style={{ gap: 4 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Tiến độ phần</Text>
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-              {Math.round(ratio * 100)}%
-            </Text>
-          </View>
-          <ProgressBar ratio={ratio} theme={theme} color={progressColor} height={6} />
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -523,7 +474,6 @@ export function ForumView({
                 summary={s}
                 active={s.thread.id === selected.thread.id}
                 theme={theme}
-                verbosity={verbosity}
                 onPress={() => {
                   setSelectedThreadId(s.thread.id);
                   setReplyTo(null);

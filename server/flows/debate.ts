@@ -1,0 +1,186 @@
+/** The debates: how the job is cut into flows, and the contract of each flow. */
+import path from "node:path";
+import type { AdeRun } from "../../shared/contracts";
+import type { FlowState } from "../../shared/flows";
+import type { FormalState } from "../../shared/formal";
+import { approvedPropertiesHash } from "../formal";
+import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
+import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
+import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan } from "./replies";
+import { allDependents, isLocked } from "./schedule";
+
+// ---------------------------------------------------------------------------
+// Splitting the job
+// ---------------------------------------------------------------------------
+
+/** One proposal, one check, one correction: the flows get their own debates later. */
+export async function splitJob(
+  ctx: FlowContext,
+  input: { note?: string | undefined; specOff: boolean },
+): Promise<FlowPlan & { remarks: string[] }> {
+  const run = ctx.deps.getRun();
+  const read = (raw: string) => parseFlowPlan(raw, run.targets, input);
+  const base = { run, note: input.note };
+  const ask = (label: string, prompt: string) =>
+    askAgent(ctx, { role: "proposer", flowId: null, label, prompt: () => prompt }, read);
+
+  const plan = await ask("Phân tích và cắt nhỏ", splitPrompt(base));
+  const review = await askAgent(
+    ctx,
+    { role: "critic", flowId: null, label: "Kiểm tra cách cắt", prompt: () => splitReviewPrompt({ ...base, plan: planText(plan) }) },
+    parseContractReview,
+  );
+  const remarks = review.minor;
+  if (review.blocking.length === 0) return { ...plan, remarks };
+  const revision = splitRevisionPrompt(review.blocking);
+  const corrected = await askAgent(
+    ctx,
+    {
+      role: "proposer",
+      flowId: null,
+      label: "Sửa cách cắt",
+      prompt: (fresh) => (fresh ? `${splitPrompt(base)}\n\nYour first version:\n${planText(plan)}\n\n${revision}` : revision),
+    },
+    read,
+  );
+  return { ...corrected, remarks };
+}
+
+function planText({ summary, spec, tasks, checks, setup, questions, alreadyDone }: FlowPlan): string {
+  const flows = tasks.map(({ id, title, description, targetCwd, files, dependsOn, requirementIds, acceptanceCriteria }) => ({
+    id,
+    title,
+    description,
+    targetCwd,
+    files,
+    dependsOn,
+    requirementIds,
+    acceptanceCriteria,
+  }));
+  return JSON.stringify({ summary, spec, alreadyDone, questions, setup, flows, checks }, null, 2);
+}
+
+// ---------------------------------------------------------------------------
+// One flow
+// ---------------------------------------------------------------------------
+
+export async function promptInput(ctx: FlowContext, id: string): Promise<FlowPromptInput> {
+  const run: AdeRun = ctx.deps.getRun();
+  return {
+    run,
+    board: boardOf(ctx),
+    plans: plansOf(ctx),
+    flow: flowOf(ctx, id),
+    cwd: await ctx.deps.directory(id),
+    ...(boardOf(ctx).setupDone ? {} : { sourceCwd: run.memoryContext?.projectRootPath }),
+  };
+}
+
+/** The model of a flow lives in its own directory, which belongs to the flow like its code. */
+const formalDirectory = (ctx: FlowContext, id: string): string => `${ctx.formalDir}/flows/${id}/`;
+
+const roundLabel = (flow: FlowState): string => `${flow.id} · Vòng ${flow.round}`;
+
+/** Keeps proofs of properties that did not change. */
+async function formalFor(ctx: FlowContext, flow: FlowState, draft: ContractDraft): Promise<FormalState | null> {
+  if (draft.properties.length === 0) return null;
+  const root = path.resolve(await ctx.deps.directory(flow.id), formalDirectory(ctx, flow.id));
+  const next = await ctx.deps.formalState(root, draft.properties);
+  const same = flow.formal && approvedPropertiesHash(flow.formal.properties) === approvedPropertiesHash(next.properties);
+  return same ? flow.formal! : next;
+}
+
+export async function draft(ctx: FlowContext, id: string): Promise<void> {
+  const input = await promptInput(ctx, id);
+  const { flow } = input;
+  const reply = await askAgent(
+    ctx,
+    {
+      role: "proposer",
+      flowId: id,
+      label: `${roundLabel(flow)} · Đề xuất`,
+      // A later round only answers the Critic; a return or a new agent needs the whole picture.
+      prompt: (fresh) => (fresh || flow.round === 1 ? draftPrompt({ ...input, formal: ctx.formal }) : redraftPrompt(input)),
+    },
+    (raw) => parseContract(raw, planOf(ctx, id).targetCwd, { formal: ctx.formal, formalFiles: formalDirectory(ctx, id) }),
+  );
+  const formal = await formalFor(ctx, flow, reply);
+  update(ctx, id, (f) => {
+    // Files it still holds stay its own, or nobody would ever release them.
+    const held = f.holdsFiles ? (f.contract?.files ?? []) : [];
+    f.contract = { ...reply.contract, files: [...new Set([...held, ...reply.contract.files])] };
+    f.formal = formal;
+    f.phase = "reviewing";
+  });
+  if (reply.question) askPerson(ctx, id, reply.question);
+}
+
+export async function review(ctx: FlowContext, id: string): Promise<void> {
+  const input = await promptInput(ctx, id);
+  const { flow } = input;
+  const reply = await askAgent(
+    ctx,
+    {
+      role: "critic",
+      flowId: id,
+      label: `${roundLabel(flow)} · Phản biện`,
+      prompt: (fresh) => reviewPrompt({ ...input, formal: ctx.formal, fresh: fresh || flow.round === 1 }),
+    },
+    parseContractReview,
+  );
+  if (reply.question) return askPerson(ctx, id, reply.question);
+
+  const blocking = [...reply.blocking];
+  const recalled: string[] = [];
+  for (const { id: other, reason } of reply.reopen) {
+    const target = boardOf(ctx).flows.find((candidate) => candidate.id === other && candidate.id !== id);
+    // A flow that builds on this one cannot be waited for; this one has to give way.
+    if (!target || !isLocked(target) || allDependents([id], boardOf(ctx), plansOf(ctx)).has(other)) {
+      blocking.push(`${other}: ${reason}`);
+      continue;
+    }
+    recalled.push(other);
+    update(ctx, other, (f) => (f.recall = `Contract này trái với ${id}: ${reason}`));
+    ctx.deps.mutate((run) => {
+      const plan = run.tasksPlan.find((candidate) => candidate.id === id);
+      if (plan && !plan.dependsOn.includes(other)) plan.dependsOn.push(other);
+    });
+  }
+  if (blocking.length > 0) {
+    if (flow.round >= ctx.maxRounds) {
+      const text = blocking.map((concern) => `- ${concern}`).join("\n");
+      update(ctx, id, (f) => (f.concerns = blocking));
+      return askPerson(ctx, id, `Hai bên chưa thống nhất sau ${flow.round} vòng. Bạn chọn hướng nào?\n\nĐề xuất: ${flow.contract?.answer}\n\nPhản đối:\n${text}`);
+    }
+    return update(
+      ctx,
+      id,
+      (f) => {
+        f.concerns = blocking;
+        f.round += 1;
+        f.phase = "drafting";
+      },
+      `Phản biện nêu ${blocking.length} vấn đề, sửa contract.`,
+    );
+  }
+  // Reviewed again once the other contract is locked anew.
+  if (recalled.length > 0) return update(ctx, id, () => {}, `Đợi ${recalled.join(", ")} sửa contract đang trái nhau.`);
+
+  update(ctx, id, (f) => {
+    f.concerns = [];
+    f.remarks = reply.minor;
+    f.phase = "proving";
+  });
+}
+
+export async function prove(ctx: FlowContext, id: string): Promise<void> {
+  const properties = flowOf(ctx, id).formal?.properties ?? [];
+  if (properties.some(({ status }) => status !== "proved")) {
+    const issues = await ctx.deps.prove(id, ctx.signal);
+    if (issues.length > 0) {
+      const evidence = `AnTT could not prove the properties of this contract:\n${issues.map((issue) => `- ${issue}`).join("\n")}\n\nEither the rule is wrong, or the property says more than the rule guarantees.`;
+      return sendBack(ctx, id, evidence, { why: "AnTT chưa chứng minh được" });
+    }
+  }
+  lockContract(ctx, id);
+}

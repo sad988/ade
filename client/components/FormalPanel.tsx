@@ -9,7 +9,7 @@ import {
   type FormalState,
   formatTraceabilityTable,
 } from "../../shared/formal";
-import { conformanceTone, formalOverview, kernelTone, proofStatusTone, targetLevel } from "../lib/formal-helpers";
+import { conformanceTone, formalOverview, kernelTone, proofStatusTone } from "../lib/formal-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
 import { StatusBadge } from "./StatusBadge";
 import { StatusDot, toneColors } from "./ui-primitives";
@@ -146,7 +146,7 @@ function PropertyRow({
             <StatusBadge label={`kernel: ${prop.kernelRecheck}`} tone={kernelTone(prop.kernelRecheck)} theme={theme} />
             <StatusBadge
               label={conformanceLabel(prop.conformance)}
-              tone={conformanceTone(prop.conformance, formal.conformanceMode)}
+              tone={conformanceTone(prop.conformance)}
               theme={theme}
             />
           </View>
@@ -287,8 +287,8 @@ export function FormalHeaderBadges({ formal, theme }: { formal: FormalState; the
       <StatusBadge label={o.label} tone={o.tone} theme={theme} />
       <StatusBadge label={`kernel ${o.kernelPassed}/${o.total}`} tone={o.kernelPassed === o.total ? "success" : "neutral"} theme={theme} />
       <StatusBadge
-        label={`mã ${o.atTarget}/${o.total} đạt ${targetLevel(formal.conformanceMode).replace("_", " ")}`}
-        tone={o.atTarget === o.total ? "success" : "warning"}
+        label={`đã test trên mã ${o.tested}/${o.total}`}
+        tone={o.tested === o.total ? "success" : "warning"}
         theme={theme}
       />
     </>

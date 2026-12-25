@@ -26,22 +26,20 @@ import {
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
-import { fastReviewSummary } from "../lib/fast-review-helpers";
 import { GATE_POLICY_OPTIONS } from "../lib/queue-helpers";
 import {
   pipelineStagesForRun,
-  progressRatio,
   type PipelineStage,
   type PipelineStageStatus,
 } from "../lib/run-board-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
+import { FlowPanel } from "./FlowPanel";
 import { FormalHeaderBadges, FormalPanel } from "./FormalPanel";
 import { ForumView } from "./ForumView";
 import { runStatusMeta, StatusBadge } from "./StatusBadge";
 import {
   ActionButton,
   FilterChip,
-  ProgressBar,
   StatusDot,
   toneColors,
   type UiTone,
@@ -207,11 +205,9 @@ function PlanTaskRow({
 }) {
   const smSize = theme.fontSize?.sm ?? 12;
   const badges = [
-    task.kind === "formal" ? "Mô hình hình thức" : null,
-    task.useWorktree ? `worktree${task.branchName ? `: ${task.branchName}` : ""}` : "tại máy",
-    task.dependsOn.length > 0 ? `${task.dependsOn.length} phụ thuộc` : null,
-    task.parts && task.parts.length > 0 ? `${task.parts.length} phần` : null,
-  ].filter(Boolean) as string[];
+    task.dependsOn.length > 0 ? `sau ${task.dependsOn.join(", ")}` : null,
+    task.files?.length ? `${task.files.length} file` : null,
+  ].filter((badge) => badge !== null);
 
   return (
     <Pressable
@@ -238,9 +234,11 @@ function PlanTaskRow({
         color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
       />
       <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>{task.title}</Text>
-        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-          {task.targetCwd}
+        <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
+          {task.id} · {task.title}
+        </Text>
+        <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
+          {task.description}
         </Text>
         {badges.length > 0 ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
@@ -268,18 +266,7 @@ function ExecutionCard({
   const smSize = theme.fontSize?.sm ?? 12;
   const baseSize = theme.fontSize?.base ?? 14;
   const codeSize = theme.fontSize?.code ?? 13;
-  const partsTotal = ex.partsTotal ?? 0;
-  const partsCompleted = ex.partsCompleted ?? 0;
-  const progress = partsTotal > 0 ? progressRatio(partsCompleted, partsTotal) : undefined;
   const railColor = toneColors(theme, taskTone(ex.status)).fg;
-  const progressColor =
-    ex.status === "completed"
-      ? theme.colors.statusSuccess
-      : ex.status === "failed"
-        ? theme.colors.statusDanger
-        : ex.openIssues
-          ? theme.colors.statusWarning
-          : theme.colors.accent;
 
   return (
     <View
@@ -296,23 +283,6 @@ function ExecutionCard({
       <View style={{ flex: 1, padding: spacing.md, gap: spacing.sm }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
           <StatusBadge label={TASK_STATUS_LABELS[ex.status] ?? ex.status} tone={taskTone(ex.status)} theme={theme} />
-          {ex.partsTotal !== undefined && ex.partsTotal > 1 ? (
-            <StatusBadge
-              label={`Phần ${ex.partsCompleted ?? 0}/${ex.partsTotal}`}
-              tone="neutral"
-              theme={theme}
-            />
-          ) : null}
-          {ex.openIssues ? (
-            <StatusBadge label={`${ex.openIssues} vấn đề còn mở`} tone="warning" theme={theme} />
-          ) : null}
-          {ex.lastReviewVerdict ? (
-            <StatusBadge
-              label={`Đánh giá: ${ex.lastReviewVerdict}`}
-              tone={ex.lastReviewVerdict === "APPROVED" ? "success" : "warning"}
-              theme={theme}
-            />
-          ) : null}
           <Text
             numberOfLines={2}
             style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}
@@ -320,18 +290,6 @@ function ExecutionCard({
             {ex.title}
           </Text>
         </View>
-
-        {progress !== undefined ? (
-          <View style={{ gap: 4 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>Tiến độ phần</Text>
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-                {partsCompleted}/{partsTotal}
-              </Text>
-            </View>
-            <ProgressBar ratio={progress} theme={theme} color={progressColor} height={6} />
-          </View>
-        ) : null}
 
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
           CWD: {ex.executionCwd ?? ex.targetCwd}
@@ -765,7 +723,6 @@ export function RunDetailView({
   const primaryTargetId = run.primaryWorkspaceId ?? firstExecutionTarget(run.targets)?.workspaceId;
   const sourceResolution = resolveSourceRunLink(run.sourceRunId, runsQuery.data?.runs);
   const pipelineStages = pipelineStagesForRun(run);
-  const fastReview = fastReviewSummary(run);
   const warningColors = toneColors(theme, "warning");
   const visibleLogs: RunLogEntry[] =
     logLevelFilter === "all" ? run.logs : run.logs.filter((entry) => entry.level === logLevelFilter);
@@ -797,11 +754,6 @@ export function RunDetailView({
             />
           ) : null}
           <StatusBadge label={statusMeta.label} tone={statusMeta.tone} theme={theme} />
-          {run.config.speedMode === "fast" ? <StatusBadge label="Nhanh" tone="accent" icon="Zap" theme={theme} /> : null}
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            Vòng {run.currentRound}/{run.config.maxDebateRounds} ·{" "}
-            {run.consensusReached ? "Đã đồng thuận" : "Đang tranh luận / tổng hợp"}
-          </Text>
         </View>
 
         {sourceResolution.kind !== "none" ? (
@@ -1016,31 +968,7 @@ export function RunDetailView({
 
       <PipelineStepper stages={pipelineStages} theme={theme} />
 
-      {fastReview ? (
-        <View
-          style={{
-            gap: spacing.xs,
-            paddingHorizontal: 10,
-            paddingVertical: spacing.sm,
-            borderRadius: radius.md,
-            backgroundColor: theme.colors.surface1,
-            borderWidth: 1,
-            borderColor: toneColors(theme, fastReview.tone).border,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="ClipboardCheck" size={14} color={toneColors(theme, fastReview.tone).fg} />
-            <Text style={{ color: toneColors(theme, fastReview.tone).fg, fontSize: smSize, fontWeight: "700" }}>
-              {fastReview.text}
-            </Text>
-          </View>
-          {fastReview.issues.map((issue, index) => (
-            <Text key={`${index}-${issue}`} style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              • {issue}
-            </Text>
-          ))}
-        </View>
-      ) : null}
+      <FlowPanel run={run} theme={theme} />
 
       {/* Target Workspaces & Roles */}
       <CollapsibleCard
@@ -1171,7 +1099,7 @@ export function RunDetailView({
           title="Kiểm chứng hình thức (AnTT)"
           icon="ShieldCheck"
           headerRight={<FormalHeaderBadges formal={run.formal} theme={theme} />}
-          preview={`${run.formal.properties.length} thuộc tính về mô hình · mục tiêu tuân thủ ${run.formal.conformanceMode}`}
+          preview={`${run.formal.properties.length} thuộc tính về mô hình`}
           defaultExpanded={run.pendingGate !== null}
           theme={theme}
         >
@@ -1215,8 +1143,8 @@ export function RunDetailView({
               </View>
               <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "800", flexShrink: 1 }}>
                 {run.pendingGate.kind === "plan"
-                  ? "Cổng duyệt 1: Duyệt kế hoạch đã thống nhất trước khi thực thi"
-                  : "Cổng duyệt 2: Duyệt kết quả trước khi hoàn thành"}
+                  ? "Duyệt danh sách luồng trước khi làm"
+                  : "Duyệt kết quả trước khi hoàn thành"}
               </Text>
             </View>
             {remainingSeconds !== null ? (
@@ -1227,14 +1155,12 @@ export function RunDetailView({
               />
             ) : null}
           </View>
-          <Text style={{ color: theme.colors.foreground, fontSize: baseSize }}>
-            {run.pendingGate.summary}
-          </Text>
+          <Markdown>{run.pendingGate.summary}</Markdown>
 
           {run.pendingGate.kind === "plan" && run.tasksPlan.length > 0 ? (
             <View style={{ gap: spacing.xs }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                Chọn tác vụ để thực thi ({selectedTaskIds.length}/{run.tasksPlan.length}):
+                Chọn luồng để làm ({selectedTaskIds.length}/{run.tasksPlan.length}):
               </Text>
               {run.tasksPlan.map((task) => (
                 <PlanTaskRow
@@ -1251,7 +1177,12 @@ export function RunDetailView({
           <TextInput
             value={gateNote}
             onChangeText={setGateNote}
-            placeholder="Góp ý hoặc hướng dẫn chỉnh sửa (tùy chọn)…"
+            multiline
+            placeholder={
+              run.pendingGate.kind === "plan"
+                ? "Trả lời các câu hỏi ở trên, hoặc nói cần cắt lại thế nào…"
+                : "Góp ý hoặc hướng dẫn chỉnh sửa (tùy chọn)…"
+            }
             placeholderTextColor={theme.colors.foregroundMuted}
             style={{
               backgroundColor: theme.colors.surface0,
@@ -1267,7 +1198,7 @@ export function RunDetailView({
 
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
             <ActionButton
-              label={run.pendingGate.kind === "plan" ? "Duyệt và thực thi" : "Duyệt và hoàn thành"}
+              label={run.pendingGate.kind === "plan" ? "Duyệt và làm" : "Duyệt và hoàn thành"}
               icon="Check"
               variant="primary"
               compact
@@ -1308,7 +1239,7 @@ export function RunDetailView({
           [
             { id: "forum", label: `Diễn đàn (${run.forum?.posts.length ?? 0})`, icon: "MessagesSquare" },
             { id: "debate", label: `Tranh luận (${run.debateMessages.length})`, icon: "Lightbulb" },
-            { id: "execution", label: `Thực thi (${run.executions.length || run.tasksPlan.length})`, icon: "Hammer" },
+            { id: "execution", label: `Code (${run.executions.length || run.tasksPlan.length})`, icon: "Hammer" },
             { id: "docs", label: `Tài liệu (${run.docs.length}) & nhật ký`, icon: "FileText" },
           ] as const
         ).map((tab) => {
@@ -1358,7 +1289,7 @@ export function RunDetailView({
         <View style={{ gap: 10 }}>
           {run.debateMessages.length === 0 ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>
-              Đang chờ vòng tranh luận bắt đầu…
+              Chưa có lượt tranh luận nào.
             </Text>
           ) : (
             run.debateMessages.map((msg) => (
@@ -1389,11 +1320,9 @@ export function RunDetailView({
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: smSize, fontWeight: "800" }}>
-                Kế hoạch thực thi đã thống nhất
+                Phân tích
               </Text>
-              <Text style={{ color: theme.colors.foreground, fontSize: baseSize }}>
-                {run.agreedPlanSummary}
-              </Text>
+              <Markdown>{run.agreedPlanSummary}</Markdown>
             </View>
           ) : null}
 
@@ -1426,7 +1355,7 @@ export function RunDetailView({
                     {task.title}
                   </Text>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-                    {task.targetCwd} {task.useWorktree ? `(worktree: ${task.branchName})` : "(tại máy)"}
+                    {task.targetCwd}
                   </Text>
                   <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
                     {task.description}
@@ -1436,7 +1365,7 @@ export function RunDetailView({
             ))
           ) : (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseSize }}>
-              Chưa có tác vụ nào được lên kế hoạch.
+              Chưa có luồng nào.
             </Text>
           )}
         </View>

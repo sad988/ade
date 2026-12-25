@@ -14,7 +14,6 @@ export type MemoryScope = "all_roles" | "debate_only" | "execution_only";
 export type AgentMemoryRole =
   | "proposer"
   | "critic"
-  | "synthesizer"
   | "executor"
   | "reviewer";
 
@@ -530,7 +529,7 @@ function normalizeMemoryTags(
   return out;
 }
 
-const DEBATE_ROLES = new Set<AgentMemoryRole>(["proposer", "critic", "synthesizer"]);
+const DEBATE_ROLES = new Set<AgentMemoryRole>(["proposer", "critic"]);
 const EXECUTION_ROLES = new Set<AgentMemoryRole>(["executor", "reviewer"]);
 
 /**

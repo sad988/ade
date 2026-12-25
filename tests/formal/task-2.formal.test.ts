@@ -244,7 +244,6 @@ function fpRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
     referenceUrls: [],
     config: {
       maxDebateRounds: 1,
-      maxReviewCycles: 0,
       requirePlanApproval: false,
       requireFinalApproval: false,
       approvalTimeoutMinutes: 0,
@@ -253,7 +252,6 @@ function fpRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
       autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
     },

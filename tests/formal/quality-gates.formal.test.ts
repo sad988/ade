@@ -14,7 +14,6 @@ import {
   deliveryAllowed,
   deslopAttribution,
   gatesOk,
-  nextReviewBound,
   tokenizeShell,
   type SetupToken,
   type SetupPermissionVerdict,
@@ -126,16 +125,7 @@ describe("FP-1 green-with-gates", () => {
 
   it("isRunGreen (the modeled code): gates only remove green; green requires v8-green AND every effective gate passed", () => {
     const mkRun = (approved: boolean, gates?: GateResult[]) => ({
-      executions: [
-        {
-          taskId: "t1",
-          status: "completed",
-          lastReviewVerdict: approved ? "APPROVED" : "CHANGES_REQUESTED",
-        },
-      ],
-      tasksPlan: [{ id: "t1", kind: "code" }],
-      formal: null,
-      config: {},
+      flows: { flows: [{ phase: "passed" }], final: { status: approved ? "passed" : "failed" } },
       ...(gates === undefined ? {} : { gates }),
     });
     // The v8 verdict: isRunGreen with the gates conjunct removed (empty gate list).
@@ -345,45 +335,6 @@ describe("FP-4 setup-classifier-token-safety", () => {
         }
       }
     }
-  });
-});
-
-// ---------------------------------------------------------------------------
-// FP-3 gate-only-extra-cycles (task-2): a failed quality gate may grant at most
-// one extra review cycle per gate attempt, and only for a gate-only
-// CHANGES_REQUESTED verdict. `nextReviewBound` is the single decision point.
-// ---------------------------------------------------------------------------
-describe("FP-3 gate-only-extra-cycles", () => {
-  it("bound never exceeds maxReviewCycles + maxGateAttempts - 1 and grants at most one cycle", () => {
-    for (let maxReview = 0; maxReview <= 5; maxReview++) {
-      for (let extra = 0; extra <= 4; extra++) {
-        for (let maxGate = 1; maxGate <= 4; maxGate++) {
-          for (const lastGateOnly of [false, true]) {
-            for (let used = 0; used <= 4; used++) {
-              const bound = nextReviewBound(maxReview, extra, maxGate, lastGateOnly, used);
-              const cap = maxReview + Math.max(0, maxGate - 1);
-              expect(bound, `r=${maxReview} e=${extra} g=${maxGate} gateOnly=${lastGateOnly} used=${used}`).toBeGreaterThanOrEqual(maxReview);
-              expect(bound).toBeLessThanOrEqual(cap);
-              const grant = lastGateOnly && used < maxGate ? 1 : 0;
-              const oracle = Math.min(cap, maxReview + extra + grant);
-              expect(bound).toBe(oracle);
-            }
-          }
-        }
-      }
-    }
-  });
-
-  it("reviewer-requested cycles do not consume or extend the gate grant", () => {
-    // A non-gate CHANGES_REQUESTED gets no grant regardless of attempts left.
-    expect(nextReviewBound(3, 0, 2, false, 0)).toBe(3);
-    expect(nextReviewBound(3, 1, 2, false, 0)).toBe(4);
-    // Gate-only failures grant one cycle while attempts remain, then stop.
-    expect(nextReviewBound(3, 0, 2, true, 0)).toBe(4);
-    expect(nextReviewBound(3, 1, 2, true, 1)).toBe(4);
-    expect(nextReviewBound(3, 1, 2, true, 2)).toBe(4);
-    // maxGateAttempts=1 never grants an extra cycle.
-    expect(nextReviewBound(3, 0, 1, true, 0)).toBe(3);
   });
 });
 

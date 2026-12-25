@@ -18,7 +18,6 @@ import {
   firstExecutionTarget,
   listProjectPrefsRpc,
   listProvidersRpc,
-  type PlanFlow,
   type ProjectTargetInput,
   type RoleSuggestion,
   type RunConfig,
@@ -26,7 +25,6 @@ import {
   scanDocsRpc,
   type SpecMode,
   type SpecSeed,
-  type SpeedMode,
   updateRunRpc,
   type WorkspaceTargetInput,
 } from "../../shared/contracts";
@@ -36,14 +34,8 @@ import {
   buildSpecSubmission,
   type DocLimitErrors,
   isTerminalRunStatus,
-  PLAN_FLOW_LABEL,
-  PLAN_FLOW_OPTIONS,
-  planFlowHint,
   reconcileProjectTargetsAndPrimary,
   reconcileTargetsAndPrimary,
-  SPEED_MODE_LABEL,
-  SPEED_MODE_OPTIONS,
-  speedModeHint,
   validateAllDocLimits,
   validateDocLimitField,
 } from "../lib/ade-helpers";
@@ -76,7 +68,6 @@ interface InitialFormValues {
   specTitle: string;
   specMarkdown: string;
   maxRounds: number;
-  maxReviewCycles: number;
   requirePlanApproval: boolean;
   requireFinalApproval: boolean;
   approvalTimeoutMinutes: number;
@@ -85,7 +76,6 @@ interface InitialFormValues {
   autoCreateWorktree: boolean;
   proposerProvider: string;
   criticProvider: string;
-  synthesizerProvider: string;
   executorProvider: string;
   reviewerProvider: string;
   docMaxFilesText: string;
@@ -95,24 +85,15 @@ interface InitialFormValues {
   scalingMode: "fixed" | "auto";
   maxAutoConcurrency: number;
   specMode: SpecMode;
-  planFlow: PlanFlow;
-  speedMode: SpeedMode;
   agentPermissionMode: AgentPermissionMode;
   memoryOverride: boolean | null;
   verificationMode: "off" | "antt";
-  conformanceMode: "review" | "property_tests" | "differential";
 }
 
-const CONFORMANCE_MODES = [
-  { value: "review", label: "Đánh giá" },
-  { value: "property_tests", label: "Kiểm thử thuộc tính" },
-  { value: "differential", label: "Kiểm thử vi sai" },
-] as const;
 
 const ROLE_LABELS: Record<RoleSuggestion["role"], string> = {
   proposer: "Người đề xuất",
   critic: "Người phản biện",
-  synthesizer: "Người tổng hợp",
   executor: "Người thực thi",
   reviewer: "Người đánh giá",
 };
@@ -132,7 +113,6 @@ function buildInitialFormValues(
       specTitle: specSeed?.title ?? "",
       specMarkdown: specSeed?.markdown ?? "",
       maxRounds: 3,
-      maxReviewCycles: 2,
       requirePlanApproval: true,
       requireFinalApproval: true,
       approvalTimeoutMinutes: 5,
@@ -141,7 +121,6 @@ function buildInitialFormValues(
       autoCreateWorktree: true,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
       docMaxFilesText: "25",
@@ -151,12 +130,9 @@ function buildInitialFormValues(
       scalingMode: "auto",
       maxAutoConcurrency: 6,
       specMode: "embedded",
-      planFlow: "classic",
-      speedMode: "standard",
       agentPermissionMode: "autonomous",
       memoryOverride: null,
       verificationMode: "off",
-      conformanceMode: "property_tests",
     };
   }
 
@@ -166,7 +142,7 @@ function buildInitialFormValues(
   );
 
   // A fast run stores the values that mode fixes; the form shows what was configured before.
-  const config = { ...templateRun.config, ...templateRun.configBeforeFast };
+  const config = templateRun.config;
   return {
     title: templateRun.title,
     goal: templateRun.goal,
@@ -177,7 +153,6 @@ function buildInitialFormValues(
     specTitle: specSeed?.title ?? templateRun.spec?.title ?? "",
     specMarkdown: specSeed?.markdown ?? templateRun.spec?.markdown ?? "",
     maxRounds: config.maxDebateRounds,
-    maxReviewCycles: config.maxReviewCycles,
     requirePlanApproval: config.requirePlanApproval,
     requireFinalApproval: config.requireFinalApproval,
     approvalTimeoutMinutes: config.approvalTimeoutMinutes ?? 5,
@@ -186,7 +161,6 @@ function buildInitialFormValues(
     autoCreateWorktree: config.autoCreateWorktree,
     proposerProvider: config.proposerProvider,
     criticProvider: config.criticProvider,
-    synthesizerProvider: config.synthesizerProvider,
     executorProvider: config.executorProvider,
     reviewerProvider: config.reviewerProvider,
     docMaxFilesText: String(config.docMaxFiles ?? 25),
@@ -196,12 +170,9 @@ function buildInitialFormValues(
     scalingMode: config.scalingMode ?? "fixed",
     maxAutoConcurrency: config.maxAutoConcurrency ?? 6,
     specMode: config.specMode ?? "embedded",
-    planFlow: config.planFlow ?? "classic",
-    speedMode: config.speedMode ?? "standard",
     agentPermissionMode: config.agentPermissionMode ?? "autonomous",
     memoryOverride: config.memory?.enabled ?? null,
     verificationMode: config.verification?.mode ?? "off",
-    conformanceMode: config.verification?.conformanceMode ?? "property_tests",
   };
 }
 
@@ -455,7 +426,6 @@ export function NewRunForm({
   const [specTitle, setSpecTitle] = useState(initial.specTitle);
   const [specMarkdown, setSpecMarkdown] = useState(initial.specMarkdown);
   const [maxRounds, setMaxRounds] = useState(initial.maxRounds);
-  const [maxReviewCycles, setMaxReviewCycles] = useState(initial.maxReviewCycles);
   const [requirePlanApproval, setRequirePlanApproval] = useState(initial.requirePlanApproval);
   const [requireFinalApproval, setRequireFinalApproval] = useState(initial.requireFinalApproval);
   const [approvalTimeoutMinutes, setApprovalTimeoutMinutes] = useState(
@@ -470,7 +440,6 @@ export function NewRunForm({
   const [autoCreateWorktree, setAutoCreateWorktree] = useState(initial.autoCreateWorktree);
   const [proposerProvider, setProposerProvider] = useState(initial.proposerProvider);
   const [criticProvider, setCriticProvider] = useState(initial.criticProvider);
-  const [synthesizerProvider, setSynthesizerProvider] = useState(initial.synthesizerProvider);
   const [executorProvider, setExecutorProvider] = useState(initial.executorProvider);
   const [reviewerProvider, setReviewerProvider] = useState(initial.reviewerProvider);
   const [docMaxFilesText, setDocMaxFilesText] = useState(initial.docMaxFilesText);
@@ -483,16 +452,11 @@ export function NewRunForm({
   const [scalingMode, setScalingMode] = useState<"fixed" | "auto">(initial.scalingMode);
   const [maxAutoConcurrency, setMaxAutoConcurrency] = useState(initial.maxAutoConcurrency);
   const [specMode, setSpecMode] = useState<SpecMode>(initial.specMode);
-  const [planFlow, setPlanFlow] = useState<PlanFlow>(initial.planFlow);
-  const [speedMode, setSpeedMode] = useState<SpeedMode>(initial.speedMode);
   const [agentPermissionMode, setAgentPermissionMode] = useState<AgentPermissionMode>(
     initial.agentPermissionMode,
   );
   const [memoryOverride, setMemoryOverride] = useState<boolean | null>(initial.memoryOverride);
   const [verificationMode, setVerificationMode] = useState<"off" | "antt">(initial.verificationMode);
-  const [conformanceMode, setConformanceMode] = useState<InitialFormValues["conformanceMode"]>(
-    initial.conformanceMode,
-  );
   const [previewDocs, setPreviewDocs] = useState<{ docs: DocSourceItem[]; totalChars: number } | null>(
     null,
   );
@@ -606,7 +570,6 @@ export function NewRunForm({
     if (settingsState.status === "ready" && !initializedFromSettings) {
       const s = settingsState.values;
       setMaxRounds(s.defaultMaxDebateRounds);
-      setMaxReviewCycles(s.defaultMaxReviewCycles);
       setRequirePlanApproval(s.requirePlanApproval);
       setRequireFinalApproval(s.requireFinalApproval);
       setApprovalTimeoutMinutes(s.approvalTimeoutMinutes);
@@ -615,7 +578,6 @@ export function NewRunForm({
       setAutoCreateWorktree(s.autoCreateWorktree);
       setProposerProvider(s.proposerProvider);
       setCriticProvider(s.criticProvider);
-      setSynthesizerProvider(s.synthesizerProvider);
       setExecutorProvider(s.executorProvider);
       setReviewerProvider(s.reviewerProvider);
       setDocMaxFilesText(String(s.docMaxFiles));
@@ -625,12 +587,9 @@ export function NewRunForm({
       setScalingMode(s.defaultScalingMode);
       setMaxAutoConcurrency(s.defaultMaxAutoConcurrency);
       setSpecMode(s.specMode);
-      setPlanFlow(s.defaultPlanFlow);
-      setSpeedMode(s.defaultSpeedMode);
       setAgentPermissionMode(s.agentPermissionMode);
       setMemoryOverride(null);
       setVerificationMode(s.verificationMode);
-      setConformanceMode(s.conformanceMode);
       if (!loadedPrefsProjectId && s.knowledgePaths.length > 0) {
         setKnowledgeText(s.knowledgePaths.join("\n"));
       }
@@ -748,7 +707,6 @@ export function NewRunForm({
       const memoryConfig = buildMergedMemoryConfig(templateRun?.config.memory, memoryOverride);
       const configOverrides: Partial<RunConfig> = {
         maxDebateRounds: maxRounds,
-        maxReviewCycles: maxReviewCycles,
         requirePlanApproval,
         requireFinalApproval,
         approvalTimeoutMinutes,
@@ -757,7 +715,6 @@ export function NewRunForm({
         autoCreateWorktree,
         proposerProvider,
         criticProvider,
-        synthesizerProvider,
         executorProvider,
         reviewerProvider,
         docMaxFiles: docValidation.values.docMaxFiles,
@@ -767,12 +724,10 @@ export function NewRunForm({
         scalingMode,
         maxAutoConcurrency,
         specMode,
-        planFlow,
         // The other fields go out as chosen; the engine overrides what fast mode fixes.
-        speedMode,
         agentPermissionMode,
         ...(memoryConfig !== undefined ? { memory: memoryConfig } : {}),
-        verification: { mode: verificationMode, conformanceMode },
+        verification: { mode: verificationMode },
       };
 
       const specSubmission = buildSpecSubmission({
@@ -837,7 +792,6 @@ export function NewRunForm({
   const applySuggestion = (s: RoleSuggestion) => {
     if (s.role === "proposer") setProposerProvider(s.providerId);
     else if (s.role === "critic") setCriticProvider(s.providerId);
-    else if (s.role === "synthesizer") setSynthesizerProvider(s.providerId);
     else if (s.role === "executor") setExecutorProvider(s.providerId);
     else if (s.role === "reviewer") setReviewerProvider(s.providerId);
   };
@@ -848,7 +802,6 @@ export function NewRunForm({
   const currentValueForRole = (role: RoleSuggestion["role"]) => {
     if (role === "proposer") return proposerProvider;
     if (role === "critic") return criticProvider;
-    if (role === "synthesizer") return synthesizerProvider;
     if (role === "executor") return executorProvider;
     return reviewerProvider;
   };
@@ -1216,22 +1169,6 @@ export function NewRunForm({
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            onPress={() => setMaxReviewCycles((c) => (c >= 4 ? 0 : c + 1))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              Số chu kỳ đánh giá: {maxReviewCycles}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
             onPress={() => setMaxConcurrentTasks((n) => (n >= 8 ? 1 : n + 1))}
             style={{
               paddingHorizontal: 10,
@@ -1299,45 +1236,6 @@ export function NewRunForm({
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityHint={speedModeHint(speedMode, planFlow)}
-            onPress={() => setSpeedMode((m) => (m === "fast" ? "standard" : "fast"))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: speedMode === "fast" ? theme.colors.accent : theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text
-              style={{
-                color: speedMode === "fast" ? theme.colors.accentForeground : theme.colors.foreground,
-                fontSize: smSize,
-              }}
-            >
-              {SPEED_MODE_LABEL}: {SPEED_MODE_OPTIONS.find((o) => o.value === speedMode)?.label}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityHint={planFlowHint(planFlow, specMode)}
-            onPress={() => setPlanFlow((m) => (m === "staged" ? "classic" : "staged"))}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-              {PLAN_FLOW_LABEL}: {PLAN_FLOW_OPTIONS.find((o) => o.value === planFlow)?.label}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
             accessibilityHint="Chứng minh các thuộc tính đã thống nhất trên mô hình của thiết kế bằng AnTT"
             onPress={() => setVerificationMode((m) => (m === "antt" ? "off" : "antt"))}
             style={{
@@ -1358,28 +1256,6 @@ export function NewRunForm({
               Chứng minh hình thức: {verificationMode === "antt" ? "Mô hình AnTT" : "Tắt"}
             </Text>
           </Pressable>
-          {verificationMode === "antt" ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                const idx = CONFORMANCE_MODES.findIndex((m) => m.value === conformanceMode);
-                const next = CONFORMANCE_MODES[(idx + 1) % CONFORMANCE_MODES.length];
-                if (next) setConformanceMode(next.value);
-              }}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                Độ khớp mã: {CONFORMANCE_MODES.find((m) => m.value === conformanceMode)?.label}
-              </Text>
-            </Pressable>
-          ) : null}
           <Pressable
             accessibilityRole="button"
             onPress={() => {
@@ -1462,12 +1338,6 @@ export function NewRunForm({
             </>
           ) : null}
         </View>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {speedModeHint(speedMode, planFlow)}
-        </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {planFlowHint(planFlow, specMode)}
-        </Text>
 
         {roleSuggestions.length > 0 ? (
           <View
@@ -1577,13 +1447,6 @@ export function NewRunForm({
             value={criticProvider}
             options={providerPickerOptions}
             onChange={setCriticProvider}
-            theme={theme}
-          />
-          <ProviderPicker
-            label="Người tổng hợp"
-            value={synthesizerProvider}
-            options={providerPickerOptions}
-            onChange={setSynthesizerProvider}
             theme={theme}
           />
           <ProviderPicker

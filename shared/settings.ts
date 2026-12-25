@@ -30,7 +30,6 @@ export function normalizeGraphifyUrl(url: string): string {
 export const adeSettingsSchema = z.object({
   knowledgePaths: z.array(z.string()).default([]),
   defaultMaxDebateRounds: z.number().int().min(1).max(6).default(3),
-  defaultMaxReviewCycles: z.number().int().min(0).max(4).default(2),
   requirePlanApproval: z.boolean().default(true),
   requireFinalApproval: z.boolean().default(true),
   approvalTimeoutMinutes: z.number().int().min(0).max(120).default(5),
@@ -40,7 +39,6 @@ export const adeSettingsSchema = z.object({
   autoGuardPermissions: z.boolean().default(true),
   proposerProvider: z.string().default("auto"),
   criticProvider: z.string().default("auto"),
-  synthesizerProvider: z.string().default("auto"),
   executorProvider: z.string().default("auto"),
   reviewerProvider: z.string().default("auto"),
   docMaxFiles: z.number().int().min(5).max(100).default(25),
@@ -83,10 +81,6 @@ export const adeSettingsSchema = z.object({
   agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).default("autonomous"),
   autoApprovePermissions: z.boolean().default(true),
   specMode: z.enum(["embedded", "off"]).default("embedded"),
-  /** Plan debate flow (ade-config v11): the whole plan at once, or part by part with locks. */
-  defaultPlanFlow: z.enum(["classic", "staged"]).default("classic"),
-  /** Run speed (ade-config v12): "fast" trades debate rounds, per-task reviews and proofs for time. */
-  defaultSpeedMode: z.enum(["standard", "fast"]).default("standard"),
   // Formal verification (AnTT, model-level proofs). Off by default.
   verificationMode: z.enum(["off", "antt"]).default("off"),
   anttBinaryPath: z.string().default("antt"),
@@ -98,8 +92,6 @@ export const adeSettingsSchema = z.object({
   maxProofAttempts: z.number().int().min(1).max(6).default(3),
   allowedAxioms: z.array(z.string()).default([]),
   allowedNativeExtensions: z.array(z.string()).default(["nat"]),
-  conformanceMode: z.enum(["review", "property_tests", "differential"]).default("property_tests"),
-  conformanceTimeoutSeconds: z.number().int().min(10).max(1800).default(300),
   finalKernelRecheck: z.boolean().default(true),
   // Continuous Mode (ade-config v6): run queue, intake, unattended operation.
   /** Runs working at the same time (docs/debate/execution). Runs waiting at a gate hold no slot. */
@@ -132,7 +124,7 @@ export const adeSettingsSchema = z.object({
   blockAutoApproveOnConflicts: z.boolean().default(true),
   /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
   dailyDigestHour: z.number().int().min(-1).max(23).default(18),
-  // Quality gates (ade-config v9): output-testing gates run inside the review loop.
+  // Quality gates (ade-config v9): run together with the final tests of a job.
   // Every gate is off by default; with all of them off a run behaves exactly as before.
   qualityGates: z
     .object({
@@ -149,7 +141,7 @@ export const adeSettingsSchema = z.object({
           timeoutSeconds: z.number().int().min(5).max(3600).default(300),
         })
         .prefault({}),
-      /** End-to-end command run in each task's execution cwd after the review approves. */
+      /** End-to-end command run once in the job's worktree, after its own final tests. */
       e2e: z
         .object({
           enabled: z.boolean().default(false),
@@ -162,10 +154,6 @@ export const adeSettingsSchema = z.object({
         .prefault({}),
     })
     .prefault({}),
-  /** AnTT spec gate: a read-only formalizer writes Spec.antt statements before the plan gate. */
-  formalSpecGate: z.boolean().default(false),
-  /** Extra review-loop cycles granted to gate failures only (1–6). */
-  maxGateAttempts: z.number().int().min(1).max(6).default(2),
   /** Setup agent (gate installer): absolute roots it may write under. Empty = setup unavailable. */
   setupAllowedRoots: z.array(z.string()).default([]),
   /** Minutes a needs-bypass setup permission may wait for a person before it is denied. */
@@ -186,7 +174,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 12,
+  version: 13,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
@@ -208,7 +196,8 @@ export const adeSettings = defineSettings({
     if (fromVersion < 10 && typeof raw.graphifyUrl === "string") {
       raw.graphifyUrl = normalizeGraphifyUrl(raw.graphifyUrl);
     }
-    // v11 adds defaultPlanFlow and v12 defaultSpeedMode; the schema defaults keep the previous behaviour.
+    // v13: every job runs as small flows. The options of the earlier modes (plan flow, speed, review
+    // cycles, synthesizer, spec gate, conformance mode) are gone; the schema drops stored values.
     return adeSettingsSchema.parse(raw);
   },
 });

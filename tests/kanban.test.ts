@@ -27,6 +27,7 @@ import {
   type WorkspaceTargetInput,
 } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";
+import { fakeCommands, fakeJobReply } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
 const engines: AdeDebateEngine[] = [];
@@ -83,46 +84,17 @@ interface CreatedAgent {
   labels?: Record<string, string>;
 }
 
-function makeFakePaseo(opts: { projectRoot: string; execTargetCwd?: string }) {
+function makeFakePaseo(opts: { projectRoot: string }) {
   const createdAgents: CreatedAgent[] = [];
-  const execTargetCwd = opts.execTargetCwd ?? opts.projectRoot;
-
-  const proposal = `<ade_proposal>${JSON.stringify({
-    summary: "Plan OK",
-    tasks: [
-      {
-        id: "t1",
-        title: "Do the work",
-        description: "Implement the ticket",
-        targetCwd: execTargetCwd,
-        useWorktree: false,
-        acceptanceCriteria: ["Done"],
-        dependsOn: [],
-      },
-    ],
-  })}</ade_proposal>`;
-
-  function agentOutput(title: string): string {
-    if (title.includes("Proposer")) return proposal;
-    if (title.includes("Critic")) {
-      return `<ade_critic>{"verdict":"CONSENSUS","summary":"Agreed","concerns":[],"suggestions":[]}</ade_critic>`;
-    }
-    if (title.includes("Synthesizer")) {
-      return `<ade_proposal>${JSON.stringify({ summary: "Final plan", tasks: [] })}</ade_proposal>`;
-    }
-    if (title.includes("Review")) {
-      return `<ade_review>{"verdict":"APPROVED","summary":"Reviewed","issues":[]}</ade_review>`;
-    }
-    return "Executed cleanly.";
-  }
+  const reply = fakeJobReply({});
 
   function makeAgent(workspaceId: string, title: string) {
     const id = `agt_${Math.random().toString(36).slice(2, 9)}`;
     return {
       id,
       title,
-      async run() {
-        return { status: "idle" as const, final: null, error: null, lastMessage: agentOutput(title) };
+      async run(prompt: string) {
+        return { status: "idle" as const, final: null, error: null, lastMessage: await reply(title, prompt) };
       },
       async waitForFinish() {
         return { status: "idle" as const, final: null, error: null, lastMessage: "" };
@@ -251,6 +223,7 @@ async function setup(opts: SetupOpts = {}) {
 
   const fake = makeFakePaseo({ projectRoot });
   const engine = new AdeDebateEngine({
+    job: fakeCommands(),
     paseo: fake.paseo as never,
     store,
     settings: settingsWith(opts.settings) as never,
@@ -417,7 +390,7 @@ describe("ade.jobs.submit project config inheritance", () => {
       knowledgePaths: ["/proj-docs"],
       referenceUrls: ["https://proj.example.com/spec"],
       debate: { maxDebateRounds: 5 },
-      execution: { gatePolicy: "full_auto", maxReviewCycles: 1 },
+      execution: { gatePolicy: "full_auto", maxAutoConcurrency: 3 },
       docScan: { docMaxFiles: 40 },
       memory: { hindsightEnabled: false, graphifyEnabled: false },
       models: { executor: { providerId: MODEL_ALT, provider: "antigravity", model: "gemini-4-hydrogen-ultra" } },
@@ -444,7 +417,7 @@ describe("ade.jobs.submit project config inheritance", () => {
     expect(run.intake).toMatchObject({ source: "ui", priority: 7, gatePolicy: "full_auto" });
     // project layer beats global defaults
     expect(run.config.maxDebateRounds).toBe(5);
-    expect(run.config.maxReviewCycles).toBe(1);
+    expect(run.config.maxAutoConcurrency).toBe(3);
     expect(run.config.docMaxFiles).toBe(40);
     expect(run.config.memory?.hindsightEnabled).toBe(false);
     expect(run.config.executorProvider).toBe(MODEL_ALT);
@@ -561,7 +534,7 @@ describe("role providerModel forwarding", () => {
       projectId: "prj_repo",
       projectName: "repo",
       rootPath: projectRoot,
-      execution: { gatePolicy: "full_auto", maxReviewCycles: 0 },
+      execution: { gatePolicy: "full_auto" },
       models: modelsConfig as never,
     });
 
@@ -586,18 +559,18 @@ describe("role providerModel forwarding", () => {
       executor: { providerId: MODEL_ALT, provider: "antigravity", model: "gemini-4-hydrogen-ultra" },
     });
 
-    const executorAgent = createdAgents.find((a) => a.title.includes("[ADE Exec]"));
+    const executorAgent = createdAgents.find((a) => a.title.includes("[ADE Code]"));
     expect(executorAgent, "executor agent was created").toBeTruthy();
     expect(executorAgent!.provider).toBe(MODEL_ALT);
     // Debate roles fell back to automatic selection (the daemon default model).
-    const proposer = createdAgents.find((a) => a.title.includes("Proposer"));
+    const proposer = createdAgents.find((a) => a.title.includes("Đề xuất"));
     expect(proposer?.provider).toBe(MODEL_DEFAULT);
   }, 20000);
 
   it("falls back to automatic selection with a warning when the configured model is unavailable", async () => {
     const { done, createdAgents } = await runCompletedJob({ executor: "missing/model-x" });
 
-    const executorAgent = createdAgents.find((a) => a.title.includes("[ADE Exec]"));
+    const executorAgent = createdAgents.find((a) => a.title.includes("[ADE Code]"));
     expect(executorAgent?.provider).not.toBe("missing/model-x");
     expect(executorAgent?.provider).toBeTruthy();
     expect(
@@ -677,7 +650,6 @@ describe("TODO ticket editing", () => {
       referenceUrls: [],
       config: {
         maxDebateRounds: 3,
-        maxReviewCycles: 0,
         requirePlanApproval: false,
         requireFinalApproval: false,
         approvalTimeoutMinutes: 0,
@@ -686,7 +658,6 @@ describe("TODO ticket editing", () => {
         autoCreateWorktree: false,
         proposerProvider: "auto",
         criticProvider: "auto",
-        synthesizerProvider: "auto",
         executorProvider: "auto",
         reviewerProvider: "auto",
       },
@@ -740,7 +711,7 @@ describe("TODO ticket editing", () => {
       ],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false, maxReviewCycles: 0 },
+      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
     await waitFor(() => store.get(active.id)?.status === "awaiting_plan_approval", 5000, "plan gate");
     await expect(engine.updateRun({ runId: active.id, title: "nope" })).rejects.toThrow(/Cannot update run/);
@@ -803,7 +774,7 @@ describe("project memory probe honors run memory overrides", () => {
       gatePolicy: "full_auto",
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { maxReviewCycles: 0 },
+      configOverrides: {},
     });
     await waitFor(
       () => (store.get(a.run.id)?.status === "completed" ? store.get(a.run.id) : null),
@@ -822,7 +793,7 @@ describe("project memory probe honors run memory overrides", () => {
       gatePolicy: "full_auto",
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { maxReviewCycles: 0, memory: { hindsightEnabled: false } },
+      configOverrides: { memory: { hindsightEnabled: false } },
     });
     await waitFor(
       () => (store.get(b.run.id)?.status === "completed" ? store.get(b.run.id) : null),
@@ -920,6 +891,7 @@ describe("queue reorder (drag-and-drop)", () => {
     // engine recovering from the same store keeps the dragged order.
     engine.dispose();
     const engine2 = new AdeDebateEngine({
+    job: fakeCommands(),
       paseo: ctx.paseo as never,
       store,
       settings: settingsWith() as never,
@@ -1018,6 +990,7 @@ describe("queue reorder (drag-and-drop)", () => {
     // fresh engine over the same store.
     engine.dispose();
     const engine2 = new AdeDebateEngine({
+    job: fakeCommands(),
       paseo: ctx.paseo as never,
       store,
       settings: settingsWith() as never,

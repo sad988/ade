@@ -1,5 +1,5 @@
 import type { AdeRun, GatePolicy, RunStatus } from "../../shared/contracts";
-import { isFastReviewOpen } from "./fast-review-helpers";
+import { flowCounts } from "./flow-helpers";
 
 /**
  * Tasks-board lanes for the run list. Every run lands in exactly one lane:
@@ -11,7 +11,7 @@ export type RunLane = "needs_action" | "active" | "done" | "stopped";
 export const RUN_LANES: readonly RunLane[] = ["needs_action", "active", "done", "stopped"];
 
 export const RUN_LANE_LABELS: Record<RunLane, string> = {
-  needs_action: "Cổng duyệt",
+  needs_action: "Cần bạn",
   active: "Đang chạy",
   done: "Hoàn thành",
   stopped: "Đã dừng",
@@ -21,16 +21,25 @@ const NEEDS_ACTION = new Set<RunStatus>(["awaiting_plan_approval", "awaiting_fin
 const DONE = new Set<RunStatus>(["completed"]);
 const STOPPED = new Set<RunStatus>(["failed", "canceled"]);
 
-export function runLaneOf(status: RunStatus): RunLane {
-  if (NEEDS_ACTION.has(status)) return "needs_action";
+/** What decides the lane of a run. */
+export interface LaneRun {
+  status: RunStatus;
+  /** Flows waiting for an answer; the others go on, so the status alone does not show it. */
+  askingCount?: number;
+}
+
+export function runLaneOf({ status, askingCount }: LaneRun): RunLane {
+  if (NEEDS_ACTION.has(status) || askingCount) return "needs_action";
   if (DONE.has(status)) return "done";
   if (STOPPED.has(status)) return "stopped";
   return "active";
 }
 
-export function countRunsByLane<T extends { status: RunStatus }>(runs: readonly T[]): Record<RunLane, number> {
+export const askingLabel = (count: number): string => `Hỏi bạn: ${count} luồng`;
+
+export function countRunsByLane<T extends LaneRun>(runs: readonly T[]): Record<RunLane, number> {
   const counts: Record<RunLane, number> = { needs_action: 0, active: 0, done: 0, stopped: 0 };
-  for (const run of runs) counts[runLaneOf(run.status)] += 1;
+  for (const run of runs) counts[runLaneOf(run)] += 1;
   return counts;
 }
 
@@ -41,14 +50,14 @@ export interface RunFilter {
   lane?: RunLane | "all";
 }
 
-export function filterRuns<T extends { status: RunStatus; id: string; title: string; goal: string }>(
+export function filterRuns<T extends LaneRun & { id: string; title: string; goal: string }>(
   runs: readonly T[],
   filter: RunFilter,
 ): T[] {
   const lane = filter.lane;
   const needle = filter.search?.trim().toLowerCase() ?? "";
   return runs.filter((run) => {
-    if (lane && lane !== "all" && runLaneOf(run.status) !== lane) return false;
+    if (lane && lane !== "all" && runLaneOf(run) !== lane) return false;
     if (!needle) return true;
     return (
       run.id.toLowerCase().includes(needle) ||
@@ -76,10 +85,10 @@ export type PipelineRunInput = Pick<
   | "tasksPlan"
   | "debateMessages"
   | "docs"
-  | "fastReview"
+  | "flows"
 >;
 
-export type PipelineStageId = "docs" | "debate" | "plan_gate" | "execute" | "final_gate";
+export type PipelineStageId = "docs" | "debate" | "plan_gate" | "execute" | "final_tests" | "final_gate";
 
 export type PipelineStageStatus = "done" | "active" | "pending" | "skipped" | "failed" | "canceled";
 
@@ -91,14 +100,15 @@ export interface PipelineStage {
   meta?: string;
 }
 
-const STAGE_ORDER: readonly PipelineStageId[] = ["docs", "debate", "plan_gate", "execute", "final_gate"];
+const STAGE_ORDER: readonly PipelineStageId[] = ["docs", "debate", "plan_gate", "execute", "final_tests", "final_gate"];
 
 const STAGE_LABELS: Record<PipelineStageId, string> = {
   docs: "Tài liệu",
-  debate: "Tranh luận & đặc tả",
-  plan_gate: "Cổng kế hoạch",
-  execute: "Thực thi",
-  final_gate: "Cổng kết quả",
+  debate: "Phân tích & cắt luồng",
+  plan_gate: "Duyệt danh sách luồng",
+  execute: "Tranh luận, code, test từng luồng",
+  final_tests: "Test cuối",
+  final_gate: "Duyệt kết quả",
 };
 
 interface GateFlags {
@@ -134,9 +144,13 @@ function gateFlags(run: PipelineRunInput): GateFlags {
   };
 }
 
+/** Flows sent back by the final tests are flow work again. */
+const finalTestsRunning = (run: PipelineRunInput): boolean =>
+  run.flows?.final?.status === "running" && run.flows.flows.every(({ phase }) => phase === "passed");
+
 /** The stage a live (non-terminal) status is currently sitting on. */
-function activeStageForStatus(status: RunStatus, flags: GateFlags): PipelineStageId | null {
-  switch (status) {
+function activeStageOf(run: PipelineRunInput, flags: GateFlags): PipelineStageId | null {
+  switch (run.status) {
     case "reading_docs":
       return "docs";
     case "debating":
@@ -144,9 +158,9 @@ function activeStageForStatus(status: RunStatus, flags: GateFlags): PipelineStag
     case "awaiting_plan_approval":
       return flags.plan ? "plan_gate" : "execute";
     case "executing":
-      return "execute";
+      return finalTestsRunning(run) ? "final_tests" : "execute";
     case "awaiting_final_approval":
-      return flags.final ? "final_gate" : "execute";
+      return flags.final ? "final_gate" : "final_tests";
     default:
       return null;
   }
@@ -165,7 +179,7 @@ function planGatePassed(run: PipelineRunInput): boolean {
 function planReady(run: PipelineRunInput): boolean {
   return (
     run.tasksPlan.length > 0 ||
-    run.debateMessages.some((m) => m.verdict === "PLAN_READY" && !m.piece) ||
+    run.debateMessages.some((m) => m.verdict === "PLAN_READY") ||
     planGatePassed(run)
   );
 }
@@ -193,9 +207,8 @@ function failedStageFor(run: PipelineRunInput, flags: GateFlags): PipelineStageI
   if (flags.plan && !planGatePassed(run)) return "plan_gate";
   if (run.executions.length === 0) return "execute";
   if (!executeFinished(run)) return "execute";
-  // Fast mode: the tasks are done, but the one review of the whole job gave no verdict.
-  if (run.config.speedMode === "fast" && isFastReviewOpen(run.fastReview)) return "execute";
-  return flags.final ? "final_gate" : "execute";
+  if (run.flows?.final?.status !== "passed") return "final_tests";
+  return flags.final ? "final_gate" : "final_tests";
 }
 
 function stageMeta(id: PipelineStageId, flags: GateFlags): string | undefined {
@@ -214,8 +227,8 @@ function gateRequired(id: PipelineStageId, flags: GateFlags): boolean {
 }
 
 /**
- * Policy-aware pipeline stepper model: docs → debate → plan gate → execute →
- * final gate. Gates the run's policy skips are still emitted with status
+ * Policy-aware pipeline stepper model: docs → cutting into flows → plan gate →
+ * the flows → final tests → final gate. Gates the run's policy skips are still emitted with status
  * `skipped` so the stepper can show they were bypassed. Queued runs show every
  * stage `pending`; failed/canceled runs mark the inferred stage `failed` /
  * `canceled`.
@@ -257,7 +270,7 @@ export function pipelineStagesForRun(run: PipelineRunInput): PipelineStage[] {
   }
 
   // Live statuses: everything before the active stage is done, the rest pending.
-  let activeId = activeStageForStatus(run.status, flags);
+  let activeId = activeStageOf(run, flags);
   // A persisted pending gate is the source of truth for where the run waits.
   if (run.pendingGate?.kind === "plan" && flags.plan) activeId = "plan_gate";
   else if (run.pendingGate?.kind === "final" && flags.final) activeId = "final_gate";
@@ -269,7 +282,7 @@ export function pipelineStagesForRun(run: PipelineRunInput): PipelineStage[] {
       s.status = "done";
     } else if (i === activeIndex) {
       s.status = "active";
-      if (s.id === "execute" && run.fastReview && isFastReviewOpen(run.fastReview)) s.meta = "review chung";
+      if (s.id === "execute" && run.flows) s.meta = flowCounts(run.flows.flows);
     } else {
       s.status = "pending";
     }

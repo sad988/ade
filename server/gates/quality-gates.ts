@@ -742,55 +742,6 @@ export function formatGateSummary(gates: readonly GateResult[]): string {
 }
 
 // ---------------------------------------------------------------------------
-// Review-loop bound: extra cycles granted to gate failures only.
-// ---------------------------------------------------------------------------
-
-/**
- * Bound of the holistic review loop. `extraGateCycles` cycles beyond
- * `maxReviewCycles` are granted one at a time, only when the last cycle failed
- * solely because of a gate (`lastCycleGateOnly`) and fewer than
- * `maxGateAttempts` gate attempts were used (`gateAttemptsUsed`). The bound
- * never exceeds `maxReviewCycles + maxGateAttempts - 1`, so gate fixes stay
- * within `maxGateAttempts - 1` extra cycles.
- */
-export function nextReviewBound(
-  maxReviewCycles: number,
-  extraGateCycles: number,
-  maxGateAttempts: number,
-  lastCycleGateOnly: boolean,
-  gateAttemptsUsed: number,
-): number {
-  const grant = lastCycleGateOnly && gateAttemptsUsed < maxGateAttempts ? 1 : 0;
-  return Math.min(maxReviewCycles + maxGateAttempts - 1, maxReviewCycles + extraGateCycles + grant);
-}
-
-/**
- * One CHANGES_REQUESTED step of the holistic review loop: count the cycle when it is
- * beyond `maxReviewCycles` and recompute the bound. This is the exact decision
- * `executeSingleTask` applies after a failed review (gate-only or reviewer-requested).
- */
-export function gateCycleBound(input: {
-  cycle: number;
-  maxReviewCycles: number;
-  extraGateCycles: number;
-  maxGateAttempts: number;
-  lastCycleGateOnly: boolean;
-}): { extraGateCycles: number; reviewBound: number } {
-  const extraGateCycles =
-    input.cycle > input.maxReviewCycles ? input.extraGateCycles + 1 : input.extraGateCycles;
-  return {
-    extraGateCycles,
-    reviewBound: nextReviewBound(
-      input.maxReviewCycles,
-      extraGateCycles,
-      input.maxGateAttempts,
-      input.lastCycleGateOnly,
-      extraGateCycles,
-    ),
-  };
-}
-
-// ---------------------------------------------------------------------------
 // argv safety for gate commands (deslop binary flags aside, e2e commands)
 // ---------------------------------------------------------------------------
 
@@ -1667,7 +1618,6 @@ export interface TaskGateContext {
     baselineError?: string;
   };
   e2e?: E2eGateConfig;
-  maxGateAttempts: number;
 }
 
 export interface GateRunOutcome {
@@ -1695,7 +1645,6 @@ export interface GateSettingsSlice {
       timeoutSeconds?: number;
     };
   };
-  maxGateAttempts?: number;
 }
 
 function gateExecutionTarget(
@@ -1742,15 +1691,13 @@ export async function buildTaskGateContexts(input: {
       }
     : undefined;
   if (!deslopConfig && !e2eConfig) return contexts;
-  const maxGateAttempts = s?.maxGateAttempts ?? 2;
 
   for (const task of run.tasksPlan) {
-    if (task.kind === "formal") continue;
     const { target } = gateExecutionTarget(run, task);
     if (!target) continue;
-    const context: TaskGateContext = { maxGateAttempts };
+    const context: TaskGateContext = {};
     if (deslopConfig) {
-      const useWorktree = Boolean(task.useWorktree && target.isGit && run.config.autoCreateWorktree);
+      const useWorktree = target.isGit && run.config.autoCreateWorktree;
       try {
         const baseline = await computeDeslopBaseline({
           runId,

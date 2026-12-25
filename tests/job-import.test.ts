@@ -170,13 +170,3 @@ describe("settings v8", () => {
     expect(adeSettingsSchema.parse({}).deliveryMode).toBe("commit");
   });
 });
-
-describe("speed mode of a job row", () => {
-  it("reads it from every format and rejects anything unknown", () => {
-    expect(parseJobFile('[{"title":"A","speed":"Fast"}]', "json").jobs[0]).toMatchObject({ speedMode: "fast" });
-    expect(parseJobFile("title,speedMode\nA,fast\n", "csv").jobs[0]).toMatchObject({ speedMode: "fast" });
-    expect(parseJobFile("## A\nspeed: standard\n\nDo it\n", "md").jobs[0]).toMatchObject({ speedMode: "standard" });
-    expect(parseJobFile('[{"title":"A"}]', "json").jobs[0]).not.toHaveProperty("speedMode");
-    expect(parseJobFile('[{"title":"A","speed":"turbo"}]', "json").errors[0]).toContain("speed must be one of");
-  });
-});

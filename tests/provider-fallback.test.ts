@@ -349,7 +349,7 @@ describe("FP-4 fallback-never-exhausted", () => {
       return seed / 0x1_0000_0000;
     };
     const providers = ["alpha", "beta", "gamma", "delta"];
-    const roles = ["proposer", "critic", "synthesizer", "executor", "reviewer"] as const;
+    const roles = ["proposer", "critic", "executor", "reviewer"] as const;
 
     for (let iter = 0; iter < 20_000; iter += 1) {
       const options: ProviderOption[] = [];

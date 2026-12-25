@@ -13,6 +13,7 @@ import { AdeRunStore, runsDirFor } from "../server/store";
 import { type AdeRun, type GateResult, type WorkspaceTargetInput, type WorkspaceTaskExecution } from "../shared/contracts";
 import type { ExecFn } from "../server/continuous-extras";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
+import { fakeCommands, type FakeFlow, fakeJobReply, type JobStep, storedFlows, block } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
 const engines: AdeDebateEngine[] = [];
@@ -64,13 +65,11 @@ function gateSettings(
   overrides: {
     deslop?: boolean;
     e2e?: { enabled: boolean; command?: string[]; commandSource?: "settings" | "manifest" };
-    maxGateAttempts?: number;
     deliveryMode?: "branch" | "commit";
   } = {},
 ): Partial<AdeSettings> {
   return {
     deliveryMode: overrides.deliveryMode ?? "branch",
-    maxGateAttempts: overrides.maxGateAttempts ?? 2,
     qualityGates: {
       deslop: {
         enabled: overrides.deslop ?? false,
@@ -91,12 +90,13 @@ function gateSettings(
 
 interface FakeOptions {
   wsDir: string;
-  /** Executor turn delay, to keep runs busy. */
-  execDelayMs?: number;
-  /** Executor output per task title (default "Executed cleanly."). Throwing fails the turn. */
-  onExec?: (title: string, prompt: string) => string | Promise<string>;
-  reviewVerdict?: "APPROVED" | "CHANGES_REQUESTED";
-  tasks?: { id: string; title: string; dependsOn?: string[] }[];
+  /** How long a coder takes, to keep runs busy. */
+  codeDelayMs?: number;
+  /** Replaces the reply to one step. Throwing fails the turn. */
+  onStep?: (step: JobStep, prompt: string, title: string) => string | undefined | Promise<string | undefined>;
+  /** Output of a failing test command; undefined lets it pass. */
+  onCommand?: (argv: readonly string[]) => string | undefined;
+  flows?: FakeFlow[];
   projects?: { projectId: string; projectDisplayName: string; projectRootPath: string; projectKind: "git" | "directory" | "non_git" }[];
 }
 
@@ -104,19 +104,7 @@ function makeFakePaseo(opts: FakeOptions) {
   const turns: { title: string; prompt: string }[] = [];
   const createdWorkspaces: unknown[] = [];
   const agents = new Map<string, ReturnType<typeof makeAgent>>();
-  const tasks = opts.tasks ?? [{ id: "t1", title: "Run step" }];
-  const proposal = `<ade_proposal>${JSON.stringify({
-    summary: "Plan OK",
-    tasks: tasks.map((t) => ({
-      id: t.id,
-      title: t.title,
-      description: `Do ${t.title}`,
-      targetCwd: opts.wsDir,
-      useWorktree: false,
-      acceptanceCriteria: ["Done"],
-      dependsOn: t.dependsOn ?? [],
-    })),
-  })}</ade_proposal>`;
+  const reply = fakeJobReply(opts);
 
   function makeAgent(title: string) {
     const id = `agt_${Math.random().toString(36).slice(2, 9)}`;
@@ -125,16 +113,7 @@ function makeFakePaseo(opts: FakeOptions) {
       title,
       async run(prompt: string) {
         turns.push({ title, prompt });
-        let text: string;
-        if (title.includes("Proposer")) text = proposal;
-        else if (title.includes("Critic")) {
-          text = `<ade_critic>{"verdict":"CONSENSUS","summary":"Agreed","concerns":[],"suggestions":[]}</ade_critic>`;
-        } else if (title.includes("Review")) {
-          text = `<ade_review>{"verdict":"${opts.reviewVerdict ?? "APPROVED"}","summary":"Reviewed","issues":[]}</ade_review>`;
-        } else {
-          if (opts.execDelayMs) await new Promise((r) => setTimeout(r, opts.execDelayMs));
-          text = opts.onExec ? await opts.onExec(title, prompt) : "Executed cleanly.";
-        }
+        const text = await reply(title, prompt);
         return { status: "idle" as const, final: null, error: null, lastMessage: text };
       },
       async waitForFinish() {
@@ -202,7 +181,7 @@ function makeFakePaseo(opts: FakeOptions) {
     },
     agents: {
       ref(id: string) {
-        return agents.get(id) ?? makeAgent(`[ADE Exec] resumed ${id}`);
+        return agents.get(id) ?? makeAgent(`[ADE Code] resumed ${id}`);
       },
     },
     projects: {
@@ -231,7 +210,10 @@ async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettin
   const store = trackStore(new AdeRunStore(opts.storeFile ?? path.join(dir, "runs.json")));
   await store.init();
   const fake = makeFakePaseo({ wsDir, ...opts });
+  const commands = fakeCommands(opts.onCommand);
   const engine = new AdeDebateEngine({
+    job: commands,
+    flowCacheRoot: path.join(dir, "flow-cache"),
     paseo: fake.paseo as never,
     store,
     settings: settingsWith(opts.settings) as never,
@@ -241,7 +223,7 @@ async function setup(opts: Partial<FakeOptions> & { settings?: Partial<AdeSettin
     ...(opts.resolveTimeoutMs ? { resolveTimeoutMs: opts.resolveTimeoutMs } : {}),
   });
   engines.push(engine);
-  return { dir, wsDir, store, engine, ...fake };
+  return { dir, wsDir, store, engine, commands, ...fake };
 }
 
 async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 3000, label = "condition"): Promise<T> {
@@ -254,7 +236,7 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 30
   }
 }
 
-const noGates = { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 0 } as const;
+const noGates = { requirePlanApproval: false, requireFinalApproval: false } as const;
 
 describe("RunScheduler", () => {
   it("limits active runs, orders by resume-first then priority then queue time, and pauses fresh runs only", async () => {
@@ -373,7 +355,7 @@ describe("settings v6", () => {
 
 describe("engine queue", () => {
   it("keeps runs queued beyond maxActiveRuns and starts them as slots free up", async () => {
-    const { engine, store, wsDir } = await setup({ execDelayMs: 80, settings: { maxActiveRuns: 1 } });
+    const { engine, store, wsDir } = await setup({ codeDelayMs: 80, settings: { maxActiveRuns: 1 } });
     const a = await engine.startRun({ goal: "A", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
     const b = await engine.startRun({ goal: "B", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
 
@@ -393,7 +375,7 @@ describe("engine queue", () => {
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false, maxReviewCycles: 0 },
+      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
     const other = await engine.startRun({ goal: "Other", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
 
@@ -408,7 +390,8 @@ describe("engine queue", () => {
   it("pauses the queue after N consecutive failures and resets on resume", async () => {
     const { engine, store, wsDir } = await setup({
       settings: { maxActiveRuns: 1, pauseQueueAfterFailures: 2 },
-      onExec: () => {
+      onStep: (_step, prompt) => {
+        if (prompt.includes("Form run")) return undefined;
         throw new Error("provider down");
       },
     });
@@ -426,7 +409,6 @@ describe("engine queue", () => {
         }),
       );
     }
-    // Failed executions: with no final gate the run is "failed" when no task completed.
     await waitFor(() => engine.getQueueState().paused, 15000, "queue paused");
     expect(engine.getQueueState().pausedReason).toMatch(/2 runs failed in a row/);
     expect(store.get(runs[2]!.id)?.status).toBe("queued");
@@ -438,7 +420,7 @@ describe("engine queue", () => {
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false, maxReviewCycles: 0 },
+      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
     await waitFor(() => store.get(formRun.id)?.status === "awaiting_plan_approval", 3000, "form run started");
     expect(store.get(runs[2]!.id)?.logs.some((l) => l.message.includes("Waiting for a free slot"))).toBe(true);
@@ -450,173 +432,116 @@ describe("engine queue", () => {
   }, 25000);
 
   it("auto-approves the final gate when every task is green (review_plan / auto_if_green)", async () => {
-    const { engine, store, wsDir } = await setup({ reviewVerdict: "APPROVED" });
+    const { engine, store, wsDir } = await setup();
     const run = await engine.startRun({
       goal: "Green",
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { ...gatePolicyConfig("auto_if_green"), maxReviewCycles: 1 },
+      configOverrides: { ...gatePolicyConfig("auto_if_green") },
     });
     const done = await waitFor(() => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null), 4000, "completed");
     expect(done.gateHistory.at(-1)).toMatchObject({ kind: "final", decision: "auto_approved" });
     expect(isRunGreen(done)).toBe(true);
   });
 
-  it("waits at the final gate when a review is not approved", async () => {
-    const { engine, store, wsDir } = await setup({ reviewVerdict: "CHANGES_REQUESTED" });
+  it("waits at the final gate when the final tests fail for a reason outside the job", async () => {
+    const { engine, store, wsDir } = await setup({ onCommand: ([program]) => (program === "final-tests" ? "port 5432 is taken" : undefined) });
     const run = await engine.startRun({
       goal: "Not green",
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { ...gatePolicyConfig("auto_if_green"), maxReviewCycles: 1 },
+      configOverrides: gatePolicyConfig("auto_if_green"),
     });
-    await waitFor(() => store.get(run.id)?.status === "awaiting_final_approval", 6000, "final gate");
-    expect(store.get(run.id)?.pendingGate?.expiresAt).toBeUndefined();
+    const waiting = await waitFor(() => (store.get(run.id)?.status === "awaiting_final_approval" ? store.get(run.id) : null), 6000, "final gate");
+    expect(waiting.pendingGate?.expiresAt).toBeUndefined();
+    expect(waiting.pendingGate?.summary).toContain("not ours");
     engine.cancelRun(run.id);
   }, 10000);
 
-  it("runs deslop after an approved review, grants one extra cycle for a gate-only failure, and posts gate results", async () => {
-    let wsDir = "";
-    let execCalls = 0;
-    const { engine, store, turns, wsDir: dir } = await setup({
-      reviewVerdict: "APPROVED",
-      settings: gateSettings({ deslop: true, maxGateAttempts: 2 }),
-      onExec: async () => {
-        execCalls += 1;
-        await writeFile(
-          path.join(wsDir, ".deslop-fixture.json"),
-          JSON.stringify({ diagnostics: execCalls === 1 ? [{ lint: "long-file", key: "a.ts" }] : [] }),
-          "utf8",
-        );
-        return "done";
+  /** One flow whose first code makes a quality gate fail; the gate runs with the final tests. */
+  async function runWithGate(settings: Partial<AdeSettings>, breakGate: (wsDir: string, broken: boolean) => Promise<void>) {
+    let coded = 0;
+    const paths = { ws: "" };
+    const context = await setup({
+      settings,
+      onStep: async (step) => {
+        if (step === "assign") return block("ade_assign", { flows: [{ id: "L1", reason: "the gate reports its file" }], open: [] });
+        if (step === "code") {
+          coded += 1;
+          await breakGate(paths.ws, coded === 1);
+        }
+        return undefined;
       },
     });
-    wsDir = dir;
+    paths.ws = context.wsDir;
     const oldPaseoHome = process.env.PASEO_HOME;
-    process.env.PASEO_HOME = path.join(dir, "paseo-home");
+    process.env.PASEO_HOME = path.join(context.dir, "paseo-home");
     try {
-      const run = await engine.startRun({
+      const run = await context.engine.startRun({
         goal: "Gate fix",
-        targets: [target(wsDir)],
+        targets: [target(context.wsDir)],
         knowledgePaths: [],
         referenceUrls: [],
-        configOverrides: { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 1 },
+        configOverrides: noGates,
       });
       const done = await waitFor(
         () => {
-          const r = store.get(run.id);
+          const r = context.store.get(run.id);
           return r && (r.status === "completed" || r.status === "failed") ? r : null;
         },
         8000,
         "run settled",
       );
-      expect(done.status).toBe("completed");
-      expect(execCalls).toBe(2);
-      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(2);
-      // The gate failure became a fix turn, and the final APPROVED verdict only
-      // came after the re-review that followed a passing last gate cycle.
-      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(1);
-      expect(done.executions[0]?.lastReviewVerdict).toBe("APPROVED");
-      const deslop = (done.gates ?? []).filter((g) => g.gate === "deslop");
-      expect(deslop.map((g) => g.status)).toEqual(["failed", "passed"]);
-      expect(deslop.at(-1)?.attempts).toBe(2);
-      expect(deslop.at(-1)?.counted).toEqual([]);
-      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("Deslop gate FAILED"))).toBe(true);
-      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("Deslop gate PASSED"))).toBe(true);
+      return { ...context, done, coded };
     } finally {
       if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = oldPaseoHome;
     }
+  }
+
+  it("runs deslop with the final tests, sends the flow back once and posts the gate results", async () => {
+    const { done, coded, turns } = await runWithGate(gateSettings({ deslop: true }), (wsDir, broken) =>
+      writeFile(
+        path.join(wsDir, ".deslop-fixture.json"),
+        JSON.stringify({ diagnostics: broken ? [{ lint: "long-file", key: "a.ts" }] : [] }),
+        "utf8",
+      ),
+    );
+    expect(done.status).toBe("completed");
+    expect(coded).toBe(2);
+    expect(turns.filter((t) => t.prompt.includes("the gate reports its file")).length).toBeGreaterThan(0);
+    const deslop = (done.gates ?? []).filter((g) => g.gate === "deslop");
+    expect(deslop.map((g) => g.status)).toEqual(["failed", "passed"]);
+    expect(deslop.at(-1)?.counted).toEqual([]);
+    expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("Deslop gate FAILED"))).toBe(true);
+    expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("Deslop gate PASSED"))).toBe(true);
   }, 12000);
 
-  it("does not grant an extra review cycle when maxGateAttempts is 1", async () => {
-    let wsDir = "";
-    let execCalls = 0;
-    const { engine, store, turns, wsDir: dir } = await setup({
-      reviewVerdict: "APPROVED",
-      settings: gateSettings({ deslop: true, maxGateAttempts: 1 }),
-      onExec: async () => {
-        execCalls += 1;
-        await writeFile(
-          path.join(wsDir, ".deslop-fixture.json"),
-          JSON.stringify({ diagnostics: [{ lint: "tangle", key: "b.ts" }] }),
-          "utf8",
-        );
-        return "done";
-      },
+  it("runs the settings e2e command with the final tests and sends the flow back once", async () => {
+    const { done, coded, wsDir } = await runWithGate(gateSettings({ e2e: { enabled: true, command: ["node", FAKE_E2E] } }), (dir, broken) => {
+      const marker = path.join(dir, ".e2e-fixture-fail");
+      return broken ? writeFile(marker, "fail", "utf8") : rm(marker, { force: true });
     });
-    wsDir = dir;
-    const oldPaseoHome = process.env.PASEO_HOME;
-    process.env.PASEO_HOME = path.join(dir, "paseo-home");
-    try {
-      const run = await engine.startRun({
-        goal: "Gate exhausted",
-        targets: [target(wsDir)],
-        knowledgePaths: [],
-        referenceUrls: [],
-        configOverrides: { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 1 },
-      });
-      const done = await waitFor(() => (store.get(run.id)?.status === "failed" ? store.get(run.id) : null), 8000, "failed run");
-      expect(done.status).toBe("failed");
-      expect(execCalls).toBe(1);
-      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(1);
-      // The single allowed gate attempt was spent: no fix turn ran.
-      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(0);
-      expect((done.gates ?? []).filter((g) => g.gate === "deslop").map((g) => g.status)).toEqual(["failed"]);
-      expect(done.executions[0]?.lastReviewVerdict).toBe("CHANGES_REQUESTED");
-    } finally {
-      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
-      else process.env.PASEO_HOME = oldPaseoHome;
-    }
+    expect(done.status).toBe("completed");
+    expect(coded).toBe(2);
+    const e2e = (done.gates ?? []).filter((g) => g.gate === "e2e");
+    expect(e2e.map((g) => g.status)).toEqual(["failed", "passed"]);
+    expect(e2e.at(-1)?.cwd).toBe(wsDir);
   }, 12000);
 
-  it("still runs deslop when reviews are off and a failed gate fails the run", async () => {
-    let wsDir = "";
-    let execCalls = 0;
-    const { engine, store, turns, wsDir: dir } = await setup({
-      settings: gateSettings({ deslop: true }),
-      onExec: async () => {
-        execCalls += 1;
-        await writeFile(
-          path.join(wsDir, ".deslop-fixture.json"),
-          JSON.stringify({ diagnostics: [{ lint: "wide-directory", key: "src" }] }),
-          "utf8",
-        );
-        return "done";
-      },
-    });
-    wsDir = dir;
-    const oldPaseoHome = process.env.PASEO_HOME;
-    process.env.PASEO_HOME = path.join(dir, "paseo-home");
-    try {
-      const run = await engine.startRun({
-        goal: "No reviews",
-        targets: [target(wsDir)],
-        knowledgePaths: [],
-        referenceUrls: [],
-        configOverrides: noGates,
-      });
-      const done = await waitFor(() => (store.get(run.id)?.status === "failed" ? store.get(run.id) : null), 8000, "failed run");
-      expect(done.status).toBe("failed");
-      expect(execCalls).toBe(1);
-      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(0);
-      // maxReviewCycles = 0: the failed gate fails the run without any fix turn.
-      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(0);
-      expect((done.gates ?? []).filter((g) => g.gate === "deslop").map((g) => g.status)).toEqual(["failed"]);
-      expect(done.error).toContain("quality gate");
-    } finally {
-      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
-      else process.env.PASEO_HOME = oldPaseoHome;
-    }
-  }, 12000);
-
-  it("runs the manifest e2e command, includes the gate table in the final summary, and posts the result", async () => {
+  it("fails a run without a final gate when a quality gate failed and no flow caused it", async () => {
     const { engine, store, wsDir } = await setup({
-      reviewVerdict: "APPROVED",
-      settings: gateSettings({ e2e: { enabled: true, commandSource: "manifest" } }),
+      settings: gateSettings({ e2e: { enabled: true, command: ["/bin/false"] } }),
     });
+    const run = await engine.startRun({ goal: "No gate", targets: [target(wsDir)], knowledgePaths: [], referenceUrls: [], configOverrides: noGates });
+    const done = await waitFor(() => (store.get(run.id)?.status === "failed" ? store.get(run.id) : null), 8000, "failed run");
+    expect(done.error).toBeTruthy();
+  }, 12000);
+
+  it("runs the manifest e2e command and shows the gate table in the final summary", async () => {
+    const { engine, store, wsDir } = await setup({ settings: gateSettings({ e2e: { enabled: true, commandSource: "manifest" } }) });
     await mkdir(path.join(wsDir, ".ade"), { recursive: true });
     await writeFile(path.join(wsDir, ".ade", "e2e.json"), JSON.stringify({ command: ["/bin/true"] }), "utf8");
     const run = await engine.startRun({
@@ -624,79 +549,21 @@ describe("engine queue", () => {
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: {
-        requirePlanApproval: false,
-        requireFinalApproval: true,
-        approvalTimeoutMinutes: 0,
-        finalAutoApproveIfGreen: false,
-        maxReviewCycles: 1,
-      },
+      configOverrides: { requirePlanApproval: false, requireFinalApproval: true, approvalTimeoutMinutes: 0, finalAutoApproveIfGreen: false },
     });
     const waiting = await waitFor(() => (store.get(run.id)?.status === "awaiting_final_approval" ? store.get(run.id) : null), 8000, "final gate");
-    expect(waiting.pendingGate?.summary).toContain("| e2e | t1 | PASSED | 1 |");
-    expect(waiting.pendingGate?.summary).toContain("Quality gates");
+    expect(waiting.pendingGate?.summary).toContain("| e2e | L1 | PASSED | 1 |");
+    expect(waiting.pendingGate?.summary).toContain("## Test cuối");
     expect(waiting.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate PASSED"))).toBe(true);
     engine.resolveApproval({ runId: run.id, decision: "approve" });
     await waitFor(() => (store.get(run.id)?.status === "completed" ? store.get(run.id) : null), 4000, "completed");
   }, 12000);
-
-  it("runs the settings e2e command after an approved review, grants an extra cycle for a gate-only failure, and posts gate results", async () => {
-    let wsDir = "";
-    let execCalls = 0;
-    const { engine, store, turns, wsDir: dir } = await setup({
-      reviewVerdict: "APPROVED",
-      settings: gateSettings({ e2e: { enabled: true, command: ["node", FAKE_E2E] }, maxGateAttempts: 2 }),
-      onExec: async () => {
-        execCalls += 1;
-        // First execution leaves the workspace failing; the fix turn clears it.
-        if (execCalls === 1) {
-          await writeFile(path.join(wsDir, ".e2e-fixture-fail"), "fail", "utf8");
-        } else {
-          await rm(path.join(wsDir, ".e2e-fixture-fail"), { force: true });
-        }
-        return "done";
-      },
-    });
-    wsDir = dir;
-    const oldPaseoHome = process.env.PASEO_HOME;
-    process.env.PASEO_HOME = path.join(dir, "paseo-home");
-    try {
-      const run = await engine.startRun({
-        goal: "E2E gate fix",
-        targets: [target(wsDir)],
-        knowledgePaths: [],
-        referenceUrls: [],
-        configOverrides: { requirePlanApproval: false, requireFinalApproval: false, maxReviewCycles: 1 },
-      });
-      const done = await waitFor(
-        () => {
-          const r = store.get(run.id);
-          return r && (r.status === "completed" || r.status === "failed") ? r : null;
-        },
-        8000,
-        "run settled",
-      );
-      expect(done.status).toBe("completed");
-      expect(execCalls).toBe(2);
-      // The executor was told about the e2e gate up front.
-      expect(turns.some((t) => t.prompt.includes("e2e quality gate"))).toBe(true);
-      expect(turns.filter((t) => t.title.includes("Review"))).toHaveLength(2);
-      // The failed gate became exactly one fix turn; APPROVED only came after
-      // the re-review that followed the passing gate.
-      expect(turns.filter((t) => t.prompt.includes("Reviewer Feedback (Cycle"))).toHaveLength(1);
-      expect(done.executions[0]?.lastReviewVerdict).toBe("APPROVED");
-      const e2e = (done.gates ?? []).filter((g) => g.gate === "e2e");
-      expect(e2e.map((g) => g.status)).toEqual(["failed", "passed"]);
-      expect(e2e.at(-1)?.attempts).toBe(2);
-      expect(e2e.at(-1)?.cwd).toBe(wsDir);
-      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate FAILED"))).toBe(true);
-      expect(done.forum.posts.some((p) => p.kind === "verification" && p.summary.includes("E2E gate PASSED"))).toBe(true);
-    } finally {
-      if (oldPaseoHome === undefined) delete process.env.PASEO_HOME;
-      else process.env.PASEO_HOME = oldPaseoHome;
-    }
-  }, 12000);
 });
+
+const storedTasks = (wsDir: string) => [
+  { id: "t1", title: "First", description: "Do first", targetCwd: wsDir, files: ["src/t1.ts"], acceptanceCriteria: ["ok"], dependsOn: [] },
+  { id: "t2", title: "Second", description: "Do second", targetCwd: wsDir, files: ["src/t2.ts"], acceptanceCriteria: ["ok"], dependsOn: ["t1"] },
+];
 
 function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
   const now = "2026-12-20T00:00:00.000Z";
@@ -712,7 +579,6 @@ function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
     referenceUrls: [],
     config: {
       maxDebateRounds: 2,
-      maxReviewCycles: 0,
       requirePlanApproval: true,
       requireFinalApproval: false,
       approvalTimeoutMinutes: 0,
@@ -721,7 +587,6 @@ function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
       autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
     },
@@ -746,10 +611,7 @@ function persistedRun(wsDir: string, overrides: Partial<AdeRun>): AdeRun {
       },
     ],
     agreedPlanSummary: "Agreed plan",
-    tasksPlan: [
-      { id: "t1", title: "First", description: "Do first", targetCwd: wsDir, useWorktree: false, acceptanceCriteria: ["ok"], dependsOn: [] },
-      { id: "t2", title: "Second", description: "Do second", targetCwd: wsDir, useWorktree: false, acceptanceCriteria: ["ok"], dependsOn: ["t1"] },
-    ],
+    ...storedFlows(storedTasks(wsDir), "drafting"),
     executions: [],
     pendingGate: null,
     gateHistory: [],
@@ -777,8 +639,10 @@ describe("restart recovery", () => {
     expect(resumePointFor(persistedRun(wsDir, { status: "queued" }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "debating" }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_plan_approval" }))).toBe("plan_gate");
-    expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_plan_approval", tasksPlan: [] }))).toBe("start");
+    expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_plan_approval", flows: undefined }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "executing" }))).toBe("execute");
+    // A job from before the flows has nothing to go on with.
+    expect(resumePointFor(persistedRun(wsDir, { status: "executing", flows: undefined }))).toBe("start");
     expect(resumePointFor(persistedRun(wsDir, { status: "awaiting_final_approval", executions: [] }))).toBe("start");
   });
 
@@ -801,7 +665,7 @@ describe("restart recovery", () => {
     expect(done.executions.map((e) => e.status)).toEqual(["completed", "completed"]);
   });
 
-  it("revising a resumed plan gives the fresh proposer its previous proposal", async () => {
+  it("cuts a resumed list of flows again with the person's note", async () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
@@ -810,33 +674,26 @@ describe("restart recovery", () => {
     await engine.start();
     await waitFor(() => engine.getQueueState().gateRunIds.includes("run_resume"), 3000, "gate re-opened");
     engine.resolveApproval({ runId: "run_resume", decision: "revise", note: "Smaller steps" });
-    await waitFor(() => store.get("run_resume")?.pendingGate?.summary === "Plan OK", 3000, "revised plan gate");
-    const proposerTurn = turns.find((t) => t.title.includes("Proposer"));
-    expect(proposerTurn?.prompt).toContain("OLD PROPOSAL TEXT");
-    expect(proposerTurn?.prompt).toContain("Smaller steps");
+    await waitFor(() => store.get("run_resume")?.pendingGate?.summary.includes("Plan OK"), 3000, "revised plan gate");
+    expect(turns[0]?.prompt).toContain("Smaller steps");
+    expect(store.get("run_resume")?.tasksPlan.map(({ id }) => id)).toEqual(["L1"]);
     engine.cancelRun("run_resume");
   });
 
-  it("resumes execution: finished tasks stay finished, interrupted ones run again with a resume note", async () => {
+  it("goes on with the flows after a restart: a passed one is not coded again", async () => {
     const dir = await makeTmpDir();
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
-    const now = "2026-12-20T00:00:00.000Z";
-    const run = persistedRun(wsDir, {
-      status: "executing",
-      executions: [
-        { taskId: "t1", title: "First", description: "Do first", targetCwd: wsDir, isWorktree: false, status: "completed", reviewCycles: 0, lastExecutorOutput: "first output", updatedAt: now },
-        { taskId: "t2", title: "Second", description: "Do second", targetCwd: wsDir, isWorktree: false, status: "executing", reviewCycles: 0, updatedAt: now },
-      ],
-    });
-    const { engine, store, turns } = await restartWith(run);
+    const run = persistedRun(wsDir, { status: "executing" });
+    const { flows } = storedFlows(storedTasks(wsDir), "passed");
+    flows!.flows[1]!.phase = "coding";
+    const { engine, store, turns, commands } = await restartWith({ ...run, flows });
     await engine.start();
     const done = await waitFor(() => (store.get("run_resume")?.status === "completed" ? store.get("run_resume") : null), 4000, "completed");
-    const execTurns = turns.filter((t) => t.title.includes("Exec"));
-    expect(execTurns).toHaveLength(1);
-    expect(execTurns[0]!.title).toContain("Second");
-    expect(execTurns[0]!.prompt).toContain("Resumed After A Restart");
-    expect(execTurns[0]!.prompt).toContain("first output"); // dependency output carried over
+    const coders = turns.filter((t) => t.title.includes("Code"));
+    expect(coders).toHaveLength(1);
+    expect(coders[0]!.title).toContain("Second");
+    expect(commands.runs).toEqual(["contract-tests t2.test", "final-tests"]);
     expect(done.resumeCount).toBe(1);
     expect(done.logs.some((l) => l.message.includes('Resuming after restart at phase "execute"'))).toBe(true);
   });
@@ -902,66 +759,43 @@ describe("restart recovery", () => {
     expect(done.decidedGate).toBeUndefined();
   });
 
-  it("re-runs every task when a final-gate revision was interrupted", async () => {
-    const dir = await makeTmpDir();
-    const wsDir = path.join(dir, "ws");
-    await mkdir(wsDir, { recursive: true });
-    const now = "2026-12-20T00:00:00.000Z";
-    const { engine, store, turns } = await restartWith(
-      persistedRun(wsDir, {
-        status: "executing",
-        tasksPlan: [{ id: "t1", title: "First", description: "Do first", targetCwd: wsDir, useWorktree: false, acceptanceCriteria: ["ok"], dependsOn: [] }],
-        activeRevision: { kind: "final", note: "Rename the helper" },
-        executions: [
-          { taskId: "t1", title: "First", description: "Do first", targetCwd: wsDir, isWorktree: false, status: "completed", reviewCycles: 0, executorAgentId: "agt_gone", updatedAt: now },
-        ],
-      }),
-    );
-    await engine.start();
-    await waitFor(() => store.get("run_resume")?.status === "completed", 4000, "completed");
-    const exec = turns.filter((t) => t.title.includes("Exec"));
-    expect(exec).toHaveLength(1);
-    expect(exec[0]!.prompt).toContain("Rename the helper");
-    expect(store.get("run_resume")?.activeRevision).toBeUndefined();
-  });
-
   for (const restarted of [false, true]) {
-    it(`a final-gate revision runs unfinished tasks with their full assignment${restarted ? " after a restart" : ""}`, async () => {
+    it(`a change at the final gate goes to its flow only${restarted ? ", also after a restart" : ""}`, async () => {
       const dir = await makeTmpDir();
       const wsDir = path.join(dir, "ws");
       await mkdir(wsDir, { recursive: true });
       const now = "2026-12-20T00:00:00.000Z";
-      const task = (id: string, dependsOn: string[]) => ({
-        id, title: `Title ${id}`, description: `Do ${id} fully`, targetCwd: wsDir, useWorktree: false, acceptanceCriteria: ["ok"], dependsOn,
-      });
-      const exec = (id: string, extra: object) => ({
-        taskId: id, title: `Title ${id}`, description: `Do ${id} fully`, targetCwd: wsDir, isWorktree: false, reviewCycles: 0, updatedAt: now, ...extra,
-      });
+      const tasks = storedTasks(wsDir);
+      const final = { status: "passed" as const, round: 1, steps: [], open: [] };
       const { engine, store, turns } = await restartWith(
         persistedRun(wsDir, {
           config: { ...persistedRun(wsDir, {}).config, requireFinalApproval: true },
+          ...storedFlows(tasks, "passed", { final }),
           ...(restarted
-            ? { status: "executing" as const, activeRevision: { kind: "final" as const, note: "Finish everything" } }
-            : { status: "awaiting_final_approval" as const, pendingGate: { kind: "final" as const, requestedAt: now, summary: "1/3" } }),
-          tasksPlan: [task("t1", []), task("t2", ["t1"]), task("t3", ["t2"])],
-          executions: [
-            exec("t1", { status: "completed", executorAgentId: "agt_1" }),
-            exec("t2", { status: "failed", executorAgentId: "agt_2", error: "Agent turn timed out." }),
-            exec("t3", { status: "skipped", error: "dependency t2 did not complete" }),
-          ] as AdeRun["executions"],
+            ? { status: "executing" as const, activeRevision: { kind: "final" as const, note: "Rename the helper" } }
+            : { status: "awaiting_final_approval" as const, pendingGate: { kind: "final" as const, requestedAt: now, summary: "2/2" } }),
+          executions: tasks.map(({ id, title, description }) => ({
+            taskId: id, title, description, targetCwd: wsDir, isWorktree: false, status: "completed" as const, reviewCycles: 0, updatedAt: now,
+          })),
         }),
+        { onStep: (step) => (step === "assign" ? block("ade_assign", { flows: [{ id: "t2", reason: "its helper" }], open: [] }) : undefined) },
       );
       await engine.start();
-      if (!restarted) engine.resolveApproval({ runId: "run_resume", decision: "revise", note: "Finish everything" });
-      await waitFor(() => store.get("run_resume")?.executions.every((e) => e.status === "completed"), 4000, "all tasks completed");
-      const prompts = turns.filter((t) => t.title.includes("Exec")).map((t) => t.prompt);
-      expect(prompts).toHaveLength(3);
-      for (const prompt of prompts) expect(prompt).toContain("Finish everything");
-      if (!restarted) expect(prompts[0]).not.toContain("Do t1 fully");
-      expect(prompts[1]).toContain("Do t2 fully");
-      expect(prompts[1]).toContain("An earlier attempt at this task may not have finished");
-      expect(prompts[2]).toContain("Do t3 fully");
-      expect(prompts[2]).not.toContain("An earlier attempt");
+      if (!restarted) engine.resolveApproval({ runId: "run_resume", decision: "revise", note: "Rename the helper" });
+      const waiting = await waitFor(
+        () => {
+          const r = store.get("run_resume");
+          return r?.status === "awaiting_final_approval" && r.pendingGate && r.pendingGate.summary !== "2/2" ? r : null;
+        },
+        4000,
+        "second final gate",
+      );
+      const coders = turns.filter((t) => t.title.includes("Code"));
+      expect(coders).toHaveLength(1);
+      expect(coders[0]!.title).toContain("Second");
+      expect(coders[0]!.prompt).toContain("Rename the helper");
+      expect(waiting.activeRevision).toBeUndefined();
+      expect(waiting.flows?.final?.status).toBe("passed");
       engine.cancelRun("run_resume");
     });
   }
@@ -971,12 +805,12 @@ describe("restart recovery", () => {
     const wsDir = path.join(dir, "ws");
     await mkdir(wsDir, { recursive: true });
     const gate = { kind: "plan" as const, requestedAt: "2026-12-20T00:00:00.000Z", summary: "Old plan" };
-    // No tasks: resumes from "start", so the debate runs again and opens a new gate.
+    // No flows: resumes from "start", so the job is cut up again and opens a new gate.
     const { engine, store } = await restartWith(
-      persistedRun(wsDir, { status: "awaiting_plan_approval", pendingGate: gate, tasksPlan: [], startedAt: undefined }),
+      persistedRun(wsDir, { status: "awaiting_plan_approval", pendingGate: gate, tasksPlan: [], flows: undefined, startedAt: undefined }),
     );
     engine.resolveApproval({ runId: "run_resume", decision: "approve" });
-    await waitFor(() => store.get("run_resume")?.pendingGate?.summary === "Plan OK", 4000, "new gate");
+    await waitFor(() => store.get("run_resume")?.pendingGate?.summary.includes("Plan OK"), 4000, "new gate");
     expect(store.get("run_resume")?.status).toBe("awaiting_plan_approval");
     expect(store.get("run_resume")?.logs.some((l) => l.message.includes("please decide again"))).toBe(true);
     engine.cancelRun("run_resume");
@@ -995,7 +829,7 @@ describe("restart recovery", () => {
 
     const store = trackStore(new AdeRunStore(storeFile));
     const fake = makeFakePaseo({ wsDir });
-    const engine = new AdeDebateEngine({ paseo: fake.paseo as never, store, settings: settingsWith() as never, notifications: notifications as never });
+    const engine = new AdeDebateEngine({ job: fakeCommands(), paseo: fake.paseo as never, store, settings: settingsWith() as never, notifications: notifications as never });
     engines.push(engine);
     await store.init();
     await engine.start();
@@ -1024,7 +858,7 @@ describe("restart recovery", () => {
       targets: [target(wsDir)],
       knowledgePaths: [],
       referenceUrls: [],
-      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false, maxReviewCycles: 0 },
+      configOverrides: { requirePlanApproval: true, approvalTimeoutMinutes: 0, requireFinalApproval: false },
     });
     await waitFor(() => store.get(run.id)?.status === "awaiting_plan_approval", 3000, "gate");
     engine.dispose();
@@ -1041,7 +875,7 @@ describe("intake", () => {
     await mkdir(path.join(projectRoot, "pkg"), { recursive: true });
     const { engine, store, createdWorkspaces } = await setup({
       settings: { maxActiveRuns: 1 },
-      execDelayMs: 50,
+      codeDelayMs: 50,
       projects: [
         { projectId: "prj_outer", projectDisplayName: "outer", projectRootPath: dir, projectKind: "directory" },
         { projectId: "prj_repo", projectDisplayName: "repo", projectRootPath: projectRoot, projectKind: "git" },
@@ -1273,7 +1107,7 @@ describe("job dependencies (ordered linked jobs)", () => {
       knowledgePaths: [],
       referenceUrls: [],
       gatePolicy: "full_auto",
-      configOverrides: { maxReviewCycles: 0 },
+      configOverrides: {},
       externalUrl: "T-9",
       source: "ui",
     });
@@ -1628,7 +1462,6 @@ describe("job dependencies (ordered linked jobs)", () => {
     const now = "2026-12-20T00:00:00.000Z";
     const noGates = {
       maxDebateRounds: 2,
-      maxReviewCycles: 0,
       requirePlanApproval: false,
       requireFinalApproval: false,
       approvalTimeoutMinutes: 0,
@@ -1637,7 +1470,6 @@ describe("job dependencies (ordered linked jobs)", () => {
       autoCreateWorktree: false,
       proposerProvider: "auto",
       criticProvider: "auto",
-      synthesizerProvider: "auto",
       executorProvider: "auto",
       reviewerProvider: "auto",
     };
@@ -1659,9 +1491,9 @@ describe("job dependencies (ordered linked jobs)", () => {
     );
     await seed.flush();
 
-    // execDelayMs keeps the predecessor's executor turn on a real timer, so the dependent's
+    // codeDelayMs keeps the predecessor's executor turn on a real timer, so the dependent's
     // parked state is observable across macrotasks instead of draining in one microtask flush.
-    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), storeFile, execDelayMs: 50 });
+    const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), storeFile, codeDelayMs: 50 });
     await engine.start();
     // The new engine re-parks the dependent instead of starting it alongside its predecessor.
     const parked = await waitFor(() => {
@@ -1772,7 +1604,7 @@ describe("job dependencies (ordered linked jobs)", () => {
         const dir = await makeTmpDir();
         const root = path.join(dir, "repo");
         await mkdir(root, { recursive: true });
-        const { engine, store } = await setup({ settings: { maxActiveRuns: limit }, projects: depProjects(root), execDelayMs: 10 });
+        const { engine, store } = await setup({ settings: { maxActiveRuns: limit }, projects: depProjects(root), codeDelayMs: 10 });
 
         const submitted: { run: AdeRun }[] = [];
         for (let i = 0; i < shape.count; i += 1) {
@@ -1839,7 +1671,7 @@ describe("job dependencies (ordered linked jobs)", () => {
       const dir = await makeTmpDir();
       const root = path.join(dir, "repo");
       await mkdir(root, { recursive: true });
-      const { engine, store } = await setup({ settings: { maxActiveRuns: limit }, projects: depProjects(root), execDelayMs: 10 });
+      const { engine, store } = await setup({ settings: { maxActiveRuns: limit }, projects: depProjects(root), codeDelayMs: 10 });
 
       // A chain of four linked jobs plus one independent job that may use free slots.
       const chain: { run: AdeRun }[] = [];
@@ -1905,7 +1737,7 @@ describe("job dependencies (ordered linked jobs)", () => {
       const dir = await makeTmpDir();
       const root = path.join(dir, "repo");
       await mkdir(root, { recursive: true });
-      const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), execDelayMs: 60 });
+      const { engine, store } = await setup({ settings: { maxActiveRuns: 6 }, projects: depProjects(root), codeDelayMs: 60 });
 
       const chain: { run: AdeRun }[] = [];
       for (let i = 0; i < 4; i += 1) {
@@ -1964,18 +1796,18 @@ describe("job dependencies (ordered linked jobs)", () => {
       expect(store.get(chain[k].run.id)!.status, `${label}: job${k}`).toBe("canceled");
     }
 
-    // A real failure (executor turn throws on every attempt) cascades the same way.
-    const label = "FP-3 executor failure";
+    // A real failure (every turn throws) cascades the same way.
+    const label = "FP-3 agent failure";
     const dir = await makeTmpDir();
     const root = path.join(dir, "repo");
     await mkdir(root, { recursive: true });
     const { engine, store } = await setup({
       settings: { maxActiveRuns: 6 },
       projects: depProjects(root),
-      execDelayMs: 5,
-      onExec: (_title, prompt) => {
-        if (prompt.includes("fp3-fail")) throw new Error("executor exploded");
-        return "Executed cleanly.";
+      codeDelayMs: 5,
+      onStep: (_step, prompt) => {
+        if (prompt.includes("fp3-fail")) throw new Error("agent exploded");
+        return undefined;
       },
     });
     const a = await engine.submitJob({ goal: "fp3-ok-a", projectPath: root, knowledgePaths: [], referenceUrls: [], gatePolicy: "full_auto", source: "ui" });
@@ -2181,6 +2013,7 @@ describe("quality gate delivery safety (AC-7)", () => {
     await mkdir(wsDir, { recursive: true });
     const run = persistedRun(wsDir, {
       status: "executing",
+      ...storedFlows(storedTasks(wsDir), "passed", { final: { status: "failed", round: 1, steps: [], open: ["deslop"] } }),
       executions: [doneExec(wsDir, "t1"), doneExec(wsDir, "t2")],
       gates: [failedGate(wsDir)],
     });
@@ -2190,7 +2023,7 @@ describe("quality gate delivery safety (AC-7)", () => {
       const r = store.get("run_resume");
       return r?.status === "failed" ? r : null;
     }, 6000, "failed");
-    expect(done.error).toMatch(/quality gate/i);
+    expect(done.error).toContain("deslop");
     expect(done.delivery).toBeUndefined();
   });
 
@@ -2277,79 +2110,6 @@ describe("quality gate delivery safety (AC-7)", () => {
     expect(calls.length).toBeGreaterThan(0);
     expect(delivery.every((e) => e.skipped !== "quality gate failed and no person approved the final gate")).toBe(true);
   });
-});
-
-describe("in-run task dependencies", () => {
-  it("FP-7: dependents of a failed code task are skipped without an agent turn, cascading", async () => {
-    const { engine, store, wsDir, turns } = await setup({
-      tasks: [
-        { id: "t1", title: "First step" },
-        { id: "t2", title: "Second step", dependsOn: ["t1"] },
-        { id: "t3", title: "Third step", dependsOn: ["t2"] },
-        { id: "t4", title: "Independent step" },
-      ],
-      onExec: (title) => {
-        if (title.includes("First step")) throw new Error("executor exploded");
-        return "Executed cleanly.";
-      },
-    });
-    const run = await engine.startRun({
-      goal: "Deps",
-      targets: [target(wsDir)],
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
-    });
-    await waitFor(
-      () => ["completed", "failed", "canceled"].includes(store.get(run.id)?.status ?? ""),
-      30000,
-      "run terminal",
-    );
-    const done = store.get(run.id)!;
-    const byId = new Map(done.executions.map((e) => [e.taskId, e]));
-    expect(byId.get("t1")?.status).toBe("failed");
-    expect(byId.get("t2")?.status).toBe("skipped");
-    expect(byId.get("t2")?.error).toMatch(/dependency t1 did not complete/);
-    expect(byId.get("t3")?.status).toBe("skipped");
-    expect(byId.get("t3")?.error).toMatch(/dependency t2 did not complete/);
-    expect(byId.get("t4")?.status).toBe("completed");
-    const execTitles = turns.filter((t) => t.title.includes("Exec")).map((t) => t.title);
-    expect(execTitles.some((t) => t.includes("Second step") || t.includes("Third step"))).toBe(false);
-    expect(execTitles.some((t) => t.includes("Independent step"))).toBe(true);
-    expect(done.logs.some((l) => l.message.includes('Task "Second step" skipped: dependency t1 did not complete'))).toBe(true);
-  }, 45000);
-
-  it("FP-7: a cyclic plan skips the stuck tasks without starting them", async () => {
-    const { engine, store, wsDir, turns } = await setup({
-      tasks: [
-        { id: "a", title: "Task A", dependsOn: ["b"] },
-        { id: "b", title: "Task B", dependsOn: ["a"] },
-        { id: "c", title: "Task C" },
-      ],
-    });
-    const run = await engine.startRun({
-      goal: "Cycle",
-      targets: [target(wsDir)],
-      knowledgePaths: [],
-      referenceUrls: [],
-      configOverrides: noGates,
-    });
-    await waitFor(
-      () => ["completed", "failed", "canceled"].includes(store.get(run.id)?.status ?? ""),
-      30000,
-      "run terminal",
-    );
-    const done = store.get(run.id)!;
-    const byId = new Map(done.executions.map((e) => [e.taskId, e]));
-    expect(byId.get("a")?.status).toBe("skipped");
-    expect(byId.get("a")?.error).toMatch(/dependency cycle or unmet dependency/);
-    expect(byId.get("b")?.status).toBe("skipped");
-    expect(byId.get("b")?.error).toMatch(/dependency cycle or unmet dependency/);
-    expect(byId.get("c")?.status).toBe("completed");
-    const execTitles = turns.filter((t) => t.title.includes("Exec")).map((t) => t.title);
-    expect(execTitles.some((t) => t.includes("Task A") || t.includes("Task B"))).toBe(false);
-    expect(execTitles.some((t) => t.includes("Task C"))).toBe(true);
-  }, 45000);
 });
 
 describe("MEM-1 memory wiring", () => {
@@ -2628,7 +2388,7 @@ describe("ADE never retains run summaries", () => {
     expect(store.get(run.id)?.memoryRetain).toBeUndefined();
   }, 30000);
 
-  it("failed run with completed tasks: never calls retain", async () => {
+  it("failed run with coded flows: never calls retain", async () => {
     const fake = await startFakeMcp();
     fakeServers.push(fake);
     fake.replies.recall = { kind: "json", value: { results: [] } };
@@ -2640,14 +2400,11 @@ describe("ADE never retains run summaries", () => {
         hindsightUrl: fake.url("memory"),
         deliveryMode: "branch",
       },
-      tasks: [
-        { id: "t1", title: "Good task" },
-        { id: "t2", title: "Bad task" },
+      flows: [
+        { id: "L1", title: "Good task" },
+        { id: "L2", title: "Other task" },
       ],
-      onExec: (title) => {
-        if (title.includes("Bad task")) throw new Error("executor exploded");
-        return "Executed cleanly.";
-      },
+      onCommand: ([program]) => (program === "final-tests" ? "port 5432 is taken" : undefined),
     });
     const run = await engine.startRun({
       goal: "partial failure",
@@ -2660,7 +2417,7 @@ describe("ADE never retains run summaries", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(fake.calls.map((c) => c.name)).toEqual(["recall"]);
     expect(store.get(run.id)?.memoryRetain).toBeUndefined();
-    expect(turns.some((t) => t.title.includes("Exec"))).toBe(true);
+    expect(turns.some((t) => t.title.includes("Code"))).toBe(true);
   }, 30000);
 });
 

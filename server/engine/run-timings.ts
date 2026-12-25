@@ -4,14 +4,13 @@ import type { AdeRun, RunTimings } from "../../shared/contracts";
 // `now` is an ISO timestamp. All of them tolerate restarts and repeated calls.
 
 interface WindowKeys {
-  start: "debateStartedAt" | "planGateRequestedAt" | "proofStartedAt";
-  end: "debateFinishedAt" | "planGateResolvedAt" | "proofFinishedAt";
-  total: "debateMs" | "planGateWaitMs" | "proofWaitMs";
+  start: "debateStartedAt" | "planGateRequestedAt";
+  end: "debateFinishedAt" | "planGateResolvedAt";
+  total: "debateMs" | "planGateWaitMs";
 }
 
 const DEBATE: WindowKeys = { start: "debateStartedAt", end: "debateFinishedAt", total: "debateMs" };
 const PLAN_GATE: WindowKeys = { start: "planGateRequestedAt", end: "planGateResolvedAt", total: "planGateWaitMs" };
-const PROOF: WindowKeys = { start: "proofStartedAt", end: "proofFinishedAt", total: "proofWaitMs" };
 
 /** Never negative; null when either timestamp is missing or unparseable. */
 function elapsedMs(from: string | undefined, to: string): number | null {
@@ -48,7 +47,7 @@ export function markDebate(run: AdeRun, event: "started" | "finished", now: stri
 /** Add one finished agent turn (wall time) to its role's total. */
 export function addDebateTurn(
   run: AdeRun,
-  role: "proposer" | "critic" | "synthesizer",
+  role: "proposer" | "critic",
   startedAt: string,
   finishedAt: string,
 ): void {
@@ -61,18 +60,6 @@ export function addDebateTurn(
 
 export function markPlanGate(run: AdeRun, event: "requested" | "resolved", now: string): void {
   (event === "requested" ? openWindow : closeWindow)(run, PLAN_GATE, now);
-}
-
-export function markProof(run: AdeRun, event: "started" | "finished", now: string): void {
-  (event === "started" ? openWindow : closeWindow)(run, PROOF, now);
-}
-
-/** Fast mode: add the wall time of one phase. */
-export function addFastTime(run: AdeRun, phase: "codeMs" | "fastReviewMs", startedAt: string, finishedAt: string): void {
-  const ms = elapsedMs(startedAt, finishedAt);
-  if (ms === null) return;
-  const timings = timingsOf(run);
-  timings[phase] = (timings[phase] ?? 0) + ms;
 }
 
 const minutes = (ms: number): string => (ms / 60_000).toFixed(1).replace(".", ",");
@@ -92,26 +79,12 @@ export function markFirstCode(run: AdeRun, now: string): string | null {
   const roles = [
     ...labelled("Proposer", timings.proposerMs),
     ...labelled("Critic", timings.criticMs),
-    ...labelled("Synthesizer", timings.synthesizerMs),
   ].join("; ");
-  const debate = labelled("phản biện", timings.debateMs)[0] ?? (roles ? "phản biện" : "");
+  const debate = labelled("cắt luồng", timings.debateMs)[0] ?? (roles ? "tranh luận" : "");
   const parts = [
     ...(debate ? [roles ? `${debate} (${roles})` : debate] : []),
     ...labelled("chờ duyệt", timings.planGateWaitMs),
-    ...labelled("chứng minh AnTT", timings.proofWaitMs),
   ].join(", ");
   const head = total === null ? "Bắt đầu code" : `Bắt đầu code sau ${minutes(total)} phút`;
   return `${head}${parts ? `: ${parts}` : ""}.`;
-}
-
-/** One line with the working time of a fast run; waiting for a person is not in the total. */
-export function fastRunSummary(timings: RunTimings | undefined): string | null {
-  const total = (timings?.debateMs ?? 0) + (timings?.codeMs ?? 0) + (timings?.fastReviewMs ?? 0);
-  if (!timings || total === 0) return null;
-  const parts = [
-    ...labelled("kế hoạch", timings.debateMs),
-    ...labelled("viết code", timings.codeMs),
-    ...labelled("review và sửa", timings.fastReviewMs),
-  ];
-  return `Chế độ nhanh: ${minutes(total)} phút làm việc, không tính chờ duyệt (${parts.join(", ")}).`;
 }

@@ -9,7 +9,7 @@ import { ActionButton, EmptyState, ProgressBar, StatusDot, toneColors, type UiTo
 import { NewRunForm } from "./components/NewRunForm";
 import { runStatusMeta, StatusBadge } from "./components/StatusBadge";
 import { relativeTime } from "./lib/queue-helpers";
-import { countRunsByLane, progressRatio, runLaneOf, RUN_LANE_LABELS, type RunLane } from "./lib/run-board-helpers";
+import { askingLabel, countRunsByLane, progressRatio, runLaneOf, RUN_LANE_LABELS, type RunLane } from "./lib/run-board-helpers";
 import { radius, rail, spacing } from "./lib/ui-tokens";
 
 /** Semantic tone per board lane, matching AdeScreen's run list. */
@@ -181,7 +181,7 @@ export function AdeWorkspacePanel({
       ) : (
         displayRuns.map((run) => {
           const meta = runStatusMeta(run.status);
-          const runLane = runLaneOf(run.status);
+          const runLane = runLaneOf(run);
           const rel = relativeTime(run.updatedAt);
           return (
             <Pressable
@@ -221,6 +221,7 @@ export function AdeWorkspacePanel({
                     }}
                   >
                     <StatusBadge label={meta.label} tone={meta.tone} theme={theme} dot />
+                    {run.askingCount ? <StatusBadge label={askingLabel(run.askingCount)} tone="warning" theme={theme} /> : null}
                     {run.formalTotal ? (
                       <StatusBadge
                         label={`∀ ${run.formalProved ?? 0}/${run.formalTotal} đã chứng minh`}
@@ -233,7 +234,7 @@ export function AdeWorkspacePanel({
                     numberOfLines={1}
                     style={{ color: theme.colors.foregroundMuted, fontSize: smSize, flexShrink: 0 }}
                   >
-                    Vòng {run.currentRound}/{run.maxRounds} · {run.completedTaskCount}/{run.taskCount} tác vụ
+                    {run.completedTaskCount}/{run.taskCount} luồng
                   </Text>
                 </View>
                 <Text style={{ color: theme.colors.foreground, fontSize: baseSize, fontWeight: "700" }}>

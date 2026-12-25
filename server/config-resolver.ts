@@ -32,7 +32,6 @@ import type { AdeSettings } from "../shared/settings";
 export const ROLE_PROVIDER_FIELDS = [
   "proposerProvider",
   "criticProvider",
-  "synthesizerProvider",
   "executorProvider",
   "reviewerProvider",
 ] as const;
@@ -41,7 +40,6 @@ export type RoleProviderField = (typeof ROLE_PROVIDER_FIELDS)[number];
 const ROLE_PROVIDER_FIELD_BY_ROLE: Record<RoleSuggestionRole, RoleProviderField> = {
   proposer: "proposerProvider",
   critic: "criticProvider",
-  synthesizer: "synthesizerProvider",
   executor: "executorProvider",
   reviewer: "reviewerProvider",
 };
@@ -68,10 +66,7 @@ export function projectPrefsToRunConfig(pref: ProjectPrefs | null | undefined): 
   if (pref.debate?.specMode !== undefined) out.specMode = pref.debate.specMode;
 
   const ex = pref.execution;
-  if (ex?.maxReviewCycles !== undefined) out.maxReviewCycles = ex.maxReviewCycles;
   if (ex?.scalingMode !== undefined) out.scalingMode = ex.scalingMode;
-  if (ex?.planFlow !== undefined) out.planFlow = ex.planFlow;
-  if (ex?.speedMode !== undefined) out.speedMode = ex.speedMode;
   if (ex?.maxConcurrentTasks !== undefined) out.maxConcurrentTasks = ex.maxConcurrentTasks;
   if (ex?.maxAutoConcurrency !== undefined) out.maxAutoConcurrency = ex.maxAutoConcurrency;
   if (ex?.autoCreateWorktree !== undefined) out.autoCreateWorktree = ex.autoCreateWorktree;
@@ -246,7 +241,6 @@ export function resolveRoleProviderIds(input: {
     AdeSettings,
     | "proposerProvider"
     | "criticProvider"
-    | "synthesizerProvider"
     | "executorProvider"
     | "reviewerProvider"
   > | null;

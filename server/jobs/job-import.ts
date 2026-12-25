@@ -11,7 +11,6 @@
  *   type      — type, committype, kind, category  (feat, fix/bug, chore, docs, refactor, test, …)
  *   labels    — labels, tags  (a commit type and "p0"…"p9" among them are used)
  *   template  — job template name or id
- *   speed     — speed, speedmode  (standard | fast)
  *   project   — project, projectpath, path  (relative to the file's project)
  *   by        — by, submittedby, author, reporter, requester
  *   urls      — urls, links, references, url, link
@@ -34,8 +33,6 @@ import {
   normalizeCommitType,
   RUN_PRIORITY_MAX,
   RUN_PRIORITY_MIN,
-  type SpeedMode,
-  SpeedModeSchema,
 } from "../../shared/contracts";
 import { splitCommitPrefix } from "../continuous-extras";
 
@@ -51,7 +48,6 @@ export interface ParsedJob {
   gatePolicy?: GatePolicy;
   commitType?: CommitType;
   template?: string;
-  speedMode?: SpeedMode;
   /** As written in the file (resolve against the file's project). */
   project?: string;
   submittedBy?: string;
@@ -91,8 +87,6 @@ const FIELD_ALIASES: Record<string, string> = {
   label: "labels",
   tags: "labels",
   template: "template",
-  speed: "speed",
-  speedmode: "speed",
   project: "project",
   projectpath: "project",
   path: "project",
@@ -202,14 +196,6 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     if (fromLabel) commitType = fromLabel;
   }
 
-  let speedMode: SpeedMode | undefined;
-  const speedRaw = asText(fields.speed);
-  if (speedRaw) {
-    const parsed = SpeedModeSchema.safeParse(speedRaw.toLowerCase());
-    if (!parsed.success) throw new Error(`speed must be one of ${SpeedModeSchema.options.join(", ")} (got "${speedRaw}").`);
-    speedMode = parsed.data;
-  }
-
   const template = asText(fields.template);
   const project = asText(fields.project);
   const submittedBy = asText(fields.by);
@@ -225,7 +211,6 @@ export function jobFromRecord(record: Record<string, unknown>, row: number): Par
     ...(gatePolicy ? { gatePolicy } : {}),
     ...(commitType ? { commitType } : {}),
     ...(template ? { template: template.slice(0, 80) } : {}),
-    ...(speedMode ? { speedMode } : {}),
     ...(project ? { project } : {}),
     ...(submittedBy ? { submittedBy: submittedBy.slice(0, 120) } : {}),
     referenceUrls,
