@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PaseoAgentHandle, PaseoAgentRunResult, PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
@@ -23,7 +22,7 @@ import type { FormalState } from "../shared/formal";
 import type { adeSettingsSchema } from "../shared/settings";
 import { capSpecMarkdown, MAX_PROMPT_SPEC_CHARS } from "./flows/text";
 import { mergeUniqueStrings, scanDocumentation } from "./docs-reader";
-import { type AnttConfig, anttConfigFromSettings } from "./formal";
+import { type AnttConfig, anttConfigFromSettings, defaultAnttCacheRoot } from "./formal";
 import {
   buildAgentMcpServers,
   mapToGraphifyPath,
@@ -248,7 +247,7 @@ export class AdeDebateEngine {
     this.memoryStatusStore = deps.memoryStatus ?? null;
     this.resolveTimeoutMs = deps.resolveTimeoutMs ?? ((minutes) => minutes * 60_000);
     this.exec = deps.exec ?? defaultExec;
-    this.flowCacheRoot = deps.flowCacheRoot ?? path.join(homedir(), ".paseo", "ade-flow-cache");
+    this.flowCacheRoot = deps.flowCacheRoot ?? path.join(path.dirname(defaultAnttCacheRoot()), "ade-flow-cache");
     this.jobOverrides = deps.job ?? {};
     this.workspaces = new RunWorkspaces({ paseo: this.paseo, store: this.store });
     this.delivery = new RunDelivery({
