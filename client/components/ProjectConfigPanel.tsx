@@ -26,7 +26,14 @@ import {
   roleSelectionPickerValue,
   type ProjectConfigFormState,
 } from "../lib/project-config-form";
-import { PLAN_FLOW_LABEL, PLAN_FLOW_OPTIONS, planFlowHint } from "../lib/ade-helpers";
+import {
+  PLAN_FLOW_LABEL,
+  PLAN_FLOW_OPTIONS,
+  planFlowHint,
+  SPEED_MODE_LABEL,
+  SPEED_MODE_OPTIONS,
+  speedModeHint,
+} from "../lib/ade-helpers";
 import { projectBankSlugForPath } from "../../shared/project-config";
 import {
   graphifyStatusMeta,
@@ -670,9 +677,17 @@ function ProjectConfigEditor({
       {/* Group 3 — execution & semi-auto gates */}
       <Panel
         title="3. Thực thi & cổng duyệt bán tự động"
-        hint="Chính sách cổng, độ sâu duyệt, song song hóa, worktree, quyền agent và cách giao kết quả."
+        hint="Chế độ chạy, chính sách cổng, độ sâu duyệt, song song hóa, worktree, quyền agent và cách giao kết quả."
         theme={theme}
       >
+        <Field label={SPEED_MODE_LABEL} hint={speedModeHint(form.speedMode, form.planFlow)} theme={theme}>
+          <ChipRow
+            options={[{ value: "" as const, label: "Theo cài đặt chung" }, ...SPEED_MODE_OPTIONS]}
+            value={form.speedMode}
+            onChange={(v) => set("speedMode", v)}
+            theme={theme}
+          />
+        </Field>
         <Field label="Chính sách cổng duyệt" theme={theme}>
           <ChipRow
             options={GATE_POLICY_OPTIONS.map((o) => ({ value: o.value, label: o.label, hint: o.hint }))}

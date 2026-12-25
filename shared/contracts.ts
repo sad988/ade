@@ -47,6 +47,10 @@ export type DebateVerdict = z.infer<typeof DebateVerdictSchema>;
 export const PlanPieceIdSchema = z.enum(["requirements", "formal", "tasks", "cross_check"]);
 export type PlanPieceId = z.infer<typeof PlanPieceIdSchema>;
 
+/** `fast`: one plan round, tasks in parallel in one shared worktree, one review of the whole job. */
+export const SpeedModeSchema = z.enum(["standard", "fast"]);
+export type SpeedMode = z.infer<typeof SpeedModeSchema>;
+
 export const PlanFlowSchema = z.enum(["classic", "staged"]);
 export type PlanFlow = z.infer<typeof PlanFlowSchema>;
 
@@ -87,6 +91,8 @@ export const WorkspaceTaskPlanSchema = z.object({
   kind: z.enum(["code", "formal"]).optional(),
   /** Spec requirement ids this task implements (used to link formal properties). */
   requirementIds: z.array(z.string()).optional(),
+  /** Fast mode: files, `dir/` prefixes or globs only this task may edit, relative to `targetCwd`. */
+  files: z.array(z.string()).optional(),
 });
 
 export type WorkspaceTaskPlan = z.infer<typeof WorkspaceTaskPlanSchema>;
@@ -427,6 +433,8 @@ export const RunConfigSchema = z.object({
   specMode: SpecModeSchema.optional(),
   /** Absent means `classic`. */
   planFlow: PlanFlowSchema.optional(),
+  /** Absent means `standard`. */
+  speedMode: SpeedModeSchema.optional(),
   agentPermissionMode: AgentPermissionModeSchema.optional(),
   memory: MemoryRunConfigSchema.optional(),
   /** Final gate auto-approves when every task completed with an APPROVED review (otherwise waits, no timeout). */
@@ -490,6 +498,15 @@ export const PlanStagesSchema = z.object({
 });
 export type PlanStages = z.infer<typeof PlanStagesSchema>;
 
+/** Fast mode: progress of the one review that covers the whole job. */
+export const FastReviewStateSchema = z.object({
+  status: z.enum(["reviewing", "fixing", "confirming", "approved", "changes_requested"]),
+  /** Problems not known to be solved yet. */
+  issues: z.array(z.string()),
+  updatedAt: z.string(),
+});
+export type FastReviewState = z.infer<typeof FastReviewStateSchema>;
+
 /** Phase timings of a run. Timestamps are ISO strings, durations are milliseconds. */
 export const RunTimingsSchema = z.object({
   debateStartedAt: z.string().optional(),
@@ -508,6 +525,9 @@ export const RunTimingsSchema = z.object({
   proofWaitMs: z.number().optional(),
   firstCodeStartedAt: z.string().optional(),
   startToFirstCodeMs: z.number().optional(),
+  /** Fast mode: accumulated wall time of the parallel code phase and of the whole-job review. */
+  codeMs: z.number().optional(),
+  fastReviewMs: z.number().optional(),
   /** Wall time per plan part (staged flow). `formal` and `tasks` overlap, so never add these up. */
   pieceMs: z.partialRecord(PlanPieceIdSchema, z.number()).optional(),
 });
@@ -609,6 +629,9 @@ export const AdeRunSchema = z.object({
       }),
     )
     .optional(),
+  fastReview: FastReviewStateSchema.optional(),
+  /** Fast mode: the configured values its fixed settings replaced, for running the job again. */
+  configBeforeFast: RunConfigSchema.partial().optional(),
   /** Quality gate results (deslop / e2e / spec), one entry per evaluation. */
   gates: z.array(GateResultSchema).optional(),
   /** Stamped once the delivery step ran for a completed run (every deliveryMode); dependents may start. */

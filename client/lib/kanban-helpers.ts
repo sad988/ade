@@ -386,6 +386,7 @@ function gatePolicyLabel(policy: GatePolicy | undefined): string | null {
 function describeConcurrency(exec: ProjectPrefs["execution"]): string | null {
   if (!exec) return null;
   const parts: string[] = [];
+  if (exec.speedMode) parts.push(exec.speedMode === "fast" ? "chạy nhanh" : "chạy chuẩn");
   if (exec.maxReviewCycles !== undefined) parts.push(`${exec.maxReviewCycles} vòng duyệt`);
   if (exec.scalingMode === "auto") {
     parts.push(`song song tự động${exec.maxAutoConcurrency !== undefined ? ` ≤${exec.maxAutoConcurrency}` : ""}`);

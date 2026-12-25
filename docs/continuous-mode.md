@@ -31,11 +31,11 @@ Goal: ADE runs continuously. Users hand it work at any time; each job runs its o
   - **Dependency wait happens before `acquire`**: a run with unresolved `dependsOn` predecessors is parked in `waitForRunDependencies` while still `queued` — it holds no slot and never reaches the scheduler until every predecessor completed *and* its delivery settled (see "Ordered linked jobs"). The wait itself ignores a paused queue; the `acquire` that follows it respects the pause.
   - Formally checked in AnTT (`proofs/`, checked by `npm test` when AnTT is available; model and differential test against `RunScheduler`, 12,000 random steps): no step starts a run past the limit; the started waiter has the highest score among those allowed to start; a run at a gate holds no slot; no slot stays free while an eligible run waits; and a waiting run with base score *b* (priority + 10 if resumed) starts within 2·(20 − *b*) + (queue length after that phase) starts. The bound counts starts, not time, and is not first-come-first-served: a higher-scoring run that arrives before a waiter has aged still goes ahead of it.
 - **Resumable lifecycle** (`executeRunLifecycle(runId, signal, resumeFrom)`): phases `start | plan_gate | execute | final_gate`, derived from persisted state by `resumePointFor`.
-  - `start`: running posts are marked failed. With `planFlow: classic` the debate starts again from round 1. With `staged`, `run.planStages` is kept: locked parts are not run again, and an unfinished part starts its current round again from the saved draft (`docs/plan-debate.md`).
+  - `start`: running posts are marked failed. With `planFlow: classic` the debate starts again from round 1. With `staged`, `run.planStages` is kept: locked parts are not run again, and an unfinished part starts its current round again from the saved draft (`docs/plan-debate.md`). `speedMode: fast` always uses `classic` (`docs/fast-mode.md`).
   - `plan_gate` / `final_gate`: the persisted gate is re-opened with its original deadline. A deadline that passed while ADE was down fires after 1 s. A decision sent before the gate is back is kept (`earlyDecisions`) and applied when it re-opens. Revising a resumed plan gives the new proposer its previous proposal.
-  - `execute`: completed tasks stay completed and their outputs feed dependents. The other tasks run again in their existing workspace, using their existing executor agent when Paseo still has it, with a "resumed after a restart" note.
+  - `execute`: completed tasks stay completed and their outputs feed dependents. The other tasks run again in their existing workspace, using their existing executor agent when Paseo still has it, with a "resumed after a restart" note. With `speedMode: fast` the review of the whole job then starts over.
   - Gate decisions are persisted (`decidedGate`) until the run acts on them. An approval given while the run waits for a slot survives a restart and is applied, not asked again. Approving the final gate needs no slot.
-  - An interrupted revision is persisted (`activeRevision`). A final-gate revision re-runs every task with the note. A plan revision is handed to the restarted debate as a human forum reply.
+  - An interrupted revision is persisted (`activeRevision`). A final-gate revision re-runs every task with the note; with `speedMode: fast` one executor applies it in the shared worktree and the whole review runs again. A plan revision is handed to the restarted debate as a human forum reply.
   - Early decisions apply only to the same gate (kind + `requestedAt`). If the gate does not come back, the decision is dropped and the run asks again.
   - `maxResumeAttempts` limits how often a working run is resumed. Gate waits do not count.
 - **Plugin stop ≠ cancel**: `dispose()` aborts lifecycles without changing run status or gate state, so the next start resumes them. A disposed engine never resumes runs, even if its `start()` was still in flight.
@@ -73,6 +73,7 @@ One file holds one or many jobs. The same fields work in every format; names are
 | `priority` | prio | 0–9, `P0`–`P9`, or `low` (2) / `medium` (5) / `high` (8) / `urgent` (9) |
 | `gate` | gatepolicy, policy | `manual`, `review_plan`, `auto_if_green`, `full_auto` |
 | `labels` | tags | a commit type and `p0`…`p9` among the labels are used |
+| `speed` | `speedMode` | `standard` or `fast` (`docs/fast-mode.md`) |
 | `template`, `project`, `by`, `urls`, `id` | path; author, reporter; links; key, ref, issue, ticket | `id` is kept as the commit's `Refs:` and makes re-importing the same row a no-op while its run is active |
 | `dependsOn` | after, depends, blockedby, requires | run ids this job must wait for (ordered linked jobs — see below); a list, max 50 |
 
@@ -136,10 +137,13 @@ Resume re-enters the same wait, so nothing waits forever across restarts; the wa
 
 Templates are presets for a job: gate policy, priority, debate/review depth (`configOverrides`), standing instructions appended to the goal, and extra docs/URLs. Every intake channel accepts one: `template` in the agent tool, `template:` in inbox frontmatter, the chip row in Quick add, and `template` in the RPC. Explicit job settings override the template's, except the gate fields (approvals, timeouts, auto-approve): those always come from the job's gate policy, so a template cannot turn a `manual` job into one without gates.
 
+Job files (`speed`) and `ade_submit_job` (`speedMode`) can also choose fast mode directly (`docs/fast-mode.md`); other `configOverrides` need a template.
+
 Four templates are built in:
 
 | Template | Gate policy | Config |
 |---|---|---|
+| Fast | `review_plan` | fast mode: 1 debate round, parallel tasks, one review of the whole job |
 | Quick fix | `auto_if_green` | 1 debate round, 1 review |
 | Feature | `review_plan` | 3 rounds, 2 reviews |
 | Chore | `full_auto` | priority 3 |

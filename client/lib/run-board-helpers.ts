@@ -1,4 +1,5 @@
 import type { AdeRun, GatePolicy, RunStatus } from "../../shared/contracts";
+import { isFastReviewOpen } from "./fast-review-helpers";
 
 /**
  * Tasks-board lanes for the run list. Every run lands in exactly one lane:
@@ -66,7 +67,16 @@ export function progressRatio(completed: number, total: number): number {
 /** The AdeRun fields the pipeline stepper needs (structural subset, test-friendly). */
 export type PipelineRunInput = Pick<
   AdeRun,
-  "status" | "config" | "intake" | "pendingGate" | "gateHistory" | "executions" | "tasksPlan" | "debateMessages" | "docs"
+  | "status"
+  | "config"
+  | "intake"
+  | "pendingGate"
+  | "gateHistory"
+  | "executions"
+  | "tasksPlan"
+  | "debateMessages"
+  | "docs"
+  | "fastReview"
 >;
 
 export type PipelineStageId = "docs" | "debate" | "plan_gate" | "execute" | "final_gate";
@@ -183,6 +193,8 @@ function failedStageFor(run: PipelineRunInput, flags: GateFlags): PipelineStageI
   if (flags.plan && !planGatePassed(run)) return "plan_gate";
   if (run.executions.length === 0) return "execute";
   if (!executeFinished(run)) return "execute";
+  // Fast mode: the tasks are done, but the one review of the whole job gave no verdict.
+  if (run.config.speedMode === "fast" && isFastReviewOpen(run.fastReview)) return "execute";
   return flags.final ? "final_gate" : "execute";
 }
 
@@ -257,6 +269,7 @@ export function pipelineStagesForRun(run: PipelineRunInput): PipelineStage[] {
       s.status = "done";
     } else if (i === activeIndex) {
       s.status = "active";
+      if (s.id === "execute" && run.fastReview && isFastReviewOpen(run.fastReview)) s.meta = "review chung";
     } else {
       s.status = "pending";
     }

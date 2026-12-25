@@ -26,6 +26,7 @@ import {
   scanDocsRpc,
   type SpecMode,
   type SpecSeed,
+  type SpeedMode,
   updateRunRpc,
   type WorkspaceTargetInput,
 } from "../../shared/contracts";
@@ -40,6 +41,9 @@ import {
   planFlowHint,
   reconcileProjectTargetsAndPrimary,
   reconcileTargetsAndPrimary,
+  SPEED_MODE_LABEL,
+  SPEED_MODE_OPTIONS,
+  speedModeHint,
   validateAllDocLimits,
   validateDocLimitField,
 } from "../lib/ade-helpers";
@@ -92,6 +96,7 @@ interface InitialFormValues {
   maxAutoConcurrency: number;
   specMode: SpecMode;
   planFlow: PlanFlow;
+  speedMode: SpeedMode;
   agentPermissionMode: AgentPermissionMode;
   memoryOverride: boolean | null;
   verificationMode: "off" | "antt";
@@ -147,6 +152,7 @@ function buildInitialFormValues(
       maxAutoConcurrency: 6,
       specMode: "embedded",
       planFlow: "classic",
+      speedMode: "standard",
       agentPermissionMode: "autonomous",
       memoryOverride: null,
       verificationMode: "off",
@@ -159,6 +165,8 @@ function buildInitialFormValues(
     templateRun.primaryWorkspaceId,
   );
 
+  // A fast run stores the values that mode fixes; the form shows what was configured before.
+  const config = { ...templateRun.config, ...templateRun.configBeforeFast };
   return {
     title: templateRun.title,
     goal: templateRun.goal,
@@ -168,31 +176,32 @@ function buildInitialFormValues(
     urlsText: templateRun.referenceUrls.join("\n"),
     specTitle: specSeed?.title ?? templateRun.spec?.title ?? "",
     specMarkdown: specSeed?.markdown ?? templateRun.spec?.markdown ?? "",
-    maxRounds: templateRun.config.maxDebateRounds,
-    maxReviewCycles: templateRun.config.maxReviewCycles,
-    requirePlanApproval: templateRun.config.requirePlanApproval,
-    requireFinalApproval: templateRun.config.requireFinalApproval,
-    approvalTimeoutMinutes: templateRun.config.approvalTimeoutMinutes ?? 5,
-    onPlanTimeout: templateRun.config.onPlanTimeout ?? "auto_approve",
-    onFinalTimeout: templateRun.config.onFinalTimeout ?? "auto_approve",
-    autoCreateWorktree: templateRun.config.autoCreateWorktree,
-    proposerProvider: templateRun.config.proposerProvider,
-    criticProvider: templateRun.config.criticProvider,
-    synthesizerProvider: templateRun.config.synthesizerProvider,
-    executorProvider: templateRun.config.executorProvider,
-    reviewerProvider: templateRun.config.reviewerProvider,
-    docMaxFilesText: String(templateRun.config.docMaxFiles ?? 25),
-    docMaxCharsPerFileText: String(templateRun.config.docMaxCharsPerFile ?? 12000),
-    docTotalMaxCharsText: String(templateRun.config.docTotalMaxChars ?? 60000),
-    maxConcurrentTasks: templateRun.config.maxConcurrentTasks ?? 3,
-    scalingMode: templateRun.config.scalingMode ?? "fixed",
-    maxAutoConcurrency: templateRun.config.maxAutoConcurrency ?? 6,
-    specMode: templateRun.config.specMode ?? "embedded",
-    planFlow: templateRun.config.planFlow ?? "classic",
-    agentPermissionMode: templateRun.config.agentPermissionMode ?? "autonomous",
-    memoryOverride: templateRun.config.memory?.enabled ?? null,
-    verificationMode: templateRun.config.verification?.mode ?? "off",
-    conformanceMode: templateRun.config.verification?.conformanceMode ?? "property_tests",
+    maxRounds: config.maxDebateRounds,
+    maxReviewCycles: config.maxReviewCycles,
+    requirePlanApproval: config.requirePlanApproval,
+    requireFinalApproval: config.requireFinalApproval,
+    approvalTimeoutMinutes: config.approvalTimeoutMinutes ?? 5,
+    onPlanTimeout: config.onPlanTimeout ?? "auto_approve",
+    onFinalTimeout: config.onFinalTimeout ?? "auto_approve",
+    autoCreateWorktree: config.autoCreateWorktree,
+    proposerProvider: config.proposerProvider,
+    criticProvider: config.criticProvider,
+    synthesizerProvider: config.synthesizerProvider,
+    executorProvider: config.executorProvider,
+    reviewerProvider: config.reviewerProvider,
+    docMaxFilesText: String(config.docMaxFiles ?? 25),
+    docMaxCharsPerFileText: String(config.docMaxCharsPerFile ?? 12000),
+    docTotalMaxCharsText: String(config.docTotalMaxChars ?? 60000),
+    maxConcurrentTasks: config.maxConcurrentTasks ?? 3,
+    scalingMode: config.scalingMode ?? "fixed",
+    maxAutoConcurrency: config.maxAutoConcurrency ?? 6,
+    specMode: config.specMode ?? "embedded",
+    planFlow: config.planFlow ?? "classic",
+    speedMode: config.speedMode ?? "standard",
+    agentPermissionMode: config.agentPermissionMode ?? "autonomous",
+    memoryOverride: config.memory?.enabled ?? null,
+    verificationMode: config.verification?.mode ?? "off",
+    conformanceMode: config.verification?.conformanceMode ?? "property_tests",
   };
 }
 
@@ -475,6 +484,7 @@ export function NewRunForm({
   const [maxAutoConcurrency, setMaxAutoConcurrency] = useState(initial.maxAutoConcurrency);
   const [specMode, setSpecMode] = useState<SpecMode>(initial.specMode);
   const [planFlow, setPlanFlow] = useState<PlanFlow>(initial.planFlow);
+  const [speedMode, setSpeedMode] = useState<SpeedMode>(initial.speedMode);
   const [agentPermissionMode, setAgentPermissionMode] = useState<AgentPermissionMode>(
     initial.agentPermissionMode,
   );
@@ -616,6 +626,7 @@ export function NewRunForm({
       setMaxAutoConcurrency(s.defaultMaxAutoConcurrency);
       setSpecMode(s.specMode);
       setPlanFlow(s.defaultPlanFlow);
+      setSpeedMode(s.defaultSpeedMode);
       setAgentPermissionMode(s.agentPermissionMode);
       setMemoryOverride(null);
       setVerificationMode(s.verificationMode);
@@ -757,6 +768,8 @@ export function NewRunForm({
         maxAutoConcurrency,
         specMode,
         planFlow,
+        // The other fields go out as chosen; the engine overrides what fast mode fixes.
+        speedMode,
         agentPermissionMode,
         ...(memoryConfig !== undefined ? { memory: memoryConfig } : {}),
         verification: { mode: verificationMode, conformanceMode },
@@ -1286,6 +1299,28 @@ export function NewRunForm({
           </Pressable>
           <Pressable
             accessibilityRole="button"
+            accessibilityHint={speedModeHint(speedMode, planFlow, verificationMode)}
+            onPress={() => setSpeedMode((m) => (m === "fast" ? "standard" : "fast"))}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: speedMode === "fast" ? theme.colors.accent : theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text
+              style={{
+                color: speedMode === "fast" ? theme.colors.accentForeground : theme.colors.foreground,
+                fontSize: smSize,
+              }}
+            >
+              {SPEED_MODE_LABEL}: {SPEED_MODE_OPTIONS.find((o) => o.value === speedMode)?.label}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
             accessibilityHint={planFlowHint(planFlow, specMode)}
             onPress={() => setPlanFlow((m) => (m === "staged" ? "classic" : "staged"))}
             style={{
@@ -1427,6 +1462,9 @@ export function NewRunForm({
             </>
           ) : null}
         </View>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {speedModeHint(speedMode, planFlow, verificationMode)}
+        </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
           {planFlowHint(planFlow, specMode)}
         </Text>

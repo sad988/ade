@@ -106,7 +106,7 @@ Six config groups (`server/project-prefs.ts`, `ProjectPrefsStore`):
 1. **Knowledge base & shared document paths** — `knowledgePaths`, `referenceUrls`.
 2. **Debate loop** (`debate`) — `maxDebateRounds` (`1–6`), `specMode` (`embedded`/`off`).
 3. **Execution & semi-auto gates** (`execution`) — `maxReviewCycles` (`0–4`),
-   `scalingMode` (`auto`/`fixed`), `planFlow` (`classic`/`staged`), `maxConcurrentTasks` (`1–8`), `maxAutoConcurrency` (`1–16`),
+   `scalingMode` (`auto`/`fixed`), `planFlow` (`classic`/`staged`), `speedMode` (`standard`/`fast`, see `docs/fast-mode.md`), `maxConcurrentTasks` (`1–8`), `maxAutoConcurrency` (`1–16`),
    `autoCreateWorktree`, `gatePolicy` (`manual`/`review_plan`/`auto_if_green`/`full_auto`),
    `agentPermissionMode`, `autoApprovePermissions`, `autoGuardPermissions`, `deliveryMode`
    (`commit`/`branch`). Note: `autoApprovePermissions`, `autoGuardPermissions`, and

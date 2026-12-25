@@ -67,6 +67,14 @@ export function markProof(run: AdeRun, event: "started" | "finished", now: strin
   (event === "started" ? openWindow : closeWindow)(run, PROOF, now);
 }
 
+/** Fast mode: add the wall time of one phase. */
+export function addFastTime(run: AdeRun, phase: "codeMs" | "fastReviewMs", startedAt: string, finishedAt: string): void {
+  const ms = elapsedMs(startedAt, finishedAt);
+  if (ms === null) return;
+  const timings = timingsOf(run);
+  timings[phase] = (timings[phase] ?? 0) + ms;
+}
+
 const minutes = (ms: number): string => (ms / 60_000).toFixed(1).replace(".", ",");
 
 function labelled(label: string, ms: number | undefined): string[] {
@@ -94,4 +102,16 @@ export function markFirstCode(run: AdeRun, now: string): string | null {
   ].join(", ");
   const head = total === null ? "Bắt đầu code" : `Bắt đầu code sau ${minutes(total)} phút`;
   return `${head}${parts ? `: ${parts}` : ""}.`;
+}
+
+/** One line with the working time of a fast run; waiting for a person is not in the total. */
+export function fastRunSummary(timings: RunTimings | undefined): string | null {
+  const total = (timings?.debateMs ?? 0) + (timings?.codeMs ?? 0) + (timings?.fastReviewMs ?? 0);
+  if (!timings || total === 0) return null;
+  const parts = [
+    ...labelled("kế hoạch", timings.debateMs),
+    ...labelled("viết code", timings.codeMs),
+    ...labelled("review và sửa", timings.fastReviewMs),
+  ];
+  return `Chế độ nhanh: ${minutes(total)} phút làm việc, không tính chờ duyệt (${parts.join(", ")}).`;
 }

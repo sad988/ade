@@ -163,3 +163,24 @@ export async function runTurnWithPermissionWait(
   }
   throw new Error("Agent turn failed.");
 }
+
+const isWorking = (status: string | undefined): boolean => status === "running" || status === "initializing";
+
+/**
+ * Ends a turn that outlived its caller (ADE restarted, or gave up waiting), so nobody else edits the
+ * workspace. "gone": the agent cannot be used any more. An agent that is not working stays as it is.
+ */
+export async function stopLeftoverTurn(agent: PaseoAgentHandle): Promise<"idle" | "stopped" | "gone"> {
+  try {
+    const now = await agent.refresh();
+    if (now?.agent.archivedAt) return "gone";
+    if (!isWorking(now?.agent.status)) return "idle";
+    // Interrupts the turn and keeps the conversation.
+    const after = await agent.reload();
+    if (after && !isWorking(after.agent.status)) return "stopped";
+  } catch {
+    // Unknown state: archive it below.
+  }
+  await agent.archive();
+  return "gone";
+}

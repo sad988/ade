@@ -45,6 +45,8 @@ export const ProjectExecutionConfigSchema = z.object({
   scalingMode: ScalingModeSchema.optional(),
   /** Plan debate flow: whole plan at once ("classic") or part by part ("staged"). */
   planFlow: z.enum(["classic", "staged"]).optional(),
+  /** "fast": one plan round, parallel tasks in one shared worktree, one review of the whole job. */
+  speedMode: z.enum(["standard", "fast"]).optional(),
   maxConcurrentTasks: z.number().int().min(1).max(8).optional(),
   maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
   autoCreateWorktree: z.boolean().optional(),
@@ -63,6 +65,7 @@ export const ProjectExecutionConfigPatchSchema = z.object({
   maxReviewCycles: z.number().int().min(0).max(4).nullable().optional(),
   scalingMode: ScalingModeSchema.nullable().optional(),
   planFlow: z.enum(["classic", "staged"]).nullable().optional(),
+  speedMode: z.enum(["standard", "fast"]).nullable().optional(),
   maxConcurrentTasks: z.number().int().min(1).max(8).nullable().optional(),
   maxAutoConcurrency: z.number().int().min(1).max(16).nullable().optional(),
   autoCreateWorktree: z.boolean().optional(),

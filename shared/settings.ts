@@ -85,6 +85,8 @@ export const adeSettingsSchema = z.object({
   specMode: z.enum(["embedded", "off"]).default("embedded"),
   /** Plan debate flow (ade-config v11): the whole plan at once, or part by part with locks. */
   defaultPlanFlow: z.enum(["classic", "staged"]).default("classic"),
+  /** Run speed (ade-config v12): "fast" trades debate rounds, per-task reviews and proofs for time. */
+  defaultSpeedMode: z.enum(["standard", "fast"]).default("standard"),
   // Formal verification (AnTT, model-level proofs). Off by default.
   verificationMode: z.enum(["off", "antt"]).default("off"),
   anttBinaryPath: z.string().default("antt"),
@@ -184,7 +186,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 11,
+  version: 12,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
@@ -206,7 +208,7 @@ export const adeSettings = defineSettings({
     if (fromVersion < 10 && typeof raw.graphifyUrl === "string") {
       raw.graphifyUrl = normalizeGraphifyUrl(raw.graphifyUrl);
     }
-    // v11 adds defaultPlanFlow; the schema default "classic" keeps the previous behaviour.
+    // v11 adds defaultPlanFlow and v12 defaultSpeedMode; the schema defaults keep the previous behaviour.
     return adeSettingsSchema.parse(raw);
   },
 });

@@ -26,6 +26,7 @@ import {
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
+import { fastReviewSummary } from "../lib/fast-review-helpers";
 import { GATE_POLICY_OPTIONS } from "../lib/queue-helpers";
 import {
   pipelineStagesForRun,
@@ -764,6 +765,7 @@ export function RunDetailView({
   const primaryTargetId = run.primaryWorkspaceId ?? firstExecutionTarget(run.targets)?.workspaceId;
   const sourceResolution = resolveSourceRunLink(run.sourceRunId, runsQuery.data?.runs);
   const pipelineStages = pipelineStagesForRun(run);
+  const fastReview = fastReviewSummary(run);
   const warningColors = toneColors(theme, "warning");
   const visibleLogs: RunLogEntry[] =
     logLevelFilter === "all" ? run.logs : run.logs.filter((entry) => entry.level === logLevelFilter);
@@ -795,6 +797,7 @@ export function RunDetailView({
             />
           ) : null}
           <StatusBadge label={statusMeta.label} tone={statusMeta.tone} theme={theme} />
+          {run.config.speedMode === "fast" ? <StatusBadge label="Nhanh" tone="accent" icon="Zap" theme={theme} /> : null}
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
             Vòng {run.currentRound}/{run.config.maxDebateRounds} ·{" "}
             {run.consensusReached ? "Đã đồng thuận" : "Đang tranh luận / tổng hợp"}
@@ -1012,6 +1015,32 @@ export function RunDetailView({
       ) : null}
 
       <PipelineStepper stages={pipelineStages} theme={theme} />
+
+      {fastReview ? (
+        <View
+          style={{
+            gap: spacing.xs,
+            paddingHorizontal: 10,
+            paddingVertical: spacing.sm,
+            borderRadius: radius.md,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: toneColors(theme, fastReview.tone).border,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="ClipboardCheck" size={14} color={toneColors(theme, fastReview.tone).fg} />
+            <Text style={{ color: toneColors(theme, fastReview.tone).fg, fontSize: smSize, fontWeight: "700" }}>
+              {fastReview.text}
+            </Text>
+          </View>
+          {fastReview.issues.map((issue, index) => (
+            <Text key={`${index}-${issue}`} style={{ color: theme.colors.foreground, fontSize: smSize }}>
+              • {issue}
+            </Text>
+          ))}
+        </View>
+      ) : null}
 
       {/* Target Workspaces & Roles */}
       <CollapsibleCard

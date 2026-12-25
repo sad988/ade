@@ -18,6 +18,7 @@ import {
   type QueueState,
   RUN_PRIORITY_MAX,
   RUN_PRIORITY_MIN,
+  SpeedModeSchema,
   type SubmitJobInput,
 } from "../shared/contracts";
 import type { adeSettingsSchema } from "../shared/settings";
@@ -532,6 +533,9 @@ export function registerAdeHooks(
         .max(80)
         .optional()
         .describe('Job template name or id, e.g. "Quick fix", "Feature", "Chore", "Formal proof", or a project template.'),
+      speedMode: SpeedModeSchema.optional().describe(
+        "fast: small, low-risk job in about 15 minutes (one plan round, parallel tasks, one review of the whole job, no AnTT proofs). Default: from the template, project or ADE setting.",
+      ),
       commitType: z.string().max(20).optional().describe(
         "Conventional Commits type for ADE's local commit: feat, fix (a bug), chore, docs, refactor, test, perf, style, build, ci. Default: from the template, else inferred.",
       ),
@@ -558,6 +562,7 @@ export function registerAdeHooks(
             ...(input.priority !== undefined ? { priority: input.priority } : {}),
             ...(input.gatePolicy ? { gatePolicy: input.gatePolicy } : {}),
             ...(input.template ? { template: input.template } : {}),
+            ...(input.speedMode ? { configOverrides: { speedMode: input.speedMode } } : {}),
             ...(commitType ? { commitType } : {}),
             ...(input.dependsOn?.length ? { dependsOn: input.dependsOn } : {}),
             knowledgePaths: [],

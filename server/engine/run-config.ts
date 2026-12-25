@@ -154,6 +154,11 @@ export function mergeRunConfig(base: RunConfig, overrides?: Partial<RunConfig>):
       : base.planFlow !== undefined
         ? { planFlow: base.planFlow }
         : {}),
+    ...(overrides.speedMode !== undefined
+      ? { speedMode: overrides.speedMode }
+      : base.speedMode !== undefined
+        ? { speedMode: base.speedMode }
+        : {}),
     ...(overrides.agentPermissionMode !== undefined
       ? { agentPermissionMode: overrides.agentPermissionMode }
       : base.agentPermissionMode !== undefined

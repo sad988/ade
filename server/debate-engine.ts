@@ -14,6 +14,7 @@ import {
   type LoopPingResult,
   type PlanPieceId,
   type PlanReopen,
+  type FastReviewState,
   type QueueState,
   RUN_PRIORITY_DEFAULT,
   isExecutionTarget,
@@ -142,7 +143,18 @@ import { type JobTemplateStore } from "./jobs/job-templates";
 import { RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
-import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/agent-turn";
+import { runTurnWithPermissionWait, sleepWithAbort, stopLeftoverTurn, withRetry } from "./engine/agent-turn";
+import {
+  applyFastMode,
+  fastExecutorSection,
+  fastPlanSection,
+  fastPlanWarnings,
+  ownedDiff,
+  tasksConflict,
+  unownedFiles,
+} from "./fast-plan";
+import { createSharedWorktree, isRunWorktree, sameTree, type SharedWorktree, treeRoot } from "./fast-worktree";
+import { type FastReviewIssue, type FastReviewResult, runFastReview } from "./engine/fast-review";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
 import { minorConcernsGateSection, minorConcernsPromptSection } from "./engine/minor-concerns";
@@ -151,7 +163,7 @@ import { mergeRunConfig, readSettingsValues, type StartRunInput, validateRunInpu
 import { RunDelivery } from "./engine/run-delivery";
 import { RunDependencies } from "./engine/run-dependencies";
 import { makeId, runShortId } from "./engine/run-ids";
-import { addDebateTurn, markDebate, markFirstCode, markPlanGate, markProof } from "./engine/run-timings";
+import { addDebateTurn, addFastTime, fastRunSummary, markDebate, markFirstCode, markPlanGate, markProof } from "./engine/run-timings";
 import { RunWorkspaces } from "./engine/run-workspaces";
 import { runStagedDebate, type StagedTurn } from "./engine/staged-debate";
 import { PIECE_LABELS } from "./engine/staged-part";
@@ -213,7 +225,50 @@ export function isRunGreen(run: AdeRun): boolean {
   }
   if (run.formal && run.formal.properties.some((p) => p.status !== "proved")) return false;
   if (!gatesOk(run.gates ?? [])) return false;
+  if (isFast(run) && run.fastReview?.status !== "approved") return false;
   return true;
+}
+
+const isFast = (run: Pick<AdeRun, "config">): boolean => run.config.speedMode === "fast";
+
+/** A fast run whose whole-job review left problems: only a person may accept it. */
+const fastReviewBlocks = (run: AdeRun): boolean =>
+  isFast(run) && (run.config.maxReviewCycles > 0 ? !isRunGreen(run) : (run.fastReview?.issues.length ?? 0) > 0);
+
+function fastPlanGateSection(run: AdeRun): string {
+  if (!isFast(run)) return "";
+  return [
+    "## Chế độ nhanh",
+    "Các task viết song song trong một worktree chung, review một lần cho cả job. Không chứng minh AnTT.",
+    ...fastPlanWarnings(run.tasksPlan).map((warning) => `- ⚠ ${warning}`),
+  ].join("\n");
+}
+
+function fastReviewGateSection(run: AdeRun): string {
+  if (!isFast(run) || !run.fastReview) return "";
+  const { status, issues } = run.fastReview;
+  if (status === "approved") return "## Review chung\nĐã duyệt, không còn vấn đề nào.";
+  if (run.config.maxReviewCycles === 0) {
+    return ["## Review chung", "⚠ Review đang tắt: chưa ai kiểm tra kết quả.", ...issues.map((issue) => `- ${issue}`)].join("\n");
+  }
+  return [
+    "## Review chung",
+    `⚠ Còn ${issues.length} vấn đề sau lượt sửa. Hãy xem kỹ trước khi duyệt.`,
+    ...issues.map((issue) => `- ${issue.replace(/\s+/g, " ").trim()}`),
+  ].join("\n");
+}
+
+/** Notes of the final gate before the one being applied now, oldest first. */
+const earlierRevisionNotes = (run: AdeRun): string[] =>
+  run.gateHistory.flatMap((gate) => (gate.kind === "final" && gate.decision === "revise" && gate.note ? [gate.note] : [])).slice(0, -1);
+
+/** One line for several worktrees reviewed at the same time: the one furthest behind counts. */
+function mergeFastReviews(states: readonly Pick<FastReviewState, "status" | "issues">[]): Omit<FastReviewState, "updatedAt"> {
+  const order: FastReviewState["status"][] = ["reviewing", "fixing", "confirming", "changes_requested", "approved"];
+  return {
+    status: order.find((status) => states.some((state) => state.status === status)) ?? "reviewing",
+    issues: states.flatMap((state) => state.issues),
+  };
 }
 
 /** Final-state view of one task dependency for {@link mayStartTask}. */
@@ -309,9 +364,9 @@ interface PendingApproval {
   cleanup: () => void;
 }
 
-async function collectGitDiff(cwd: string): Promise<{ diffStat: string; diffFiles: string[] }> {
+async function collectGitDiff(cwd: string, listNewFiles = false): Promise<{ diffStat: string; diffFiles: string[] }> {
   try {
-    const { stdout: statusOut } = await execFileAsync("git", ["status", "--short"], {
+    const { stdout: statusOut } = await execFileAsync("git", ["status", "--short", ...(listNewFiles ? ["-uall"] : [])], {
       cwd,
       timeout: 8000,
     });
@@ -354,6 +409,8 @@ export class AdeDebateEngine {
   private readonly projectPrefs: ProjectPrefsStore | null;
   private readonly memoryStatusStore: ProjectMemoryStatusStore | null;
   private readonly activeAbortControllers = new Map<string, AbortController>();
+  /** Shared worktrees being created or created by this process, by run and target directory. */
+  private readonly fastWorktrees = new Map<string, Promise<SharedWorktree>>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly resolveTimeoutMs: (minutes: number) => number;
   private readonly scheduler: RunScheduler;
@@ -770,8 +827,10 @@ export class AdeDebateEngine {
         // An interrupted final-gate revision applies to every task, including ones the first
         // pass completed or skipped (a skip is decided again from the new dependency results);
         // otherwise only unfinished tasks run again.
+        // In fast mode one executor applies the note in the review phase, so finished tasks stay finished.
         const revising = r.activeRevision?.kind === "final";
         for (const ex of r.executions) {
+          if (revising && isFast(r) && ex.status === "completed") continue;
           if (revising || (ex.status !== "completed" && ex.status !== "skipped")) {
             ex.status = "pending";
             ex.updatedAt = now;
@@ -1101,6 +1160,7 @@ export class AdeDebateEngine {
         : {}),
       scalingMode: s?.defaultScalingMode ?? "auto",
       planFlow: s?.defaultPlanFlow ?? "classic",
+      speedMode: s?.defaultSpeedMode ?? "standard",
       maxAutoConcurrency: s?.defaultMaxAutoConcurrency ?? 6,
       specMode: s?.specMode ?? "embedded",
       agentPermissionMode: s?.agentPermissionMode ?? "autonomous",
@@ -1786,7 +1846,9 @@ export class AdeDebateEngine {
       timeoutAction =
         kind === "plan"
           ? (existingRun?.config.onPlanTimeout ?? "auto_approve")
-          : (existingRun?.config.onFinalTimeout ?? "auto_approve");
+          : existingRun && fastReviewBlocks(existingRun)
+            ? "keep_waiting"
+            : (existingRun?.config.onFinalTimeout ?? "auto_approve");
       timeoutMs =
         timeoutMinutes > 0 && timeoutAction !== "keep_waiting"
           ? this.resolveTimeoutMs(timeoutMinutes)
@@ -1999,7 +2061,17 @@ export class AdeDebateEngine {
         if (r.intake?.queueOrder) {
           r.intake = { ...r.intake, queueOrder: undefined };
         }
+        if (resumeFrom === "start" && isFast(r)) {
+          const { maxDebateRounds, maxReviewCycles, planFlow, scalingMode, maxAutoConcurrency, verification } = r.config;
+          // A debate restarted after an interruption already has the fixed values in `config`.
+          r.configBeforeFast ??= { maxDebateRounds, maxReviewCycles, planFlow, scalingMode, maxAutoConcurrency, verification };
+          r.config = applyFastMode(r.config);
+        }
       });
+      if (resumeFrom === "start" && isFast(queued)) {
+        const proof = queued.config.verification?.mode === "antt" ? " Kiểm chứng AnTT được tắt cho lượt chạy này." : "";
+        this.store.appendLog(runId, "info", `Chế độ nhanh: kế hoạch 1 vòng, task chạy song song, review một lần cho cả job.${proof}`);
+      }
       await this.workspaces.materializeDeferredTargets(runId);
       // Ordered linked jobs: the workspaces above branched off the project root; pull each
       // settled predecessor's delivered commit in before any work starts (first start only —
@@ -2188,6 +2260,7 @@ export class AdeDebateEngine {
             planWithSpec,
             this.formalPlanGateSection(currentRun),
             minorConcernsGateSection(currentRun.minorConcerns),
+            fastPlanGateSection(currentRun),
           ]
             .filter(Boolean)
             .join("\n\n");
@@ -2276,7 +2349,8 @@ export class AdeDebateEngine {
           // tasks stay in their worktrees for the user to inspect.
           const total = postExecRun.executions.length;
           const gatesGreen = gatesOk(postExecRun.gates ?? []);
-          const allDone = total > 0 && completedCount === total && gatesGreen;
+          const reviewOpen = fastReviewBlocks(postExecRun);
+          const allDone = total > 0 && completedCount === total && gatesGreen && !reviewOpen;
           this.store.mutate(runId, (r) => {
             r.status = allDone ? "completed" : "failed";
             if (!allDone) {
@@ -2284,7 +2358,9 @@ export class AdeDebateEngine {
                 ? "A quality gate failed; without a final approval gate a failed gate is not accepted or committed."
                 : total === 0
                   ? "No task was executed."
-                  : `${total - completedCount} of ${total} task(s) did not complete (${failedCount} failed); without a final approval gate a partial result is not accepted or committed.`;
+                  : completedCount === total
+                    ? `Review chung còn ${postExecRun.fastReview?.issues.length ?? 0} vấn đề chưa giải quyết: ${postExecRun.fastReview?.issues.join("; ") ?? ""}`
+                    : `${total - completedCount} of ${total} task(s) did not complete (${failedCount} failed); without a final approval gate a partial result is not accepted or committed.`;
             }
           });
           break;
@@ -2310,7 +2386,9 @@ export class AdeDebateEngine {
             body: conflictSection,
           });
         }
-        const gateSummary = formatGateSummary(postExecRun.gates ?? []);
+        const gateSummary = [fastReviewGateSection(postExecRun), formatGateSummary(postExecRun.gates ?? [])]
+          .filter(Boolean)
+          .join("\n\n");
         const finalSummary =
           resumeGate?.summary ??
           `${completedCount}/${postExecRun.executions.length} tác vụ hoàn thành${failedCount > 0 ? `, ${failedCount} thất bại` : ""}. Xem lại diff trước khi chốt.${formalSummary ? `\n\n${formalSummary}` : ""}${gateSummary ? `\n\n${gateSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
@@ -2386,6 +2464,7 @@ export class AdeDebateEngine {
     } finally {
       this.activeAbortControllers.delete(runId);
       this.earlyDecisions.delete(runId);
+      for (const key of this.fastWorktrees.keys()) if (key.startsWith(`${runId}\u0000`)) this.fastWorktrees.delete(key);
       this.gateRunIds.delete(runId);
       if (!this.disposing) {
         // Before the slot is released: a tripped circuit breaker must stop the next run starting.
@@ -3719,6 +3798,8 @@ export class AdeDebateEngine {
 
     const effectiveSpecMode = specModeOverride ?? run.config.specMode ?? "embedded";
     const formalOn = run.config.verification?.mode === "antt";
+    const withFastRules = (role: Parameters<typeof fastPlanSection>[0], prompt: string) =>
+      isFast(run) ? `${prompt}\n\n${fastPlanSection(role)}` : prompt;
     const proposalOptions: ProposalOptions = { specMode: effectiveSpecMode, formal: formalOn };
     let planWarning: string | null = null;
     // Kept across passes so the Critic settles each one instead of it vanishing on a revision.
@@ -3830,9 +3911,10 @@ export class AdeDebateEngine {
             ? `## Current Plan\nThe Moderator finalized this plan after your last proposal. It replaces that proposal: revise this text.\n\n${state.latestProposalText}\n\n`
             : "";
       let proposalInPrompt = resumedContext !== "";
-      const proposerPrompt = `${resumedContext}${
-        debateReplies ? `${baseProposerPrompt}\n\n${debateReplies}` : baseProposerPrompt
-      }`;
+      const proposerPrompt = withFastRules(
+        "proposer",
+        `${resumedContext}${debateReplies ? `${baseProposerPrompt}\n\n${debateReplies}` : baseProposerPrompt}`,
+      );
 
       const proposalPostId = makeId("post");
       const {
@@ -3933,13 +4015,16 @@ export class AdeDebateEngine {
                 ]
                   .filter(Boolean)
                   .join("\n\n"),
-              prompt: buildFullProposalRetryPrompt({
-                round,
-                errors: turn.errors,
-                currentProposalText: baseProposalText,
-                specMode: effectiveSpecMode,
-                formal: formalOn,
-              }),
+              prompt: withFastRules(
+                "proposer",
+                buildFullProposalRetryPrompt({
+                  round,
+                  errors: turn.errors,
+                  currentProposalText: baseProposalText,
+                  specMode: effectiveSpecMode,
+                  formal: formalOn,
+                }),
+              ),
             }));
             turn = resolveProposalTurn(raw, baseProposalText, proposalOptions);
           }
@@ -4027,17 +4112,20 @@ export class AdeDebateEngine {
         });
       });
 
-      const criticPrompt = buildCriticPrompt({
-        round,
-        maxRounds: targetEndRound,
-        goal: run.goal,
-        contextBrief: isFirstCriticTurn ? run.docsContextSummary : undefined,
-        proposalText,
-        changes: proposalChanges,
-        openMinorConcerns,
-        specMode: effectiveSpecMode,
-        formal: formalOn,
-      });
+      const criticPrompt = withFastRules(
+        "critic",
+        buildCriticPrompt({
+          round,
+          maxRounds: targetEndRound,
+          goal: run.goal,
+          contextBrief: isFirstCriticTurn ? run.docsContextSummary : undefined,
+          proposalText,
+          changes: proposalChanges,
+          openMinorConcerns,
+          specMode: effectiveSpecMode,
+          formal: formalOn,
+        }),
+      );
 
       const critiquePostId = makeId("post");
       const { text: criticText, parsed: parsedCritique } = await this.forumTurn(
@@ -4218,12 +4306,15 @@ export class AdeDebateEngine {
           summary: "Synthesizing final agreed plan…",
         },
         async () => {
-          const synthPrompt = buildSynthesizerPrompt({
-            goal: run.goal,
-            debateTranscript: transcript,
-            specMode: effectiveSpecMode,
-            formal: formalOn,
-          });
+          const synthPrompt = withFastRules(
+            "synthesizer",
+            buildSynthesizerPrompt({
+              goal: run.goal,
+              debateTranscript: transcript,
+              specMode: effectiveSpecMode,
+              formal: formalOn,
+            }),
+          );
           const { text } = await this.runRoleTurnWithFallback(runId, synthSlot, {
             role: "synthesizer",
             counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "critic").providerModel),
@@ -4767,7 +4858,8 @@ export class AdeDebateEngine {
           description: task.description,
           targetCwd: task.targetCwd,
           sourceWorkspaceId: task.targetWorkspaceId,
-          branchName: task.branchName,
+          // Fast mode ignores the branch of the plan: the shared worktree sets its own.
+          ...(isFast(r) ? {} : { branchName: task.branchName }),
           isWorktree: false,
           status: "pending",
           reviewCycles: 0,
@@ -4814,6 +4906,19 @@ export class AdeDebateEngine {
       );
     }
     const inFlightPromises = new Map<string, Promise<void>>();
+    const fast = isFast(run);
+    // Agents outlive ADE: one may still be editing the worktree the others are about to use.
+    if (fast && resume) await this.stopLeftoverAgents(runId, () => true);
+    if (fast && revisionNote) {
+      // One executor applies the note in the review phase: finished tasks share a worktree, so
+      // sending it to all of them would make them edit the same files at once.
+      for (const ex of this.store.get(runId)?.executions ?? []) {
+        if (ex.status !== "completed") continue;
+        pendingTaskIds.delete(ex.taskId);
+        if (ex.lastExecutorOutput) completedOutputs.set(ex.taskId, ex.lastExecutorOutput);
+      }
+    }
+    const codeStartedAt = pendingTaskIds.size > 0 ? new Date().toISOString() : null;
 
     const planTaskIds = new Set(tasks.map((t) => t.id));
     const isFormalTaskId = (id: string) => id === FORMAL_TASK_ID || tasks.find((t) => t.id === id)?.kind === "formal";
@@ -4888,13 +4993,21 @@ export class AdeDebateEngine {
         ? Math.max(0, concurrencyLimit - inFlightPromises.size)
         : readyTasks.length;
 
-      const toStart = readyTasks.slice(0, availableSlots);
+      const toStart: WorkspaceTaskPlan[] = [];
+      const busy = tasks.filter((t) => inFlightPromises.has(t.id));
+      for (const task of readyTasks) {
+        if (toStart.length >= availableSlots) break;
+        // A shared worktree: a task waits until nobody else may edit its files.
+        if (fast && [...busy, ...toStart].some((other) => tasksConflict(task, other))) continue;
+        toStart.push(task);
+      }
 
       if (scalingMode === "auto") {
         // Auto-scale: the pool grows to cover every task that can run in parallel, bounded by the cap.
-        const poolTarget = Math.min(concurrencyLimit, readyTasks.length + inFlightPromises.size);
+        const startable = fast ? toStart.length : readyTasks.length;
+        const poolTarget = Math.min(concurrencyLimit, startable + inFlightPromises.size);
         if (poolTarget !== lastPoolTarget && poolTarget > 0) {
-          const message = `Auto-scaled worker pool to ${poolTarget} (ready=${readyTasks.length}, running=${inFlightPromises.size}, cap=${concurrencyLimit}).`;
+          const message = `Auto-scaled worker pool to ${poolTarget} (ready=${startable}, running=${inFlightPromises.size}, cap=${concurrencyLimit}).`;
           this.store.appendLog(runId, "info", message);
           this.store.addForumPost(runId, {
             threadId: GENERAL_THREAD_ID,
@@ -4932,6 +5045,426 @@ export class AdeDebateEngine {
         await Promise.race(inFlightPromises.values());
       }
     }
+    if (fast) {
+      if (signal.aborted) throw new Error("Run canceled.");
+      if (codeStartedAt) this.store.mutate(runId, (r) => addFastTime(r, "codeMs", codeStartedAt, new Date().toISOString()));
+      // A task that ran out of time failed, but its agent may still be at work.
+      await this.stopLeftoverAgents(runId, (ex) => ex.status === "failed");
+      if (signal.aborted) throw new Error("Run canceled.");
+      await this.runFastReviewPhase({ runId, launches, memory, gateContexts, revisionNote, signal });
+    }
+  }
+
+  /**
+   * The one worktree every task of `target` shares, or null when they work in the target itself.
+   * Throws when it cannot be created.
+   */
+  private async fastWorktree(
+    runId: string,
+    target: WorkspaceTargetInput,
+  ): Promise<Pick<SharedWorktree, "workspace" | "cwd"> | null> {
+    const run = this.store.get(runId);
+    if (!run || !target.isGit || !run.config.autoCreateWorktree) return null;
+    const known = run.executions.find((ex) => ex.targetCwd === target.cwd && ex.isWorktree && ex.executionWorkspaceId && ex.executionCwd);
+    if (known) return { workspace: this.paseo.workspaces.ref(known.executionWorkspaceId!), cwd: known.executionCwd! };
+    const branchPrefix = `ade/${runShortId(runId)}-`;
+    // A queued job usually got a worktree of its own, but falls back to the user's checkout.
+    if (run.createdWorkspaceIds?.includes(target.workspaceId) && (await isRunWorktree(target.cwd, branchPrefix))) return null;
+
+    const key = `${runId}\u0000${target.cwd}`;
+    const pending = this.fastWorktrees.get(key);
+    if (pending) return pending;
+    const position = run.targets.findIndex((t) => t.cwd === target.cwd) + 1;
+    const created = createSharedWorktree(this.paseo, {
+      title: `[ADE] ${run.title.slice(0, 40)}`,
+      targetCwd: target.cwd,
+      branchName: `${branchPrefix}fast-${position}`,
+      onRetry: (message) => this.store.appendLog(runId, "warn", message),
+    }).then((shared) => {
+      // Saved for every task at once, so a restart finds the worktree again.
+      this.store.mutate(runId, (r) => {
+        for (const ex of r.executions) {
+          if (ex.targetCwd !== target.cwd || ex.executionWorkspaceId || ex.taskId === FORMAL_TASK_ID) continue;
+          ex.executionWorkspaceId = shared.workspace.id;
+          ex.executionCwd = shared.cwd;
+          ex.isWorktree = true;
+          ex.branchName = shared.branchName;
+        }
+      });
+      this.store.appendLog(runId, "info", `Đã tạo worktree chung "${shared.branchName}" tại ${shared.cwd} cho các task.`);
+      return shared;
+    });
+    this.fastWorktrees.set(key, created);
+    created.catch(() => this.fastWorktrees.delete(key));
+    return created;
+  }
+
+  /** Fast mode: nobody but the agents started from here on may edit the shared worktrees. */
+  private async stopLeftoverAgents(runId: string, applies: (ex: WorkspaceTaskExecution) => boolean): Promise<void> {
+    const executions = (this.store.get(runId)?.executions ?? []).filter(applies);
+    const ids = new Set(executions.flatMap((ex) => [ex.executorAgentId, ex.reviewerAgentId]).filter((id) => id !== undefined));
+    await Promise.all(
+      [...ids].map(async (id) => {
+        const outcome = await stopLeftoverTurn(this.paseo.agents.ref(id)).catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!this.disposing) this.store.appendLog(runId, "warn", `Không dừng được agent cũ ${id}: ${message}. Sẽ dùng agent mới.`);
+          return "gone" as const;
+        });
+        if (outcome === "idle" || this.disposing) return;
+        this.store.mutate(runId, (r) => {
+          for (const ex of r.executions) {
+            // Without an id the next turn creates a new agent.
+            if (outcome === "gone" && ex.executorAgentId === id) delete ex.executorAgentId;
+            if (outcome === "gone" && ex.reviewerAgentId === id) delete ex.reviewerAgentId;
+          }
+        });
+        this.store.appendLog(runId, "info", `Đã dừng lượt còn chạy dở của agent ${id}.`);
+      }),
+    );
+  }
+
+  /** Fast mode: one review per shared worktree, after every task has finished. */
+  private async runFastReviewPhase(input: {
+    runId: string;
+    launches: RoleLaunches;
+    memory: ResolvedMemoryConfig;
+    gateContexts: Map<string, TaskGateContext>;
+    revisionNote: string | undefined;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { runId, signal } = input;
+    const run = this.store.get(runId);
+    if (!run) return;
+    const entries = run.tasksPlan
+      .filter((plan) => plan.kind !== "formal")
+      .map((plan) => ({ plan, ex: run.executions.find((e) => e.taskId === plan.id) }));
+    const groups = new Map<string, { workspaceId: string; entries: typeof entries }>();
+    for (const entry of entries) {
+      const { ex } = entry;
+      if (ex?.status !== "completed" || !ex.executionCwd || !ex.executionWorkspaceId) continue;
+      if (!groups.has(ex.executionCwd)) groups.set(ex.executionCwd, { workspaceId: ex.executionWorkspaceId, entries: [] });
+    }
+    if (groups.size === 0) {
+      this.store.mutate(runId, (r) => {
+        delete r.fastReview;
+      });
+      return;
+    }
+    for (const entry of entries) {
+      // A task that never got a workspace is reported to the reviewer of its target's worktree.
+      const sibling = entries.find((e) => e.plan.targetCwd === entry.plan.targetCwd && e.ex?.executionCwd && groups.has(e.ex.executionCwd));
+      const own = entry.ex?.executionCwd ? groups.get(entry.ex.executionCwd) : undefined;
+      const group = own ?? groups.get(sibling?.ex?.executionCwd ?? "") ?? [...groups.values()][0]!;
+      group.entries.push(entry);
+    }
+
+    const states = new Map<string, Pick<FastReviewState, "status" | "issues">>(
+      [...groups.keys()].map((cwd) => [cwd, { status: "reviewing", issues: [] }]),
+    );
+    const publish = () => {
+      if (this.disposing) return;
+      this.store.mutate(runId, (r) => {
+        r.fastReview = { ...mergeFastReviews([...states.values()]), updatedAt: new Date().toISOString() };
+      });
+    };
+    // Verdicts of an earlier pass say nothing about the work as it is now.
+    this.store.mutate(runId, (r) => {
+      for (const ex of r.executions) delete ex.lastReviewVerdict;
+    });
+    publish();
+    this.ensureBaseThreads(runId);
+
+    const startedAt = new Date().toISOString();
+    const roots = await Promise.all([...groups.keys()].map((cwd) => treeRoot(cwd)));
+    const reviews: Promise<unknown>[] = [];
+    const outcomes = await Promise.allSettled(
+      [...groups].map(([cwd, group], index) => {
+        // Targets of one tree (a repo and its subdirectory) take turns: their fixes could meet.
+        const before = reviews.filter((_, earlier) => sameTree(roots[earlier]!, roots[index]!));
+        const review = (async () => {
+          await Promise.allSettled(before);
+          const result = await this.reviewFastWorktree({
+            ...input,
+            cwd,
+            ...group,
+            onState: (status, issues) => {
+              states.set(cwd, { status, issues });
+              publish();
+            },
+          });
+          return { group, result };
+        })();
+        reviews.push(review);
+        return review;
+      }),
+    );
+    if (signal.aborted) throw new Error("Run canceled.");
+    const failed = outcomes.find((outcome) => outcome.status === "rejected");
+    if (failed) throw failed.reason;
+    this.store.mutate(runId, (r) => {
+      addFastTime(r, "fastReviewMs", startedAt, new Date().toISOString());
+      for (const outcome of outcomes) {
+        if (outcome.status !== "fulfilled") continue;
+        const { group, result } = outcome.value;
+        const shared = result.openIssues.some((issue) => !issue.taskId);
+        for (const { plan } of group.entries) {
+          const ex = r.executions.find((e) => e.taskId === plan.id);
+          if (!ex || ex.status !== "completed") continue;
+          const own = result.openIssues.filter((issue) => !issue.taskId || issue.taskId === plan.id);
+          ex.openIssues = own.length;
+          if (run.config.maxReviewCycles === 0) continue;
+          ex.lastReviewVerdict = shared || own.length > 0 ? "CHANGES_REQUESTED" : "APPROVED";
+          ex.lastReviewOutput = result.reviewText;
+        }
+      }
+    });
+    const summary = fastRunSummary(this.store.get(runId)?.timings);
+    if (summary) this.store.appendLog(runId, "info", summary);
+  }
+
+  /** Connects the review of one shared worktree to its agents, gates and forum. */
+  private async reviewFastWorktree(input: {
+    runId: string;
+    launches: RoleLaunches;
+    memory: ResolvedMemoryConfig;
+    gateContexts: Map<string, TaskGateContext>;
+    revisionNote: string | undefined;
+    signal: AbortSignal;
+    cwd: string;
+    workspaceId: string;
+    entries: { plan: WorkspaceTaskPlan; ex: WorkspaceTaskExecution | undefined }[];
+    onState: (status: FastReviewState["status"], issues: string[]) => void;
+  }): Promise<FastReviewResult> {
+    const { runId, launches, memory, gateContexts, revisionNote, signal, cwd, entries } = input;
+    const run = this.store.get(runId)!;
+    const workspace = this.paseo.workspaces.ref(input.workspaceId);
+    const spec =
+      (run.config.specMode ?? "embedded") !== "off" && run.spec?.markdown.trim()
+        ? { title: run.spec.title, markdown: run.spec.markdown }
+        : null;
+    // Always the same task, so a later pass replaces the gate results of an earlier one.
+    const gateTask = entries[0]!.plan;
+    const gateContext = gateContexts.get(gateTask.id);
+    const updateExecutions = (taskIds: readonly string[], fn: (ex: WorkspaceTaskExecution) => void) => {
+      if (this.disposing) return;
+      this.store.mutate(runId, (r) => {
+        for (const ex of r.executions) {
+          if (!taskIds.includes(ex.taskId)) continue;
+          fn(ex);
+          ex.updatedAt = new Date().toISOString();
+        }
+      });
+    };
+    const completedIds = entries.filter(({ ex }) => ex?.status === "completed").map(({ plan }) => plan.id);
+    const context = [
+      `Goal: ${run.goal}`,
+      spec ? `Specification (${spec.title}):\n${capSpecMarkdown(spec.markdown, 4000)}` : "",
+    ].filter(Boolean);
+    const createAgent = (role: "executor" | "reviewer", title: string, extraLabels: Record<string, string>) =>
+      (providerModel: string, modeId: string | undefined) => {
+        const extras = this.memoryAgentExtras(runId, role, memory, extraLabels);
+        return workspace.agents.create({
+          config: {
+            provider: providerModel,
+            ...(modeId ? { modeId } : {}),
+            ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+          },
+          title,
+          labels: extras.labels,
+        });
+      };
+
+    let reviewer: { agent: PaseoAgentHandle; providerModel: string } | undefined;
+    const createReviewer = createAgent("reviewer", `[ADE Review] ${run.title.slice(0, 34)}`, {});
+    /** Registered on every task: the permission hooks find the run of an agent through its executions. */
+    const registerReviewer = (agent: PaseoAgentHandle, providerModel: string) =>
+      updateExecutions(completedIds, (ex) => {
+        ex.reviewerAgentId = agent.id;
+        ex.reviewerProvider = providerModel;
+      });
+    let reviewPostId: string | undefined;
+
+    const result = await runFastReview(
+      {
+        log: (level, message) => {
+          if (!this.disposing) this.store.appendLog(runId, level, message);
+        },
+        onState: input.onState,
+        review: async (kind, prompt) => {
+          if (!reviewer) {
+            const launch = this.effectiveLaunch(runId, launches, "reviewer");
+            reviewer = { agent: await createReviewer(launch.providerModel, launch.modeId), providerModel: launch.providerModel };
+            registerReviewer(reviewer.agent, reviewer.providerModel);
+          }
+          const slot = reviewer;
+          const label = kind === "review" ? "Review chung" : "Xác nhận sau khi sửa";
+          const postId = makeId("post");
+          const parentId = reviewPostId;
+          reviewPostId = postId;
+          updateExecutions(completedIds, (ex) => {
+            ex.reviewCycles = kind === "review" ? 1 : 2;
+          });
+          return this.forumTurn(
+            runId,
+            {
+              id: postId,
+              threadId: GENERAL_THREAD_ID,
+              ...(parentId ? { parentId } : {}),
+              authorRole: "reviewer",
+              agentId: slot.agent.id,
+              provider: slot.providerModel,
+              kind: "review",
+              summary: `${label}: đang kiểm tra ${completedIds.length} task…`,
+            },
+            async () => {
+              const { text } = await this.runRoleTurnWithFallback(runId, slot, {
+                role: "reviewer",
+                counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "executor").providerModel),
+                workspace,
+                forumThreadId: GENERAL_THREAD_ID,
+                handoffContext: () => [...context, `You review the whole job in ${cwd}.`].join("\n\n"),
+                recreate: createReviewer,
+                signal,
+                prompt,
+                onPermissionPause: () => this.store.appendLog(runId, "warn", `${label}: Reviewer đang chờ cấp quyền trong Paseo.`),
+                onRetry: (attempt, maxAttempts, err) =>
+                  this.store.appendLog(runId, "warn", `${label}: lượt của Reviewer bị lỗi (lần ${attempt}/${maxAttempts}): ${err}. Đang thử lại...`),
+                onAgentChange: (agent, providerModel) => {
+                  this.store.updateForumPost(runId, postId, { agentId: agent.id, provider: providerModel });
+                  registerReviewer(agent, providerModel);
+                },
+              });
+              return { text, value: text };
+            },
+            (text) => {
+              const { verdict, summary } = parseReviewOutput(text);
+              return { summary: `${label}: ${verdict} — ${summarizeForForum(summary, 220)}`, verdict };
+            },
+          );
+        },
+        fix: async (taskId, prompt) => {
+          const { plan, ex } = entries.find((entry) => entry.plan.id === taskId)!;
+          const threadId = forumThreadIdForTask(taskId);
+          const current = this.store.get(runId)?.executions.find((e) => e.taskId === taskId) ?? ex!;
+          const launch = this.effectiveLaunch(runId, launches, "executor");
+          const createExecutor = createAgent("executor", `[ADE Exec] ${plan.title.slice(0, 36)}`, { "ade/task": taskId });
+          const registerExecutor = (agent: PaseoAgentHandle, providerModel: string) =>
+            updateExecutions([taskId], (e) => {
+              e.executorAgentId = agent.id;
+              e.executorProvider = providerModel;
+            });
+          let slot: { agent: PaseoAgentHandle; providerModel: string };
+          let fullPrompt = prompt;
+          if (current.executorAgentId) {
+            slot = { agent: this.paseo.agents.ref(current.executorAgentId), providerModel: current.executorProvider ?? launch.providerModel };
+          } else {
+            slot = { agent: await createExecutor(launch.providerModel, launch.modeId), providerModel: launch.providerModel };
+            registerExecutor(slot.agent, slot.providerModel);
+            fullPrompt = [
+              `You take over task ${plan.id}: ${plan.title}. Another agent did it; its changes are in ${cwd}.`,
+              plan.description,
+              plan.acceptanceCriteria.length > 0 ? `Acceptance criteria:\n${plan.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}` : "",
+              current.lastExecutorOutput ? `Its last report:\n${current.lastExecutorOutput.slice(0, 4000)}` : "",
+              prompt,
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+          }
+          const humanReplies = formatHumanReplies(this.store.takeUnconsumedHumanPosts(runId, threadId));
+          const postId = makeId("post");
+          const output = await this.forumTurn(
+            runId,
+            {
+              id: postId,
+              threadId,
+              authorRole: "executor",
+              agentId: slot.agent.id,
+              provider: slot.providerModel,
+              kind: "fix",
+              summary: "Đang sửa theo review chung…",
+            },
+            async () => {
+              const { text } = await this.runRoleTurnWithFallback(runId, slot, {
+                role: "executor",
+                counterpartProvider: () => this.providerPart(this.effectiveLaunch(runId, launches, "reviewer").providerModel),
+                workspace,
+                forumThreadId: threadId,
+                executorNote: true,
+                handoffContext: () =>
+                  [
+                    ...context,
+                    `Task: ${plan.title} (${plan.id}) — fixing the findings of the whole-job review`,
+                    current.lastExecutorOutput ? `Previous agent's last output:\n${current.lastExecutorOutput.slice(0, 4000)}` : "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                recreate: createExecutor,
+                signal,
+                prompt: humanReplies ? `${fullPrompt}\n\n${humanReplies}` : fullPrompt,
+                onPermissionPause: () => this.store.appendLog(runId, "warn", `Executor của "${plan.title}" đang chờ cấp quyền khi sửa.`),
+                onRetry: (attempt, maxAttempts, err) =>
+                  this.store.appendLog(runId, "warn", `Lượt sửa của "${plan.title}" bị lỗi (lần ${attempt}/${maxAttempts}): ${err}. Đang thử lại...`),
+                onAgentChange: (agent, providerModel) => {
+                  this.store.updateForumPost(runId, postId, { agentId: agent.id, provider: providerModel });
+                  registerExecutor(agent, providerModel);
+                },
+              });
+              return { text, value: text };
+            },
+            (text) => ({ summary: summarizeForForum(text, 260) }),
+          ).catch(async (error: unknown) => {
+            // It may only have run out of time: the next turns must have the worktree to themselves.
+            if (!signal.aborted) await this.stopLeftoverAgents(runId, (e) => e.taskId === taskId);
+            throw error;
+          });
+          const diff = ownedDiff(await collectGitDiff(cwd, true), plan);
+          updateExecutions([taskId], (e) => {
+            if (output.trim()) e.lastExecutorOutput = output;
+            e.diffStat = diff.diffStat;
+            e.diffFiles = diff.diffFiles;
+          });
+          return output;
+        },
+        runGates: async () => {
+          if (!gateContext) return [];
+          const { issues } = await runTaskQualityGates(this.store, { runId, task: gateTask, executionCwd: cwd, gateContext, signal });
+          return issues;
+        },
+        diff: () => collectGitDiff(cwd, true),
+      },
+      {
+        goal: run.goal,
+        planSummary: run.agreedPlanSummary,
+        spec,
+        cwd,
+        tasks: entries.map(({ plan, ex }) => ({
+          plan,
+          completed: ex?.status === "completed",
+          output: ex?.lastExecutorOutput ?? ex?.error ?? "",
+        })),
+        minorConcerns: run.minorConcerns ?? [],
+        gateRunsTests: Boolean(gateContext?.e2e),
+        reviewEnabled: run.config.maxReviewCycles > 0,
+        ...(revisionNote ? { revisionNote, earlierNotes: earlierRevisionNotes(run) } : {}),
+        signal,
+      },
+    );
+    // Fixes cross file borders, and other runs look for conflicts in these lists.
+    const diff = await collectGitDiff(cwd, true);
+    if (diff.diffFiles.length > 0) {
+      const plans = entries.map(({ plan }) => plan);
+      const extra = diff.diffFiles.filter((line) => unownedFiles([line], plans).length > 0);
+      for (const id of completedIds) {
+        const own = ownedDiff(diff, entries.find(({ plan }) => plan.id === id)!.plan);
+        // The last task also lists the files nobody owns.
+        const files = id === completedIds.at(-1) ? [...new Set([...own.diffFiles, ...extra])] : own.diffFiles;
+        updateExecutions([id], (e) => {
+          e.diffStat = own.diffStat;
+          e.diffFiles = files;
+        });
+      }
+    }
+    return result;
   }
 
   private async executeSingleTask(input: {
@@ -4949,6 +5482,7 @@ export class AdeDebateEngine {
     const { runId, task, launches, memory, completedOutputs, revisionNote, resumeNote, gateContext, signal } = input;
     const run = this.store.get(runId);
     if (!run) return;
+    const fast = isFast(run);
 
     const updateTask = (updater: (ex: WorkspaceTaskExecution) => void) => {
       this.store.mutate(runId, (r) => {
@@ -4991,6 +5525,16 @@ export class AdeDebateEngine {
         execWorkspace = this.paseo.workspaces.ref(existingExec.executionWorkspaceId);
         executionCwd = existingExec.executionCwd ?? target.cwd;
         isWorktree = existingExec.isWorktree;
+      } else if (fast) {
+        updateTask((ex) => {
+          ex.status = "creating_worktree";
+        });
+        const shared = await this.fastWorktree(runId, target);
+        if (shared) {
+          execWorkspace = shared.workspace;
+          executionCwd = shared.cwd;
+          isWorktree = true;
+        }
       } else if (task.useWorktree && target.isGit && run.config.autoCreateWorktree) {
         updateTask((ex) => {
           ex.status = "creating_worktree";
@@ -5134,7 +5678,8 @@ export class AdeDebateEngine {
             contextBrief: run.docsContextSummary,
             dependencyOutputs,
             spec: activeSpec,
-            e2eGate: Boolean(gateContext?.e2e),
+            // In fast mode the gate runs once for the whole job, and its tests belong to one task.
+            e2eGate: Boolean(gateContext?.e2e) && !fast,
           }) + (resumeNote ? `\n\n## Resumed After A Restart\n${resumeNote}` : "") +
           (revisionNote
             ? `\n\n## Human Reviewer Note\n${revisionNote}${
@@ -5144,13 +5689,15 @@ export class AdeDebateEngine {
               }`
             : "");
       const minorSection = minorConcernsPromptSection(run.minorConcerns, task, run.tasksPlan);
-      const basePrompt = [corePrompt, minorSection, formalExecSection].filter(Boolean).join("\n\n");
+      const fastSection = fast ? fastExecutorSection(task, run.tasksPlan.filter((t) => t.id !== task.id)) : "";
+      const basePrompt = [corePrompt, minorSection, formalExecSection, fastSection].filter(Boolean).join("\n\n");
 
       // Revisions of started tasks run as a single part; otherwise execute the planned parts in order.
       const parts = revisionNote && !neverStarted
         ? [{ id: "revision", title: "Revision", description: revisionNote }]
-        : resolveTaskParts(task);
-      const reviewsEnabled = run.config.maxReviewCycles > 0;
+        : resolveTaskParts(fast ? { title: task.title, description: task.description } : task);
+      // Fast mode reviews the whole job once, after the last task (runFastReviewPhase).
+      const reviewsEnabled = !fast && run.config.maxReviewCycles > 0;
       const openIssues: string[] = [];
       const partReviews: Promise<void>[] = [];
       let reviewChain: Promise<void> = Promise.resolve();
@@ -5314,7 +5861,8 @@ export class AdeDebateEngine {
             });
             executorAgent = executorSlot.agent;
             const output = text || "Executor finished without text output.";
-            diff = target.isGit ? await collectGitDiff(executionCwd) : { diffStat: "", diffFiles: [] };
+            diff = target.isGit ? await collectGitDiff(executionCwd, fast) : { diffStat: "", diffFiles: [] };
+            if (fast) diff = ownedDiff(diff, task);
             return { text: output, value: output };
           },
           (output) => ({
@@ -5587,7 +6135,7 @@ export class AdeDebateEngine {
 
       // Reviews off still run the output gates once: a failed deslop/e2e result is recorded and
       // keeps the run from being green, but there is no reviewer cycle to convert it into a fix.
-      if (run.config.maxReviewCycles === 0 && gateContext) {
+      if (!fast && run.config.maxReviewCycles === 0 && gateContext) {
         await runTaskQualityGates(this.store, {
           runId,
           task,
@@ -5600,7 +6148,7 @@ export class AdeDebateEngine {
 
       // Holistic verification loop (Reviewer vs Executor) over the whole task. Gate-only
       // failures may extend the bound by one cycle at a time, up to maxGateAttempts - 1 extra.
-      let reviewBound = run.config.maxReviewCycles;
+      let reviewBound = fast ? 0 : run.config.maxReviewCycles;
       let extraGateCycles = 0;
       for (let cycle = 1; cycle <= reviewBound; cycle++) {
         if (signal.aborted) throw new Error("Run canceled.");

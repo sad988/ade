@@ -54,7 +54,7 @@ afterEach(async () => {
 
 describe("settings v9 (maxActiveRuns 6)", () => {
   it("REQ-1: defaults maxActiveRuns to 6", () => {
-    expect(adeSettings.version).toBe(11);
+    expect(adeSettings.version).toBe(12);
     expect(adeSettingsSchema.parse({}).maxActiveRuns).toBe(6);
   });
 
@@ -101,7 +101,7 @@ describe("settings v9 (maxActiveRuns 6)", () => {
 
 describe("settings v10 (Graphify /mcp, per-project bank, path mappings)", () => {
   it("REQ-1: defaults graphifyUrl to the /mcp endpoint", () => {
-    expect(adeSettings.version).toBe(11);
+    expect(adeSettings.version).toBe(12);
     const defaults = adeSettingsSchema.parse({});
     expect(defaults.graphifyUrl).toBe("http://localhost:8889/mcp");
     expect(defaults.hindsightBankMode).toBe("per_project");
@@ -167,6 +167,22 @@ describe("settings v11 (defaultPlanFlow)", () => {
   it("keeps a stored staged flow", async () => {
     const stored = adeSettingsSchema.parse(await adeSettings.migrate!({ defaultPlanFlow: "staged" }, 11));
     expect(stored.defaultPlanFlow).toBe("staged");
+  });
+});
+
+describe("settings v12 (defaultSpeedMode)", () => {
+  it("gives older configs the standard mode and keeps every other value", async () => {
+    for (const fromVersion of [0, 9, 11]) {
+      const old = { defaultPlanFlow: "staged", defaultMaxReviewCycles: 3, verificationMode: "antt", maxActiveRuns: 4 };
+      const migrated = adeSettingsSchema.parse(await adeSettings.migrate!(old, fromVersion));
+      expect(migrated.defaultSpeedMode).toBe("standard");
+      expect(migrated).toMatchObject(old);
+    }
+  });
+
+  it("keeps a stored fast mode", async () => {
+    const stored = adeSettingsSchema.parse(await adeSettings.migrate!({ defaultSpeedMode: "fast" }, 12));
+    expect(stored.defaultSpeedMode).toBe("fast");
   });
 });
 

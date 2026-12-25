@@ -8,6 +8,7 @@ import type {
   ProviderOption,
   RoleProviderSelection,
   SpecMode,
+  SpeedMode,
 } from "../../shared/contracts";
 import { ADE_ROLE_NAMES } from "../../shared/contracts";
 
@@ -27,6 +28,7 @@ export interface ProjectConfigFormState {
   maxReviewCycles: string;
   scalingMode: "auto" | "fixed" | "";
   planFlow: PlanFlow | "";
+  speedMode: SpeedMode | "";
   maxConcurrentTasks: string;
   maxAutoConcurrency: string;
   autoCreateWorktree: boolean;
@@ -66,6 +68,7 @@ export function emptyProjectConfigForm(): ProjectConfigFormState {
     maxReviewCycles: "",
     scalingMode: "",
     planFlow: "",
+    speedMode: "",
     maxConcurrentTasks: "",
     maxAutoConcurrency: "",
     autoCreateWorktree: true,
@@ -109,6 +112,7 @@ export function projectConfigFormFromPrefs(pref: ProjectPrefs | null): ProjectCo
   if (e?.maxReviewCycles !== undefined) f.maxReviewCycles = String(e.maxReviewCycles);
   f.scalingMode = e?.scalingMode ?? "";
   f.planFlow = e?.planFlow ?? "";
+  f.speedMode = e?.speedMode ?? "";
   if (e?.maxConcurrentTasks !== undefined) f.maxConcurrentTasks = String(e.maxConcurrentTasks);
   if (e?.maxAutoConcurrency !== undefined) f.maxAutoConcurrency = String(e.maxAutoConcurrency);
   if (e?.autoCreateWorktree !== undefined) f.autoCreateWorktree = e.autoCreateWorktree;
@@ -219,6 +223,7 @@ export function projectConfigFormToSaveInput(
       maxReviewCycles: parseConfigInt(form.maxReviewCycles) ?? null,
       scalingMode: clearable(form.scalingMode),
       planFlow: clearable(form.planFlow),
+      speedMode: clearable(form.speedMode),
       maxConcurrentTasks: parseConfigInt(form.maxConcurrentTasks) ?? null,
       maxAutoConcurrency: parseConfigInt(form.maxAutoConcurrency) ?? null,
       autoCreateWorktree: form.autoCreateWorktree,

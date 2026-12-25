@@ -86,7 +86,8 @@ Task `formal` không nhận góp ý nhỏ. Góp ý trùng nội dung chỉ hiệ
 
 Đặt `planFlow` là `staged` để phản biện từng phần của kế hoạch thay vì cả khối. Mặc
 định là `classic`, tức luồng mô tả ở trên. Thứ tự ưu tiên: job, template, cấu hình
-dự án (`execution.planFlow`), rồi cài đặt chung (`defaultPlanFlow`).
+dự án (`execution.planFlow`), rồi cài đặt chung (`defaultPlanFlow`). Chế độ chạy Nhanh
+(`speedMode: fast`) luôn dùng `classic`, xem `docs/fast-mode.md`.
 
 1. **Yêu cầu** (`requirements`): spec gồm mục tiêu, phạm vi, ràng buộc, `REQ-*` và
    tiêu chí nghiệm thu. Đồng thuận thì khoá.

@@ -233,7 +233,7 @@ describe("config-resolver", () => {
     const pref = ProjectPrefsSchema.parse({
       ...BASE_PREF,
       debate: { maxDebateRounds: 4, specMode: "off" },
-      execution: { maxReviewCycles: 1, scalingMode: "fixed", planFlow: "staged", maxConcurrentTasks: 2, maxAutoConcurrency: 4, autoCreateWorktree: false, agentPermissionMode: "guarded" },
+      execution: { maxReviewCycles: 1, scalingMode: "fixed", planFlow: "staged", speedMode: "fast", maxConcurrentTasks: 2, maxAutoConcurrency: 4, autoCreateWorktree: false, agentPermissionMode: "guarded" },
       docScan: { docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 },
       memory: { enabled: false, hindsightEnabled: true, hindsightUrl: "http://h/", graphifyEnabled: true, graphifyUrl: "http://g/", scope: "execution_only" },
       models: {
@@ -249,6 +249,7 @@ describe("config-resolver", () => {
       maxReviewCycles: 1,
       scalingMode: "fixed",
       planFlow: "staged",
+      speedMode: "fast",
       maxConcurrentTasks: 2,
       maxAutoConcurrency: 4,
       autoCreateWorktree: false,
@@ -293,6 +294,34 @@ describe("config-resolver", () => {
     expect(flow({ project: unset }, { planFlow: "staged" } as RunConfig)).toBe("staged");
     // Runs created before the field existed do not gain it.
     expect(mergeRunConfig({} as RunConfig, { maxDebateRounds: 2 })).not.toHaveProperty("planFlow");
+  });
+
+  it("speedMode: settings < project < template < job, absent stays absent", () => {
+    const base = { speedMode: "standard" } as RunConfig;
+    const project = projectPrefsToRunConfig(
+      ProjectPrefsSchema.parse({ ...BASE_PREF, execution: { speedMode: "fast" } }),
+    );
+    const speed = (layers: Parameters<typeof mergeProjectTemplateJobConfig>[0], from = base) =>
+      mergeRunConfig(from, mergeProjectTemplateJobConfig(layers)).speedMode;
+
+    expect(speed({})).toBe("standard");
+    expect(speed({ project })).toBe("fast");
+    expect(speed({ project, template: { speedMode: "standard" } })).toBe("standard");
+    expect(speed({ project, template: { speedMode: "standard" }, job: { speedMode: "fast" } })).toBe("fast");
+    const unset = projectPrefsToRunConfig(ProjectPrefsSchema.parse(BASE_PREF));
+    expect(unset).not.toHaveProperty("speedMode");
+    expect(speed({ project: unset }, { speedMode: "fast" } as RunConfig)).toBe("fast");
+    expect(mergeRunConfig({} as RunConfig, { maxDebateRounds: 2 })).not.toHaveProperty("speedMode");
+  });
+
+  it("a saved speedMode is cleared with null", async () => {
+    const store = new ProjectPrefsStore(path.join(await makeTmpDir(), "prefs.json"));
+    await store.init();
+    store.save({ ...BASE_PREF, execution: { speedMode: "fast", maxReviewCycles: 1 } });
+    expect(store.save({ projectId: "prj_1", execution: { maxReviewCycles: 2 } }).execution?.speedMode).toBe("fast");
+    const cleared = store.save({ projectId: "prj_1", execution: { speedMode: null } });
+    expect(cleared.execution).toEqual({ maxReviewCycles: 2 });
+    await store.flush();
   });
 
   it("a saved planFlow is cleared with null", async () => {

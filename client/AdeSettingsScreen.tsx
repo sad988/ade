@@ -27,6 +27,9 @@ import {
   PLAN_FLOW_OPTIONS,
   planFlowHint,
   parseGraphifyPathMappingsText,
+  SPEED_MODE_LABEL,
+  SPEED_MODE_OPTIONS,
+  speedModeHint,
   validateAllDocLimits,
   validateDocLimitField,
 } from "./lib/ade-helpers";
@@ -421,6 +424,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             <StatusBadge
               label={draft.specMode === "embedded" ? "Đặc tả nhúng" : "Đặc tả tắt"}
               tone={draft.specMode === "embedded" ? "accent" : "neutral"}
+              theme={theme}
+            />
+            <StatusBadge
+              label={draft.defaultSpeedMode === "fast" ? "Chạy nhanh" : "Chạy chuẩn"}
+              tone={draft.defaultSpeedMode === "fast" ? "accent" : "neutral"}
               theme={theme}
             />
             <StatusBadge
@@ -901,6 +909,17 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             ]}
             onValueChange={(val) => {
               const next = { ...draft, specMode: val as AdeSettings["specMode"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label={SPEED_MODE_LABEL}
+            hint={speedModeHint(draft.defaultSpeedMode, draft.defaultPlanFlow, draft.verificationMode)}
+            value={draft.defaultSpeedMode}
+            options={SPEED_MODE_OPTIONS}
+            onValueChange={(val) => {
+              const next = { ...draft, defaultSpeedMode: val as AdeSettings["defaultSpeedMode"] };
               setDraft(next);
               void saveAll(next);
             }}

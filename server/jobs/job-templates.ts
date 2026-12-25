@@ -34,6 +34,17 @@ export const BUILT_IN_TEMPLATES: JobTemplate[] = [
     commitType: "feat",
   },
   {
+    id: "builtin-fast",
+    name: "Fast",
+    description: "Small, low-risk job in about 15 minutes: one plan round, parallel tasks, one review of the whole job, no AnTT proofs. You approve the plan.",
+    gatePolicy: "review_plan",
+    instructions: "",
+    knowledgePaths: [],
+    referenceUrls: [],
+    configOverrides: { speedMode: "fast" },
+    builtIn: true,
+  },
+  {
     id: "builtin-chore",
     name: "Chore",
     description: "Low-risk maintenance (docs, deps, formatting): no gates.",

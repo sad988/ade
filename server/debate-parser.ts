@@ -14,6 +14,7 @@ import {
   type FormalProperty,
   type FormalPropertyState,
 } from "../shared/formal";
+import { normalizeTaskFiles } from "./fast-plan";
 import { normalizeFormalProperties } from "./formal";
 
 export const MAX_SPEC_MARKDOWN_CHARS = 24_000;
@@ -380,6 +381,7 @@ export function normalizeTaskList(
       ? obj.dependsOn.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
     const parts = normalizeTaskParts(obj.parts);
+    const files = normalizeTaskFiles(obj.files, matchedTarget.cwd);
     const linkedRequirementIds = Array.from(
       new Set(
         [
@@ -403,6 +405,7 @@ export function normalizeTaskList(
       acceptanceCriteria,
       dependsOn,
       ...(parts ? { parts } : {}),
+      ...(files ? { files } : {}),
       ...(kind ? { kind } : {}),
       ...(linkedRequirementIds.length > 0 ? { requirementIds: linkedRequirementIds } : {}),
     };

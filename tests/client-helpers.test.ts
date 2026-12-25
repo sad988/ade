@@ -9,12 +9,15 @@ import {
   planFlowHint,
   reconcileTargetsAndPrimary,
   resolveSourceRunLink,
+  speedModeHint,
   validateAllDocLimits,
   validateDocLimitField,
   type WorkspaceCardSnapshot,
 } from "../client/lib/ade-helpers";
+import { fastReviewSummary } from "../client/lib/fast-review-helpers";
+import { type PipelineRunInput, pipelineStagesForRun } from "../client/lib/run-board-helpers";
 import { projectBankSlugForPath } from "../shared/project-config";
-import type { SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
+import type { AdeRun, FastReviewState, SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
 
 describe("ADE client helpers", () => {
   it("validates documentation scan limit fields against schema bounds", () => {
@@ -692,6 +695,25 @@ describe("project config summaries", () => {
     ]);
   });
 
+  it("summarizes the speed mode only when the project sets it", () => {
+    expect(summarizeProjectPrefs(pref({ execution: { speedMode: "fast", maxReviewCycles: 1 } }))).toEqual([
+      "Thực thi & cổng: chạy nhanh, 1 vòng duyệt",
+    ]);
+    expect(summarizeProjectPrefs(pref({ execution: { speedMode: "standard" } }))).toEqual([
+      "Thực thi & cổng: chạy chuẩn",
+    ]);
+  });
+
+  it("names the choices fast mode ignores, only when they apply", () => {
+    const plain = speedModeHint("fast", "classic", "off");
+    expect(plain).toContain("15 phút");
+    expect(plain).not.toContain("bỏ qua");
+    expect(speedModeHint("standard", "staged", "antt")).toBe(plain);
+    expect(speedModeHint("fast", "staged", "off")).toMatch(/bỏ qua: .*"Theo chặng"\.$/);
+    expect(speedModeHint("fast", "classic", "antt")).toMatch(/bỏ qua: Kiểm chứng AnTT\.$/);
+    expect(speedModeHint("fast", "staged", "antt")).toMatch(/"Theo chặng"; Kiểm chứng AnTT\.$/);
+  });
+
   it("warns that the staged flow needs the spec", () => {
     expect(planFlowHint("staged", "off")).toContain('sẽ chạy như "Một khối"');
     expect(planFlowHint("staged", "embedded")).not.toContain("Một khối");
@@ -875,6 +897,7 @@ describe("project config form helpers", () => {
     expect(input.debate).toEqual({ maxDebateRounds: null, specMode: null });
     expect(input.execution?.gatePolicy).toBeNull();
     expect(input.execution?.planFlow).toBeNull();
+    expect(input.execution?.speedMode).toBeNull();
     expect(input.docScan?.docMaxFiles).toBeNull();
     expect(input.memory?.hindsightUrl).toBeNull();
     expect(input.memory?.hindsightBankMode).toBeNull();
@@ -894,6 +917,7 @@ describe("project config form helpers", () => {
         maxReviewCycles: 1,
         scalingMode: "auto",
         planFlow: "staged",
+        speedMode: "fast",
         maxAutoConcurrency: 8,
         autoCreateWorktree: true,
         agentPermissionMode: "guarded",
@@ -926,6 +950,7 @@ describe("project config form helpers", () => {
     expect(form.gatePolicy).toBe("full_auto");
     expect(form.scalingMode).toBe("auto");
     expect(form.planFlow).toBe("staged");
+    expect(form.speedMode).toBe("fast");
     expect(form.autoCreateWorktree).toBe(true);
     expect(form.agentPermissionMode).toBe("guarded");
     expect(form.deliveryMode).toBe("branch");
@@ -949,6 +974,7 @@ describe("project config form helpers", () => {
       maxReviewCycles: 1,
       scalingMode: "auto",
       planFlow: "staged",
+      speedMode: "fast",
       maxAutoConcurrency: 8,
       autoCreateWorktree: true,
       autoApprovePermissions: true,
@@ -1107,5 +1133,69 @@ describe("projectBankSlugForPath", () => {
     expect(projectBankSlugForPath("C:\\work\\My Project.v2")).toBe("my-project-v2");
     expect(projectBankSlugForPath("")).toBe("");
     expect(projectBankSlugForPath("/")).toBe("");
+  });
+});
+
+describe("fast mode review", () => {
+  const review = (status: FastReviewState["status"], issues: string[] = []): FastReviewState => ({
+    status,
+    issues,
+    updatedAt: "2026-12-25T00:00:00.000Z",
+  });
+  const text = (status: FastReviewState["status"], issues?: string[], runStatus: AdeRun["status"] = "executing") =>
+    fastReviewSummary({ status: runStatus, fastReview: review(status, issues) })?.text;
+
+  it("describes every state in one line", () => {
+    expect(fastReviewSummary({ status: "executing" })).toBeNull();
+    expect(text("reviewing")).toBe("Review chung: đang review");
+    expect(text("fixing", ["a", "b"])).toBe("Review chung: đang sửa 2 vấn đề");
+    expect(text("fixing")).toBe("Review chung: đang sửa theo góp ý");
+    expect(text("confirming", ["a"])).toBe("Review chung: đang xác nhận");
+    expect(text("approved", [], "completed")).toBe("Review chung: đã duyệt");
+    expect(text("changes_requested", ["a"], "awaiting_final_approval")).toBe("Review chung: còn 1 vấn đề");
+    expect(text("changes_requested")).toBe("Review chung: chưa được duyệt");
+  });
+
+  it("does not claim work goes on after the run stopped", () => {
+    expect(text("reviewing", [], "canceled")).toBe("Review chung: dừng khi chưa xong");
+    expect(text("changes_requested", ["a"], "failed")).toBe("Review chung: còn 1 vấn đề");
+  });
+
+  it("lists the issues only when they are what is left", () => {
+    const at = (status: FastReviewState["status"]) =>
+      fastReviewSummary({ status: "executing", fastReview: review(status, ["a"]) })?.issues;
+    expect(at("fixing")).toEqual([]);
+    expect(at("changes_requested")).toEqual(["a"]);
+  });
+
+  const stages = (status: AdeRun["status"], fastReview?: FastReviewState, speedMode: "fast" | "standard" = "fast") => {
+    const run = {
+      status,
+      config: { requirePlanApproval: true, requireFinalApproval: true, speedMode },
+      pendingGate: null,
+      gateHistory: [{ kind: "plan", decision: "approved" }],
+      executions: [{ status: "completed" }],
+      tasksPlan: [{}],
+      debateMessages: [],
+      docs: [],
+      fastReview,
+    } as unknown as PipelineRunInput;
+    return Object.fromEntries(pipelineStagesForRun(run).map((s) => [s.id, s]));
+  };
+
+  it("keeps the run in the execution stage while the review runs", () => {
+    const live = stages("executing", review("reviewing"));
+    expect(live.execute).toMatchObject({ status: "active", meta: "review chung" });
+    expect(live.final_gate?.status).toBe("pending");
+    expect(stages("executing").execute).not.toHaveProperty("meta");
+  });
+
+  it("places a stop during the review in the execution stage, not at the final gate", () => {
+    for (const unsettled of [undefined, review("reviewing"), review("confirming")]) {
+      expect(stages("failed", unsettled).execute?.status).toBe("failed");
+      expect(stages("canceled", unsettled).final_gate?.status).toBe("pending");
+    }
+    expect(stages("canceled", review("changes_requested")).final_gate?.status).toBe("canceled");
+    expect(stages("failed", undefined, "standard").final_gate?.status).toBe("failed");
   });
 });
