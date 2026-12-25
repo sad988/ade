@@ -54,7 +54,7 @@ afterEach(async () => {
 
 describe("settings v9 (maxActiveRuns 6)", () => {
   it("REQ-1: defaults maxActiveRuns to 6", () => {
-    expect(adeSettings.version).toBe(10);
+    expect(adeSettings.version).toBe(11);
     expect(adeSettingsSchema.parse({}).maxActiveRuns).toBe(6);
   });
 
@@ -100,8 +100,8 @@ describe("settings v9 (maxActiveRuns 6)", () => {
 });
 
 describe("settings v10 (Graphify /mcp, per-project bank, path mappings)", () => {
-  it("REQ-1: version is 10 and defaults graphifyUrl to the /mcp endpoint", () => {
-    expect(adeSettings.version).toBe(10);
+  it("REQ-1: defaults graphifyUrl to the /mcp endpoint", () => {
+    expect(adeSettings.version).toBe(11);
     const defaults = adeSettingsSchema.parse({});
     expect(defaults.graphifyUrl).toBe("http://localhost:8889/mcp");
     expect(defaults.hindsightBankMode).toBe("per_project");
@@ -150,6 +150,23 @@ describe("settings v10 (Graphify /mcp, per-project bank, path mappings)", () => 
     expect(normalizeGraphifyUrl("http://localhost:9999/sse")).toBe("http://localhost:9999/sse");
     expect(normalizeGraphifyUrl("http://localhost:8889/mcp")).toBe("http://localhost:8889/mcp");
     expect(normalizeGraphifyUrl(":::not-a-url")).toBe(":::not-a-url");
+  });
+});
+
+describe("settings v11 (defaultPlanFlow)", () => {
+  it("gives older configs the classic flow and keeps every other value", async () => {
+    const migrate = adeSettings.migrate!;
+    for (const fromVersion of [0, 5, 9, 10]) {
+      const old = { defaultMaxDebateRounds: 5, defaultScalingMode: "fixed", specMode: "off", maxActiveRuns: 4 };
+      const migrated = adeSettingsSchema.parse(await migrate(old, fromVersion));
+      expect(migrated.defaultPlanFlow).toBe("classic");
+      expect(migrated).toMatchObject(old);
+    }
+  });
+
+  it("keeps a stored staged flow", async () => {
+    const stored = adeSettingsSchema.parse(await adeSettings.migrate!({ defaultPlanFlow: "staged" }, 11));
+    expect(stored.defaultPlanFlow).toBe("staged");
   });
 });
 

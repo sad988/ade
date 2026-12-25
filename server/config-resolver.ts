@@ -70,6 +70,7 @@ export function projectPrefsToRunConfig(pref: ProjectPrefs | null | undefined): 
   const ex = pref.execution;
   if (ex?.maxReviewCycles !== undefined) out.maxReviewCycles = ex.maxReviewCycles;
   if (ex?.scalingMode !== undefined) out.scalingMode = ex.scalingMode;
+  if (ex?.planFlow !== undefined) out.planFlow = ex.planFlow;
   if (ex?.maxConcurrentTasks !== undefined) out.maxConcurrentTasks = ex.maxConcurrentTasks;
   if (ex?.maxAutoConcurrency !== undefined) out.maxAutoConcurrency = ex.maxAutoConcurrency;
   if (ex?.autoCreateWorktree !== undefined) out.autoCreateWorktree = ex.autoCreateWorktree;

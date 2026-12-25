@@ -69,7 +69,7 @@ function taggedSpans(raw: string, tagName: string): string[] {
   });
 }
 
-function extractTaggedOrJson(raw: string, tagName: string): unknown | null {
+export function extractTaggedOrJson(raw: string, tagName: string): unknown | null {
   const tagRegex = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, "i");
   const tagMatch = raw.match(tagRegex);
   const candidate = tagMatch?.[1]?.trim();
@@ -158,7 +158,7 @@ function parseProposalSpec(
   return { title, markdown };
 }
 
-function formatSpecSection(
+export function formatSpecSection(
   spec: { title?: string; markdown: string } | null | undefined,
   maxSpecChars = MAX_PROMPT_SPEC_CHARS,
   heading = "Specification",
@@ -281,7 +281,7 @@ export function resolveTaskParts(task: Pick<WorkspaceTaskPlan, "title" | "descri
   return [{ id: "part-1", title: task.title, description: task.description }];
 }
 
-const TASK_PARTS_INSTRUCTION =
+export const TASK_PARTS_INSTRUCTION =
   "Split each non-trivial task into 2–5 ordered, independently verifiable `parts` (`[{ \"title\", \"description\" }]`). Executors post each part to the run forum and a reviewer critiques finished parts while the executor continues with the next one.";
 
 export function normalizeTaskList(
@@ -458,7 +458,7 @@ export function parseProposalOutput(
   };
 }
 
-function normalizeIdList(raw: unknown, normalize: (id: string) => string): string[] {
+export function normalizeIdList(raw: unknown, normalize: (id: string) => string): string[] {
   const items = Array.isArray(raw) ? raw : [raw];
   const ids = items.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
   return Array.from(new Set(ids.map((id) => normalize(id.trim()))));
@@ -1060,7 +1060,7 @@ const FORMAL_PROPOSAL_INSTRUCTION = [
   "Prefer properties that a small model over ℕ, booleans and lists can state and that induction plus linear arithmetic can prove. Avoid vacuous statements. Leave `signature` out unless you are sure of AnTT syntax. ADE adds the formal-model task itself; do not add one.",
 ].join("\n");
 
-const FORMAL_CRITIC_INSTRUCTION = [
+export const FORMAL_CRITIC_INSTRUCTION = [
   "- Evaluate the **formalProperties**: every critical invariant of the plan is covered, each statement is precise and not vacuous (it must not follow merely from how a model could be chosen), each traces to requirement IDs and names the code it describes (`codeRefs`), and each is realistically provable in a small AnTT model.",
 ].join("\n");
 

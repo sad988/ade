@@ -43,6 +43,8 @@ export type ProjectDebateConfigPatch = z.infer<typeof ProjectDebateConfigPatchSc
 export const ProjectExecutionConfigSchema = z.object({
   maxReviewCycles: z.number().int().min(0).max(4).optional(),
   scalingMode: ScalingModeSchema.optional(),
+  /** Plan debate flow: whole plan at once ("classic") or part by part ("staged"). */
+  planFlow: z.enum(["classic", "staged"]).optional(),
   maxConcurrentTasks: z.number().int().min(1).max(8).optional(),
   maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
   autoCreateWorktree: z.boolean().optional(),
@@ -60,6 +62,7 @@ export type ProjectExecutionConfig = z.infer<typeof ProjectExecutionConfigSchema
 export const ProjectExecutionConfigPatchSchema = z.object({
   maxReviewCycles: z.number().int().min(0).max(4).nullable().optional(),
   scalingMode: ScalingModeSchema.nullable().optional(),
+  planFlow: z.enum(["classic", "staged"]).nullable().optional(),
   maxConcurrentTasks: z.number().int().min(1).max(8).nullable().optional(),
   maxAutoConcurrency: z.number().int().min(1).max(16).nullable().optional(),
   autoCreateWorktree: z.boolean().optional(),

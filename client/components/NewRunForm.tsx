@@ -18,6 +18,7 @@ import {
   firstExecutionTarget,
   listProjectPrefsRpc,
   listProvidersRpc,
+  type PlanFlow,
   type ProjectTargetInput,
   type RoleSuggestion,
   type RunConfig,
@@ -34,6 +35,9 @@ import {
   buildSpecSubmission,
   type DocLimitErrors,
   isTerminalRunStatus,
+  PLAN_FLOW_LABEL,
+  PLAN_FLOW_OPTIONS,
+  planFlowHint,
   reconcileProjectTargetsAndPrimary,
   reconcileTargetsAndPrimary,
   validateAllDocLimits,
@@ -87,6 +91,7 @@ interface InitialFormValues {
   scalingMode: "fixed" | "auto";
   maxAutoConcurrency: number;
   specMode: SpecMode;
+  planFlow: PlanFlow;
   agentPermissionMode: AgentPermissionMode;
   memoryOverride: boolean | null;
   verificationMode: "off" | "antt";
@@ -141,6 +146,7 @@ function buildInitialFormValues(
       scalingMode: "auto",
       maxAutoConcurrency: 6,
       specMode: "embedded",
+      planFlow: "classic",
       agentPermissionMode: "autonomous",
       memoryOverride: null,
       verificationMode: "off",
@@ -182,6 +188,7 @@ function buildInitialFormValues(
     scalingMode: templateRun.config.scalingMode ?? "fixed",
     maxAutoConcurrency: templateRun.config.maxAutoConcurrency ?? 6,
     specMode: templateRun.config.specMode ?? "embedded",
+    planFlow: templateRun.config.planFlow ?? "classic",
     agentPermissionMode: templateRun.config.agentPermissionMode ?? "autonomous",
     memoryOverride: templateRun.config.memory?.enabled ?? null,
     verificationMode: templateRun.config.verification?.mode ?? "off",
@@ -467,6 +474,7 @@ export function NewRunForm({
   const [scalingMode, setScalingMode] = useState<"fixed" | "auto">(initial.scalingMode);
   const [maxAutoConcurrency, setMaxAutoConcurrency] = useState(initial.maxAutoConcurrency);
   const [specMode, setSpecMode] = useState<SpecMode>(initial.specMode);
+  const [planFlow, setPlanFlow] = useState<PlanFlow>(initial.planFlow);
   const [agentPermissionMode, setAgentPermissionMode] = useState<AgentPermissionMode>(
     initial.agentPermissionMode,
   );
@@ -607,6 +615,7 @@ export function NewRunForm({
       setScalingMode(s.defaultScalingMode);
       setMaxAutoConcurrency(s.defaultMaxAutoConcurrency);
       setSpecMode(s.specMode);
+      setPlanFlow(s.defaultPlanFlow);
       setAgentPermissionMode(s.agentPermissionMode);
       setMemoryOverride(null);
       setVerificationMode(s.verificationMode);
@@ -747,6 +756,7 @@ export function NewRunForm({
         scalingMode,
         maxAutoConcurrency,
         specMode,
+        planFlow,
         agentPermissionMode,
         ...(memoryConfig !== undefined ? { memory: memoryConfig } : {}),
         verification: { mode: verificationMode, conformanceMode },
@@ -1276,6 +1286,23 @@ export function NewRunForm({
           </Pressable>
           <Pressable
             accessibilityRole="button"
+            accessibilityHint={planFlowHint(planFlow, specMode)}
+            onPress={() => setPlanFlow((m) => (m === "staged" ? "classic" : "staged"))}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>
+              {PLAN_FLOW_LABEL}: {PLAN_FLOW_OPTIONS.find((o) => o.value === planFlow)?.label}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
             accessibilityHint="Chứng minh các thuộc tính đã thống nhất trên mô hình của thiết kế bằng AnTT"
             onPress={() => setVerificationMode((m) => (m === "antt" ? "off" : "antt"))}
             style={{
@@ -1400,6 +1427,9 @@ export function NewRunForm({
             </>
           ) : null}
         </View>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {planFlowHint(planFlow, specMode)}
+        </Text>
 
         {roleSuggestions.length > 0 ? (
           <View

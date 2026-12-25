@@ -43,10 +43,19 @@ export const DebateVerdictSchema = z.enum([
 ]);
 export type DebateVerdict = z.infer<typeof DebateVerdictSchema>;
 
+/** Parts of a plan debated separately when `planFlow` is `staged`. */
+export const PlanPieceIdSchema = z.enum(["requirements", "formal", "tasks", "cross_check"]);
+export type PlanPieceId = z.infer<typeof PlanPieceIdSchema>;
+
+export const PlanFlowSchema = z.enum(["classic", "staged"]);
+export type PlanFlow = z.infer<typeof PlanFlowSchema>;
+
 export const DebateMessageSchema = z.object({
   id: z.string(),
   round: z.number().int().positive(),
   role: DebateRoleSchema,
+  /** Plan part this turn belongs to (staged flow only). */
+  piece: PlanPieceIdSchema.optional(),
   agentId: z.string().nullable(),
   provider: z.string(),
   title: z.string(),
@@ -416,6 +425,8 @@ export const RunConfigSchema = z.object({
   scalingMode: ScalingModeSchema.optional(),
   maxAutoConcurrency: z.number().int().min(1).max(16).optional(),
   specMode: SpecModeSchema.optional(),
+  /** Absent means `classic`. */
+  planFlow: PlanFlowSchema.optional(),
   agentPermissionMode: AgentPermissionModeSchema.optional(),
   memory: MemoryRunConfigSchema.optional(),
   /** Final gate auto-approves when every task completed with an APPROVED review (otherwise waits, no timeout). */
@@ -438,6 +449,47 @@ export const MinorConcernSchema = z.object({
 });
 export type MinorConcern = z.infer<typeof MinorConcernSchema>;
 
+export const PlanPieceSchema = z.object({
+  id: PlanPieceIdSchema,
+  status: z.enum(["pending", "drafting", "reviewing", "revising", "locked", "needs_reopen"]),
+  /** Rounds used since the part was last opened. */
+  round: z.number().int().nonnegative(),
+  /** Incremented each time the part is locked. */
+  version: z.number().int().nonnegative(),
+  lockedBy: z.enum(["consensus", "synthesizer"]).optional(),
+  openConcerns: z.array(z.string()),
+  minorConcerns: z.array(MinorConcernSchema),
+  /** While reopened: the only existing task/property ids that may change. Absent = all of them. */
+  reopenedIds: z.array(z.string()).optional(),
+});
+export type PlanPiece = z.infer<typeof PlanPieceSchema>;
+
+/** Why locked requirements are opened again. No requirement ids = could not tell which, open everything. */
+export const PlanReopenSchema = z.object({
+  by: z.enum(["formal", "tasks", "cross_check", "human"]),
+  requirementIds: z.array(z.string()),
+  reason: z.string(),
+});
+export type PlanReopen = z.infer<typeof PlanReopenSchema>;
+
+/** Progress of a staged plan debate; enough to resume only the unfinished parts after a restart. */
+export const PlanStagesSchema = z.object({
+  pieces: z.array(PlanPieceSchema),
+  /** Whole plan so far as `<ade_proposal>` text; parts not drafted yet are empty. */
+  draftText: z.string(),
+  /** A reopening that is not finished yet. */
+  pendingReopen: PlanReopenSchema.optional(),
+  /** Accepted requests of the later parts that have not been acted on yet. */
+  requestedReopens: z.array(PlanReopenSchema).optional(),
+  /** Automatic requirement reopenings used (limit 1 per run; human ones do not count). */
+  autoReopens: z.number().int().nonnegative(),
+  /** Automatic repairs of tasks/properties after a failed cross-check (limit 1 per run). */
+  crossRepairs: z.number().int().nonnegative(),
+  /** Problems left for the person at the plan gate. */
+  unresolved: z.array(z.string()),
+});
+export type PlanStages = z.infer<typeof PlanStagesSchema>;
+
 /** Phase timings of a run. Timestamps are ISO strings, durations are milliseconds. */
 export const RunTimingsSchema = z.object({
   debateStartedAt: z.string().optional(),
@@ -456,6 +508,8 @@ export const RunTimingsSchema = z.object({
   proofWaitMs: z.number().optional(),
   firstCodeStartedAt: z.string().optional(),
   startToFirstCodeMs: z.number().optional(),
+  /** Wall time per plan part (staged flow). `formal` and `tasks` overlap, so never add these up. */
+  pieceMs: z.partialRecord(PlanPieceIdSchema, z.number()).optional(),
 });
 export type RunTimings = z.infer<typeof RunTimingsSchema>;
 
@@ -481,6 +535,7 @@ export const AdeRunSchema = z.object({
   consensusReached: z.boolean(),
   debateMessages: z.array(DebateMessageSchema),
   minorConcerns: z.array(MinorConcernSchema).optional(),
+  planStages: PlanStagesSchema.optional(),
   timings: RunTimingsSchema.optional(),
   agreedPlanSummary: z.string(),
   tasksPlan: z.array(WorkspaceTaskPlanSchema),

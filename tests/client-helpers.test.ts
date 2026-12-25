@@ -6,6 +6,7 @@ import {
   isTerminalRunStatus,
   matchesWorkspaceFilter,
   parseGraphifyPathMappingsText,
+  planFlowHint,
   reconcileTargetsAndPrimary,
   resolveSourceRunLink,
   validateAllDocLimits,
@@ -682,6 +683,21 @@ describe("project config summaries", () => {
     expect(summarizeProjectPrefs(pref())).toEqual([]);
   });
 
+  it("summarizes the plan flow only when the project sets it", () => {
+    expect(summarizeProjectPrefs(pref({ execution: { planFlow: "staged" } }))).toEqual([
+      "Tranh luận: kế hoạch theo chặng",
+    ]);
+    expect(summarizeProjectPrefs(pref({ execution: { planFlow: "classic" } }))).toEqual([
+      "Tranh luận: kế hoạch một khối",
+    ]);
+  });
+
+  it("warns that the staged flow needs the spec", () => {
+    expect(planFlowHint("staged", "off")).toContain('sẽ chạy như "Một khối"');
+    expect(planFlowHint("staged", "embedded")).not.toContain("Một khối");
+    expect(planFlowHint("classic", "off")).not.toContain("Một khối");
+  });
+
   it("summarizes every configured group in Vietnamese", () => {
     const lines = summarizeProjectPrefs(
       pref({
@@ -858,6 +874,7 @@ describe("project config form helpers", () => {
     // Empty optional fields → null = clear any saved override.
     expect(input.debate).toEqual({ maxDebateRounds: null, specMode: null });
     expect(input.execution?.gatePolicy).toBeNull();
+    expect(input.execution?.planFlow).toBeNull();
     expect(input.docScan?.docMaxFiles).toBeNull();
     expect(input.memory?.hindsightUrl).toBeNull();
     expect(input.memory?.hindsightBankMode).toBeNull();
@@ -876,6 +893,7 @@ describe("project config form helpers", () => {
         gatePolicy: "full_auto",
         maxReviewCycles: 1,
         scalingMode: "auto",
+        planFlow: "staged",
         maxAutoConcurrency: 8,
         autoCreateWorktree: true,
         agentPermissionMode: "guarded",
@@ -907,6 +925,7 @@ describe("project config form helpers", () => {
     expect(form.specMode).toBe("off");
     expect(form.gatePolicy).toBe("full_auto");
     expect(form.scalingMode).toBe("auto");
+    expect(form.planFlow).toBe("staged");
     expect(form.autoCreateWorktree).toBe(true);
     expect(form.agentPermissionMode).toBe("guarded");
     expect(form.deliveryMode).toBe("branch");
@@ -929,6 +948,7 @@ describe("project config form helpers", () => {
       gatePolicy: "full_auto",
       maxReviewCycles: 1,
       scalingMode: "auto",
+      planFlow: "staged",
       maxAutoConcurrency: 8,
       autoCreateWorktree: true,
       autoApprovePermissions: true,

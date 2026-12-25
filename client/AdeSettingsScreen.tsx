@@ -23,6 +23,9 @@ import { spacing } from "./lib/ui-tokens";
 import {
   type DocLimitErrors,
   graphifyPathMappingsToText,
+  PLAN_FLOW_LABEL,
+  PLAN_FLOW_OPTIONS,
+  planFlowHint,
   parseGraphifyPathMappingsText,
   validateAllDocLimits,
   validateDocLimitField,
@@ -418,6 +421,11 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             <StatusBadge
               label={draft.specMode === "embedded" ? "Đặc tả nhúng" : "Đặc tả tắt"}
               tone={draft.specMode === "embedded" ? "accent" : "neutral"}
+              theme={theme}
+            />
+            <StatusBadge
+              label={draft.defaultPlanFlow === "staged" ? "Kế hoạch theo chặng" : "Kế hoạch một khối"}
+              tone={draft.defaultPlanFlow === "staged" ? "accent" : "neutral"}
               theme={theme}
             />
           </OverviewRow>
@@ -893,6 +901,17 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
             ]}
             onValueChange={(val) => {
               const next = { ...draft, specMode: val as AdeSettings["specMode"] };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+          <SettingsSelect
+            label={PLAN_FLOW_LABEL}
+            hint={planFlowHint(draft.defaultPlanFlow, draft.specMode)}
+            value={draft.defaultPlanFlow}
+            options={PLAN_FLOW_OPTIONS}
+            onValueChange={(val) => {
+              const next = { ...draft, defaultPlanFlow: val as AdeSettings["defaultPlanFlow"] };
               setDraft(next);
               void saveAll(next);
             }}

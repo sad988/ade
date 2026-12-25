@@ -3,13 +3,30 @@ import {
   firstExecutionTarget,
   isExecutionTarget,
   type MemoryRunConfig,
+  type PlanFlow,
   type ProjectTargetInput,
   type RunStatus,
   type SpecDocument,
+  type SpecMode,
   type SpecSeed,
   type WorkspaceTargetInput,
 } from "../../shared/contracts";
 import { adeSettingsSchema } from "../../shared/settings";
+
+export const PLAN_FLOW_LABEL = "Luồng phản biện kế hoạch";
+export const PLAN_FLOW_OPTIONS: { value: PlanFlow; label: string }[] = [
+  { value: "classic", label: "Một khối (mặc định)" },
+  { value: "staged", label: "Theo chặng" },
+];
+const PLAN_FLOW_HINT =
+  "Theo chặng: khoá yêu cầu trước, rồi phản biện tính chất AnTT và chia task cùng lúc.";
+
+/** Hint under the plan flow choice; says so when the staged flow cannot run without a spec. */
+export function planFlowHint(planFlow: PlanFlow | "", specMode: SpecMode | ""): string {
+  return planFlow === "staged" && specMode === "off"
+    ? `${PLAN_FLOW_HINT} Đặc tả đang tắt: "Theo chặng" cần đặc tả nên sẽ chạy như "Một khối".`
+    : PLAN_FLOW_HINT;
+}
 
 /** Returns true when a run is in a terminal state eligible for edit/rerun. */
 export function isTerminalRunStatus(status: RunStatus): boolean {

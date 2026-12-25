@@ -82,6 +82,83 @@ xoá danh sách cũ nhưng đưa cho Critic xem lại, và ghi log góp ý nào 
 
 Task `formal` không nhận góp ý nhỏ. Góp ý trùng nội dung chỉ hiện một lần.
 
+## Phản biện theo chặng
+
+Đặt `planFlow` là `staged` để phản biện từng phần của kế hoạch thay vì cả khối. Mặc
+định là `classic`, tức luồng mô tả ở trên. Thứ tự ưu tiên: job, template, cấu hình
+dự án (`execution.planFlow`), rồi cài đặt chung (`defaultPlanFlow`).
+
+1. **Yêu cầu** (`requirements`): spec gồm mục tiêu, phạm vi, ràng buộc, `REQ-*` và
+   tiêu chí nghiệm thu. Đồng thuận thì khoá.
+2. **Tính chất AnTT** (`formal`) và **chia task** (`tasks`): chạy cùng lúc trên yêu cầu
+   đã khoá, mỗi phần có agent, vòng phản biện và khoá riêng.
+3. **Kiểm tra chéo** (`cross_check`): kiểm bằng code, rồi một lượt Critic trên toàn bộ
+   kế hoạch.
+4. Cổng duyệt kế hoạch như luồng `classic`.
+
+### Khoá và số vòng
+
+- Mỗi lượt chỉ được sửa phần của mình. Lượt sửa sang phần khác bị coi là không hợp lệ.
+- `maxDebateRounds` tính riêng cho từng phần, và tính lại từ đầu mỗi lần phần đó được mở.
+- Hết vòng mà còn góp ý `blocking` thì Synthesizer chốt riêng phần đó; góp ý còn lại
+  được đưa ra cổng duyệt.
+- Critic nhận mọi điểm mà lượt sửa phải giải quyết, kể cả góp ý của người dùng và lý do
+  mở lại. Lượt sửa không dùng được thì phần đó không được khoá, vòng sau làm lại.
+- Synthesizer trả lời không hợp lệ thì ADE giữ bản nháp hợp lệ gần nhất. Yêu cầu hoặc
+  task chưa có bản nháp hợp lệ nào thì run thất bại; riêng tính chất AnTT thì để trống
+  và ghi rõ ở cổng duyệt.
+
+### Mở lại yêu cầu
+
+Yêu cầu đã khoá được mở lại khi phần sau gửi `<ade_reopen>`, khi kiểm tra chéo thấy yêu
+cầu sai, hoặc khi người dùng yêu cầu sửa ở cổng:
+
+```
+<ade_reopen>{"requirementIds":["REQ-2"],"reason":"Thiếu giới hạn số lần thử"}</ade_reopen>
+```
+
+- ADE chờ phần chạy song song xong lượt hiện tại rồi tạm dừng nó, sửa và khoá lại yêu cầu.
+- Chỉ task và tính chất liên kết với REQ đã đổi phải làm lại; phần khác giữ nguyên.
+- Không xác định được REQ liên quan, hoặc có REQ không tồn tại, thì mở lại toàn bộ task và tính chất.
+- Mỗi run được tự động mở lại yêu cầu tối đa 1 lần, và tự động sửa task hoặc tính chất
+  sau kiểm tra chéo tối đa 1 lần. Quá giới hạn thì vấn đề ra cổng duyệt, ghi rõ là chưa
+  giải quyết. Người dùng mở lại không giới hạn và không làm mới hai giới hạn này.
+
+### Kiểm tra chéo bằng code
+
+- Mọi `REQ-*` có ít nhất một task, và mọi `requirementIds` đều tồn tại.
+- Mọi tính chất trỏ tới REQ có thật.
+- `targetCwd` hợp lệ và không phải thư mục `docs_only`.
+- `dependsOn` trỏ đúng task và không tạo vòng.
+
+Lỗi là góp ý `blocking` của đúng phần gây ra, và được kiểm ngay trong các vòng của phần
+đó. Lượt Critic sau cùng tìm mâu thuẫn mà code không thấy, ví dụ tính chất AnTT chưa
+theo kịp yêu cầu.
+
+### Restart, huỷ và các chế độ tắt
+
+- **Restart**: phần đã khoá không chạy lại. Phần dang dở chạy lại vòng hiện tại từ bản
+  nháp đã lưu.
+- **Huỷ run, hoặc một phần bị lỗi**: ADE dừng lượt của phần còn lại và chờ nó dừng hẳn
+  rồi mới kết thúc.
+- **Kiểm chứng AnTT tắt**: bỏ phần `formal`, các phần khác chạy bình thường.
+- **`specMode: off`**: dùng luồng `classic` và ghi log lý do, vì không có spec để khoá.
+
+### Dữ liệu trên run
+
+| Trường | Ý nghĩa |
+|---|---|
+| `planStages.pieces` | Trạng thái, số vòng, phiên bản khoá, bên chốt và góp ý còn mở của từng phần |
+| `planStages.draftText` | Toàn bộ kế hoạch hiện tại, lưu sau mỗi thay đổi được nhận |
+| `planStages.requestedReopens` | Đề nghị mở lại đã nhận, chờ phần chạy song song xong lượt |
+| `planStages.pendingReopen` | Lần mở lại chưa làm xong |
+| `planStages.autoReopens`, `crossRepairs` | Số lần tự động mở lại và tự động sửa đã dùng |
+| `planStages.unresolved` | Vấn đề chưa giải quyết, đưa ra cổng duyệt |
+| `debateMessages[].piece` | Phần mà tin nhắn phản biện thuộc về |
+
+Trạng thái của phần: `pending` (chờ), `drafting` (đang soạn), `reviewing` (đang phản
+biện), `revising` (đang sửa), `locked` (đã khoá), `needs_reopen` (cần mở lại).
+
 ## Đo thời gian
 
 Các mốc nằm ở `run.timings`, đều tuỳ chọn nên run cũ vẫn đọc được. Mốc `...At` là
@@ -91,6 +168,7 @@ chuỗi ISO, thời lượng `...Ms` là mili giây.
 |---|---|
 | `debateStartedAt`, `debateFinishedAt`, `debateMs` | Pha phản biện |
 | `proposerMs`, `criticMs`, `synthesizerMs` | Tổng thời gian các lượt của từng vai |
+| `pieceMs` | Thời gian từng phần khi phản biện theo chặng. `formal` và `tasks` chạy chồng nhau nên không cộng các số này; tổng thật là `debateMs` |
 | `planGateRequestedAt`, `planGateResolvedAt`, `planGateWaitMs` | Chờ duyệt kế hoạch |
 | `proofStartedAt`, `proofFinishedAt`, `proofWaitMs` | Từ lúc task chứng minh AnTT bắt đầu đến lúc xong |
 | `firstCodeStartedAt`, `startToFirstCodeMs` | Executor code đầu tiên, tính từ `startedAt` của run (không có thì `createdAt`) |

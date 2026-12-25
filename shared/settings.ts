@@ -83,6 +83,8 @@ export const adeSettingsSchema = z.object({
   agentPermissionMode: z.enum(["autonomous", "guarded", "provider_default"]).default("autonomous"),
   autoApprovePermissions: z.boolean().default(true),
   specMode: z.enum(["embedded", "off"]).default("embedded"),
+  /** Plan debate flow (ade-config v11): the whole plan at once, or part by part with locks. */
+  defaultPlanFlow: z.enum(["classic", "staged"]).default("classic"),
   // Formal verification (AnTT, model-level proofs). Off by default.
   verificationMode: z.enum(["off", "antt"]).default("off"),
   anttBinaryPath: z.string().default("antt"),
@@ -182,7 +184,7 @@ export type AdeSettings = z.infer<typeof adeSettingsSchema>;
 export const adeSettings = defineSettings({
   id: "ade-config",
   scope: "host",
-  version: 10,
+  version: 11,
   schema: adeSettingsSchema,
   migrate: (values, fromVersion) => {
     const raw = values && typeof values === "object" ? { ...(values as Record<string, unknown>) } : {};
@@ -204,6 +206,7 @@ export const adeSettings = defineSettings({
     if (fromVersion < 10 && typeof raw.graphifyUrl === "string") {
       raw.graphifyUrl = normalizeGraphifyUrl(raw.graphifyUrl);
     }
+    // v11 adds defaultPlanFlow; the schema default "classic" keeps the previous behaviour.
     return adeSettingsSchema.parse(raw);
   },
 });

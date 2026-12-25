@@ -12,6 +12,8 @@ import {
   firstExecutionTarget,
   isUnstartedQueuedRun,
   type LoopPingResult,
+  type PlanPieceId,
+  type PlanReopen,
   type QueueState,
   RUN_PRIORITY_DEFAULT,
   isExecutionTarget,
@@ -55,6 +57,7 @@ import {
   buildReviewerPrompt,
   buildSynthesizerPrompt,
   capSpecMarkdown,
+  extractSpecRequirementIds,
   MAX_PROMPT_SPEC_CHARS,
   parseCritiqueOutput,
   parseProposalOutput,
@@ -143,12 +146,15 @@ import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/a
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
 import { minorConcernsGateSection, minorConcernsPromptSection } from "./engine/minor-concerns";
+import { humanReopenFromNote } from "./engine/plan-pieces";
 import { mergeRunConfig, readSettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
 import { RunDelivery } from "./engine/run-delivery";
 import { RunDependencies } from "./engine/run-dependencies";
 import { makeId, runShortId } from "./engine/run-ids";
 import { addDebateTurn, markDebate, markFirstCode, markPlanGate, markProof } from "./engine/run-timings";
 import { RunWorkspaces } from "./engine/run-workspaces";
+import { runStagedDebate, type StagedTurn } from "./engine/staged-debate";
+import { PIECE_LABELS } from "./engine/staged-part";
 
 const execFileAsync = promisify(execFile);
 const PROVIDER_RESOLVE_ATTEMPTS = 4;
@@ -237,6 +243,44 @@ interface DebateState {
   latestCriticFeedback: string;
   /** The Synthesizer replaced the plan, so the live Proposer has not seen the text it must patch. */
   planUnseenByProposer?: boolean;
+  /** Agents of the staged flow by `role:agentKey`, reused across parts and plan revisions. */
+  stagedSlots: Map<string, StagedSlot>;
+}
+
+interface StagedSlot {
+  agent: PaseoAgentHandle;
+  providerModel: string;
+  /** This agent finished at least one turn. */
+  used: boolean;
+}
+
+interface PlanPassInput {
+  runId: string;
+  launches: RoleLaunches;
+  memory: ResolvedMemoryConfig;
+  state: DebateState;
+  humanFeedbackNote: string | undefined;
+  signal: AbortSignal;
+  specMode: "embedded" | "off";
+}
+
+const STAGED_ROLES = {
+  proposer: { label: "Proposer", postKind: "proposal", working: "đang soạn" },
+  critic: { label: "Critic", postKind: "critique", working: "đang phản biện" },
+  synthesizer: { label: "Synthesizer", postKind: "synthesis", working: "đang chốt" },
+} as const;
+
+/** Specs are the backbone of the staged flow, so it needs specMode on. */
+const usesStagedFlow = (run: AdeRun, specMode: "embedded" | "off"): boolean =>
+  run.config.planFlow === "staged" && specMode !== "off";
+
+function unresolvedGateSection(unresolved: readonly string[] | undefined): string {
+  if (!unresolved?.length) return "";
+  return [
+    "## Vấn đề chưa giải quyết",
+    "⚠ Các vấn đề sau vẫn còn mở khi hết lượt phản biện. Hãy xem kỹ trước khi duyệt.",
+    ...unresolved.map((item) => `- ${item.replace(/\s+/g, " ").trim()}`),
+  ].join("\n");
 }
 
 const isReadableProposal = (text: string): boolean => text.trim().length > 0 && readProposalDoc(text) !== null;
@@ -252,6 +296,7 @@ function debateStateFromHistory(run: AdeRun): DebateState {
   return {
     latestProposalText: plan?.mergedProposalText ?? plan?.fullText ?? "",
     latestCriticFeedback: completed.find((m) => m.role === "critic")?.fullText ?? "",
+    stagedSlots: new Map(),
   };
 }
 
@@ -689,6 +734,9 @@ export class AdeDebateEngine {
     }
 
     const now = new Date().toISOString();
+    // A staged debate continues from its locked parts; a classic one starts over.
+    const keepStages =
+      point === "start" && Boolean(run.planStages) && usesStagedFlow(run, run.config.specMode ?? "embedded");
     this.store.mutate(runId, (r) => {
       for (const m of r.debateMessages) {
         if (m.status === "running") {
@@ -706,7 +754,10 @@ export class AdeDebateEngine {
       }
       if (point === "start" && r.status !== "queued") {
         // Restart the plan phase cleanly (debate turns are cheap compared with execution).
-        r.currentRound = 0;
+        if (!keepStages) {
+          r.currentRound = 0;
+          delete r.planStages;
+        }
         r.consensusReached = false;
         r.tasksPlan = [];
         r.agreedPlanSummary = "";
@@ -727,7 +778,8 @@ export class AdeDebateEngine {
           }
         }
       }
-      if (point === "start" && r.activeRevision?.kind === "plan") {
+      // With kept stages the staged pass turns the request into a reopening itself.
+      if (point === "start" && !keepStages && r.activeRevision?.kind === "plan") {
         // The restarted debate gets the interrupted plan-revision request as a human forum reply
         // (injected once into the next proposer turn).
         r.forum.posts.push({
@@ -1048,6 +1100,7 @@ export class AdeDebateEngine {
         ? { maxConcurrentTasks: s.defaultMaxConcurrentTasks }
         : {}),
       scalingMode: s?.defaultScalingMode ?? "auto",
+      planFlow: s?.defaultPlanFlow ?? "classic",
       maxAutoConcurrency: s?.defaultMaxAutoConcurrency ?? 6,
       specMode: s?.specMode ?? "embedded",
       agentPermissionMode: s?.agentPermissionMode ?? "autonomous",
@@ -1375,7 +1428,8 @@ export class AdeDebateEngine {
       }
       return value;
     } catch (error) {
-      if (created) {
+      // A stopped engine must not write late: the next instance owns the stored run.
+      if (created && !this.disposing) {
         const msg = error instanceof Error ? error.message : String(error);
         this.store.updateForumPost(runId, created.id, {
           status: "failed",
@@ -1551,6 +1605,7 @@ export class AdeDebateEngine {
             this.store.appendLog(runId, "warn", note);
             continue;
           } catch (swapError) {
+            if (opts.signal.aborted) throw swapError;
             // The swap itself failed (e.g. agent creation): skip this candidate and
             // let the next quota failure try another model within the same budget.
             unavailablePicks.add(pick.option.id);
@@ -2066,7 +2121,7 @@ export class AdeDebateEngine {
         let humanFeedbackNote: string | undefined;
         const debateState: DebateState = skipDebate
           ? debateStateFromHistory(initialRun)
-          : { latestProposalText: "", latestCriticFeedback: "" };
+          : { latestProposalText: "", latestCriticFeedback: "", stagedSlots: new Map() };
 
         for (;;) {
           let resumeGate: ApprovalGate | null = null;
@@ -2075,19 +2130,34 @@ export class AdeDebateEngine {
             resumeGate = this.store.get(runId)?.pendingGate ?? null;
             skipDebate = false;
           } else {
+            const staged = this.choosePlanFlow(runId, effectiveSpecMode) === "staged";
             this.store.mutate(runId, (r) => markDebate(r, "started", new Date().toISOString()));
             try {
-              planWarning = await this.runDebateLoop(
-                runId,
-                launches,
-                memoryCfg,
-                debateState,
-                humanFeedbackNote,
-                signal,
-                effectiveSpecMode,
-              );
+              if (staged) {
+                await this.runStagedPass({
+                  runId,
+                  launches,
+                  memory: memoryCfg,
+                  state: debateState,
+                  humanFeedbackNote,
+                  signal,
+                  specMode: effectiveSpecMode,
+                });
+              } else {
+                planWarning = await this.runDebateLoop(
+                  runId,
+                  launches,
+                  memoryCfg,
+                  debateState,
+                  humanFeedbackNote,
+                  signal,
+                  effectiveSpecMode,
+                );
+              }
             } finally {
-              this.store.mutate(runId, (r) => markDebate(r, "finished", new Date().toISOString()));
+              if (!staged || !this.disposing) {
+                this.store.mutate(runId, (r) => markDebate(r, "finished", new Date().toISOString()));
+              }
             }
             this.store.mutate(runId, (r) => {
               delete r.activeRevision;
@@ -2104,6 +2174,7 @@ export class AdeDebateEngine {
           }
 
           const planBaseSummary = [
+            unresolvedGateSection(currentRun.planStages?.unresolved),
             currentRun.agreedPlanSummary || `Plan with ${currentRun.tasksPlan.length} task(s) ready.`,
             planWarning ? `⚠ ${planWarning}` : "",
           ]
@@ -4255,17 +4326,372 @@ export class AdeDebateEngine {
       });
     }
 
-    for (const warning of finalWarnings) {
+    await this.finalizePlan({
+      runId,
+      launches,
+      memory,
+      signal,
+      specMode: effectiveSpecMode,
+      formalOn,
+      consensus,
+      summary: finalSummary,
+      tasks: finalTasks,
+      spec: finalParsedSpec,
+      formalProperties: finalFormalProperties,
+      warnings: finalWarnings,
+    });
+    return planWarning;
+  }
+
+  /** Flow of the next debate pass; drops staged progress a classic pass would leave stale. */
+  private choosePlanFlow(runId: string, specMode: "embedded" | "off"): "classic" | "staged" {
+    const run = this.store.get(runId);
+    if (!run) return "classic";
+    if (usesStagedFlow(run, specMode)) return "staged";
+    if (run.config.planFlow === "staged") {
+      this.store.appendLog(
+        runId,
+        "warn",
+        "Đặc tả đang tắt (specMode off) nên không thể phản biện theo từng phần; lượt chạy này dùng luồng cổ điển (classic).",
+      );
+    }
+    if (run.planStages) {
+      this.store.mutate(runId, (r) => {
+        delete r.planStages;
+      });
+    }
+    return "classic";
+  }
+
+  /** One pass of the staged debate: every unfinished or reopened part, then the shared final step. */
+  private async runStagedPass(pass: PlanPassInput): Promise<void> {
+    const { runId, signal } = pass;
+    this.ensureBaseThreads(runId);
+    const run = this.store.get(runId);
+    if (!run) return;
+    const formalOn = run.config.verification?.mode === "antt";
+    // After a restart the request of a revision that had not begun is only in `activeRevision`.
+    const note = pass.humanFeedbackNote ?? (run.activeRevision?.kind === "plan" ? run.activeRevision.note : undefined);
+
+    let humanReopen: PlanReopen | undefined;
+    if (note !== undefined && run.planStages) {
+      humanReopen = humanReopenFromNote(note);
+    } else if (note !== undefined) {
+      // No saved parts to reopen: debate from scratch, with the note as a human reply for the first draft.
+      this.store.appendLog(runId, "warn", "Không còn dữ liệu từng phần của kế hoạch; phản biện lại từ đầu kèm góp ý của bạn.");
+      this.store.addForumPost(runId, {
+        threadId: DEBATE_THREAD_ID,
+        authorRole: "human",
+        agentId: null,
+        kind: "reply",
+        summary: summarizeForForum(note),
+        body: note,
+      });
+    }
+
+    this.store.mutate(runId, (r) => {
+      r.status = "debating";
+      r.consensusReached = false;
+      delete r.minorConcerns;
+    });
+
+    const lastPostIds = new Map<PlanPieceId, string>();
+    const debate = runStagedDebate(
+      {
+        getRun: () => {
+          const current = this.store.get(runId);
+          if (!current) throw new Error("Run was deleted.");
+          return current;
+        },
+        // A stopped engine must not write late: the next instance owns the stored run.
+        mutate: (fn) => {
+          if (!this.disposing) this.store.mutate(runId, fn);
+        },
+        log: (level, message) => {
+          if (!this.disposing) this.store.appendLog(runId, level, message);
+        },
+        now: () => new Date().toISOString(),
+        takeHumanReplies: () => formatHumanReplies(this.store.takeUnconsumedHumanPosts(runId, DEBATE_THREAD_ID)),
+        runTurn: (turn, turnSignal) => this.runStagedTurn(pass, turn, turnSignal, lastPostIds),
+      },
+      {
+        formal: formalOn,
+        specSeed: run.spec?.markdown.trim() ? { title: run.spec.title, markdown: run.spec.markdown } : null,
+        ...(humanReopen ? { humanReopen } : {}),
+        signal,
+      },
+    );
+    // The call above saved the note as `pendingReopen` (or it is a forum reply) before its first
+    // await, so a restart from here on must not apply it a second time.
+    this.store.mutate(runId, (r) => {
+      delete r.activeRevision;
+    });
+    const result = await debate;
+    if (signal.aborted) throw new Error("Run canceled.");
+
+    this.store.mutate(runId, (r) => {
+      if (r.planStages) r.planStages.unresolved = result.unresolved;
+      if (result.minorConcerns.length > 0) r.minorConcerns = result.minorConcerns;
+      else delete r.minorConcerns;
+    });
+    if (result.unresolved.length > 0) {
+      this.store.appendLog(runId, "warn", `Kế hoạch còn ${result.unresolved.length} vấn đề chưa giải quyết: ${result.unresolved.join("; ")}`);
+    }
+
+    const parsed = parseProposalOutput(
+      result.planText,
+      run.targets,
+      run.config.autoCreateWorktree,
+      run.id.replace(/[^a-zA-Z0-9-]/g, "").slice(0, 14),
+      { specMode: pass.specMode, formal: formalOn },
+    );
+    await this.finalizePlan({ ...pass, ...parsed, formalOn, consensus: result.consensus });
+  }
+
+  /** One agent turn of the staged debate. On any failure the agent is archived, which stops its turn. */
+  private async runStagedTurn(
+    pass: PlanPassInput,
+    turn: StagedTurn,
+    signal: AbortSignal,
+    lastPostIds: Map<PlanPieceId, string>,
+  ): Promise<void> {
+    const { runId, launches, memory, state } = pass;
+    if (signal.aborted) throw new Error("Run canceled.");
+    const run = this.store.get(runId);
+    if (!run) throw new Error("Run was deleted.");
+    const { role, agentKey, round } = turn;
+    const { label, postKind, working } = STAGED_ROLES[role];
+    const piece = PIECE_LABELS[turn.piece];
+    const heading = `${piece} · Vòng ${round}`;
+    const slotKey = `${role}:${agentKey}`;
+    const workspace = this.paseo.workspaces.ref(
+      run.debateWorkspaceId ??
+        run.primaryWorkspaceId ??
+        firstExecutionTarget(run.targets)?.workspaceId ??
+        run.targets[0]!.workspaceId,
+    );
+
+    // The "formal" agents keep their own quota override, so a swap there never moves the main agents.
+    const overrideKeyOf = (r: StagedTurn["role"]) => (agentKey === "main" ? r : `${r}:${agentKey}`);
+    const launchOf = (r: StagedTurn["role"]) => {
+      const own = overrideKeyOf(r);
+      // Without a mode picked in this process (restart), follow the role's own launch.
+      return this.effectiveLaunch(runId, launches, r, this.overrideLaunches.get(runId)?.has(own) ? own : r);
+    };
+
+    /** Agents this turn may have left working. */
+    let live = new Set<PaseoAgentHandle>();
+    const creating = new Set<Promise<PaseoAgentHandle>>();
+    const createAgent = async (providerModel: string, modeId: string | undefined): Promise<PaseoAgentHandle> => {
+      // A quota swap can get here after the turn was already stopped.
+      if (signal.aborted) throw new Error("Run canceled.");
+      const extras = this.memoryAgentExtras(runId, role, memory);
+      const pending = workspace.agents.create({
+        config: {
+          provider: providerModel,
+          ...(modeId ? { modeId } : {}),
+          ...(extras.mcpServers ? { mcpServers: extras.mcpServers } : {}),
+        },
+        title: `[ADE Debate] ${label} — ${piece} — ${run.title.slice(0, 32)}`,
+        labels: extras.labels,
+      });
+      creating.add(pending);
+      try {
+        const agent = await pending;
+        live.add(agent);
+        if (signal.aborted) throw new Error("Run canceled.");
+        return agent;
+      } finally {
+        creating.delete(pending);
+      }
+    };
+    const stopAgents = async () => {
+      state.stagedSlots.delete(slotKey);
+      // An agent still being created exists as soon as the call returns, so wait for it.
+      for (const created of await Promise.allSettled(creating)) {
+        if (created.status === "fulfilled") live.add(created.value);
+      }
+      await Promise.all([...live].map((agent) => this.stopStagedAgent(runId, agent, heading)));
+    };
+
+    let slot = state.stagedSlots.get(slotKey);
+    if (!slot) {
+      const launch = launchOf(role);
+      try {
+        slot = { agent: await createAgent(launch.providerModel, launch.modeId), providerModel: launch.providerModel, used: false };
+      } catch (error) {
+        await stopAgents();
+        throw error;
+      }
+      state.stagedSlots.set(slotKey, slot);
+    }
+    const active = slot;
+    live.add(active.agent);
+
+    const messageId = makeId("msg");
+    const postId = makeId("post");
+    const updateMessage = (fn: (message: DebateMessage, r: AdeRun) => void) => {
+      if (this.disposing) return;
+      this.store.mutate(runId, (r) => {
+        const message = r.debateMessages.find((m) => m.id === messageId);
+        if (message) fn(message, r);
+      });
+    };
+    this.store.mutate(runId, (r) => {
+      r.debateMessages.push({
+        id: messageId,
+        round,
+        role,
+        piece: turn.piece,
+        agentId: active.agent.id,
+        provider: active.providerModel,
+        title: `${heading} — ${label}`,
+        status: "running",
+        summary: `${piece}: ${working}…`,
+        fullText: "",
+        createdAt: new Date().toISOString(),
+      });
+    });
+
+    let stopListening = () => {};
+    const aborted = new Promise<never>((_, reject) => {
+      const onAbort = () => reject(new Error("Run canceled."));
+      signal.addEventListener("abort", onAbort, { once: true });
+      stopListening = () => signal.removeEventListener("abort", onAbort);
+    });
+    aborted.catch(() => {});
+    const ask = async (prompt: string, handoffContext: () => string): Promise<string> => {
+      const reply = this.runRoleTurnWithFallback(runId, active, {
+        role,
+        overrideKey: overrideKeyOf(role),
+        counterpartProvider: () => this.providerPart(launchOf(role === "critic" ? "proposer" : "critic").providerModel),
+        workspace,
+        forumThreadId: DEBATE_THREAD_ID,
+        handoffContext,
+        recreate: createAgent,
+        signal,
+        prompt,
+        onPermissionPause: () =>
+          this.store.appendLog(runId, "warn", `${heading}: ${label} đang chờ cấp quyền trong Paseo.`),
+        onRetry: (attempt, maxAttempts, err) =>
+          this.store.appendLog(
+            runId,
+            "warn",
+            `${heading}: lượt của ${label} bị lỗi (lần ${attempt}/${maxAttempts}): ${err}. Đang thử lại...`,
+          ),
+        onAgentChange: (agent, providerModel) => {
+          live = new Set([agent]);
+          this.store.updateForumPost(runId, postId, { agentId: agent.id, provider: providerModel });
+          updateMessage((message) => {
+            message.agentId = agent.id;
+            message.provider = providerModel;
+          });
+        },
+      });
+      const { text } = await Promise.race([reply, aborted]);
+      if (signal.aborted) throw new Error("Run canceled.");
+      return text;
+    };
+
+    const parentId = lastPostIds.get(turn.piece);
+    lastPostIds.set(turn.piece, postId);
+    try {
+      const { raw, outcome } = await this.forumTurn(
+        runId,
+        {
+          id: postId,
+          threadId: DEBATE_THREAD_ID,
+          ...(parentId ? { parentId } : {}),
+          authorRole: role,
+          agentId: active.agent.id,
+          provider: active.providerModel,
+          kind: postKind,
+          summary: `${heading}: ${working}…`,
+        },
+        async () => {
+          try {
+            let text = await ask(turn.prompt(!active.used), turn.handoff);
+            active.used = true;
+            let result = turn.interpret(text, 1);
+            if (result.retryPrompt !== undefined) {
+              const rejected = text;
+              text = await ask(result.retryPrompt, () =>
+                [turn.handoff(), `The reply you intended (ADE could not use it):\n${rejected}`]
+                  .filter((part) => part.trim())
+                  .join("\n\n"),
+              );
+              result = turn.interpret(text, 2);
+            }
+            return { text, value: { raw: text, outcome: result } };
+          } catch (error) {
+            await stopAgents();
+            throw error;
+          }
+        },
+        ({ outcome: result }) => ({
+          summary: `${heading}: ${summarizeForForum(result.summary)}`,
+          verdict: result.verdict,
+        }),
+      );
+      updateMessage((message, r) => {
+        message.agentId = active.agent.id;
+        message.provider = active.providerModel;
+        message.status = "completed";
+        message.verdict = outcome.verdict;
+        message.summary = outcome.summary;
+        message.fullText = raw;
+        if (outcome.mergedProposalText !== undefined) message.mergedProposalText = outcome.mergedProposalText;
+        message.finishedAt = new Date().toISOString();
+        addDebateTurn(r, role, message.createdAt, message.finishedAt);
+      });
+    } catch (error) {
+      updateMessage((message) => {
+        message.status = "failed";
+        message.verdict = "ERROR";
+        message.summary = signal.aborted
+          ? "Đã dừng lượt này."
+          : `Lỗi: ${error instanceof Error ? error.message : String(error)}`;
+        message.finishedAt = new Date().toISOString();
+      });
+      throw error;
+    } finally {
+      stopListening();
+    }
+  }
+
+  /** The SDK has no "interrupt": archiving the agent is what ends a running turn. */
+  private async stopStagedAgent(runId: string, agent: PaseoAgentHandle, heading: string): Promise<void> {
+    const archive = (agent as { archive?: () => Promise<unknown> }).archive;
+    if (typeof archive !== "function") return;
+    try {
+      await archive.call(agent);
+    } catch (error) {
+      if (this.disposing) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.store.appendLog(runId, "warn", `${heading}: không dừng được agent ${agent.id}: ${message}.`);
+    }
+  }
+
+  /** Last step of both debate flows: spec gate, formal plan, then the agreed plan is written to the run. */
+  private async finalizePlan(
+    input: Pick<ReturnType<typeof parseProposalOutput>, "summary" | "tasks" | "spec" | "formalProperties" | "warnings"> &
+      Pick<PlanPassInput, "runId" | "launches" | "memory" | "signal" | "specMode"> & {
+        formalOn: boolean;
+        consensus: boolean;
+      },
+  ): Promise<void> {
+    const { runId, launches, memory, signal, formalOn } = input;
+    for (const warning of input.warnings) {
       this.store.appendLog(runId, "warn", warning);
     }
 
     // AnTT spec gate: a read-only formalizer turns the agreed properties into holed
     // `Spec.antt` statements (signatures + requiredModule) before the plan gate locks them.
-    let gatedProperties = finalFormalProperties;
-    if (formalOn && finalFormalProperties.length > 0) {
+    let gatedProperties = input.formalProperties;
+    if (formalOn && input.formalProperties.length > 0) {
       const gated = await this.runFormalSpecGate({
         runId,
-        properties: finalFormalProperties,
+        properties: input.formalProperties,
         launches,
         memory,
         signal,
@@ -4278,21 +4704,21 @@ export class AdeDebateEngine {
       });
     }
 
-    const formalPlan = formalOn ? await this.planFormal(runId, finalTasks, gatedProperties) : null;
+    const formalPlan = formalOn ? await this.planFormal(runId, input.tasks, gatedProperties) : null;
 
     let persistedSpecInfo: { title: string; version: number; length: number } | null = null;
     this.store.mutate(runId, (r) => {
-      r.consensusReached = consensus;
-      r.agreedPlanSummary = finalSummary;
-      r.tasksPlan = formalPlan ? formalPlan.tasks : finalTasks;
+      r.consensusReached = input.consensus;
+      r.agreedPlanSummary = input.summary;
+      r.tasksPlan = formalPlan ? formalPlan.tasks : input.tasks;
       r.formal = formalPlan ? formalPlan.state : null;
-      if (effectiveSpecMode !== "off" && finalParsedSpec) {
+      if (input.specMode !== "off" && input.spec) {
         const now = new Date().toISOString();
         const hadExistingSpec = Boolean(r.spec);
         r.spec = {
           id: r.spec?.id ?? makeId("spec"),
-          title: finalParsedSpec.title || r.spec?.title || `${r.title} Spec`,
-          markdown: finalParsedSpec.markdown,
+          title: input.spec.title || r.spec?.title || `${r.title} Spec`,
+          markdown: input.spec.markdown,
           status: "ready",
           version: r.spec ? r.spec.version + 1 : 1,
           updatedAt: now,
@@ -4313,7 +4739,6 @@ export class AdeDebateEngine {
         `Persisted specification "${info.title}" (v${info.version}, ${info.length} chars).`,
       );
     }
-    return planWarning;
   }
 
   private async runWorkspaceExecutions(

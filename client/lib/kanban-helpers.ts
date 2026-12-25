@@ -426,6 +426,8 @@ export function summarizeProjectPrefs(pref: ProjectPrefs | null | undefined): st
   }
   if (pref.debate?.specMode === "off") debateBits.push("không tạo đặc tả");
   else if (pref.debate?.specMode === "embedded") debateBits.push("có đặc tả");
+  if (pref.execution?.planFlow === "staged") debateBits.push("kế hoạch theo chặng");
+  else if (pref.execution?.planFlow === "classic") debateBits.push("kế hoạch một khối");
   if (debateBits.length > 0) lines.push(`Tranh luận: ${debateBits.join(", ")}`);
 
   const exec = describeConcurrency(pref.execution);

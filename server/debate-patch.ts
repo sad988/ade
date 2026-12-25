@@ -20,13 +20,13 @@ export type ProposalTurn =
   | { kind: "full" | "patch"; text: string; doc: ProposalDoc; changes: ProposalChanges | null }
   | { kind: "invalid"; errors: string[] };
 
-type JsonObject = Record<string, unknown>;
+export type JsonObject = Record<string, unknown>;
 
-function isObject(value: unknown): value is JsonObject {
+export function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isText(value: unknown): value is string {
+export function isText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
@@ -68,7 +68,15 @@ interface ReplyBlocks {
   errors: string[];
 }
 
-function readBlocks(raw: string): ReplyBlocks {
+/** Decides whether a JSON block is a complete reply, and what to call the part it lacks otherwise. */
+export interface FullReplyRule {
+  accepts(value: JsonObject): boolean;
+  missing: string;
+}
+
+const WHOLE_PROPOSAL: FullReplyRule = { accepts: (value) => Array.isArray(value.tasks), missing: "`tasks` array" };
+
+export function readBlocks(raw: string, rule: FullReplyRule = WHOLE_PROPOSAL): ReplyBlocks {
   const blocks: ReplyBlocks = { full: null, patch: null, errors: [] };
   const tags = /<(ade_proposal|ade_plan|ade_patch)>\s*(?:```(?:json)?\s*)?(?=\{)/gi;
   let unterminated = false;
@@ -96,9 +104,9 @@ function readBlocks(raw: string): ReplyBlocks {
     // Inside a cut-off string only an empty object can still parse; it is not a real block.
     if (unterminated && Object.keys(value).length === 0) continue;
     if (tag === "ade_patch") blocks.patch = value;
-    else if (Array.isArray(value.tasks)) blocks.full = value;
+    else if (rule.accepts(value)) blocks.full = value;
     else {
-      blocks.errors.push(`The <${tag}> block has no \`tasks\` array.`);
+      blocks.errors.push(`The <${tag}> block has no ${rule.missing}.`);
       continue;
     }
     truncated = false;
@@ -113,7 +121,7 @@ function readBlocks(raw: string): ReplyBlocks {
     if (end === -1) continue;
     const value = parseObject(raw.slice(fences.lastIndex, end));
     fences.lastIndex = end;
-    if (value && Array.isArray(value.tasks)) blocks.full = value;
+    if (value && rule.accepts(value)) blocks.full = value;
   }
   return blocks;
 }
@@ -200,7 +208,7 @@ function readSpec(obj: JsonObject): ProposalDoc["spec"] {
   return { ...(isText(title) ? { title: title.trim() } : {}), markdown };
 }
 
-function toDoc(obj: JsonObject, raw: string): { doc: ProposalDoc; errors: string[] } {
+export function toDoc(obj: JsonObject, raw: string): { doc: ProposalDoc; errors: string[] } {
   const errors: string[] = [];
   const doc: ProposalDoc = {
     summary: isText(obj.summary) ? obj.summary.trim() : raw.slice(0, 400).trim(),
@@ -242,19 +250,26 @@ interface SpecSection {
   raw: string;
 }
 
+/** Feed lines in order; true for every line of a fenced code block, its fences included. */
+export function createFenceTracker(): (line: string) => boolean {
+  let fence = "";
+  return (line) => {
+    if (!fence) {
+      fence = /^ {0,3}(`{3,}(?!.*`)|~{3,})/.exec(line)?.[1] ?? "";
+      return fence !== "";
+    }
+    const closing = line.trim();
+    if (/^ {0,3}[`~]/.test(line) && closing.length >= fence.length && closing === fence[0]!.repeat(closing.length)) fence = "";
+    return true;
+  };
+}
+
 /** Split at `## ` headings outside fenced code; joining every `raw` gives the input back. */
 function splitSections(markdown: string): SpecSection[] {
   const sections: SpecSection[] = [];
-  let fence = "";
+  const isFenced = createFenceTracker();
   for (const line of markdown.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
-    let heading: string | null = null;
-    if (fence) {
-      const closing = line.trim();
-      if (/^ {0,3}[`~]/.test(line) && closing.length >= fence.length && closing === fence[0]!.repeat(closing.length)) fence = "";
-    } else {
-      fence = /^ {0,3}(`{3,}(?!.*`)|~{3,})/.exec(line)?.[1] ?? "";
-      heading = /^##[ \t]+(.*)/.exec(line)?.[1]?.trim() ?? null;
-    }
+    const heading = isFenced(line) ? null : (/^##[ \t]+(.*)/.exec(line)?.[1]?.trim() ?? null);
     const current = sections.at(-1);
     if (heading !== null || !current) sections.push({ heading, raw: line });
     else current.raw += line;
@@ -421,7 +436,7 @@ function applyUnitOps(kind: UnitKind, base: readonly JsonObject[], ops: readonly
   return units;
 }
 
-function applyPatch(base: ProposalDoc, patch: JsonObject): { doc: ProposalDoc; errors: string[] } {
+export function applyPatch(base: ProposalDoc, patch: JsonObject): { doc: ProposalDoc; errors: string[] } {
   const errors = unknownKeys(patch, ["summary", "spec", "tasks", "formalProperties"], "The patch");
   const list = (value: unknown, name: string): unknown[] => {
     if (value === undefined) return [];
@@ -463,12 +478,25 @@ function applyPatch(base: ProposalDoc, patch: JsonObject): { doc: ProposalDoc; e
 // ---------------------------------------------------------------------------
 
 function validateDoc(doc: ProposalDoc, options: ProposalOptions): string[] {
+  const errors = taskListErrors(doc.tasks, options.formal);
+  if (options.specMode === "embedded") errors.push(...specErrors(doc.spec));
+  if (options.formal) errors.push(...formalPropertyErrors(doc.formalProperties));
+  return errors;
+}
+
+export function specErrors(spec: ProposalDoc["spec"]): string[] {
+  const length = spec?.markdown.trim().length ?? 0;
+  if (length === 0) return ["The proposal needs a `spec` with `markdown`."];
+  return length > MAX_SPEC_MARKDOWN_CHARS ? [`The spec has ${length} characters; the limit is ${MAX_SPEC_MARKDOWN_CHARS}.`] : [];
+}
+
+export function taskListErrors(tasks: readonly JsonObject[], formal: boolean): string[] {
   const errors: string[] = [];
   // ADE drops proposed `kind: "formal"` tasks and inserts its own.
-  const taskIds = new Set(doc.tasks.filter((t) => t.kind !== "formal").map((t) => String(t.id)));
+  const taskIds = new Set(tasks.filter((t) => t.kind !== "formal").map((t) => String(t.id)));
   if (taskIds.size === 0) errors.push("The proposal needs at least one task.");
-  if (options.formal) taskIds.add(FORMAL_TASK_ID);
-  for (const task of doc.tasks) {
+  if (formal) taskIds.add(FORMAL_TASK_ID);
+  for (const task of tasks) {
     if (task.dependsOn === undefined || task.dependsOn === null) continue;
     if (!Array.isArray(task.dependsOn)) {
       errors.push(`Task "${task.id}": \`dependsOn\` must be an array of task ids.`);
@@ -480,19 +508,10 @@ function validateDoc(doc: ProposalDoc, options: ProposalOptions): string[] {
       }
     }
   }
-
-  if (options.specMode === "embedded") {
-    const length = doc.spec?.markdown.trim().length ?? 0;
-    if (length === 0) errors.push("The proposal needs a `spec` with `markdown`.");
-    if (length > MAX_SPEC_MARKDOWN_CHARS) {
-      errors.push(`The spec has ${length} characters; the limit is ${MAX_SPEC_MARKDOWN_CHARS}.`);
-    }
-  }
-  if (options.formal) errors.push(...formalPropertyErrors(doc.formalProperties));
   return errors;
 }
 
-function formalPropertyErrors(properties: readonly JsonObject[]): string[] {
+export function formalPropertyErrors(properties: readonly JsonObject[]): string[] {
   const errors: string[] = [];
   for (const property of properties) {
     if (!isText(property.statement)) errors.push(`Property "${property.id}" needs a \`statement\`.`);
@@ -538,13 +557,13 @@ function docUnits(doc: ProposalDoc): Map<string, string> {
   return units;
 }
 
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, inner: unknown) =>
     isObject(inner) ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : inner,
   );
 }
 
-function allText(value: unknown): string {
+export function allText(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) return value.map(allText).join("\n");
   return isObject(value) ? Object.values(value).map(allText).join("\n") : "";

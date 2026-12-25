@@ -2,6 +2,7 @@ import type {
   AdeRoleName,
   AgentPermissionMode,
   GatePolicy,
+  PlanFlow,
   ProjectPrefs,
   ProjectPrefsSaveInput,
   ProviderOption,
@@ -25,6 +26,7 @@ export interface ProjectConfigFormState {
   specMode: SpecMode | "";
   maxReviewCycles: string;
   scalingMode: "auto" | "fixed" | "";
+  planFlow: PlanFlow | "";
   maxConcurrentTasks: string;
   maxAutoConcurrency: string;
   autoCreateWorktree: boolean;
@@ -63,6 +65,7 @@ export function emptyProjectConfigForm(): ProjectConfigFormState {
     specMode: "",
     maxReviewCycles: "",
     scalingMode: "",
+    planFlow: "",
     maxConcurrentTasks: "",
     maxAutoConcurrency: "",
     autoCreateWorktree: true,
@@ -105,6 +108,7 @@ export function projectConfigFormFromPrefs(pref: ProjectPrefs | null): ProjectCo
   const e = pref.execution;
   if (e?.maxReviewCycles !== undefined) f.maxReviewCycles = String(e.maxReviewCycles);
   f.scalingMode = e?.scalingMode ?? "";
+  f.planFlow = e?.planFlow ?? "";
   if (e?.maxConcurrentTasks !== undefined) f.maxConcurrentTasks = String(e.maxConcurrentTasks);
   if (e?.maxAutoConcurrency !== undefined) f.maxAutoConcurrency = String(e.maxAutoConcurrency);
   if (e?.autoCreateWorktree !== undefined) f.autoCreateWorktree = e.autoCreateWorktree;
@@ -214,6 +218,7 @@ export function projectConfigFormToSaveInput(
     execution: {
       maxReviewCycles: parseConfigInt(form.maxReviewCycles) ?? null,
       scalingMode: clearable(form.scalingMode),
+      planFlow: clearable(form.planFlow),
       maxConcurrentTasks: parseConfigInt(form.maxConcurrentTasks) ?? null,
       maxAutoConcurrency: parseConfigInt(form.maxAutoConcurrency) ?? null,
       autoCreateWorktree: form.autoCreateWorktree,

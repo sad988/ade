@@ -155,7 +155,7 @@ function planGatePassed(run: PipelineRunInput): boolean {
 function planReady(run: PipelineRunInput): boolean {
   return (
     run.tasksPlan.length > 0 ||
-    run.debateMessages.some((m) => m.verdict === "PLAN_READY") ||
+    run.debateMessages.some((m) => m.verdict === "PLAN_READY" && !m.piece) ||
     planGatePassed(run)
   );
 }

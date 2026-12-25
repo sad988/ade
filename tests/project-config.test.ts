@@ -20,6 +20,7 @@ import {
   roleSelectionToProviderId,
   validateRoleModels,
 } from "../server/config-resolver";
+import { mergeRunConfig } from "../server/engine/run-config";
 import { ProjectPrefsStore } from "../server/project-prefs";
 import { gatePolicyConfig, type GatePolicyName } from "../server/scheduler";
 import {
@@ -232,7 +233,7 @@ describe("config-resolver", () => {
     const pref = ProjectPrefsSchema.parse({
       ...BASE_PREF,
       debate: { maxDebateRounds: 4, specMode: "off" },
-      execution: { maxReviewCycles: 1, scalingMode: "fixed", maxConcurrentTasks: 2, maxAutoConcurrency: 4, autoCreateWorktree: false, agentPermissionMode: "guarded" },
+      execution: { maxReviewCycles: 1, scalingMode: "fixed", planFlow: "staged", maxConcurrentTasks: 2, maxAutoConcurrency: 4, autoCreateWorktree: false, agentPermissionMode: "guarded" },
       docScan: { docMaxFiles: 30, docMaxCharsPerFile: 8000, docTotalMaxChars: 40000 },
       memory: { enabled: false, hindsightEnabled: true, hindsightUrl: "http://h/", graphifyEnabled: true, graphifyUrl: "http://g/", scope: "execution_only" },
       models: {
@@ -247,6 +248,7 @@ describe("config-resolver", () => {
       specMode: "off",
       maxReviewCycles: 1,
       scalingMode: "fixed",
+      planFlow: "staged",
       maxConcurrentTasks: 2,
       maxAutoConcurrency: 4,
       autoCreateWorktree: false,
@@ -271,6 +273,36 @@ describe("config-resolver", () => {
     for (const f of ["gatePolicy", "autoApprovePermissions", "autoGuardPermissions", "deliveryMode", "hindsightBankUrl", "hindsightAllowBankInit"]) {
       expect(cfg).not.toHaveProperty(f);
     }
+  });
+
+  it("planFlow: settings < project < template < job, absent stays absent", () => {
+    const base = { planFlow: "classic" } as RunConfig;
+    const project = projectPrefsToRunConfig(
+      ProjectPrefsSchema.parse({ ...BASE_PREF, execution: { planFlow: "staged" } }),
+    );
+    const flow = (layers: Parameters<typeof mergeProjectTemplateJobConfig>[0], from = base) =>
+      mergeRunConfig(from, mergeProjectTemplateJobConfig(layers)).planFlow;
+
+    expect(flow({})).toBe("classic");
+    expect(flow({ project })).toBe("staged");
+    expect(flow({ project, template: { planFlow: "classic" } })).toBe("classic");
+    expect(flow({ project, template: { planFlow: "classic" }, job: { planFlow: "staged" } })).toBe("staged");
+    // A project without the field keeps the global setting.
+    const unset = projectPrefsToRunConfig(ProjectPrefsSchema.parse(BASE_PREF));
+    expect(unset).not.toHaveProperty("planFlow");
+    expect(flow({ project: unset }, { planFlow: "staged" } as RunConfig)).toBe("staged");
+    // Runs created before the field existed do not gain it.
+    expect(mergeRunConfig({} as RunConfig, { maxDebateRounds: 2 })).not.toHaveProperty("planFlow");
+  });
+
+  it("a saved planFlow is cleared with null", async () => {
+    const store = new ProjectPrefsStore(path.join(await makeTmpDir(), "prefs.json"));
+    await store.init();
+    store.save({ ...BASE_PREF, execution: { planFlow: "staged", maxReviewCycles: 1 } });
+    expect(store.save({ projectId: "prj_1", execution: { maxReviewCycles: 2 } }).execution?.planFlow).toBe("staged");
+    const cleared = store.save({ projectId: "prj_1", execution: { planFlow: null } });
+    expect(cleared.execution).toEqual({ maxReviewCycles: 2 });
+    await store.flush();
   });
 
   it("resolveRoleProviderIds: job > template > project > global > auto", () => {

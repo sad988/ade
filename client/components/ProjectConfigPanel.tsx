@@ -26,6 +26,7 @@ import {
   roleSelectionPickerValue,
   type ProjectConfigFormState,
 } from "../lib/project-config-form";
+import { PLAN_FLOW_LABEL, PLAN_FLOW_OPTIONS, planFlowHint } from "../lib/ade-helpers";
 import { projectBankSlugForPath } from "../../shared/project-config";
 import {
   graphifyStatusMeta,
@@ -636,7 +637,7 @@ function ProjectConfigEditor({
       </Panel>
 
       {/* Group 2 — debate loop */}
-      <Panel title="2. Vòng tranh luận" hint="Độ sâu tranh luận Proposer/Critic và chế độ đặc tả." theme={theme}>
+      <Panel title="2. Vòng tranh luận" hint="Độ sâu tranh luận Proposer/Critic, chế độ đặc tả và luồng phản biện." theme={theme}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
           <NumField
             label="Số vòng tranh luận tối đa"
@@ -652,6 +653,14 @@ function ProjectConfigEditor({
               options={SPEC_MODES}
               value={form.specMode || undefined}
               onChange={(v) => set("specMode", v)}
+              theme={theme}
+            />
+          </Field>
+          <Field label={PLAN_FLOW_LABEL} hint={planFlowHint(form.planFlow, form.specMode)} theme={theme}>
+            <ChipRow
+              options={[{ value: "" as const, label: "Theo cài đặt chung" }, ...PLAN_FLOW_OPTIONS]}
+              value={form.planFlow}
+              onChange={(v) => set("planFlow", v)}
               theme={theme}
             />
           </Field>
