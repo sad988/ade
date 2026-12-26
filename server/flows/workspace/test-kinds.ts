@@ -6,7 +6,9 @@ export type SlowTest = "integration" | "e2e";
 const E2E = [
   /^(.*\/)?(playwright|cypress)$/i,
   /(^|:)e2e([-_]?tests?)?(:|$)/i,
-  /(^|\/)e2e([-_]?tests?)?\//i,
+  // Only where a project keeps its tests: a helper script under another `e2e/` can have unit tests of its own.
+  /(^|\/)tests?\/e2e\//i,
+  /^(\.\/)?e2e([-_]?tests?)?\//i,
   /[._]e2e([._](test|spec))?\.\w+$/i,
   /[a-z0-9*]E2E(Tests?)?(\.java)?(#|$)/,
 ];

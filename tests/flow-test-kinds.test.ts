@@ -15,14 +15,14 @@ describe("slowTest", () => {
     expect(slowTest(command.split(" "))).toBe("integration");
   });
 
-  it.each(["npx playwright test", "npm run e2e", "npm run test:e2e", "npx vitest run tests/e2e/a.spec.ts", "src/a.e2e.ts", "npx cypress run"])("sees end-to-end tests in %s", (command) => {
+  it.each(["npx playwright test", "npm run e2e", "npm run test:e2e", "npx vitest run tests/e2e/a.spec.ts", "npx vitest run e2e/a.spec.ts", "src/a.e2e.ts", "npx cypress run"])("sees end-to-end tests in %s", (command) => {
     expect(slowTest(command.split(" "))).toBe("e2e");
   });
 
   it.each([
     "mvn -o -pl core -am test -Dtest={tests} -Dsurefire.failIfNoSpecifiedTests=false", "mvn verify -DskipITs", "mvn install -DskipTests", "mvn test -Dtest=!*IT",
     "npx vitest run {tests}", "npx vitest run --exclude tests/integration", "gradle test -x integrationTest", "npx vue-tsc --noEmit", "node scripts/check.mjs unit",
-    "src/i18n/it/labels.test.ts", "src/payment-integration.test.ts", "src/e2e-encryption/key.test.ts", "EditTest#commit", "src/split.test.ts",
+    "src/i18n/it/labels.test.ts", "src/payment-integration.test.ts", "src/e2e-encryption/key.test.ts", "node --test .artifacts/e2e/orders/stack.test.mjs", "EditTest#commit", "src/split.test.ts",
   ])("lets %s through", (command) => {
     expect(slowTest(command.split(" "))).toBeNull();
   });
