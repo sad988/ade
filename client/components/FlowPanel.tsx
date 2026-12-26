@@ -3,7 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
 import type { AdeRun } from "../../shared/contracts";
-import { FLOW_DIFFICULTY_LABELS, FLOW_PHASE_LABELS, MAX_RETURNS, type FlowState } from "../../shared/flows";
+import { bugLine, FLOW_DIFFICULTY_LABELS, FLOW_PHASE_LABELS, MAX_RETURNS, type FlowState } from "../../shared/flows";
 import { canDirect, clock } from "../lib/direction-helpers";
 import {
   askingFlows,
@@ -136,6 +136,7 @@ function FlowRow({
                 ) : null}
               </>
             ) : null}
+            <List label="Bug của luồng" items={flow.bugs.map(bugLine)} theme={theme} />
             <List label="File" items={contract?.files ?? plan?.files ?? []} theme={theme} />
             <List label="Bạn đã trả lời" items={flow.answers} theme={theme} />
             <List

@@ -10,6 +10,9 @@ Settings schema: v14.
 
 ### Added
 
+- **Every bug that was fixed becomes a test, without anybody typing it in.** A failed contract test, a failed final test, a change the
+  person asks for in the result, and the bug a flow was made to fix are kept as bugs of the flow. The contract must have a unit test for each,
+  or a reason the Critic accepts. The result lists the bugs with their tests.
 - A running job, or one flow of it, can be directed: "Chỉ đạo" in the job view, or `ade.runs.direct`. Every later step reads the direction; flows that go against
   it go back to their debate, and work no flow covers becomes a new flow.
   A direction is carried out at once: ADE stops the step, test run or split it concerns, and runs a final command when asked to.

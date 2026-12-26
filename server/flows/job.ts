@@ -8,7 +8,7 @@ import {
   type WorkspaceTargetInput,
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
-import { DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
+import { bugLine, DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
 import { commitTypeForRun, type ExecFn } from "../continuous-extras";
 import type { AnttConfig } from "../formal";
@@ -469,12 +469,14 @@ function integrationNote(run: AdeRun): string {
 export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
   if (!final) return "";
+  const bugs = run.flows!.flows.flatMap((flow) => flow.bugs.map((bug) => `- ${flow.id} ${bugLine(bug)}`));
   const icon = { passed: "✓", failed: "✗", running: "…", pending: "–" } as const;
   return [
     "## Test cuối",
     final.steps.map(({ name, status }) => `- ${icon[status]} ${name}`).join("\n"),
     integrationNote(run),
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
+    bugs.length > 0 ? `## Bug đã sửa\n${bugs.join("\n")}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");

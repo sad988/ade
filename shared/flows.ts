@@ -76,6 +76,8 @@ export const FlowContractSchema = z.object({
   /** Everything the flow may create, edit or delete, relative to its target. */
   files: z.array(z.string()).min(1),
   tests: z.array(z.object({ selector: z.string().min(1), covers: z.array(z.string()).default([]) })).min(1),
+  /** Bugs of the flow without a test of their own, and why no unit test can have caught them. */
+  untestedBugs: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1) })).default([]),
   /** Why AnTT has nothing to prove here; only when there is no property. */
   noProofReason: z.string().optional(),
 });
@@ -129,6 +131,29 @@ export type Directive = z.infer<typeof DirectiveSchema>;
 
 export const FlowEventSchema = z.object({ at: z.string(), text: z.string() });
 
+/** Something that went wrong in the code of a flow. A test of the contract covers it, so it cannot come back unnoticed. */
+export const FlowBugSchema = z.object({
+  /** `BUG-1`, as the tests of the contract name it in `covers`. */
+  id: z.string(),
+  at: z.string(),
+  text: z.string(),
+  /** Tells the same failure from a new one. */
+  key: z.string(),
+  fixedAt: z.string().optional(),
+  /** The tests that keep it from coming back. */
+  tests: z.array(z.string()).default([]),
+  noTestReason: z.string().optional(),
+});
+export type FlowBug = z.infer<typeof FlowBugSchema>;
+
+/** One line for people: the bug and what guards against it. */
+export function bugLine({ id, text, fixedAt, tests, noTestReason }: FlowBug): string {
+  const line = text.split("\n")[0]!;
+  const short = line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+  const guard = tests.length > 0 ? `test giữ lại: ${tests.join(", ")}` : `chưa có test riêng${noTestReason ? `: ${noTestReason}` : ""}`;
+  return `${id}: ${short} (${fixedAt ? guard : "đang sửa"})`;
+}
+
 export const FlowStateSchema = z.object({
   /** Id of its entry in `run.tasksPlan`. */
   id: z.string(),
@@ -152,6 +177,8 @@ export const FlowStateSchema = z.object({
   concerns: z.array(z.string()).default([]),
   /** Why the flow is back in the debate: test output, a person's note, a clash with another contract. */
   evidence: z.string().optional(),
+  /** Oldest first. */
+  bugs: z.array(FlowBugSchema).default([]),
   question: PersonQuestionSchema.extend({ askedAt: z.string() }).optional(),
   answers: z.array(z.string()).default([]),
   /** Its files hold code that is not committed yet, so nobody else may edit them. */

@@ -10,6 +10,7 @@ const AUTOMATIC_RULES: readonly { label: string; value: string }[] = [
   { label: "Vòng tranh luận", value: `theo độ khó của luồng: ${rounds}` },
   { label: "Số lần sửa lại khi test lỗi", value: `tự làm tiếp khi lỗi thay đổi; hỏi bạn khi cùng một lỗi lặp lại ${MAX_SAME_FAILURES} lần hoặc sau ${MAX_RETURNS} lần sửa` },
   { label: "Test trong luồng", value: "bắt buộc chỉ test contract: AnTT và unit test nhanh; ADE từ chối lệnh IT, E2E" },
+  { label: "Bug vừa sửa", value: "tự thành testcase trong unit test của dự án và được giữ lại, bạn không phải nhập" },
   { label: "Số agent làm cùng lúc", value: `agent phân tích quyết định theo khối lượng, từ 1 đến ${MAX_PARALLEL}` },
   { label: "Duyệt", value: "tự động; chỗ nào không tự quyết được thì tạo câu hỏi cho bạn" },
   { label: "Worktree và quyền", value: "luôn dùng worktree riêng; agent tự chủ, tự duyệt quyền trong phạm vi job" },

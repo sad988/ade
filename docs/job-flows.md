@@ -33,6 +33,23 @@ yêu cầu → phân tích → cắt nhỏ ────────────�
 8. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy và báo tên nhánh cùng mã commit. Chưa đạt, hoặc sửa
    trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy. ADE không push.
 
+## Bug vừa sửa tự thành testcase
+
+Bạn không phải nhập gì. ADE ghi lại bug của từng luồng (`BUG-1`, `BUG-2`…) từ bốn nguồn: test contract lỗi, test cuối
+lỗi, bạn yêu cầu sửa kết quả, và bug mà luồng được tạo ra để sửa.
+
+1. Contract tiếp theo phải có unit test cho từng bug, nêu mã bug trong `covers`. Thiếu thì ADE trả lại một lần, sau đó Critic
+   chặn.
+2. Coder viết test dựng lại đúng tình huống đã lỗi, đặt trong bộ unit test bình thường của dự án. Không được xoá, bỏ qua hay làm yếu
+   test có sẵn để cho qua.
+3. Test được commit cùng code của luồng. Mỗi lần luồng làm lại, contract vẫn phải giữ test đó. Các job sau chạy nó trong
+   unit test ở test cuối.
+
+Bug không viết được unit test, hoặc thật ra không phải bug, thì contract ghi lý do trong `untestedBugs` để Critic kiểm tra. Lỗi biên dịch, lượt test treo
+và lỗi AnTT không tính là bug. ADE không tự chạy lại test trên code cũ để xem nó có lỗi thật không; việc đó dựa vào Critic.
+
+Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết quả. Mã nguồn: `server/flows/judge.ts`.
+
 ## Test IT là lựa chọn của job
 
 Mặc định tắt. Bật khi tạo job: nút "Chạy test IT ở cuối job" trong các form, `integrationTests` của

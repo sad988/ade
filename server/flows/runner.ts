@@ -70,6 +70,7 @@ export const newFlow = (id: string, now: string, difficulty: FlowDifficulty = "n
   concerns: [],
   answers: [],
   remarks: [],
+  bugs: [],
   holdsFiles: false,
   patches: [],
   blockedBy: [],
@@ -91,6 +92,7 @@ async function applyNote(ctx: FlowContext, note: string): Promise<void> {
   for (const { id, reason } of flows) {
     await sendBack(ctx, id, `The person looked at the result and asks for a change:\n${reason}\n\nTheir words: ${note}`, {
       why: "Bạn yêu cầu sửa",
+      bug: reason,
       counts: false,
     });
   }
