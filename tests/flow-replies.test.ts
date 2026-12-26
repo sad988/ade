@@ -113,9 +113,16 @@ describe("answers during the debate, the code and the final tests", () => {
 
   it("wants a place for every failure of the final tests", () => {
     const read = (value: unknown) => parseAssignment(block("ade_assign", value), ["L1"]);
-    expect(read({ flows: [{ id: "L1", reason: "null check" }] })).toEqual({ ok: true, value: { flows: [{ id: "L1", reason: "null check" }], open: [], newFlow: "" } });
+    expect(read({ flows: [{ id: "L1", reason: "null check" }] })).toEqual({ ok: true, value: { flows: [{ id: "L1", reason: "null check" }], open: [], newFlow: "", run: [] } });
     expect(problemOf(read({ flows: [{ id: "L7", reason: "x" }] }))).toContain('"L7" does not');
     expect(problemOf(read({ flows: [] }))).toContain("needs a place");
+  });
+
+  it("runs only final commands the job has, and only for a direction", () => {
+    const read = (value: unknown, commands?: string[]) => parseAssignment(block("ade_assign", value), ["L1"], commands);
+    expect(read({ flows: [], run: ["unit"] }, ["unit", "e2e"])).toMatchObject({ ok: true, value: { run: ["unit"] } });
+    expect(problemOf(read({ flows: [], run: ["rm"] }, ["unit", "e2e"]))).toContain('"rm" is none');
+    expect(read({ flows: [], open: ["x"], run: ["unit"] })).toMatchObject({ ok: true, value: { run: [] } });
   });
 
   it("shortens an answer to one line for the lists", () => {

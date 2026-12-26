@@ -1,6 +1,6 @@
 /** Runs the flows of a job, until the final tests are through. */
 import type { Directive, FlowBoard, FlowDifficulty, FlowPhase, FlowState } from "../../shared/flows";
-import { assign, finalTests, joinGroup, setUp, testBatch } from "./checks";
+import { assign, cutBatch, finalTests, joinGroup, runNamed, setUp, testBatch } from "./checks";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
 import { brokenStepQuestion } from "./questions";
@@ -26,12 +26,27 @@ export function createContext(deps: FlowDeps, input: Omit<FlowRunInput, "revisio
 }
 
 /** Runs at most `limit` jobs at once, in the order they came. */
-function limiter(limit: number, signal: AbortSignal): FlowContext["slots"] {
+function limiter(limit: number, jobSignal: AbortSignal): FlowContext["slots"] {
   let running = 0;
   const waiting: (() => void)[] = [];
-  return async (job) => {
-    if (running >= limit) await new Promise<void>((resolve) => waiting.push(resolve));
-    else running += 1;
+  /** False when the wait was cut off; the place in the line is given up then. */
+  const enter = (signal: AbortSignal) =>
+    new Promise<boolean>((resolve) => {
+      const come = () => {
+        signal.removeEventListener("abort", leave);
+        resolve(true);
+      };
+      const leave = () => {
+        waiting.splice(waiting.indexOf(come), 1);
+        resolve(false);
+      };
+      waiting.push(come);
+      signal.addEventListener("abort", leave, { once: true });
+    });
+  return async (job, signal = jobSignal) => {
+    if (signal.aborted) throw new Error("Run canceled.");
+    if (running < limit) running += 1;
+    else if (!(await enter(signal))) throw new Error("Run canceled.");
     try {
       if (signal.aborted) throw new Error("Run canceled.");
       return await job();
@@ -130,12 +145,25 @@ function addFlow(ctx: FlowContext, extra: string, note: string): string {
 
 const newDirectives = (ctx: FlowContext): Directive[] => ctx.deps.getRun().directives?.filter(({ appliedAt }) => !appliedAt) ?? [];
 
-/** Sends one flow back with a direction, as soon as its current step ends. */
-function direct(ctx: FlowContext, id: string, text: string, atWork: boolean): void {
-  const flow = flowOf(ctx, id);
-  if (flow.phase === "asking") return answer(ctx, id, text);
-  // Its next draft reads every direction anyway.
-  if (flow.phase === "drafting" && !atWork) return;
+/** What a direction may do to the steps at work. */
+interface Steps {
+  /** Stops a step without waiting for its end. */
+  cut: (key: string) => void;
+  /** Stops a step and waits until nothing of it runs any more. */
+  halt: (key: string) => Promise<void>;
+  /** Runs final commands by name, now. */
+  runNow: (ctx: FlowContext, names: readonly string[]) => Promise<{ summary: string; report: string }>;
+}
+
+/** Sends one flow back with a direction. Whatever it is doing stops. */
+function direct(ctx: FlowContext, id: string, text: string, { cut }: Steps): void {
+  const { phase } = flowOf(ctx, id);
+  if (phase === "asking") return answer(ctx, id, text);
+  if (phase === "drafting") {
+    // The next draft reads every direction.
+    update(ctx, id, () => {}, "Bạn chỉ đạo: soạn contract theo hướng mới.");
+    return cut(id);
+  }
   update(
     ctx,
     id,
@@ -143,36 +171,55 @@ function direct(ctx: FlowContext, id: string, text: string, atWork: boolean): vo
       f.recall = [f.directed ? f.recall : "", `The person directs: ${text}`].filter(Boolean).join("\n\n");
       f.directed = true;
     },
-    "Bạn chỉ đạo: làm lại theo hướng mới khi bước hiện tại xong.",
+    "Bạn chỉ đạo: dừng bước đang làm, làm lại theo hướng mới.",
   );
+  cut(phase === "testing" ? "batch" : id);
 }
 
-async function applyDirective(ctx: FlowContext, directive: Directive, isAtWork: (id: string) => boolean): Promise<void> {
+/** Finds out what a direction for the whole job means, does it, and says what came of it. */
+async function directJob(ctx: FlowContext, { id: task, text }: Directive, steps: Steps): Promise<string> {
+  let found = await assign(ctx, "directive", text, task);
+  const said: string[] = [];
+  if (found.run.length > 0) {
+    const { summary, report } = await steps.runNow(ctx, found.run);
+    said.push(summary);
+    const wanted = found;
+    const reported = await assign(ctx, "directive", `${text}\n\nADE has just run what they asked for. Leave \`run\` empty now and report.\n\n${report}`, task);
+    found = {
+      ...reported,
+      flows: [...wanted.flows, ...reported.flows.filter(({ id }) => !wanted.flows.some((flow) => flow.id === id))],
+      newFlow: reported.newFlow || wanted.newFlow,
+    };
+  }
+  const { flows, open, newFlow: extra } = found;
+  // The final tests would run on code that changes under them.
+  if (flows.length > 0 || extra) await steps.halt("final");
+  for (const { id, reason } of flows) direct(ctx, id, `${text}\n\nWhat goes against it: ${reason}`, steps);
+  if (flows.length > 0) said.push(`${[...new Set(flows.map(({ id }) => id))].join(", ")} làm lại.`);
+  if (extra) said.push(`Thêm luồng ${addFlow(ctx, extra, text)}.`);
+  return [...said, ...open].join(" ");
+}
+
+async function applyDirective(ctx: FlowContext, directive: Directive, steps: Steps): Promise<void> {
   const { text, flowId } = directive;
-  const changed: string[] = [];
-  let outcome = "";
+  let outcome: string;
   if (flowId && boardOf(ctx).flows.some(({ id }) => id === flowId)) {
-    direct(ctx, flowId, text, isAtWork(flowId));
-    changed.push(flowId);
+    await steps.halt("final");
+    direct(ctx, flowId, text, steps);
+    outcome = `${flowId} làm lại theo chỉ đạo.`;
   } else {
     try {
-      const { flows, open, newFlow: extra } = await assign(ctx, "directive", text);
-      for (const { id, reason } of flows) {
-        direct(ctx, id, `${text}\n\nWhat goes against it: ${reason}`, isAtWork(id));
-        changed.push(id);
-      }
-      const added = extra ? addFlow(ctx, extra, text) : "";
-      outcome = [changed.length > 0 ? `${changed.join(", ")} làm lại.` : "", added ? `Thêm luồng ${added}.` : "", ...open].filter(Boolean).join(" ");
+      outcome = await directJob(ctx, directive, steps);
     } catch (error) {
       if (ctx.signal.aborted) throw error;
       const reason = error instanceof Error ? error.message : String(error);
-      outcome = `Chưa rà được luồng đã làm (${reason}). Các bước sau vẫn theo chỉ đạo này.`;
+      outcome = `Chưa làm được hết chỉ đạo (${reason}). Các bước sau vẫn theo chỉ đạo này.`;
     }
   }
   const now = ctx.deps.now();
   ctx.deps.mutate((run) => {
     const stored = run.directives?.find(({ id }) => id === directive.id);
-    if (stored) Object.assign(stored, { appliedAt: now, outcome: outcome || `${changed.join(", ")} làm lại theo chỉ đạo.` });
+    if (stored) Object.assign(stored, { appliedAt: now, outcome });
     // Flows that go back make the last result void. While flows are being fixed the count of the final tests goes on.
     if (run.flows?.final && run.flows.final.status !== "fixing" && run.flows.flows.some(({ phase, recall }) => phase !== "passed" || recall)) delete run.flows.final;
   });
@@ -252,57 +299,104 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     });
   }
 
-  /** Steps at work: one per flow, plus "setup", "batch" and "final". */
-  const working = new Map<string, Promise<void>>();
+  /** Steps at work: one per flow and per direction, plus "setup", "batch" and "final". */
+  const working = new Map<string, { done: Promise<void>; cut: () => void }>();
   let fatal: unknown;
-  const begin = (key: string, step: () => Promise<void>, onError: (error: unknown) => void) => {
-    const promise = step()
+  /** `onCut` leaves the board as if a step that was cut off had not begun. */
+  const begin = (key: string, step: (ctx: FlowContext) => Promise<void>, onError: (error: unknown) => void, onCut: () => void = () => {}) => {
+    const controller = new AbortController();
+    const end = () => controller.abort();
+    signal.addEventListener("abort", end, { once: true });
+    const own = controller.signal;
+    const done = step({ ...ctx, signal: own, slots: (job) => ctx.slots(job, own) })
       .catch((error: unknown) => {
         if (signal.aborted) return;
-        onError(error);
+        if (own.aborted) onCut();
+        else onError(error);
       })
-      .finally(() => working.delete(key));
-    working.set(key, promise);
+      .finally(() => {
+        signal.removeEventListener("abort", end);
+        working.delete(key);
+      });
+    working.set(key, { done, cut: end });
   };
   const stop = (error: unknown) => {
     fatal ??= error;
   };
   /** A step that broke down stops its own flow only. */
-  const beginFlow = (id: string, step: () => Promise<void>) =>
-    begin(id, step, (error) => {
-      const message = error instanceof Error ? error.message : String(error);
-      deps.log("warn", `${id}: ${message}`);
-      askPerson(ctx, id, brokenStepQuestion(message));
-    });
+  const beginFlow = (id: string, step: (ctx: FlowContext) => Promise<void>) =>
+    begin(
+      id,
+      step,
+      (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        deps.log("warn", `${id}: ${message}`);
+        askPerson(ctx, id, brokenStepQuestion(message));
+      },
+      () => {
+        // It still holds its files, so what it wrote is put aside when it goes back.
+        if (flowOf(ctx, id).phase === "coding") update(ctx, id, (flow) => (flow.phase = "ready"));
+      },
+    );
+
+  const cut = (key: string) => working.get(key)?.cut();
+  const halt = async (key: string) => {
+    const step = working.get(key);
+    step?.cut();
+    await step?.done;
+  };
+  /** Commands of directions run one after the other, and no other test runs beside them. */
+  let commands: Promise<unknown> = Promise.resolve();
+  let commandsAsked = 0;
+  const steps: Steps = {
+    cut,
+    halt,
+    runNow: async (own, names) => {
+      commandsAsked += 1;
+      const result = commands.then(async () => {
+        await Promise.all([halt("final"), halt("batch")]);
+        return runNamed(own, names);
+      });
+      commands = result.catch(() => {});
+      return result.finally(() => (commandsAsked -= 1));
+    },
+  };
 
   function schedule(): void {
     const board = boardOf(ctx);
-    if (!board.setupDone && !working.has("setup")) begin("setup", () => setUp(ctx), stop);
-    // The final tests would run on code that changes under them; what is said meanwhile counts right after them.
-    const directive = working.has("final") || working.has("direct") ? undefined : newDirectives(ctx)[0];
-    if (directive) begin("direct", () => applyDirective(ctx, directive, (id) => working.has(id)), stop);
+    if (!board.setupDone && !working.has("setup")) begin("setup", setUp, stop);
+    for (const directive of newDirectives(ctx)) {
+      const key = `direct:${directive.id}`;
+      // The person does not wait for a free agent either.
+      if (!working.has(key)) begin(key, (own) => applyDirective({ ...own, slots: (job) => job() }, directive, steps), stop);
+    }
     for (const flow of board.flows) {
       if (working.has(flow.id)) continue;
       const { id, phase, recall, directed } = flow;
       if (directed && recall && phase === "asking") answer(ctx, id, recall);
-      else if (recall && RECALLABLE.includes(phase)) beginFlow(id, () => sendBackRecalled(ctx, id));
-      else if (phase === "drafting") beginFlow(id, () => draft(ctx, id));
-      else if (phase === "reviewing" && mayReview(flow, board, plansOf(ctx))) beginFlow(id, () => review(ctx, id));
-      else if (phase === "proving") beginFlow(id, () => prove(ctx, id));
+      else if (recall && RECALLABLE.includes(phase)) beginFlow(id, (own) => sendBackRecalled(own, id));
+      else if (phase === "drafting") beginFlow(id, (own) => draft(own, id));
+      else if (phase === "reviewing" && mayReview(flow, board, plansOf(ctx))) beginFlow(id, (own) => review(own, id));
+      else if (phase === "proving") beginFlow(id, (own) => prove(own, id));
     }
     const idle = (flow: FlowState) => !working.has(flow.id);
     for (const { id } of flowsToCode(boardOf(ctx), plansOf(ctx)).filter(idle)) {
       const start = takeFiles(ctx, id);
-      beginFlow(id, () => code(ctx, id, start));
+      beginFlow(id, (own) => code(own, id, start));
     }
     const waitsInVain = flowsToRelease(boardOf(ctx), plansOf(ctx));
-    if (!working.has("batch")) for (const { id } of waitsInVain.filter(idle)) beginFlow(id, () => release(ctx, id));
-    if (!working.has("batch") && waitsInVain.length === 0) {
+    const mayTest = !working.has("batch") && commandsAsked === 0;
+    if (mayTest) for (const { id } of waitsInVain.filter(idle)) beginFlow(id, (own) => release(own, id));
+    if (mayTest && waitsInVain.length === 0) {
       const batch = nextBatch(boardOf(ctx), plansOf(ctx)).filter(idle).map(({ id }) => id);
       if (batch.length > 0) startBatch(batch);
     }
     if (working.size === 0 && !finished(boardOf(ctx)) && boardOf(ctx).flows.every(({ phase }) => phase === "passed")) {
-      begin("final", () => finalTests(ctx), stop);
+      begin("final", finalTests, stop, () =>
+        deps.mutate((run) => {
+          for (const step of run.flows!.final?.steps ?? []) if (step.status === "running") step.status = "pending";
+        }),
+      );
     }
   }
 
@@ -316,7 +410,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       run.flows!.batches.push({ id: batchId, flowIds: ids, startedAt: deps.now(), failedIds: [] });
     });
     deps.log("info", ids.length > 1 ? `Gom ${ids.join(" + ")} test contract trong một lượt.` : `Không còn luồng nào đang code, test riêng ${ids[0]}.`);
-    begin("batch", () => testBatch(ctx, batchId, ids), stop);
+    begin("batch", (own) => testBatch(own, batchId, ids), stop, () => cutBatch(ctx, batchId, ids));
   }
 
   /** True when a person answered something. */
@@ -355,7 +449,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     const asking = boardOf(ctx).flows.some(({ phase }) => phase === "asking");
     if (working.size > 0) {
       // Answers and directions of the person come in between.
-      await Promise.race([...working.values(), poll()]);
+      await Promise.race([...[...working.values()].map(({ done }) => done), poll()]);
     } else if (asking) {
       deps.log("info", "Mọi việc còn lại đang đợi bạn trả lời.");
       await deps.whileIdle(async () => {
@@ -363,15 +457,15 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       });
     } else {
       const { code: toCode, review: toReview } = await unblock(ctx);
-      if (toReview) beginFlow(toReview, () => review(ctx, toReview));
+      if (toReview) beginFlow(toReview, (own) => review(own, toReview));
       if (toCode) {
         const start = takeFiles(ctx, toCode);
-        beginFlow(toCode, () => code(ctx, toCode, start));
+        beginFlow(toCode, (own) => code(own, toCode, start));
       }
     }
   }
   // Agents and commands get the abort signal; wait until none of them writes any more.
-  await Promise.all(working.values());
+  await Promise.all([...working.values()].map(({ done }) => done));
   if (signal.aborted) throw new Error("Run canceled.");
   throw fatal;
 }

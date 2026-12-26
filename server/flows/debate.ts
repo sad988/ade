@@ -177,6 +177,8 @@ export async function prove(ctx: FlowContext, id: string): Promise<void> {
   const properties = flowOf(ctx, id).formal?.properties ?? [];
   if (properties.some(({ status }) => status !== "proved")) {
     const issues = await ctx.deps.prove(id, ctx.signal);
+    // What a proof that was cut off reports says nothing about the contract.
+    if (ctx.signal.aborted) throw new Error("Run canceled.");
     if (issues.length > 0) {
       const evidence = `AnTT could not prove the properties of this contract:\n${issues.map((issue) => `- ${issue}`).join("\n")}\n\nEither the rule is wrong, or the property says more than the rule guarantees.`;
       return sendBack(ctx, id, evidence, { why: "AnTT chưa chứng minh được", failure: issues });

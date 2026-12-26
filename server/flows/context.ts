@@ -18,6 +18,8 @@ export interface FlowTurn {
   flowId: string | null;
   /** What the turn does, shown to people: "L3 · Vòng 1". */
   label: string;
+  /** Work on the whole job that goes on beside other such work: it gets an agent of its own. */
+  task?: string;
   /** `fresh`: this agent knows nothing yet (first turn, or ADE was restarted). */
   prompt: (fresh: boolean) => string;
 }
@@ -54,8 +56,8 @@ export interface FlowDeps {
 export interface FlowContext {
   deps: FlowDeps;
   signal: AbortSignal;
-  /** Limits the agents at work at the same time. */
-  slots: <T>(job: () => Promise<T>) => Promise<T>;
+  /** Limits the agents at work at the same time. `signal` ends the wait for a free place. */
+  slots: <T>(job: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
   formal: boolean;
   /** Folder of the AnTT models, relative to the worktree. */
   formalDir: string;

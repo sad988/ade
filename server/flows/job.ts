@@ -8,7 +8,7 @@ import {
   type WorkspaceTargetInput,
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
-import { DEFAULT_PARALLEL, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
+import { DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
 import { commitTypeForRun, type ExecFn } from "../continuous-extras";
 import type { AnttConfig } from "../formal";
@@ -43,6 +43,8 @@ export interface JobHost extends AgentHost {
   command?: FlowDeps["command"];
   programExists?: FlowDeps["programExists"];
 }
+
+const DIRECTION_POLL_MS = 1_000;
 
 interface Place {
   cwd: string;
@@ -111,9 +113,48 @@ export class FlowJob {
     });
     this.store.appendLog(this.runId, "info", "Đang so tài liệu với code và cắt công việc thành luồng nhỏ...");
     try {
-      this.savePlan(await splitJob(await this.context(signal)));
+      this.savePlan(await this.split(signal));
     } finally {
       this.mutate((run) => markDebate(run, "finished", new Date().toISOString()));
+    }
+  }
+
+  private newDirections(): Directive[] {
+    return this.store.get(this.runId)?.directives?.filter(({ appliedAt }) => !appliedAt) ?? [];
+  }
+
+  /** Runs `work`, but stops it as soon as the person directs the job; null then. */
+  private async untilDirected<T>(signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+    const attempt = new AbortController();
+    const end = () => attempt.abort();
+    signal.addEventListener("abort", end, { once: true });
+    if (signal.aborted) end();
+    const watch = setInterval(() => this.newDirections().length > 0 && end(), DIRECTION_POLL_MS);
+    try {
+      return await work(attempt.signal);
+    } catch (error) {
+      if (signal.aborted || !attempt.signal.aborted) throw error;
+      return null;
+    } finally {
+      clearInterval(watch);
+      signal.removeEventListener("abort", end);
+    }
+  }
+
+  /** Starts over when the person directs the job meanwhile: every flow would come from the old wish. */
+  private async split(signal: AbortSignal): Promise<Awaited<ReturnType<typeof splitJob>>> {
+    for (;;) {
+      if (this.newDirections().length > 0) {
+        this.mutate((run) => {
+          for (const directive of run.directives ?? []) {
+            directive.appliedAt ??= new Date().toISOString();
+            directive.outcome ??= "Đã cắt luồng theo chỉ đạo này.";
+          }
+        });
+      }
+      const plan = await this.untilDirected(signal, async (own) => splitJob(await this.context(own)));
+      if (plan) return plan;
+      this.log("info", "Có chỉ đạo mới: dừng và cắt lại luồng.");
     }
   }
 
@@ -189,9 +230,9 @@ export class FlowJob {
     await runFlows(await this.context(signal), { revisionNote: options.revisionNote });
   }
 
-  /** Checks the proofs again; returns the section for the final gate. */
-  recheck(signal: AbortSignal): Promise<string> {
-    return recheckProofs(this.proofs(), signal);
+  /** Checks the proofs again; returns the section for the final gate. A new direction ends it, the flows go on then. */
+  async recheck(signal: AbortSignal): Promise<string> {
+    return (await this.untilDirected(signal, (own) => recheckProofs(this.proofs(), own))) ?? "";
   }
 
   private onePlanPerTarget(): WorkspaceTaskPlan[] {

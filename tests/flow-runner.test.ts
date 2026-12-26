@@ -68,26 +68,42 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
     executor: () => "done",
     reviewer: () => block("ade_assign", { flows: [], open: ["nobody"] }),
   };
-  const command = { run: (_argv: readonly string[]): CommandResult => OK };
+  const command = { run: (_argv: readonly string[]): CommandResult | Promise<CommandResult> => OK };
+  /** Like the real ones, agents and commands end when their step is stopped. */
+  const untilStopped = async <T>(work: T | Promise<T>, signal: AbortSignal, stopped: () => T): Promise<T> => {
+    let stop = () => {};
+    const end = new Promise<"stopped">((resolve) => (stop = () => resolve("stopped")));
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+    const first = await Promise.race([Promise.resolve(work).then((value) => ({ value })), end]);
+    signal.removeEventListener("abort", stop);
+    return first === "stopped" ? stopped() : first.value;
+  };
   let clock = 0;
   const deps: FlowDeps = {
     getRun: () => run,
     mutate: (fn) => fn(run),
     log: () => {},
     now: () => new Date((clock += 1000)).toISOString(),
-    turn: async (turn) => {
+    turn: async (turn, signal) => {
       const name = `${turn.role}:${turn.flowId ?? "job"}`;
       events.push(name);
       await new Promise((resolve) => setTimeout(resolve, 1));
-      const text = await reply[turn.role]!(turn, turn.prompt(true));
+      const text = await untilStopped(reply[turn.role]!(turn, turn.prompt(true)), signal, () => {
+        events.push(`${name} stopped`);
+        throw new Error("stopped");
+      });
       events.push(`${name} end`);
       return text;
     },
     directory: async () => "/work",
-    command: async (argv) => {
+    command: async (argv, { signal }) => {
       events.push(argv.join(" "));
       await new Promise((resolve) => setTimeout(resolve, 1));
-      return command.run(argv);
+      return untilStopped(command.run(argv), signal, () => {
+        events.push(`${argv.join(" ")} stopped`);
+        return bad("killed");
+      });
     },
     programExists: async (program) => program !== "missing",
     checkpoints: async () =>
@@ -123,9 +139,9 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
     },
     commitMessage: (id) => id,
   };
-  const start = (more: { revisionNote?: string; signal?: AbortSignal } = {}) => {
-    const { signal = new AbortController().signal, revisionNote } = more;
-    const ctx = createContext(deps, { signal, formal: false, formalDir: "formal", maxAgents: 4 });
+  const start = (more: { revisionNote?: string; signal?: AbortSignal; maxAgents?: number } = {}) => {
+    const { signal = new AbortController().signal, revisionNote, maxAgents = 4 } = more;
+    const ctx = createContext(deps, { signal, formal: false, formalDir: "formal", maxAgents });
     return runFlows(ctx, { revisionNote, answerPollMs: 1 });
   };
   const flow = (id: string): FlowState => board.flows.find((candidate) => candidate.id === id)!;
@@ -495,7 +511,7 @@ describe("directions of the person while the job runs", () => {
     return prompts;
   };
 
-  it("sends the flow it is for back once its step is done, without counting it", async () => {
+  it("stops the coder of the flow it is for and sends the flow back, without counting it", async () => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
     const prompts = promptsOf(w);
     const code = w.reply.executor!;
@@ -504,13 +520,16 @@ describe("directions of the person while the job runs", () => {
       if (turn.flowId === "L1" && !said) {
         said = true;
         say(w, "Only managers", "L1");
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        return new Promise<string>(() => {});
       }
       return code(turn, prompt);
     };
     await w.start();
     expect(w.count("proposer:L1")).toBe(2);
     expect(w.count("proposer:L2")).toBe(1);
+    expect(w.count("executor:L1 stopped")).toBe(1);
+    expect(w.count("aside L1")).toBe(1);
+    expect(w.asked).toEqual([]);
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
     expect(prompts.filter(({ id, role }) => id === "L1" && role === "proposer").at(-1)!.text).toContain("Only managers");
     expect(prompts.some(({ id, text }) => id === "L2" && text.includes("Only managers"))).toBe(false);
@@ -542,20 +561,124 @@ describe("directions of the person while the job runs", () => {
     expect(w.flow("L1").answers[0]).toContain("Use the old rule");
   });
 
-  it("counts one said during the final tests afterwards, and tests again", async () => {
-    const w = world([{ id: "L1" }, { id: "L2" }]);
+  /** `program` never ends by itself the first time; the person speaks then. */
+  const speakDuring = (w: ReturnType<typeof world>, program: string, speak: () => void) => {
     let said = false;
     w.command.run = (argv) => {
-      if (argv[0] === "e2e" && !said) {
-        said = true;
-        say(w, "Blue", "L2");
-      }
-      return OK;
+      if (argv[0] !== program || said) return OK;
+      said = true;
+      speak();
+      return new Promise<CommandResult>(() => {});
+    };
+  };
+
+  it("stops the final tests for a flow that goes back, and starts them again afterwards", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    speakDuring(w, "e2e", () => say(w, "Blue", "L2"));
+    await w.start();
+    expect(w.count("e2e stopped")).toBe(1);
+    expect(w.count("proposer:L2")).toBe(2);
+    expect(w.count("unit")).toBe(2);
+    expect(w.count("e2e")).toBe(2);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 1 });
+  });
+
+  it("stops the final tests when the whole job is directed and a flow goes against it", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "red" }], open: [] });
+    speakDuring(w, "e2e", () => say(w, "Blue"));
+    await w.start();
+    expect(w.count("e2e stopped")).toBe(1);
+    expect(w.count("proposer:L1")).toBe(2);
+    expect(w.board.final?.status).toBe("passed");
+  });
+
+  it("runs what the person asks for at once, reports it and goes on with the final tests", async () => {
+    const w = world([{ id: "L1" }]);
+    const prompts: string[] = [];
+    w.reply.reviewer = (_turn, prompt) => {
+      prompts.push(prompt);
+      return block("ade_assign", prompts.length === 1 ? { flows: [], open: [], run: ["unit"] } : { flows: [], open: ["Thiếu biến DB_URL."] });
+    };
+    let units = 0;
+    let said = false;
+    w.command.run = (argv) => {
+      if (argv[0] === "unit") return (units += 1) === 2 ? bad("DB_URL is not set") : OK;
+      if (argv[0] !== "e2e" || said) return OK;
+      said = true;
+      say(w, "Run unit again and report");
+      return new Promise<CommandResult>(() => {});
     };
     await w.start();
-    expect(w.count("proposer:L2")).toBe(2);
-    expect(w.count("e2e")).toBe(2);
-    expect(w.board.final).toMatchObject({ status: "passed" });
+    expect(prompts[1]).toContain("DB_URL is not set");
+    expect(w.run.directives![0]!.outcome).toBe("unit: lỗi. Thiếu biến DB_URL.");
+    // The step that had passed is not run a third time.
+    expect(w.events.filter((event) => /^(unit|e2e)/.test(event))).toEqual(["unit", "e2e", "e2e stopped", "unit", "e2e"]);
+    expect(w.count("proposer:L1")).toBe(1);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 1, steps: [{ status: "passed" }, { status: "passed" }] });
+  });
+
+  it("stops a shared test run and tests the other flow again", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    speakDuring(w, "vitest", () => say(w, "Blue", "L1"));
+    await w.start();
+    expect(w.events.filter((event) => event.endsWith("stopped"))).toEqual(["vitest tests/L1.test.ts tests/L2.test.ts stopped"]);
+    expect(w.count("proposer:L1")).toBe(2);
+    expect(w.count("proposer:L2")).toBe(1);
+    expect(w.board.batches.every(({ finishedAt }) => finishedAt)).toBe(true);
+    expect(w.board.batches.flatMap(({ failedIds }) => failedIds)).toEqual([]);
+    expect(w.board.final?.status).toBe("passed");
+  });
+
+  it("starts a contract over that is being written", async () => {
+    const w = world([{ id: "L1" }]);
+    const prompts = promptsOf(w);
+    const propose = w.reply.proposer!;
+    let said = false;
+    w.reply.proposer = (turn, prompt) => {
+      if (said) return propose(turn, prompt);
+      said = true;
+      say(w, "Only managers", "L1");
+      return new Promise<string>(() => {});
+    };
+    await w.start();
+    expect(w.count("proposer:L1 stopped")).toBe(1);
+    expect(w.count("proposer:L1")).toBe(2);
+    expect(prompts.find(({ role }) => role === "proposer")!.text).toContain("Only managers");
+  });
+
+  it("does not wait for a free agent", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    const propose = w.reply.proposer!;
+    let free = () => {};
+    let said = false;
+    w.reply.proposer = async (turn, prompt) => {
+      if (!said) {
+        said = true;
+        say(w, "No vehicles");
+        await new Promise<void>((resolve) => (free = resolve));
+      }
+      return propose(turn, prompt);
+    };
+    w.reply.reviewer = () => {
+      free();
+      return block("ade_assign", { flows: [], open: ["Đã đúng sẵn."] });
+    };
+    await w.start({ maxAgents: 1 });
+    expect(w.events.indexOf("reviewer:job end")).toBeLessThan(w.events.indexOf("proposer:L1 end"));
+    expect(w.board.final?.status).toBe("passed");
+  });
+
+  it("ends everything when the job is canceled", async () => {
+    const w = world([{ id: "L1" }]);
+    const job = new AbortController();
+    w.reply.executor = () => {
+      job.abort();
+      return new Promise<string>(() => {});
+    };
+    await expect(w.start({ signal: job.signal })).rejects.toThrow("Run canceled.");
+    expect(w.count("executor:L1 stopped")).toBe(1);
+    expect(w.asked).toEqual([]);
   });
 
   it("keeps the finished result when nothing goes against it", async () => {

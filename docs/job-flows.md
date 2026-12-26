@@ -94,9 +94,15 @@ Cố định cho mọi job, không có ô cài đặt:
 Gửi chỉ đạo cho cả job hoặc cho một luồng ở khung "Chỉ đạo" trong màn chi tiết job (RPC `ade.runs.direct`). Mọi bước sau của các luồng liên quan đều đọc chỉ đạo, và
 chỉ đạo đứng trên yêu cầu ban đầu, tài liệu và contract.
 
-- **Cho một luồng:** luồng đó làm lại khi bước hiện tại xong. Luồng đang hỏi thì nhận chỉ đạo làm câu trả lời.
-- **Cho cả job:** một agent rà xem luồng nào đang làm trái thì đưa về tranh luận, thiếu phần nào thì thêm luồng.
-- **Đang chạy test cuối:** áp dụng ngay khi lượt test cuối xong.
+Chỉ đạo được làm ngay khi nhận, không chờ bước đang chạy và không chờ agent rảnh:
+
+- **Cho một luồng:** ADE dừng bước luồng đó đang làm, cất code dở rồi cho làm lại. Đang test chung thì lượt test dừng, các luồng
+  khác được test lại. Luồng đang hỏi thì nhận chỉ đạo làm câu trả lời.
+- **Cho cả job:** một agent riêng đọc chỉ đạo ngay. Luồng nào đang làm trái thì dừng và làm lại, thiếu phần nào thì thêm luồng.
+- **Yêu cầu chạy hoặc báo cáo** (ví dụ "chạy lại unit core-api và báo lỗi"): ADE dừng lượt test đang chạy, chạy đúng lệnh test cuối được
+  yêu cầu rồi báo kết quả và nguyên nhân ngay dưới chỉ đạo.
+- **Đang chạy test cuối:** chỉ dừng khi chỉ đạo làm đổi code hoặc cần chạy lệnh. Nếu code không đổi, test cuối chạy tiếp và giữ các bước đã đạt.
+- **Đang cắt luồng:** dừng và cắt lại theo chỉ đạo.
 - **Đang chờ bạn quyết định về kết quả:** thành yêu cầu sửa kết quả.
 
 Câu hỏi của ADE gồm một câu ngắn, 2 đến 3 lựa chọn và một đề xuất kèm lý do. Căn cứ nằm ở phần chi tiết. Agent hỏi sai dạng

@@ -12,6 +12,7 @@ Settings schema: v14.
 
 - A running job, or one flow of it, can be directed: "Chỉ đạo" in the job view, or `ade.runs.direct`. Every later step reads the direction; flows that go against
   it go back to their debate, and work no flow covers becomes a new flow.
+  A direction is carried out at once: ADE stops the step, test run or split it concerns, and runs a final command when asked to.
 - A failed job can go on from where it stopped: "Chạy tiếp" in the job view, or `ade.runs.continue`; flows that passed stay as they are.
 - A check command that hangs (no output, no CPU use) is reported after 5 minutes and stopped after 15. Linux only.
 - Integration tests are an option when a job is created: in the forms, `ade_submit_job`, job files and templates

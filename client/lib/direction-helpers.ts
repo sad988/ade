@@ -13,20 +13,17 @@ export const canContinue = (run: Pick<AdeRun, "status" | "worktreesArchivedAt">)
 /** What a direction will do, said before it is sent. */
 export function directionHint(run: RunState, flow: FlowState | undefined): string {
   if (run.status === "awaiting_final_approval") return "Thành yêu cầu sửa kết quả";
-  if (run.flows?.final?.status === "running") return "Áp dụng khi lượt test cuối xong";
-  if (!flow) return run.flows ? "ADE tự tìm luồng phải làm lại" : "Áp dụng khi đã chia luồng";
+  if (!flow) return run.flows ? "Làm ngay, ADE tự tìm luồng phải làm lại" : "Cắt luồng lại theo chỉ đạo";
   if (flow.phase === "asking") return `Dùng làm câu trả lời cho ${flow.id}`;
   if (flow.phase === "passed") return `${flow.id} đã đạt, sẽ mở lại`;
-  return `${flow.id} làm lại khi bước hiện tại xong`;
+  return `${flow.id} dừng bước đang làm và làm lại ngay`;
 }
 
 /** What came of a direction; `open` while ADE has not dealt with it. */
 export function directionState(run: RunState, { appliedAt, outcome, flowId }: Directive): { text: string; open: boolean } {
   if (appliedAt) return { text: outcome || "Đã áp dụng.", open: false };
   if (!canDirect(run)) return { text: "Chưa áp dụng.", open: false };
-  if (run.flows?.final?.status === "running") return { text: "Chờ lượt test cuối xong…", open: true };
-  if (!run.flows) return { text: "Chờ chia luồng xong…", open: true };
-  return { text: flowId ? "Đang chuyển…" : "Đang rà các luồng…", open: true };
+  return { text: flowId || !run.flows ? "Đang chuyển…" : "Đang làm theo chỉ đạo…", open: true };
 }
 
 export interface Choice {

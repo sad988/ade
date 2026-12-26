@@ -97,6 +97,27 @@ describe("a person at the job", () => {
     expect(() => job.engine.directRun({ runId: id, text: "more" })).toThrow("đã kết thúc");
   });
 
+  it("cuts the job again when it is directed while it is being cut", async () => {
+    const prompts: string[] = [];
+    const job = await open({
+      flows: flows(1),
+      onStep: ({ step, prompt }) => {
+        if (step !== "split") return undefined;
+        prompts.push(prompt);
+        return prompts.length === 1 ? new Promise<string>(() => {}) : undefined;
+      },
+    });
+    const id = await job.start();
+    await job.waitFor(id, () => prompts.length === 1, "the first cut");
+    job.engine.directRun({ runId: id, text: "Only managers" });
+    const done = await job.settled(id);
+    expect(done.status).toBe("completed");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Only managers");
+    expect(done.directives![0]).toMatchObject({ appliedAt: expect.any(String), outcome: "Đã cắt luồng theo chỉ đạo này." });
+    expect(job.turns.filter(({ step }) => step === "assign")).toHaveLength(0);
+  });
+
   it("changes a result that waits for a decision", async () => {
     let broken = true;
     const job = await open({

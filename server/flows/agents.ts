@@ -134,7 +134,7 @@ export class JobAgents {
       }
     };
 
-    const key = `${role}:${flowId ?? "job"}`;
+    const key = `${role}:${flowId ?? turn.task ?? "job"}`;
     /** After a failed turn nobody may still be at work, and the next turn starts with a new agent. */
     const abandon = async () => {
       this.slots.delete(key);
@@ -319,7 +319,7 @@ export class JobAgents {
 async function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let stopListening = () => {};
   const aborted = new Promise<never>((_, reject) => {
-    const onAbort = () => reject(new Error("Run canceled."));
+    const onAbort = () => reject(new Error("Đã dừng giữa chừng."));
     signal.addEventListener("abort", onAbort, { once: true });
     stopListening = () => signal.removeEventListener("abort", onAbort);
     if (signal.aborted) onAbort();

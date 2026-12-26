@@ -286,15 +286,19 @@ export interface Assignment {
   open: string[];
   /** Work no flow covers (only for a person's note). */
   newFlow: string;
+  /** Final commands the person wants to see run now (only for a direction). */
+  run: string[];
 }
 
-export function parseAssignment(raw: string, ids: readonly string[]): Parsed<Assignment> {
+export function parseAssignment(raw: string, ids: readonly string[], commands: readonly string[] = []): Parsed<Assignment> {
   const obj = tagged(raw, "ade_assign");
   if (!obj) return missing("ade_assign");
   const flows = (Array.isArray(obj.flows) ? obj.flows : []).map((entry) => ({ id: text(record(entry).id), reason: text(record(entry).reason) }));
   const unknown = flows.find(({ id, reason }) => !ids.includes(id) || !reason);
   if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
-  const value = { flows, open: texts(obj.open), newFlow: text(obj.newFlow) };
-  if (flows.length === 0 && value.open.length === 0 && !value.newFlow) return fail("Every problem needs a place: `flows` or `open`.");
+  const value = { flows, open: texts(obj.open), newFlow: text(obj.newFlow), run: commands.length > 0 ? texts(obj.run) : [] };
+  const missingCommand = value.run.find((name) => !commands.includes(name));
+  if (missingCommand) return fail(`\`run\` takes the names of final commands (${commands.join(", ")}); "${missingCommand}" is none.`);
+  if (flows.length === 0 && value.open.length === 0 && !value.newFlow && value.run.length === 0) return fail("Every problem needs a place: `flows` or `open`.");
   return { ok: true, value };
 }

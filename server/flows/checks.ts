@@ -223,7 +223,12 @@ export async function testBatch(ctx: FlowContext, batchId: string, ids: readonly
     .map((group) => ({ group, ids: ids.filter((id) => group.flows.includes(id)) }))
     .filter((entry) => entry.ids.length > 0);
   // Different tools (Maven, Vitest) do not disturb each other.
-  const failed = await Promise.all(groups.map((entry) => testGroup(ctx, entry.group, entry.ids)));
+  // None of them may still commit when this step ends.
+  const results = await Promise.allSettled(groups.map((entry) => testGroup(ctx, entry.group, entry.ids)));
+  const failed = results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
   ctx.deps.mutate((r) => {
     const batch = r.flows?.batches.find((candidate) => candidate.id === batchId);
     if (!batch) return;
@@ -232,38 +237,69 @@ export async function testBatch(ctx: FlowContext, batchId: string, ids: readonly
   });
 }
 
+/** A test run that was stopped: whoever has no result yet is tested again. */
+export function cutBatch(ctx: FlowContext, batchId: string, ids: readonly string[]): void {
+  const untested = ids.filter((id) => flowOf(ctx, id).phase === "testing");
+  for (const id of untested) requeue(ctx, id, [], "Lượt test dừng vì có chỉ đạo, sẽ test lại.");
+  const tested = ids.filter((id) => !untested.includes(id));
+  ctx.deps.mutate((r) => {
+    const batch = r.flows!.batches.find(({ id }) => id === batchId)!;
+    if (tested.length === 0) r.flows!.batches = r.flows!.batches.filter((other) => other !== batch);
+    else Object.assign(batch, { flowIds: tested, finishedAt: ctx.deps.now(), failedIds: tested.filter((id) => flowOf(ctx, id).phase !== "passed") });
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Final tests
 // ---------------------------------------------------------------------------
 
-export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tests", problems: string): Promise<Assignment> {
-  const { flows } = boardOf(ctx);
+export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tests", problems: string, task?: string): Promise<Assignment> {
+  const { flows, checks } = boardOf(ctx);
   const cwd = await ctx.deps.directory(flows[0]!.id);
   return askAgent(
     ctx,
     {
       role: "reviewer",
       flowId: null,
+      ...(task ? { task } : {}),
       label: kind === "tests" ? "Tìm luồng gây lỗi" : "Chia góp ý theo luồng",
       prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind }),
     },
-    (raw) => parseAssignment(raw, flows.map(({ id }) => id)),
+    (raw) => parseAssignment(raw, flows.map(({ id }) => id), kind === "directive" ? checks.final.map(({ name }) => name) : []),
   );
+}
+
+/** Runs final commands the person asked for by name. `summary` is for the person, `report` for an agent. */
+export async function runNamed(ctx: FlowContext, names: readonly string[]): Promise<{ summary: string; report: string }> {
+  const { checks, flows } = boardOf(ctx);
+  const root = await ctx.deps.directory(flows[0]!.id);
+  const summary: string[] = [];
+  const report: string[] = [];
+  for (const step of checks.final.filter(({ name }) => names.includes(name))) {
+    const result = await run(ctx, root, step);
+    summary.push(`${step.name}: ${result.ok ? "đạt" : "lỗi"}.`);
+    report.push(`### ${step.name}: ${result.ok ? "passed" : "failed"}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
+  }
+  return { summary: summary.join(" "), report: report.join("\n\n") };
 }
 
 /** Runs every final command, then sends each failure to the flow that caused it. */
 export async function finalTests(ctx: FlowContext): Promise<void> {
   const { checks, final: earlier, flows } = boardOf(ctx);
   const root = await ctx.deps.directory(flows[0]!.id);
+  // Cut off without any change to the code: what passed stays, only the rest runs again.
+  const goesOn = earlier?.status === "running";
+  const passed = new Set(goesOn ? earlier.steps.filter(({ status }) => status === "passed").map(({ name }) => name) : []);
   ctx.deps.mutate((r) => {
     r.flows!.final = {
       status: "running",
-      round: (earlier?.round ?? 0) + 1,
-      steps: checks.final.map(({ name }) => ({ name, status: "pending" })),
+      round: (earlier?.round ?? 0) + (goesOn ? 0 : 1),
+      steps: checks.final.map(({ name }) => earlier?.steps.find((step) => passed.has(name) && step.name === name) ?? { name, status: "pending" }),
       open: [],
     };
   });
-  ctx.deps.log("info", `Mọi luồng đã đạt. Bắt đầu test cuối: ${checks.final.map(({ name }) => name).join(", ")}.`);
+  const names = checks.final.map(({ name }) => name).filter((name) => !passed.has(name));
+  ctx.deps.log("info", `${goesOn ? "Chạy tiếp" : "Mọi luồng đã đạt. Bắt đầu"} test cuối: ${names.join(", ")}.`);
   const setStep = (index: number, change: { status: "running" | "passed" | "failed"; durationMs?: number }) =>
     ctx.deps.mutate((r) => {
       Object.assign(r.flows!.final!.steps[index]!, change);
@@ -271,6 +307,7 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
 
   const failures: string[] = [];
   for (const [index, step] of checks.final.entries()) {
+    if (passed.has(step.name)) continue;
     setStep(index, { status: "running" });
     // All of them, also after a failure: one round of fixing should see every problem.
     const result = await run(ctx, root, step);
@@ -278,6 +315,7 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     if (!result.ok) failures.push(`### ${step.name}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
   }
   failures.push(...(await ctx.deps.qualityGates(ctx.signal)));
+  if (ctx.signal.aborted) throw new Error("Run canceled.");
   if (failures.length === 0) {
     ctx.deps.mutate((r) => {
       r.flows!.final!.status = "passed";

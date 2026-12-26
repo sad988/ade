@@ -407,6 +407,7 @@ export function assignPrompt(input: {
     kind === "tests" ? directionsFor(run) : "",
     section(kind === "tests" ? "Failures" : "What the person wrote", problems),
     section("Flows", flows.join("\n")),
+    kind === "directive" ? section("Final commands", list(board.checks.final.map(({ name, argv }) => `${name}: ${argv.join(" ")}`))) : "",
     [
       `The code is in ${cwd}. Read the failing tests and the code; compare with the state before the job (git log, git diff). ${READ_ONLY}`,
       "- `flows`: each flow that must work again, with the cause and the exact evidence (test name, message). It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows.",
@@ -414,13 +415,14 @@ export function assignPrompt(input: {
         ? ["- `open`: failures no flow caused, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure."]
         : ["- `newFlow`: a change no flow covers, written as one question plus what is wanted. Otherwise empty.",
             kind === "directive"
-              ? "- `open`: one short sentence when no flow goes against it, or about a part that needs no change. A flow whose contract already fits stays out of `flows`."
+              ? "- `run`: names of final commands, only when the person wants something run or tested now. ADE runs them at once and shows you the output; you run nothing.\n- `open`: what the person asked to know, in one to three short sentences with the cause; also one short sentence when no flow goes against the direction. A flow whose contract already fits stays out of `flows`, and so does every flow when they only want a run or a report."
               : "- `open`: what needs no change in the code, such as only running the final tests again."]),
     ].join("\n"),
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_assign", {
       flows: [{ id: "L3", reason: "..." }],
       open: [],
       newFlow: "",
+      ...(kind === "directive" ? { run: [] } : {}),
     })}`,
   );
 }

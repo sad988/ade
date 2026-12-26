@@ -24,20 +24,20 @@ describe("directing a job", () => {
 
   it("says beforehand what a direction does", () => {
     const hint = ({ run, flow }: ReturnType<typeof at>, one = true) => directionHint(run, one ? flow : undefined);
-    expect(hint(at("coding"), false)).toBe("ADE tự tìm luồng phải làm lại");
-    expect(hint(at("coding"))).toBe("L1 làm lại khi bước hiện tại xong");
+    expect(hint(at("coding"), false)).toBe("Làm ngay, ADE tự tìm luồng phải làm lại");
+    expect(hint(at("coding"))).toBe("L1 dừng bước đang làm và làm lại ngay");
     expect(hint(at("asking"))).toBe("Dùng làm câu trả lời cho L1");
     expect(hint(at("passed"))).toBe("L1 đã đạt, sẽ mở lại");
-    expect(hint(at("passed", "executing", "running"))).toBe("Áp dụng khi lượt test cuối xong");
+    expect(hint(at("passed", "executing", "running"))).toBe("L1 đã đạt, sẽ mở lại");
     expect(hint(at("passed", "awaiting_final_approval"))).toBe("Thành yêu cầu sửa kết quả");
-    expect(directionHint({ status: "debating" }, undefined)).toBe("Áp dụng khi đã chia luồng");
+    expect(directionHint({ status: "debating" }, undefined)).toBe("Cắt luồng lại theo chỉ đạo");
   });
 
   it("says what came of it", () => {
     const said: Directive = { id: "d", at: "2026-12-26T00:00:00Z", text: "x" };
-    expect(directionState(at("coding").run, said)).toEqual({ text: "Đang rà các luồng…", open: true });
+    expect(directionState(at("coding").run, said)).toEqual({ text: "Đang làm theo chỉ đạo…", open: true });
     expect(directionState(at("coding").run, { ...said, flowId: "L1" })).toEqual({ text: "Đang chuyển…", open: true });
-    expect(directionState(at("passed", "executing", "running").run, said).text).toContain("test cuối");
+    expect(directionState(at("passed", "executing", "running").run, said)).toEqual({ text: "Đang làm theo chỉ đạo…", open: true });
     expect(directionState(at("passed", "canceled").run, said)).toEqual({ text: "Chưa áp dụng.", open: false });
     expect(directionState(at("coding").run, { ...said, appliedAt: said.at, outcome: "L1 làm lại." })).toEqual({ text: "L1 làm lại.", open: false });
   });
