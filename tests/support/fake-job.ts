@@ -116,7 +116,9 @@ export function fakeJobReply(options: FakeJobOptions): (title: string, prompt: s
     if (step === "split-review" || step === "review") return block("ade_contract_review", { summary: "fine", concerns: [] });
     if (step === "contract") {
       const flow = flows.find(({ id }) => title.includes(`${id} ·`));
-      return contractReply(flow ? filesOf(flow) : ["src/new.ts"]);
+      const files = flow ? filesOf(flow) : ["src/new.ts"];
+      const bugs = [...new Set(prompt.match(/^- BUG-\d+/gm)?.map((line) => line.slice(2)))];
+      return contractReply(files, bugs.length > 0 ? { tests: [{ selector: `${files[0]}.test`, covers: ["R1", ...bugs] }] } : {});
     }
     if (step === "assign") return block("ade_assign", { flows: [], open: ["not ours"] });
     return "Executed cleanly.";

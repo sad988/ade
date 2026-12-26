@@ -16,7 +16,7 @@ import {
 } from "./context";
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
-import { baselineOf, excerpt, judge, newErrors, type Suspect } from "./judge";
+import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./judge";
 import { assignPrompt, setupPrompt } from "./prompts";
 import { type Assignment, parseAssignment } from "./replies";
 import { allDependents, ownerOf } from "./schedule";
@@ -100,25 +100,37 @@ export function testArguments(group: FlowCheckGroup, selectors: readonly string[
   });
 }
 
+const NOT_COMPILED = /\bcompilation (error|failure)\b/i;
+
+/** What a failed contract test says about the code; nothing when the code did not even compile. */
+function bugIn(flow: FlowState, failure: { lines: readonly string[]; compiled: boolean }): string | undefined {
+  if (!failure.compiled || failure.lines.some((line) => NOT_COMPILED.test(line))) return undefined;
+  return linesNaming(failure.lines, flow.contract?.tests.map(({ selector }) => selector) ?? []).slice(0, 5).join("\n") || undefined;
+}
+
 /** Output and error lines of the first command that failed; null when everything passed. */
 async function firstFailure(
   ctx: FlowContext,
   root: string,
   group: FlowCheckGroup,
   flows: readonly FlowState[],
-): Promise<{ text: string; lines: string[]; stalled: boolean } | null> {
-  const report = (step: FlowCheckStep, output: string, lines: string[], stalled = false) => ({ text: `$ ${commandText(step)}\n${excerpt(output)}`, lines, stalled });
+): Promise<{ text: string; lines: string[]; stalled: boolean; compiled: boolean } | null> {
+  const report = (step: FlowCheckStep, output: string, lines: string[], more: { stalled: boolean; compiled: boolean }) => ({
+    text: `$ ${commandText(step)}\n${excerpt(output)}`,
+    lines,
+    ...more,
+  });
   for (const [index, step] of group.build.entries()) {
     const result = await run(ctx, root, step);
     if (result.ok) continue;
     const baseline = boardOf(ctx).baseline[baselineKey(group, index)] ?? [];
     const lines = newErrors(result.output, baseline);
     // Without any error line the reason is unknown, unless the build failed like that before.
-    if (lines.length > 0 || baseline.length === 0) return report(step, lines.join("\n") || result.output, lines, result.stalled);
+    if (lines.length > 0 || baseline.length === 0) return report(step, lines.join("\n") || result.output, lines, { stalled: result.stalled === true, compiled: false });
   }
   const argv = testArguments(group, flows.flatMap((flow) => flow.contract?.tests.map(({ selector }) => selector) ?? []));
   const result = await run(ctx, root, group.test, argv);
-  return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []), result.stalled);
+  return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []), { stalled: result.stalled === true, compiled: true });
 }
 
 async function pass(ctx: FlowContext, id: string): Promise<void> {
@@ -133,10 +145,18 @@ async function pass(ctx: FlowContext, id: string): Promise<void> {
       stopCheckpoints(ctx, error);
     }
   }
+  const bugs = closedBugs(flow, ctx.deps.now());
+  const fixed = bugs.filter((_bug, index) => !flow.bugs[index]!.fixedAt);
+  const kept = fixed.filter(({ tests }) => tests.length > 0).map((bug) => bug.id);
+  const unguarded = fixed.filter(({ tests }) => tests.length === 0);
+  for (const bug of unguarded) {
+    ctx.deps.log(bug.noTestReason ? "info" : "warn", `${id}: ${bug.id} không có test riêng. ${bug.noTestReason ?? "Agent không nêu lý do."}`);
+  }
   update(
     ctx,
     id,
     (f) => {
+      f.bugs = bugs;
       f.phase = "passed";
       f.holdsFiles = false;
       f.blockedBy = [];
@@ -148,7 +168,7 @@ async function pass(ctx: FlowContext, id: string): Promise<void> {
         property.conformanceEvidence = tests.map(({ selector }) => selector);
       }
     },
-    `Test contract đạt${commits.length > 0 ? `, commit ${commits.map(({ sha }) => sha.slice(0, 7)).join(", ")}` : ""}. Đợi test cuối.`,
+    `Test contract đạt${commits.length > 0 ? `, commit ${commits.map(({ sha }) => sha.slice(0, 7)).join(", ")}` : ""}${kept.length > 0 ? `, giữ test cho ${kept.join(", ")}` : ""}. Đợi test cuối.`,
   );
 }
 
@@ -203,6 +223,7 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
       await sendBack(ctx, id, `The contract tests failed.\n\n${failure.text}`, {
         why: "Test contract lỗi",
         failure: failure.lines.length > 0 ? failure.lines : [failure.text],
+        bug: bugIn(flowOf(ctx, id), failure),
       });
     }
     const needed = allDependents(guilty, boardOf(ctx), plansOf(ctx));
@@ -297,7 +318,10 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
   });
   for (const id of new Set(guilty.map((entry) => entry.id))) {
     const reasons = guilty.filter((entry) => entry.id === id).map(({ reason }) => reason);
-    await sendBack(ctx, id, `The final tests of the whole job failed because of this flow:\n${reasons.join("\n\n")}`, { why: "Test cuối lỗi" });
+    await sendBack(ctx, id, `The final tests of the whole job failed because of this flow:\n${reasons.join("\n\n")}`, {
+      why: "Test cuối lỗi",
+      bug: reasons.join("\n"),
+    });
   }
 }
 

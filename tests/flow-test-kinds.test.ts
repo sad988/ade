@@ -73,7 +73,7 @@ describe("integration tests are an option of the job", () => {
 
   it("says in the result when they did not run", () => {
     const summary = (final: unknown[], integrationTests?: boolean) =>
-      finalGateSummary({ config: { integrationTests }, flows: { checks: { groups: [], final }, final: { status: "passed", round: 1, steps: [], open: [] } } } as unknown as AdeRun);
+      finalGateSummary({ config: { integrationTests }, flows: { flows: [], checks: { groups: [], final }, final: { status: "passed", round: 1, steps: [], open: [] } } } as unknown as AdeRun);
     expect(summary([UNIT])).toContain("Test IT không chạy");
     expect(summary([UNIT], true)).toContain("không có lệnh IT nào");
     expect(summary([UNIT, IT], true)).not.toContain("IT không");

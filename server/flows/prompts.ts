@@ -232,6 +232,7 @@ const CONTRACT_EXAMPLE = {
   rules: [{ id: "R1", text: "..." }],
   files: ["src/a.ts", "tests/a.test.ts"],
   tests: [{ selector: "what replaces {tests} to run it", covers: ["R1", "FP-1"] }],
+  untestedBugs: [],
   formalProperties: [{ id: "FP-1", statement: "...", theorem: "reject-needs-approver", requirementIds: ["REQ-1"], codeRefs: ["src/a.ts#mayReject"] }],
   businessQuestion: null,
 };
@@ -241,6 +242,8 @@ const contractRules = (formal: boolean): string[] => [
   "Build on the locked contracts as they are; use their names exactly.",
   "`files`: everything that must change, tests included, relative to the targetCwd of the flow. A file you forget cannot be changed. Do not list files of other flows without need: flows that share a file wait for each other.",
   "`tests`: unit tests of this contract only, fast. Mandatory: no integration or end-to-end test and nothing that needs a database, browser, container or network; ADE refuses those. `selector` is what the project's test command takes. Every rule and property has a test. When only a database could show a rule in full, test what the code decides or builds for it.",
+  "Every bug gets a regression test, so that no later change brings it back unnoticed: a test that fails while the bug is there and passes once it is fixed, with the id of the bug in `covers`. The ids are under \"Bugs of this flow\"; when nothing is listed there and this flow fixes something, give `cause` and call it `BUG-1`. A test that covers a rule may cover a bug too when it really checks that case. Keep the tests of bugs that are fixed already.",
+  "`untestedBugs`: `[{ id, reason }]`, only for a bug no unit test can show or that was none (the test or the machine was wrong, or the person has a new wish). Say which other test shows it, if any.",
   ...(formal
     ? ["`formalProperties`: what AnTT proves about the rule, on a small model. One to three properties that matter (who may, never both, always ends). Only when the flow has no rule at all (a label, a colour): leave the list empty and give `noProofReason`."]
     : ["Leave `formalProperties` empty."]),
@@ -253,11 +256,19 @@ export function draftPrompt(input: FlowPromptInput & { formal: boolean }): strin
     "You answer one small question of a job and write it down as a contract. A Critic checks it, then it is locked, coded and tested.",
     flowContext(input),
     evidenceSection(flow),
+    bugsSection(flow),
     flow.contract && (flow.evidence || flow.concerns.length > 0) ? section("The contract so far", contractText(flow)) : "",
     section("The Critic objects to it", list(flow.concerns)),
     section("Rules", list(contractRules(formal))),
     READ_ONLY,
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_contract", CONTRACT_EXAMPLE)}`,
+  );
+}
+
+function bugsSection({ bugs }: FlowState): string {
+  return section(
+    "Bugs of this flow",
+    list(bugs.map(({ id, text, fixedAt, tests }) => `${id}${fixedAt ? ` (fixed, tested by ${tests.join(", ") || "no test"})` : ""}: ${text.replace(/\s*\n\s*/g, " / ")}`)),
   );
 }
 
@@ -275,6 +286,7 @@ export function redraftPrompt(input: FlowPromptInput): string {
     directionsFor(input.run, input.flow.id),
     section("Contracts already locked", otherContracts(input)),
     section("Answers of the person", list(input.flow.answers)),
+    bugsSection(input.flow),
     "Correct the contract. When an objection is wrong, keep your point and say why in `answer`. Reply with the complete `<ade_contract>` block again.",
   );
 }
@@ -285,10 +297,11 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
     fresh ? "You are the Critic of one small flow of a job. You check its contract against the documents and the real code." : "The Proposer sends a new version.",
     fresh ? flowContext(input) : join(directionsFor(input.run, flow.id), section("Contracts already locked", otherContracts(input))),
     fresh ? section("Why this flow is back in the debate", flow.evidence?.slice(0, MAX_EVIDENCE)) : "",
+    bugsSection(flow),
     section("Contract to check", contractText(flow)),
     fresh && section("Rules the contract must follow", list(contractRules(formal))),
     [
-      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a property that says nothing. Give the exact correction.",
+      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a bug without a test that would have caught it or with an untrue reason in `untestedBugs`, a property that says nothing. Give the exact correction.",
       "Everything else is `minor`: it goes to the coder and does not hold the flow up. Look only at this flow.",
       "`reopen`: only when a LOCKED contract of another flow contradicts this one and the other one is wrong.",
       `\`businessQuestion\`: only when you both would have to guess a business decision, otherwise \`null\`. Its form: ${JSON.stringify(QUESTION_EXAMPLE)}. ${QUESTION_RULE}`,
@@ -321,6 +334,7 @@ export interface CodePromptInput extends FlowPromptInput {
 const codeRules = (integrationTests: boolean): string[] => [
   "Create, edit and delete only the files of the contract. Other agents work in this same worktree right now; their half-finished code is not your problem.",
   "Do what the contract says, no more. Write its tests with exactly the given selectors.",
+  "A test that covers a `BUG-…` must fail without the fix: set up the exact case that went wrong. It belongs to the normal unit tests of the project and is named after the behaviour, not after the id. Never delete, skip or weaken an existing test to get a green run; change one only when the contract changes what it checks.",
   "Do NOT compile, type check or run any test, and do not start servers or containers. ADE tests 2 or 3 flows together as soon as they are coded. Read your code again carefully instead.",
   `Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: ${integrationTests ? "they run once at the end" : "end-to-end tests run once at the end, integration tests not at all in this job"}.`,
   "Never run git commands that change state (add, commit, stash, checkout, restore, reset, clean). Reading (status, diff, log) is fine.",
@@ -349,6 +363,7 @@ export function codePrompt(input: CodePromptInput): string {
         "Proved model",
         `${root} holds an AnTT model in which these properties are proved. Read it, never change it. Your tests must check the same properties on the real code, over many inputs:\n${list(properties.map((p) => `${p.id}: ${p.statement}`))}`,
       ),
+    bugsSection(flow),
     section("Remarks of the Critic", list(minorConcerns)),
     flow.evidence &&
       section(

@@ -5,7 +5,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { type AdeRun, forumPostRpc } from "../../shared/contracts";
-import { FLOW_DIFFICULTY_LABELS, FLOW_PHASE_LABELS, MAX_RETURNS, type FlowState } from "../../shared/flows";
+import { bugLine, FLOW_DIFFICULTY_LABELS, FLOW_PHASE_LABELS, MAX_RETURNS, type FlowState } from "../../shared/flows";
 import { forumThreadIdForTask } from "../../shared/forum";
 import {
   askingFlows,
@@ -179,6 +179,7 @@ function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Th
                 ) : null}
               </>
             ) : null}
+            <List label="Bug của luồng" items={flow.bugs.map(bugLine)} theme={theme} />
             <List label="File" items={contract?.files ?? plan?.files ?? []} theme={theme} />
             <List label="Bạn đã trả lời" items={flow.answers} theme={theme} />
             <List

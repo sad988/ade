@@ -6,6 +6,7 @@ import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
 import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
+import { isFirstDraft, noteFirstBug } from "./judge";
 import { disagreementQuestion } from "./questions";
 import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan } from "./replies";
 import { allDependents, isLocked } from "./schedule";
@@ -100,7 +101,13 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
       // A later round only answers the Critic; a return or a new agent needs the whole picture.
       prompt: (fresh) => (fresh || flow.round === 1 ? draftPrompt({ ...input, formal: ctx.formal }) : redraftPrompt(input)),
     },
-    (raw, last) => parseContract(raw, planOf(ctx, id).targetCwd, { formal: ctx.formal, formalFiles: formalDirectory(ctx, id), last }),
+    (raw, last) =>
+      parseContract(raw, planOf(ctx, id).targetCwd, {
+        formal: ctx.formal,
+        formalFiles: formalDirectory(ctx, id),
+        bugs: isFirstDraft(flow) ? "first" : flow.bugs.map((bug) => bug.id),
+        last,
+      }),
   );
   const formal = await formalFor(ctx, flow, reply);
   update(ctx, id, (f) => {
@@ -108,6 +115,7 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
     const held = f.holdsFiles ? (f.contract?.files ?? []) : [];
     f.contract = { ...reply.contract, files: [...new Set([...held, ...reply.contract.files])] };
     f.formal = formal;
+    if (isFirstDraft(f)) noteFirstBug(f, reply.contract.cause, ctx.deps.now());
     f.phase = "reviewing";
   });
   if (reply.question) askPerson(ctx, id, reply.question);

@@ -5,7 +5,7 @@ import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
-import { failureKey } from "./judge";
+import { failureKey, noteBug } from "./judge";
 import { retryPrompt } from "./prompts";
 import { stuckQuestion } from "./questions";
 import { dependents, ownerOf, type Plans } from "./schedule";
@@ -217,10 +217,12 @@ export async function sendBack(
     counts?: boolean;
     /** What failed, to recognise the same failure; false when nothing failed. */
     failure?: readonly string[] | false;
+    /** The bug in the code this shows, when it is one. The next contract must have a test for it. */
+    bug?: string | undefined;
   },
 ): Promise<void> {
   await putAside(ctx, id);
-  const { why, counts = true, failure = [evidence] } = options;
+  const { why, counts = true, failure = [evidence], bug } = options;
   const before = flowOf(ctx, id);
   const returns = before.returns + (counts ? 1 : 0);
   const key = failure ? failureKey(why, failure) : undefined;
@@ -235,6 +237,7 @@ export async function sendBack(
     delete flow.directed;
     if (key === undefined) delete flow.failure;
     else flow.failure = { key, times };
+    if (bug) noteBug(flow, { text: bug, key: key ?? failureKey(why, [bug]), at: ctx.deps.now() });
   };
   const same = times >= MAX_SAME_FAILURES;
   if (same || returns > MAX_RETURNS) {

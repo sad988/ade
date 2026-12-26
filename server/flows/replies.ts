@@ -14,6 +14,7 @@ import {
 import type { FormalProperty } from "../../shared/formal";
 import { normalizeFormalProperties } from "../formal";
 import { argvExe, DANGEROUS_ARGV } from "../process-runner";
+import { FIRST_BUG, openBugs } from "./judge";
 import { normalizeTaskFiles } from "./workspace/files";
 import { readQuestion } from "./questions";
 import { dependencyCycle } from "./schedule";
@@ -190,7 +191,15 @@ export interface ContractDraft {
   question: PersonQuestion | null;
 }
 
-export function parseContract(raw: string, targetCwd: string, options: { formal: boolean; formalFiles: string; last?: boolean }): Parsed<ContractDraft> {
+export interface ContractOptions {
+  formal: boolean;
+  formalFiles: string;
+  /** Bugs that need a test; "first" when only the contract itself can say that it fixes one. */
+  bugs?: readonly string[] | "first";
+  last?: boolean;
+}
+
+export function parseContract(raw: string, targetCwd: string, options: ContractOptions): Parsed<ContractDraft> {
   const obj = tagged(raw, "ade_contract");
   if (!obj) return missing("ade_contract");
   const files = normalizeTaskFiles(obj.files, targetCwd);
@@ -211,6 +220,14 @@ export function parseContract(raw: string, targetCwd: string, options: { formal:
   const covered = new Set(tests.flatMap((test) => test.covers.map((id) => id.toUpperCase())));
   const uncovered = [...rules, ...properties].map(({ id }) => id).filter((id) => !covered.has(id.toUpperCase()));
   if (uncovered.length > 0) return fail(`No test covers ${uncovered.join(", ")}: name each id in the \`covers\` of a test.`);
+  const bugs = options.bugs === "first" ? (contract.data.cause ? [FIRST_BUG] : []) : (options.bugs ?? []);
+  const unguarded = openBugs(contract.data, bugs);
+  // Not worth stopping the flow for: the Critic sees the gap too.
+  if (unguarded.length > 0 && !options.last) {
+    return fail(
+      `No regression test for ${unguarded.join(", ")}: name each id in the \`covers\` of a test that fails while the bug is there. Only when no unit test can show it, give the reason in \`untestedBugs\`.`,
+    );
+  }
   if (options.formal && properties.length === 0 && !noProofReason) {
     return fail("List `formalProperties` for the rules of this flow, or say in `noProofReason` why there is nothing to prove.");
   }

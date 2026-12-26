@@ -62,7 +62,7 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
         answer: `answer ${flowId}`,
         rules: [{ id: "R1", text: "rule" }],
         files: jobs.find(({ id }) => id === flowId)?.files ?? [`src/${flowId}.ts`],
-        tests: [{ selector: `tests/${flowId}.test.ts`, covers: ["R1"] }],
+        tests: [{ selector: `tests/${flowId}.test.ts`, covers: ["R1", ...board.flows.find(({ id }) => id === flowId)!.bugs.map(({ id }) => id)] }],
       }),
     critic: () => block("ade_contract_review", { summary: "fine", concerns: [] }),
     executor: () => "done",
@@ -257,7 +257,7 @@ describe("a job of flows", () => {
   it("goes on when every flow waits for another one", async () => {
     // ADE lost the means to put code aside after L2 was coded: L2 holds the file of L1, and L1 has to be coded before L2 is tested.
     const now = "2026-01-01T00:00:00Z";
-    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/a.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }] };
+    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/a.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }], untestedBugs: [] };
     const w = world([{ id: "L1" }, { id: "L2", dependsOn: ["L1"] }], {
       checkpoints: false,
       board: {
@@ -291,6 +291,64 @@ describe("a job of flows", () => {
     expect(w.count("proposer:L2")).toBe(2);
     expect(w.count("e2e")).toBe(2);
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+  });
+
+  it("keeps a test for every bug it fixed, from the contract tests, the final tests and the person", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    const prompts: string[] = [];
+    const propose = w.reply.proposer!;
+    w.reply.proposer = (turn, prompt) => {
+      if (turn.flowId === "L1") prompts.push(prompt);
+      return propose(turn, prompt);
+    };
+    let contractBroken = true;
+    let finalBroken = true;
+    w.command.run = (argv) => {
+      if (contractBroken && argv.includes("tests/L1.test.ts")) {
+        contractBroken = false;
+        return bad("FAIL tests/L1.test.ts > rejects another unit");
+      }
+      if (finalBroken && argv[0] === "unit") {
+        finalBroken = false;
+        return bad("FAIL old.test.ts");
+      }
+      return OK;
+    };
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "breaks old.test.ts" }], open: [] });
+    await w.start();
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "keeps the old permission" }], open: [] });
+    await w.start({ revisionNote: "still wrong" });
+    expect(w.asked).toEqual([]);
+    expect(prompts).toHaveLength(4);
+    expect(prompts[1]).toContain("- BUG-1: FAIL tests/L1.test.ts > rejects another unit");
+    expect(prompts[2]).toContain("- BUG-1 (fixed, tested by tests/L1.test.ts)");
+    expect(w.flow("L1").bugs.map(({ text, tests, fixedAt }) => [text, tests, Boolean(fixedAt)])).toEqual(
+      ["FAIL tests/L1.test.ts > rejects another unit", "breaks old.test.ts", "keeps the old permission"].map((text) => [text, ["tests/L1.test.ts"], true]),
+    );
+    expect(w.flow("L2").bugs).toEqual([]);
+  });
+
+  it("does not take code that does not compile for a bug", async () => {
+    const w = world([{ id: "L1" }]);
+    let runs = 0;
+    w.command.run = (argv) => {
+      runs += 1;
+      if (argv[0] === "tsc" && runs === 2) return bad("tests/L1.test.ts(3,1): error TS2304: no such name");
+      if (argv[0] === "vitest" && runs === 4) return bad("[ERROR] COMPILATION ERROR :\n[ERROR] tests/L1.test.ts cannot find symbol");
+      return OK;
+    };
+    await w.start();
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 2, bugs: [] });
+  });
+
+  it("goes on when the agents give no test for a bug", async () => {
+    const w = world([{ id: "L1" }]);
+    failing(w, "L1", 1);
+    w.reply.proposer = () => block("ade_contract", { answer: "a", files: ["src/L1.ts"], tests: [{ selector: "tests/L1.test.ts", covers: [] }] });
+    await w.start();
+    expect(w.asked).toEqual([]);
+    expect(w.count("proposer:L1")).toBe(3);
+    expect(w.flow("L1").bugs).toMatchObject([{ tests: [], fixedAt: expect.any(String) }]);
   });
 
   it("leaves failures no flow caused to the person", async () => {
@@ -356,7 +414,7 @@ describe("a job of flows", () => {
   it("goes on when a coded flow blocks the one it builds on", async () => {
     // As stored by a version that let L10 code first: it holds the file L3 needs, and breaks the tests of L1.
     const now = "2026-01-01T00:00:00Z";
-    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/shared.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }] };
+    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/shared.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }], untestedBugs: [] };
     const w = world([{ id: "L1" }, { id: "L3", files: ["src/shared.ts"] }, { id: "L10", files: ["src/shared.ts"], dependsOn: ["L3"] }], {
       board: {
         setupDone: true,
