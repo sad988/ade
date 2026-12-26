@@ -10,6 +10,9 @@ Settings schema: v14.
 
 ### Added
 
+- **Office files are read with [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI), and only with it.** Knowledge paths and
+  `ade_read_doc` now give the text of `.docx`, `.xlsx` and `.pptx` files (before: raw bytes, or skipped in a folder), and every ADE
+  agent is told to use `officecli`. It must be installed on the host; without it the document is listed with the error.
 - **Less surplus code in the result.** A contract names the existing code to use (`reuse`), keeps tests few, and the Critic refuses
   repeated or unrequested work. AnTT models and new `.artifacts` are no longer committed: they move to `$PASEO_HOME/ade-job-files/<run>/`,
   and the result says so. Uncommitted code left in a submodule is reported.

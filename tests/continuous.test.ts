@@ -2370,6 +2370,18 @@ describe("agent memory hint", () => {
     expect(promptText(await openHooks(store)(adeRequest("run_safe"), { paseo: {} }))).toContain("Never run a destructive command");
   });
 
+  it("tells every role to read Office files with OfficeCLI only", async () => {
+    const dir = await makeTmpDir();
+    const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
+    await store.init();
+    store.upsert(persistedRun(path.join(dir, "ws"), { id: "run_office" }));
+    for (const role of ["proposer", "critic", "executor", "reviewer", "prover"]) {
+      const { request } = adeRequest("run_office");
+      const opened = await openHooks(store)({ request: { ...request, labels: { ...request.labels, "ade/role": role } } }, { paseo: {} });
+      expect(promptText(opened), role).toContain("only with OfficeCLI");
+    }
+  });
+
   it("names the run's bank and passes project_path only when a project graph exists", async () => {
     const dir = await makeTmpDir();
     const store = trackStore(new AdeRunStore(path.join(dir, "runs.json")));
