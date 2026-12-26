@@ -5,7 +5,7 @@ ADE can run **output-testing gates** together with the final tests of a job
 
 | Gate | What it checks | Setting |
 |---|---|---|
-| **deslop** | No *new* lint debt relative to the commit the worktree started from (`deslop-please`) | `qualityGates.deslop.enabled` |
+| **deslop** | No *new* lint debt in the files of the job (`deslop-please`) | `qualityGates.deslop.enabled` |
 | **e2e** | One configured argv command exits 0 in the worktree | `qualityGates.e2e.enabled` |
 
 New settings (v9): `qualityGates.deslop {enabled, binaryPath, lang, ignoreLints[],
@@ -69,17 +69,10 @@ visible in the Quality Gates panel.
 
 ## The deslop gate
 
-`deslop-please` compares the task's workspace against a **baseline** captured
-once per run and per distinct execution base, cached in
-`$PASEO_HOME/ade-gate-cache/<runId>/` (deleted with the run):
-
-- **Tasks with worktrees**: ADE runs `git worktree add --detach
-  <cache>/base-<n> <baseCommit>` in the source checkout, runs
-  `deslop-please --update-allow <cache>/base-<n>.allow` there, then
-  `git worktree remove`s that folder only.
-- **Tasks without worktrees**: the baseline is the cwd *as it is* —
-  `deslop-please --update-allow` in place — and a **Run coordination** post warns
-  that uncommitted debt is included in the baseline.
+`deslop-please` does not look into nested repositories, so ADE runs it in the job's worktree and in every submodule that is
+checked out there. Each is compared with a **baseline** taken in place after the setup and before anybody codes, cached in
+`$PASEO_HOME/ade-gate-cache/<runId>/` (deleted with the run; kept while a failed job can go on). A clean checkout is no use as
+a baseline: without installed packages and generated files deslop-please finds less, and old debt would count as new.
 
 The check runs `deslop-please --json --allow <baseline>` in the task's
 `executionCwd`. Findings are attributed by `(lint, key)`:
@@ -89,10 +82,11 @@ The check runs `deslop-please --json --allow <baseline>` in the task's
   reports to the reviewer;
 - `inherited` = new relative to the baseline but already reported by a sibling
   task (only `counted` findings are inherited, so ownership never circulates);
+- findings that name no file changed since the baseline are listed as `inherited` too and do not fail the gate;
 - `ignoreLints` filters diagnostics before attribution; `lang: "auto"` reads
   every language found.
 
-A result is `passed` when the report's `ok` is true; `failed` otherwise; `error`
+A result is `passed` when nothing is left to fix; `failed` otherwise; `skipped` in a repository without code it reads; `error`
 when the binary is missing, times out (`timeoutSeconds`), or returns unparseable
 output. Gates in the same cwd run **one at a time** (`withCwdLock`).
 

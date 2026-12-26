@@ -434,7 +434,9 @@ export const AdeRunSchema = z.object({
         message: z.string().optional(),
         skipped: z.string().optional(),
         error: z.string().optional(),
-        /** Changed files left out of the commit (secrets such as `.env` or keys, or too large). */
+        /** AnTT models and new `.artifacts`, moved out of the worktree instead of committed. */
+        kept: z.object({ dir: z.string(), files: z.array(z.string()) }).optional(),
+        /** Changed files left out of the commit (secrets such as `.env` or keys, too large, or uncommitted in a submodule). */
         excluded: z.array(z.string()).optional(),
         /** Full commit sha of the delivered worktree (HEAD after delivery, ADE commit or agent's own). */
         commitSha: z.string().optional(),
@@ -489,6 +491,10 @@ export const AdeRunSchema = z.object({
   error: z.string().optional(),
 });
 export type AdeRun = z.infer<typeof AdeRunSchema>;
+
+/** Where the files are that a job made only to check itself. */
+export const keptText = ({ dir, files }: { dir: string; files: readonly string[] }): string =>
+  `${files.length} file phụ (mô hình AnTT, .artifacts) không commit, cất ở ${dir}`;
 
 export const AdeRunSummarySchema = z.object({
   id: z.string(),

@@ -1,5 +1,6 @@
 import type { PluginNotifications } from "@getpaseo/plugin/server";
-import type { AdeRun } from "../../shared/contracts";
+import { type AdeRun, keptText } from "../../shared/contracts";
+import type { ByProductPlace } from "../by-products";
 import { GENERAL_THREAD_ID } from "../../shared/forum";
 import { deliverRun, deliveryCwds, type ExecFn } from "../continuous-extras";
 import { deliveryAllowed } from "../gates/quality-gates";
@@ -7,11 +8,12 @@ import type { AdeRunStore } from "../store";
 
 /** Where the result of a finished job is: one line per branch, for people and agents. */
 export function resultLines(run: Pick<AdeRun, "delivery">): string[] {
-  return (run.delivery ?? []).map(({ cwd, branch, commit, message, skipped, error }) => {
+  return (run.delivery ?? []).map(({ cwd, branch, commit, message, skipped, error, kept }) => {
+    const aside = kept ? `; ${keptText(kept)}` : "";
     const place = branch ? `nhánh ${branch}` : cwd;
     if (error) return `${place}: commit lỗi, code còn trong ${cwd} (${error})`;
-    if (commit) return `${place}: commit ${commit}${message ? ` "${message}"` : ""}, worktree ${cwd}, chưa push`;
-    return `${place}: không có commit (${skipped ?? "không rõ lý do"}), worktree ${cwd}`;
+    if (commit) return `${place}: commit ${commit}${message ? ` "${message}"` : ""}, worktree ${cwd}, chưa push${aside}`;
+    return `${place}: không có commit (${skipped ?? "không rõ lý do"}), worktree ${cwd}${aside}`;
   });
 }
 
@@ -20,6 +22,7 @@ export class RunDelivery {
   private readonly store: AdeRunStore;
   private readonly notifications: PluginNotifications;
   private readonly exec: ExecFn;
+  private readonly byProducts: (runId: string) => Promise<ByProductPlace>;
   /** Called after every settle attempt, successful or not. */
   private readonly onSettled: (runId: string) => void;
   /** Delivery settlements in flight, so a run's delivery step runs at most once. */
@@ -29,11 +32,14 @@ export class RunDelivery {
     store: AdeRunStore;
     notifications: PluginNotifications;
     exec: ExecFn;
+    /** Where the files go that a job makes only to check itself. */
+    byProducts: (runId: string) => Promise<ByProductPlace>;
     onSettled: (runId: string) => void;
   }) {
     this.store = deps.store;
     this.notifications = deps.notifications;
     this.exec = deps.exec;
+    this.byProducts = deps.byProducts;
     this.onSettled = deps.onSettled;
   }
 
@@ -113,7 +119,7 @@ export class RunDelivery {
       );
       return;
     }
-    const entries = await deliverRun(run, this.exec);
+    const entries = await deliverRun(run, this.exec, await this.byProducts(runId));
     this.store.mutate(runId, (r) => {
       r.delivery = entries;
     });

@@ -11,7 +11,9 @@ import {
 import { bugLine, DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
 import { commitTypeForRun, type ExecFn } from "../continuous-extras";
+import { submodulesOf } from "../by-products";
 import type { AnttConfig } from "../formal";
+import type { GatePlace } from "../gates/quality-gates";
 import { markDebate } from "../engine/run-timings";
 import { makeId, runShortId } from "../engine/run-ids";
 import type { AdeRunStore } from "../store";
@@ -34,9 +36,9 @@ export interface JobHost extends AgentHost {
   notify: (message: { title: string; body: string; key: string }) => void;
   antt: (formal: Parameters<ProofHost["config"]>[0]) => Promise<{ cfg: AnttConfig; formalDir: string; finalKernelRecheck: boolean }>;
   /** Issues of the configured quality gates in these directories. */
-  qualityGates: (places: { plan: WorkspaceTaskPlan; cwd: string }[], signal: AbortSignal) => Promise<string[]>;
+  qualityGates: (places: readonly GatePlace[], signal: AbortSignal) => Promise<string[]>;
   /** Notes the state before anybody codes, which the quality gates compare with. */
-  prepareGates: (plans: WorkspaceTaskPlan[], signal: AbortSignal) => Promise<void>;
+  prepareGates: (places: readonly GatePlace[], signal: AbortSignal) => Promise<void>;
   releaseSlot: () => void;
   acquireSlot: (signal: AbortSignal) => Promise<void>;
   collectDiff: (cwd: string) => Promise<{ diffStat: string; diffFiles: string[] }>;
@@ -226,7 +228,8 @@ export class FlowJob {
         });
       }
     });
-    await this.host.prepareGates(this.onePlanPerTarget(), signal);
+    // Before that the worktree has no submodules and packages yet; then the setup does it.
+    if (this.run().flows?.setupDone) await this.host.prepareGates(await this.repositories(), signal);
     await runFlows(await this.context(signal), { revisionNote: options.revisionNote });
   }
 
@@ -242,6 +245,18 @@ export class FlowJob {
       const { cwd } = this.target(run, task);
       return !seen.has(cwd) && seen.add(cwd);
     });
+  }
+
+  /** The worktrees of the job and the submodules in them. */
+  private async repositories(): Promise<GatePlace[]> {
+    const places = await Promise.all(
+      this.onePlanPerTarget().map(async (plan) => {
+        const { cwd } = await this.place(plan.id);
+        const submodules = await submodulesOf(cwd, this.host.exec);
+        return [{ plan, cwd, submodule: false }, ...submodules.map((dir) => ({ plan, cwd: dir, submodule: true }))];
+      }),
+    );
+    return places.flat();
   }
 
   private target(run: AdeRun, task: WorkspaceTaskPlan): WorkspaceTargetInput {
@@ -315,7 +330,8 @@ export class FlowJob {
     if (!places.some((place) => place.cwd === cwd && place.own)) return null;
     let checkpoints = this.checkpoints.get(cwd);
     if (!checkpoints) {
-      checkpoints = gitCheckpoints({ cwd, patchDir: this.patchDir, exec: this.host.exec });
+      const { formalDir } = await this.host.antt(null);
+      checkpoints = gitCheckpoints({ cwd, patchDir: this.patchDir, formalDir: modelDirectory(formalDir), exec: this.host.exec });
       this.checkpoints.set(cwd, checkpoints);
     }
     return checkpoints;
@@ -351,10 +367,8 @@ export class FlowJob {
       checkpoints: (cwd) => this.checkpointsFor(cwd),
       formalState: (root, properties) => newFormalState(proofs, root, properties),
       prove: (flowId, signal) => prove(proofs, flowId, signal),
-      qualityGates: async (signal) => {
-        const places = await Promise.all(this.onePlanPerTarget().map(async (plan) => ({ plan, cwd: (await this.place(plan.id)).cwd })));
-        return host.qualityGates(places, signal);
-      },
+      prepareGates: async (signal) => host.prepareGates(await this.repositories(), signal),
+      qualityGates: async (signal) => host.qualityGates(await this.repositories(), signal),
       ask: (flowId, question) => this.ask(flowId, question),
       takeAnswers: (flowId) =>
         this.store

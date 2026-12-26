@@ -13,6 +13,7 @@ import {
   type DeslopBaseline,
   type DeslopGateConfig,
 } from "../server/gates/quality-gates";
+import { concerns, readFinding } from "../server/gates/deslop-scope";
 import type { GateIssue, GateResult } from "../shared/contracts";
 
 const execFileP = promisify(execFile);
@@ -83,89 +84,62 @@ function priorGate(overrides: Partial<GateResult>): GateResult {
 }
 
 describe("computeDeslopBaseline", () => {
-  it("uses a clean detached worktree of the base commit and removes it afterwards", async () => {
+  it("notes the debt where the job works, once, and charges only findings in changed files", async () => {
     const dir = await tmp();
     const repo = path.join(dir, "repo");
     await initRepo(repo);
     const cacheRoot = path.join(dir, "gate-cache");
-
-    const baseline = await computeDeslopBaseline({
-      runId: "run-1",
-      cwd: repo,
-      useWorktree: true,
-      config: config(),
-      cacheRoot,
-    });
-
-    const cacheDir = gateCacheDirForRun("run-1", cacheRoot);
-    expect(baseline.source).toBe("worktree");
-    expect(baseline.issues).toEqual([issue("long-file", "src/old.ts")]);
+    // Found only because the setup generated something: not in the commit, but old debt all the same.
+    const generated = diag("module-cycle", "app/a,app/b");
+    await writeFixture(repo, [diag("long-file", "src/old.ts"), generated]);
+    const input = { runId: "run-1", cwd: repo, config: config(), cacheRoot };
+    const baseline = await computeDeslopBaseline(input);
+    expect(baseline.issues).toEqual([issue("long-file", "src/old.ts"), issue("module-cycle", "app/a,app/b")]);
     expect(baseline.baseCommit).toMatch(/^[0-9a-f]{40}$/);
-    expect(path.basename(baseline.allowPath)).toBe("base-1.allow");
-    expect(existsSync(path.join(cacheDir, "base-1"))).toBe(false);
-    expect(existsSync(baseline.allowPath)).toBe(true);
 
-    // Dirty debt in the target cwd does not enter the clean baseline: the allow list still
-    // contains only the committed diagnostic, so a new finding stays counted.
-    await writeFixture(repo, [diag("long-file", "src/old.ts"), diag("shallow-module", "src/new.ts")]);
-    const failed = await runDeslopGate({
-      cwd: repo,
-      taskId: "task-1",
-      attempts: 1,
-      baseline,
-      priorResults: [],
-      config: config(),
+    await mkdir(path.join(repo, "src"));
+    await writeFile(path.join(repo, "src/new.ts"), "x\n");
+    const elsewhere = { ...diag("module-cycle", "app/c,app/d"), file: "app/c.ts", notes: ["app/c.ts:1:1: `c` uses `d`"] };
+    await writeFixture(repo, [generated, elsewhere, diag("wide-directory", "src/")]);
+    // Read again after a restart, and not taken anew from the changed code.
+    expect(await computeDeslopBaseline(input)).toEqual(baseline);
+    const run = () => runDeslopGate({ cwd: repo, taskId: "L1", attempts: 1, baseline, config: config() });
+    expect(await run()).toMatchObject({
+      status: "failed",
+      counted: [issue("wide-directory", "src/")],
+      inherited: [issue("module-cycle", "app/c,app/d")],
     });
-    expect(failed.status).toBe("failed");
-    expect(failed.counted).toEqual([issue("shallow-module", "src/new.ts")]);
-    expect(failed.inherited).toEqual([]);
-
-    await writeFixture(repo, [diag("long-file", "src/old.ts")]);
-    const passed = await runDeslopGate({
-      cwd: repo,
-      taskId: "task-1",
-      attempts: 2,
-      baseline,
-      priorResults: [failed],
-      config: config(),
-    });
-    expect(passed.status).toBe("passed");
-    expect(passed.counted).toEqual([]);
+    await writeFixture(repo, [generated, elsewhere]);
+    expect(await run()).toMatchObject({ status: "passed", counted: [], inherited: [issue("module-cycle", "app/c,app/d")] });
 
     await removeGateCacheForRun("run-1", cacheRoot);
-    expect(existsSync(cacheDir)).toBe(false);
+    expect(existsSync(gateCacheDirForRun("run-1", cacheRoot))).toBe(false);
   });
 
-  it("baselines a non-worktree cwd as-is, warns, reuses the slot and recreates a missing allow file", async () => {
+  it("has nothing against a repository without code", async () => {
     const dir = await tmp();
-    const cwd = path.join(dir, "ws");
-    await mkdir(cwd, { recursive: true });
-    await writeFixture(cwd, [diag("wide-directory", "src/")]);
-    const cacheRoot = path.join(dir, "gate-cache");
+    const binaryPath = path.join(dir, "deslop");
+    await writeFile(binaryPath, "#!/bin/sh\necho 'deslop-please: no Rust, TypeScript or C++ workspace found in `x`' >&2\nexit 2\n", { mode: 0o755 });
+    const settings = config({ binaryPath });
+    const baseline = await computeDeslopBaseline({ runId: "run-2", cwd: dir, config: settings, cacheRoot: path.join(dir, "cache") });
+    expect(baseline.issues).toEqual([]);
+    expect((await runDeslopGate({ cwd: dir, taskId: "L1", attempts: 1, baseline, config: settings })).status).toBe("skipped");
+  });
+});
 
-    const first = await computeDeslopBaseline({
-      runId: "run-2",
-      cwd,
-      useWorktree: false,
-      config: config(),
-      cacheRoot,
-    });
-    expect(first.source).toBe("cwd");
-    expect(first.warning).toMatch(/current contents/i);
-    expect(first.issues).toEqual([issue("wide-directory", "src/")]);
-    expect(existsSync(path.join(gateCacheDirForRun("run-2", cacheRoot), "base-1"))).toBe(false);
-
-    await writeFixture(cwd, [diag("wide-directory", "src/"), diag("long-file", "src/a.ts")]);
-    await rm(first.allowPath);
-    const second = await computeDeslopBaseline({
-      runId: "run-2",
-      cwd,
-      useWorktree: false,
-      config: config(),
-      cacheRoot,
-    });
-    expect(second.allowPath).toBe(first.allowPath);
-    expect(second.issues).toEqual([issue("wide-directory", "src/"), issue("long-file", "src/a.ts")]);
+describe("concerns", () => {
+  const finding = (value: Record<string, unknown>) => readFinding(value)!;
+  it.each([
+    ["a place in a changed file", { lint: "field-leak", key: "A::b", file: "x.ts", notes: ["src/a.ts:3:1: `b`"] }, true],
+    ["places elsewhere", { lint: "field-leak", key: "A::b", file: "x.ts", notes: ["y.ts:3:1: `b`"] }, false],
+    ["places that are not all named", { lint: "field-leak", key: "A::b", file: "x.ts", notes: ["and 7 more places"] }, true],
+    ["a circle of other modules", { lint: "module-cycle", key: "web/app/a,web/app/b", file: "app/a/x.ts", notes: ["and 7 more places"] }, false],
+    ["a circle with a changed module", { lint: "module-cycle", key: "web/app/a,web/src", file: "app/a/x.ts", notes: ["and 7 more places"] }, true],
+    ["a folder of a changed file", { lint: "wide-directory", key: "src/", file: null, notes: [] }, true],
+    ["another folder", { lint: "wide-directory", key: "lib/", file: null, notes: [] }, false],
+    ["a Java module by its name", { lint: "shallow-module", key: "core.vn.company.sales.model", file: null, notes: [] }, true],
+  ])("%s", (_name, value, expected) => {
+    expect(concerns(finding(value), ["src/a.ts", "core/src/main/java/vn/company/sales/model/Order.java"])).toBe(expected);
   });
 });
 
@@ -176,7 +150,7 @@ describe("runDeslopGate", () => {
     await mkdir(cwd, { recursive: true });
     await writeFixture(cwd, [diag("shallow-module", "x"), diag("wide-directory", "x")]);
     const allowPath = await writeAllow(cwd);
-    const baseline: DeslopBaseline = { allowPath, issues: [], source: "cwd", cwd };
+    const baseline: DeslopBaseline = { allowPath, issues: [], cwd };
     const ownedByOther = priorGate({
       taskId: "task-a",
       cwd,
@@ -226,7 +200,7 @@ describe("runDeslopGate", () => {
     await mkdir(cwd, { recursive: true });
     await writeFixture(cwd, [diag("long-file", "fixed.ts"), diag("tangle", "owned.ts")]);
     const allowPath = await writeAllow(cwd);
-    const baseline: DeslopBaseline = { allowPath, issues: [], source: "cwd", cwd };
+    const baseline: DeslopBaseline = { allowPath, issues: [], cwd };
     const priors: GateResult[] = [
       priorGate({ taskId: "task-a", cwd, status: "failed", counted: [issue("long-file", "fixed.ts")] }),
       priorGate({
@@ -260,7 +234,7 @@ describe("runDeslopGate", () => {
     await mkdir(cwd, { recursive: true });
     await writeFixture(cwd, [diag("tangle", "x.ts")]);
     const allowPath = await writeAllow(cwd);
-    const baseline: DeslopBaseline = { allowPath, issues: [], source: "cwd", cwd };
+    const baseline: DeslopBaseline = { allowPath, issues: [], cwd };
     const tangle = issue("tangle", "x.ts");
 
     // A1 counts the finding; B1 (seeing A1) inherits it.
@@ -346,7 +320,6 @@ describe("runDeslopGate", () => {
     const baseline: DeslopBaseline = {
       allowPath,
       issues: [issue("long-file", "src/a.ts")],
-      source: "cwd",
       cwd,
     };
 
@@ -366,7 +339,7 @@ describe("runDeslopGate", () => {
     const cwd = path.join(dir, "ws");
     await mkdir(cwd, { recursive: true });
     const allowPath = await writeAllow(cwd);
-    const baseline: DeslopBaseline = { allowPath, issues: [], source: "cwd", cwd };
+    const baseline: DeslopBaseline = { allowPath, issues: [], cwd };
 
     const result = await runDeslopGate({
       cwd,

@@ -10,6 +10,9 @@ Settings schema: v14.
 
 ### Added
 
+- **Less surplus code in the result.** A contract names the existing code to use (`reuse`), keeps tests few, and the Critic refuses
+  repeated or unrequested work. AnTT models and new `.artifacts` are no longer committed: they move to `$PASEO_HOME/ade-job-files/<run>/`,
+  and the result says so. Uncommitted code left in a submodule is reported.
 - **Every bug that was fixed becomes a test, without anybody typing it in.** A failed contract test, a failed final test, a change the
   person asks for in the result, and the bug a flow was made to fix are kept as bugs of the flow. The contract must have a unit test for each,
   or a reason the Critic accepts. The result lists the bugs with their tests.
@@ -23,6 +26,8 @@ Settings schema: v14.
 
 ### Changed
 
+- The deslop gate checks every submodule of a job, compares with the state after the setup, and fails only for files the job changed.
+  A repository without code it can read is skipped.
 - **Mandatory: a flow tests only its contract**, with AnTT and fast unit tests. ADE refuses integration and end-to-end tests
   in the contract tests of a flow.
 - **One way to run a job: small flows.** A job is cut into flows of one question each. Every flow is debated,

@@ -8,15 +8,13 @@ import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { type ByProductPlace, isByProduct, moveByProducts, newFilesFromStatusZ, submodulesOf } from "./by-products";
 import { type AdeRun, COMMIT_TYPE_WORDS, type CommitType, normalizeCommitType } from "../shared/contracts";
+import type { ExecFn } from "./process-runner";
 
 const execFileAsync = promisify(execFile);
 
-export type ExecFn = (
-  cmd: string,
-  args: string[],
-  opts: { cwd: string; timeoutMs: number },
-) => Promise<{ stdout: string; stderr: string }>;
+export type { ExecFn } from "./process-runner";
 
 export const defaultExec: ExecFn = async (cmd, args, opts) => {
   const res = await execFileAsync(cmd, args, { cwd: opts.cwd, timeout: opts.timeoutMs, maxBuffer: 8 * 1024 * 1024 });
@@ -261,10 +259,30 @@ export function commitMessage(run: AdeRun): string {
 }
 
 /**
+ * Takes the by-products out of a worktree and its submodules. Also resolves with changes in submodules that no flow
+ * committed: the commit of the worktree does not contain them.
+ */
+async function clearWorktree(cwd: string, place: ByProductPlace, exec: ExecFn): Promise<{ kept: string[]; left: string[] }> {
+  const kept: string[] = [];
+  const left: string[] = [];
+  for (const repo of [cwd, ...(await submodulesOf(cwd, exec))]) {
+    const inRepo = (file: string) => path.join(path.relative(cwd, repo), file);
+    const status = (await exec("git", ["status", "--porcelain", "-z", "--untracked-files=all"], { cwd: repo, timeoutMs: 15_000 })).stdout;
+    const added = newFilesFromStatusZ(status);
+    const files = [...new Set(changedPathsFromStatusZ(status))];
+    const surplus = files.filter((file) => !isSecretPath(file) && isByProduct(file, added.has(file), place.formalDir));
+    const moved = await moveByProducts(repo, surplus, path.join(place.dir, path.basename(cwd), path.relative(cwd, repo)), exec);
+    kept.push(...moved.map(inRepo));
+    if (repo !== cwd) left.push(...files.filter((file) => !moved.includes(file)).map(inRepo));
+  }
+  return { kept, left };
+}
+
+/**
  * Commit each ADE worktree of a completed run locally on its `ade/*` branch. ADE never pushes:
  * pushing and merging stay with the user.
  */
-export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec): Promise<DeliveryEntry[]> {
+export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec, byProducts?: ByProductPlace): Promise<DeliveryEntry[]> {
   const entries: DeliveryEntry[] = [];
   for (const cwd of deliveryCwds(run)) {
     const entry: DeliveryEntry = { cwd };
@@ -276,8 +294,17 @@ export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec): Promi
         entries.push(entry);
         continue;
       }
-      const status = (await exec("git", ["status", "--porcelain", "-z", "--untracked-files=all"], { cwd, timeoutMs: 15_000 })).stdout;
-      const { include, excluded } = await selectCommitPaths(cwd, changedPathsFromStatusZ(status));
+      const { kept, left } = byProducts ? await clearWorktree(cwd, byProducts, exec) : { kept: [], left: [] };
+      if (byProducts && kept.length > 0) entry.kept = { dir: path.join(byProducts.dir, path.basename(cwd)), files: kept };
+      // A submodule counts when it has new commits; what is uncommitted in it cannot be committed here.
+      const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty"];
+      const status = (await exec("git", statusArgs, { cwd, timeoutMs: 15_000 })).stdout;
+      const added = newFilesFromStatusZ(status);
+      const changed = changedPathsFromStatusZ(status);
+      // A by-product that could not be moved is still none of the result.
+      const stuck = byProducts ? changed.filter((file) => isByProduct(file, added.has(file), byProducts.formalDir)) : [];
+      const { include, excluded: refused } = await selectCommitPaths(cwd, changed.filter((file) => !stuck.includes(file)));
+      const excluded = [...refused, ...stuck, ...left];
       if (excluded.length > 0) entry.excluded = excluded;
       if (include.length > 0) {
         const message = commitMessage(run);
@@ -288,7 +315,8 @@ export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec): Promi
         for (let i = 0; i < toStage.length; i += 100) {
           await exec("git", ["add", "-A", "--", ...toStage.slice(i, i + 100)], { cwd, timeoutMs: 60_000 });
         }
-        await exec("git", ["commit", "-m", message], { cwd, timeoutMs: 60_000 });
+        // Only these paths, whatever else is in the index.
+        await exec("git", ["commit", "-m", message, ...(stuck.length > 0 ? ["--", ...include] : [])], { cwd, timeoutMs: 60_000 });
         entry.commit = (await exec("git", ["rev-parse", "--short", "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
         entry.message = message.split("\n")[0]!;
       } else {

@@ -67,7 +67,7 @@ Optional (`verificationMode: antt`, off by default; per run via the **Formal Pro
 
 Optional output-testing gates (`ade-config` v9, all off by default; with every gate off a run behaves exactly as before). Details: `docs/quality-gates.md`.
 
-- **deslop** (`qualityGates.deslop`): runs `deslop-please` against a baseline captured once per run, before anybody codes. Only new findings count.
+- **deslop** (`qualityGates.deslop`): runs `deslop-please` in the worktree and each submodule against a baseline taken after the setup, before anybody codes. Only new findings in files the job changed count.
 - **e2e** (`qualityGates.e2e`): one argv command (no shell, `isSafeGateArgv`-checked) in the worktree; from settings or per-project `.ade/e2e.json` when `commandSource` is `manifest`.
 - **When**: with the final tests. A failure goes back to the flow that caused it, like a failed test.
 - **Green & delivery**: `isRunGreen` also requires `gatesOk`. A failed gate makes ADE ask you, and `deliver()` commits such a run only when a *person* accepted the result.

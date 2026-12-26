@@ -2,6 +2,13 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import type { AnttOutcome } from "../shared/formal";
 
+/** Runs a program and rejects when it fails; tests put a fake in its place. */
+export type ExecFn = (
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; timeoutMs: number },
+) => Promise<{ stdout: string; stderr: string }>;
+
 /** Output kept from one spawned process (each stream, after the run). */
 export const MAX_CAPTURE_CHARS = 200_000;
 /** Hard cap on bytes buffered per stream before the child is killed. */

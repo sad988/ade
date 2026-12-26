@@ -70,6 +70,7 @@ export async function setUp(ctx: FlowContext): Promise<void> {
       ctx.deps.log("warn", `"${step.name}" đã có lỗi từ trước khi code; chỉ lỗi mới được tính cho luồng.`);
     }
   }
+  await ctx.deps.prepareGates(ctx.signal);
   ctx.deps.mutate((r) => {
     if (!r.flows) return;
     r.flows.baseline = baseline;

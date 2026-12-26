@@ -21,7 +21,7 @@ yêu cầu → phân tích → cắt nhỏ ────────────�
 3. **Tranh luận.** Mọi luồng tranh luận cùng lúc. Luồng dựa trên contract của luồng khác chờ
    contract đó chốt rồi mới được phản biện. Hết số vòng theo độ khó mà
    chưa thống nhất thì luồng đó hỏi bạn.
-4. **Contract.** Gồm câu trả lời, đầu vào, đầu ra, lỗi, quy tắc, danh sách file và test cho từng quy
+4. **Contract.** Gồm câu trả lời, đầu vào, đầu ra, lỗi, quy tắc, danh sách file, code có sẵn phải dùng lại (`reuse`) và test cho từng quy
    tắc. Khi AnTT bật, tính chất của quy tắc phải được chứng minh trước khi khoá contract.
 5. **Code.** Các luồng dùng chung một worktree. Luồng khoá file của mình cho tới khi test contract
    đạt; luồng khác cần file đó thì chờ.
@@ -49,6 +49,19 @@ Bug không viết được unit test, hoặc thật ra không phải bug, thì c
 và lỗi AnTT không tính là bug. ADE không tự chạy lại test trên code cũ để xem nó có lỗi thật không; việc đó dựa vào Critic.
 
 Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết quả. Mã nguồn: `server/flows/judge.ts`.
+
+## Tránh code thừa
+
+- **Contract** chỉ được nêu thay đổi nhỏ nhất đủ trả lời câu hỏi, và phải ghi trong `reuse` code, helper test đã có. Mỗi hành vi một
+  test, các ca giống nhau gộp vào một test có tham số, ưu tiên thêm vào file test cũ. Critic chặn phần viết lại, phần không ai yêu cầu và test trùng.
+- **Helper test dùng chung** cho nhiều luồng nằm ở một luồng nền.
+- **File phụ không vào commit:** mô hình AnTT (`<formalDir>/flows/`, kể cả mô hình job trước đã commit) và file mới trong `.artifacts/`.
+  Khi giao kết quả, ADE chuyển chúng sang `$PASEO_HOME/ade-job-files/<job>/` và ghi đường dẫn trong báo cáo. File `.artifacts` đã
+  có trong git vẫn commit như thường. AnTT vẫn chạy và vẫn chặn như trước.
+- **Code còn dở trong submodule** không vào commit được thì báo cáo nêu tên, và worktree đó không được coi là đã xong.
+- **Cổng deslop** (nếu bật) kiểm từng repo, xem [quality-gates.md](quality-gates.md).
+
+Mã nguồn: `server/by-products.ts`.
 
 ## Test IT là lựa chọn của job
 

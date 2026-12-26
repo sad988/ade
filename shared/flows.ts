@@ -75,6 +75,8 @@ export const FlowContractSchema = z.object({
   rules: z.array(z.object({ id: z.string(), text: z.string() })).default([]),
   /** Everything the flow may create, edit or delete, relative to its target. */
   files: z.array(z.string()).min(1),
+  /** Code and test helpers that are there already and must be used, as `path#name`. */
+  reuse: z.array(z.string()).default([]),
   tests: z.array(z.object({ selector: z.string().min(1), covers: z.array(z.string()).default([]) })).min(1),
   /** Bugs of the flow without a test of their own, and why no unit test can have caught them. */
   untestedBugs: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1) })).default([]),

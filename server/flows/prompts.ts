@@ -86,7 +86,7 @@ const planRules = (integrationTests: boolean): string[] => [
   "First compare the goal and the documents with the real code. Sort every requirement: wrong today (fix), missing (new), already right (`alreadyDone`).",
   "Then cut the work into flows as small as possible. A flow answers ONE question with one answer (\"Who may reject a cancellation?\"), has a contract of a few lines and can be tested without another flow being finished. Stop cutting when two parts would edit the same piece of code.",
   "Do not solve the questions and do not design the contracts: every flow is debated on its own later. Name the question, the facts and the places in the code.",
-  "Work several flows need (a shared rule, a type, a file all of them edit) becomes a base flow the others depend on. Prefer that to letting flows share a file: flows with a common file are coded one after another.",
+  "Work several flows need (a shared rule, a type, a file all of them edit) becomes a base flow the others depend on. Prefer that to letting flows share a file: flows with a common file are coded one after another. Test helpers and fixtures several flows need belong to a base flow too; otherwise every flow writes its own.",
   "`files`: everything the flow may create, edit or delete, tests included, relative to its `targetCwd`: exact paths, directories ending in `/`, or globs. Look at the code to find them.",
   "`dependsOn`: only flows whose contract this flow needs to know.",
   "`checks.groups`: how the project runs selected tests. ADE runs these commands without a shell for 2 or 3 flows at once and replaces `{tests}` with their tests. Each flow is in exactly one group. `build` holds a compile or type check only when the test command does not do it anyway. Use the versions and options this project really uses; check them in its files.",
@@ -196,8 +196,8 @@ function otherContracts({ board, plans, flow }: FlowPromptInput): string {
     .sort((a, b) => Number(needed.has(b.id)) - Number(needed.has(a.id)))
     .map((other) => {
       const title = `${other.id} "${plans.get(other.id)?.title}"${needed.has(other.id) ? " (this flow builds on it)" : ""}`;
-      const { answer, inputs, outputs, errors, rules } = other.contract!;
-      return `### ${title}\n${JSON.stringify(needed.has(other.id) ? { answer, inputs, outputs, errors, rules } : { answer, rules })}`;
+      const { answer, inputs, outputs, errors, rules, files } = other.contract!;
+      return `### ${title}\n${JSON.stringify(needed.has(other.id) ? { answer, inputs, outputs, errors, rules, files } : { answer, rules })}`;
     })
     .join("\n")
     .slice(0, MAX_CONTEXT);
@@ -231,6 +231,7 @@ const CONTRACT_EXAMPLE = {
   errors: ["409 X_NOT_PENDING when it is not waiting for approval"],
   rules: [{ id: "R1", text: "..." }],
   files: ["src/a.ts", "tests/a.test.ts"],
+  reuse: ["src/permissions.ts#mayApprove", "tests/helpers.ts#requestFixture"],
   tests: [{ selector: "what replaces {tests} to run it", covers: ["R1", "FP-1"] }],
   untestedBugs: [],
   formalProperties: [{ id: "FP-1", statement: "...", theorem: "reject-needs-approver", requirementIds: ["REQ-1"], codeRefs: ["src/a.ts#mayReject"] }],
@@ -241,7 +242,8 @@ const contractRules = (formal: boolean): string[] => [
   "Answer only the question of this flow. Short is good: a few lines of input, output, errors and rules that somebody can code and test without asking.",
   "Build on the locked contracts as they are; use their names exactly.",
   "`files`: everything that must change, tests included, relative to the targetCwd of the flow. A file you forget cannot be changed. Do not list files of other flows without need: flows that share a file wait for each other.",
-  "`tests`: unit tests of this contract only, fast. Mandatory: no integration or end-to-end test and nothing that needs a database, browser, container or network; ADE refuses those. `selector` is what the project's test command takes. Every rule and property has a test. When only a database could show a rule in full, test what the code decides or builds for it.",
+  "Plan the smallest change that answers the question: no option, layer, fallback or compatibility code nobody asked for. Search the code first and name in `reuse` what is there already for this (functions, components, test helpers); empty only when there is nothing.",
+  "`tests`: unit tests of this contract only, fast. Mandatory: no integration or end-to-end test and nothing that needs a database, browser, container or network; ADE refuses those. `selector` is what the project's test command takes. Every rule and property has a test, but keep them few: one test per behaviour, more cases of the same behaviour in one parametrised test, and one test may cover several rules, properties and bugs. Extend the test file this code has already; a new file only when there is none. When only a database could show a rule in full, test what the code decides or builds for it.",
   "Every bug gets a regression test, so that no later change brings it back unnoticed: a test that fails while the bug is there and passes once it is fixed, with the id of the bug in `covers`. The ids are under \"Bugs of this flow\"; when nothing is listed there and this flow fixes something, give `cause` and call it `BUG-1`. A test that covers a rule may cover a bug too when it really checks that case. Keep the tests of bugs that are fixed already.",
   "`untestedBugs`: `[{ id, reason }]`, only for a bug no unit test can show or that was none (the test or the machine was wrong, or the person has a new wish). Say which other test shows it, if any.",
   ...(formal
@@ -301,7 +303,7 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
     section("Contract to check", contractText(flow)),
     fresh && section("Rules the contract must follow", list(contractRules(formal))),
     [
-      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a bug without a test that would have caught it or with an untrue reason in `untestedBugs`, a property that says nothing. Give the exact correction.",
+      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a bug without a test that would have caught it or with an untrue reason in `untestedBugs`, a property that says nothing. Also `blocking`: surplus work, which means writing again what the code has already (name the place), work no requirement asks for, or several tests that show the same thing. Give the exact correction.",
       "Everything else is `minor`: it goes to the coder and does not hold the flow up. Look only at this flow.",
       "`reopen`: only when a LOCKED contract of another flow contradicts this one and the other one is wrong.",
       `\`businessQuestion\`: only when you both would have to guess a business decision, otherwise \`null\`. Its form: ${JSON.stringify(QUESTION_EXAMPLE)}. ${QUESTION_RULE}`,
@@ -334,6 +336,8 @@ export interface CodePromptInput extends FlowPromptInput {
 const codeRules = (integrationTests: boolean): string[] => [
   "Create, edit and delete only the files of the contract. Other agents work in this same worktree right now; their half-finished code is not your problem.",
   "Do what the contract says, no more. Write its tests with exactly the given selectors.",
+  "Use what `reuse` names, and search before you write any other helper or fixture. When your change makes code unused, delete it if its file is yours. Leave behind no unused code, no commented-out code, no debug output and no comment that only repeats the code.",
+  "Scratch files, reports and test results go into `.artifacts/`, never beside the code. ADE does not commit new files there.",
   "A test that covers a `BUG-…` must fail without the fix: set up the exact case that went wrong. It belongs to the normal unit tests of the project and is named after the behaviour, not after the id. Never delete, skip or weaken an existing test to get a green run; change one only when the contract changes what it checks.",
   "Do NOT compile, type check or run any test, and do not start servers or containers. ADE tests 2 or 3 flows together as soon as they are coded. Read your code again carefully instead.",
   `Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: ${integrationTests ? "they run once at the end" : "end-to-end tests run once at the end, integration tests not at all in this job"}.`,
@@ -361,7 +365,7 @@ export function codePrompt(input: CodePromptInput): string {
     properties.length > 0 &&
       section(
         "Proved model",
-        `${root} holds an AnTT model in which these properties are proved. Read it, never change it. Your tests must check the same properties on the real code, over many inputs:\n${list(properties.map((p) => `${p.id}: ${p.statement}`))}`,
+        `${root} holds an AnTT model in which these properties are proved. Read it, never change it. Your tests must check the same properties on the real code, over many inputs in one loop or parametrised test each:\n${list(properties.map((p) => `${p.id}: ${p.statement}`))}`,
       ),
     bugsSection(flow),
     section("Remarks of the Critic", list(minorConcerns)),

@@ -20,6 +20,7 @@ import {
   deleteRunRpc,
   firstExecutionTarget,
   isExecutionTarget,
+  keptText,
   listRunsRpc,
   type RunLogEntry,
   type WorkspaceTaskExecution,
@@ -766,8 +767,9 @@ export function RunDetailView({
                 run.intake?.commitType ? `loại commit ${run.intake.commitType}` : null,
                 run.config.integrationTests ? "có chạy test IT" : null,
                 ...(run.delivery ?? []).map((d) =>
-                  d.excluded?.length ? `không commit ${d.excluded.length} file nhạy cảm/quá lớn: ${d.excluded.slice(0, 5).join(", ")}` : null,
+                  d.excluded?.length ? `không commit ${d.excluded.length} file nhạy cảm, quá lớn hoặc còn dở: ${d.excluded.slice(0, 5).join(", ")}` : null,
                 ),
+                ...(run.delivery ?? []).map((d) => (d.kept ? keptText(d.kept) : null)),
                 ...(run.delivery ?? []).map((d) =>
                   d.error
                     ? `lỗi commit (${d.branch ?? d.cwd}): ${d.error}`

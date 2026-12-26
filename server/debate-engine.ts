@@ -35,7 +35,7 @@ import {
   type ResolvedMemoryConfig,
 } from "./memory";
 import {
-  buildTaskGateContexts,
+  buildGateContexts,
   formatGateSummary,
   gatesOk,
   removeGateCacheForRun,
@@ -73,7 +73,7 @@ import { RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
 import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/agent-turn";
-import { finalGateSummary, FlowJob, type JobHost, jobPatchDir } from "./flows/job";
+import { finalGateSummary, FlowJob, type JobHost, jobPatchDir, modelDirectory } from "./flows/job";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
 import { mergeRunConfig, readSettingsValues, type SettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
@@ -254,6 +254,10 @@ export class AdeDebateEngine {
       store: this.store,
       notifications: this.notifications,
       exec: this.exec,
+      byProducts: async (runId) => ({
+        dir: jobPatchDir(path.join(path.dirname(this.flowCacheRoot), "ade-job-files"), runId),
+        formalDir: modelDirectory((await this.anttConfigFor(runId)).formalDir),
+      }),
       onSettled: (runId) => this.dependencies.wakeDependencyWaiters(runId),
     });
     this.dependencies = new RunDependencies({
@@ -1852,7 +1856,8 @@ export class AdeDebateEngine {
       }
       this.scheduler.forget(runId);
       const finishedStatus = this.store.get(runId)?.status;
-      if (finishedStatus && TERMINAL_RUN_STATUSES.has(finishedStatus)) {
+      // A failed job can go on, and then still needs to know which debt is not its own.
+      if (finishedStatus === "completed" || finishedStatus === "canceled") {
         void removeGateCacheForRun(runId).catch((err) =>
           console.error("[ADE] gate cache cleanup failed:", err),
         );
@@ -2196,18 +2201,13 @@ export class AdeDebateEngine {
         void this.notifications.send(message).catch(() => {});
       },
       antt: (formal) => this.anttConfigFor(runId, formal),
-      prepareGates: async (plans, signal) => {
-        const run = this.store.get(runId);
-        if (!run) return;
-        const settings = await readSettingsValues(this.settings);
-        // Compared with the commit the shared worktree starts from.
-        const tasksPlan = plans.map((plan) => ({ ...plan, useWorktree: true }));
-        gateContexts = await buildTaskGateContexts({ store: this.store, runId, run: { ...run, tasksPlan }, settings, signal });
+      prepareGates: async (places, signal) => {
+        gateContexts = await buildGateContexts({ store: this.store, runId, places, settings: await readSettingsValues(this.settings), signal });
       },
       qualityGates: async (places, signal) => {
         const issues: string[] = [];
         for (const { plan, cwd } of places) {
-          const gateContext = gateContexts.get(plan.id);
+          const gateContext = gateContexts.get(cwd);
           if (!gateContext) continue;
           issues.push(...(await runTaskQualityGates(this.store, { runId, task: plan, executionCwd: cwd, gateContext, signal })).issues);
         }

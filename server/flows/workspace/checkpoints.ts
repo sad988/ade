@@ -2,10 +2,11 @@
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { changedPathsFromStatusZ, type ExecFn, isSecretPath, stagedRemovalsFromStatusZ } from "../../continuous-extras";
+import { isByProduct, newFilesFromStatusZ } from "../../by-products";
 import { type FileOwner, ownsFile, patternDirectory } from "./files";
 
 export interface Checkpoints {
-  /** One commit per repository the flow changed. Secrets stay out. */
+  /** One commit per repository the flow changed. Secrets and by-products stay out. */
   commit: (owner: FileOwner, message: string) => Promise<{ cwd: string; sha: string }[]>;
   /** Saves the uncommitted changes of a flow as patches named after `name` and undoes them. */
   putAside: (owner: FileOwner, name: string) => Promise<string[]>;
@@ -20,8 +21,8 @@ async function inBatches(files: readonly string[], run: (batch: string[]) => Pro
 }
 
 /** `cwd` must be a worktree made for this job: changes there are undone without asking. */
-export function gitCheckpoints(input: { cwd: string; patchDir: string; exec: ExecFn }): Checkpoints {
-  const { cwd, patchDir, exec } = input;
+export function gitCheckpoints(input: { cwd: string; patchDir: string; formalDir: string; exec: ExecFn }): Checkpoints {
+  const { cwd, patchDir, formalDir, exec } = input;
   const git = async (dir: string, ...args: string[]) => (await exec("git", args, { cwd: dir, timeoutMs: GIT_TIMEOUT })).stdout;
 
   /** The repositories inside `cwd` that hold the flow's files (submodules have their own). */
@@ -79,7 +80,8 @@ export function gitCheckpoints(input: { cwd: string; patchDir: string; exec: Exe
       for (const repo of await repositories(owner)) {
         await concludeMerge(repo);
         const { status, files } = await changes(repo, owner);
-        const safe = files.filter((file) => !isSecretPath(file));
+        const added = newFilesFromStatusZ(status);
+        const safe = files.filter((file) => !isSecretPath(file) && !isByProduct(file, added.has(file), formalDir));
         if (safe.length === 0) continue;
         await stage(repo, status, safe);
         // Only these paths, whatever else is in the index.

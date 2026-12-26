@@ -1,9 +1,11 @@
-import { access, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { GateIssue, GateResult } from "../../shared/contracts";
 import { isWithinRoot, resolveToolPath, resolveUserPath } from "../docs-reader";
 import { argvExe, DANGEROUS_ARGV, runProcess } from "../process-runner";
+import { changedSince, concerns, type DeslopFinding, readFinding } from "./deslop-scope";
 
 // ---------------------------------------------------------------------------
 // Aggregation: is the run green once quality gates are taken into account?
@@ -127,32 +129,13 @@ export interface DeslopGateConfig {
 }
 
 export interface DeslopBaseline {
-  /** Allow-list produced by `deslop-please --update-allow` for this execution base. */
+  /** Allow-list produced by `deslop-please --update-allow` before anybody coded. */
   allowPath: string;
   /** Diagnostics listed in the allow file, as (lint, key) pairs. */
   issues: GateIssue[];
-  /** "worktree": clean detached checkout of the base commit; "cwd": the directory as it is now. */
-  source: "worktree" | "cwd";
   cwd: string;
+  /** HEAD at that time; absent outside git. */
   baseCommit?: string;
-  /** Set for cwd baselines: uncommitted debt is included in the baseline. */
-  warning?: string;
-}
-
-interface BaselineManifestEntry {
-  index: number;
-  source: "worktree" | "cwd";
-  cwd: string;
-  baseCommit?: string;
-  allowPath: string;
-  worktreePath?: string;
-  warning?: string;
-}
-
-interface BaselineManifest {
-  version: 1;
-  nextIndex: number;
-  entries: Record<string, BaselineManifestEntry>;
 }
 
 export function defaultGateCacheRoot(): string {
@@ -207,6 +190,9 @@ function deslopArgv(config: DeslopGateConfig, mode: "baseline" | "check", allowP
   return argv;
 }
 
+/** The directory holds no code deslop-please understands. */
+const NOTHING_TO_READ = /^deslop-please: no .* workspace found/m;
+
 async function runDeslopUpdateAllow(input: {
   cwd: string;
   allowPath: string;
@@ -219,6 +205,7 @@ async function runDeslopUpdateAllow(input: {
     timeoutMs: Math.max(5, input.config.timeoutSeconds) * 1000,
     ...(input.signal ? { signal: input.signal } : {}),
   });
+  if (NOTHING_TO_READ.test(res.stderr)) return writeFile(input.allowPath, "", "utf8");
   if (res.outcome !== "accepted") {
     throw new Error(
       `deslop-please --update-allow failed in ${input.cwd} (${res.outcome}): ${processTail(res) || "no output"}`,
@@ -246,104 +233,10 @@ async function readAllowIssues(allowPath: string): Promise<GateIssue[]> {
   return issues;
 }
 
-async function readBaselineManifest(cacheDir: string): Promise<BaselineManifest> {
-  try {
-    const parsed = JSON.parse(await readFile(path.join(cacheDir, "baselines.json"), "utf8")) as Partial<BaselineManifest>;
-    const entries: Record<string, BaselineManifestEntry> = {};
-    if (parsed.entries && typeof parsed.entries === "object") {
-      for (const [key, value] of Object.entries(parsed.entries)) {
-        if (value && typeof value === "object" && typeof (value as BaselineManifestEntry).allowPath === "string") {
-          entries[key] = value as BaselineManifestEntry;
-        }
-      }
-    }
-    return {
-      version: 1,
-      nextIndex: typeof parsed.nextIndex === "number" && parsed.nextIndex > 0 ? parsed.nextIndex : 1,
-      entries,
-    };
-  } catch {
-    return { version: 1, nextIndex: 1, entries: {} };
-  }
-}
-
-async function writeBaselineManifest(cacheDir: string, manifest: BaselineManifest): Promise<void> {
-  await writeFile(path.join(cacheDir, "baselines.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-}
-
-async function nextBaselineIndex(cacheDir: string, manifest: BaselineManifest): Promise<number> {
-  let max = manifest.nextIndex - 1;
-  try {
-    for (const name of await readdir(cacheDir)) {
-      const match = /^base-(\d+)\.allow$/.exec(name);
-      if (match) max = Math.max(max, Number(match[1]));
-    }
-  } catch {
-    // The cache dir was just created; a missing listing only means index 1.
-  }
-  return max + 1;
-}
-
-function baselineKey(cwd: string, source: "worktree" | "cwd", baseCommit?: string): string {
-  return source === "worktree" ? `worktree\u0000${cwd}\u0000${baseCommit ?? ""}` : `cwd\u0000${cwd}`;
-}
-
-async function gitHead(repoCwd: string): Promise<string> {
-  const res = await runProcess("git", ["rev-parse", "HEAD"], { cwd: repoCwd, timeoutMs: 60_000 });
-  if (res.outcome !== "accepted" || !res.stdout.trim()) {
-    throw new Error(`git rev-parse HEAD failed in ${repoCwd}: ${processTail(res) || res.outcome}`);
-  }
-  return res.stdout.trim().split(/\r?\n/, 1)[0]!;
-}
-
-async function removeBaselineWorktree(repoCwd: string, worktreePath: string): Promise<void> {
-  const res = await runProcess("git", ["worktree", "remove", "--force", worktreePath], {
-    cwd: repoCwd,
-    timeoutMs: 60_000,
-  });
-  if (res.outcome !== "accepted") {
-    throw new Error(`git worktree remove failed for ${worktreePath}: ${processTail(res) || res.outcome}`);
-  }
-}
-
-async function cleanupStaleBaselineWorktree(repoCwd: string, worktreePath: string): Promise<void> {
-  try {
-    if (!(await pathExists(worktreePath))) return;
-    await runProcess("git", ["worktree", "remove", "--force", worktreePath], { cwd: repoCwd, timeoutMs: 60_000 });
-    await rm(worktreePath, { recursive: true, force: true });
-  } catch {
-    // Best-effort cleanup of a stale cache entry; the next `worktree add` reports real errors.
-  }
-}
-
-async function cwdBaselineWarning(cwd: string): Promise<string> {
-  let detail = "";
-  const status = await runProcess("git", ["status", "--short"], { cwd, timeoutMs: 10_000 });
-  if (status.outcome === "accepted" && status.stdout.trim()) {
-    detail = ` (${status.stdout.trim().split(/\r?\n/).length} uncommitted path(s) included)`;
-  }
-  return `Deslop baseline uses the current contents of ${cwd} as-is${detail}; uncommitted changes are part of the baseline, so pre-existing debt there is not attributed to this run.`;
-}
-
-function baselineFromEntry(entry: BaselineManifestEntry, issues: GateIssue[]): DeslopBaseline {
-  return {
-    allowPath: entry.allowPath,
-    issues,
-    source: entry.source,
-    cwd: entry.cwd,
-    ...(entry.baseCommit ? { baseCommit: entry.baseCommit } : {}),
-    ...(entry.warning ? { warning: entry.warning } : {}),
-  };
-}
-
 export interface ComputeDeslopBaselineInput {
   runId: string;
-  /** Source checkout the task departs from (the target cwd, not a task worktree). */
+  /** A repository of the job, with everything prepared but nothing coded yet. */
   cwd: string;
-  /** True when the task will execute in a git worktree branched off `cwd`. */
-  useWorktree: boolean;
-  /** Commit the worktree starts from; defaults to `git rev-parse HEAD` in `cwd`. */
-  baseCommit?: string;
   config: DeslopGateConfig;
   /** Parent of the per-run cache dir; defaults to `$PASEO_HOME/ade-gate-cache`. */
   cacheRoot?: string;
@@ -351,87 +244,35 @@ export interface ComputeDeslopBaselineInput {
 }
 
 /**
- * Compute (or reuse) the deslop allow-list for one execution base. Worktree tasks get a
- * clean detached checkout of the base commit inside the per-run cache; non-worktree tasks
- * baseline the cwd as it is and return a warning about uncommitted debt. The allow file is
- * kept in `baselines.json` so a resume recreates a missing baseline instead of sharing state.
+ * Notes (or reads again) the debt of one repository. It is taken where the job works and not from a clean checkout: without
+ * the installed packages and generated files there, deslop-please finds less, and old debt would count as new.
  */
 export async function computeDeslopBaseline(input: ComputeDeslopBaselineInput): Promise<DeslopBaseline> {
   const cwd = path.resolve(resolveUserPath(input.cwd));
   const cacheDir = gateCacheDirForRun(input.runId, input.cacheRoot ?? defaultGateCacheRoot());
-  await mkdir(cacheDir, { recursive: true });
-  return withCwdLock(cacheDir, async () => {
-    const manifest = await readBaselineManifest(cacheDir);
-    const source = input.useWorktree ? "worktree" : "cwd";
-    const baseCommit = source === "worktree" ? input.baseCommit?.trim() || (await gitHead(cwd)) : undefined;
-    const key = baselineKey(cwd, source, baseCommit);
-    const existing = manifest.entries[key];
-    if (existing && (await pathExists(existing.allowPath))) {
-      if (existing.worktreePath) await cleanupStaleBaselineWorktree(cwd, existing.worktreePath);
-      return baselineFromEntry(existing, await readAllowIssues(existing.allowPath));
-    }
-
-    const index = existing?.index ?? (await nextBaselineIndex(cacheDir, manifest));
-    const allowPath = path.join(cacheDir, `base-${index}.allow`);
-    const worktreePath = source === "worktree" ? path.join(cacheDir, `base-${index}`) : undefined;
-    let warning: string | undefined;
-
-    if (source === "worktree" && worktreePath) {
-      await cleanupStaleBaselineWorktree(cwd, worktreePath);
-      const add = await runProcess("git", ["worktree", "add", "--detach", worktreePath, baseCommit!], {
-        cwd,
-        timeoutMs: 120_000,
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
-      if (add.outcome !== "accepted") {
-        throw new Error(`git worktree add failed for ${worktreePath}: ${processTail(add) || add.outcome}`);
-      }
-      try {
-        await runDeslopUpdateAllow({ cwd: worktreePath, allowPath, config: input.config, ...(input.signal ? { signal: input.signal } : {}) });
-      } finally {
-        // Best-effort: a removal failure must not mask the --update-allow error; a leftover
-        // temp worktree is retried by cleanupStaleBaselineWorktree on the next baseline.
-        await removeBaselineWorktree(cwd, worktreePath).catch(() => {});
-      }
-    } else {
-      warning = await cwdBaselineWarning(cwd);
-      await runDeslopUpdateAllow({ cwd, allowPath, config: input.config, ...(input.signal ? { signal: input.signal } : {}) });
-    }
-
-    const entry: BaselineManifestEntry = {
-      index,
-      source,
-      cwd,
-      ...(baseCommit ? { baseCommit } : {}),
-      allowPath,
-      ...(worktreePath ? { worktreePath } : {}),
-      ...(warning ? { warning } : {}),
-    };
-    manifest.entries[key] = entry;
-    manifest.nextIndex = Math.max(manifest.nextIndex, index + 1);
-    await writeBaselineManifest(cacheDir, manifest);
-    return baselineFromEntry(entry, await readAllowIssues(allowPath));
-  });
+  const name = path.join(cacheDir, createHash("sha256").update(cwd).digest("hex").slice(0, 16));
+  const allowPath = `${name}.allow`;
+  const commitPath = `${name}.commit`;
+  if (!(await pathExists(allowPath))) {
+    await mkdir(cacheDir, { recursive: true });
+    const head = await runProcess("git", ["rev-parse", "--verify", "HEAD"], { cwd, timeoutMs: 60_000 });
+    await writeFile(commitPath, head.outcome === "accepted" ? head.stdout.trim() : "", "utf8");
+    await runDeslopUpdateAllow({ cwd, allowPath, config: input.config, ...(input.signal ? { signal: input.signal } : {}) });
+  }
+  const baseCommit = await readFile(commitPath, "utf8").catch(() => "");
+  return { allowPath, issues: await readAllowIssues(allowPath), cwd, ...(baseCommit ? { baseCommit } : {}) };
 }
 
 interface DeslopReport {
   ok: boolean;
-  diagnostics: GateIssue[];
+  diagnostics: DeslopFinding[];
 }
 
 function parseDeslopReport(stdout: string): DeslopReport | null {
   try {
     const parsed = JSON.parse(stdout) as { ok?: unknown; diagnostics?: unknown };
     if (typeof parsed.ok !== "boolean") return null;
-    const diagnostics = Array.isArray(parsed.diagnostics)
-      ? parsed.diagnostics.flatMap((d) => {
-          if (!d || typeof d !== "object") return [];
-          const { lint, key } = d as { lint?: unknown; key?: unknown };
-          return typeof lint === "string" && lint.trim() && typeof key === "string" && key.trim()
-            ? [{ lint: lint.trim(), key: key.trim() }]
-            : [];
-        })
-      : [];
+    const diagnostics = Array.isArray(parsed.diagnostics) ? parsed.diagnostics.flatMap((entry) => readFinding(entry) ?? []) : [];
     return { ok: parsed.ok, diagnostics };
   } catch {
     return null;
@@ -483,9 +324,8 @@ export interface RunDeslopGateInput {
 }
 
 /**
- * Run `deslop-please --json --allow <baseline>` in the task cwd. The gate passes exactly when
- * the report's `ok` is true; counted/inherited attribution uses the baseline allow-list and
- * finished results from other tasks in the same cwd.
+ * Run `deslop-please --json --allow <baseline>` in the task cwd. The gate fails for findings in files changed since the
+ * baseline; others are only listed as inherited, like those another task in the same cwd was charged with.
  */
 export async function runDeslopGate(input: RunDeslopGateInput): Promise<GateResult> {
   const cwd = path.resolve(input.cwd);
@@ -511,21 +351,24 @@ export async function runDeslopGate(input: RunDeslopGateInput): Promise<GateResu
   const withExit: GateResult = { ...base, ...(exitCodeOf(res) !== undefined ? { exitCode: exitCodeOf(res) } : {}), outputTail };
   if (res.outcome === "unavailable") return withExit;
   const report = parseDeslopReport(res.stdout);
-  if (!report) {
-    return { ...withExit, status: "error" };
-  }
+  if (!report) return { ...withExit, status: NOTHING_TO_READ.test(res.stderr) ? "skipped" : "error" };
   const ignored = new Set(input.config.ignoreLints.map((l) => l.trim().toLowerCase()).filter(Boolean));
   const current = report.diagnostics.filter((d) => !ignored.has(d.lint.toLowerCase()));
+  const { baseCommit } = input.baseline;
+  const changed = baseCommit && current.length > 0 ? await changedSince(cwd, baseCommit) : null;
+  const [own, others] = [true, false].map((mine) =>
+    current.filter((d) => (changed === null || concerns(d, changed)) === mine).map(({ lint, key }): GateIssue => ({ lint, key })),
+  ) as [GateIssue[], GateIssue[]];
   const attribution = deslopAttribution({
     baseline: input.baseline.issues,
     inherited: deslopInheritedIssues(input.priorResults ?? [], { cwd, excludeTaskId: input.taskId }),
-    current,
+    current: own,
   });
   return {
     ...withExit,
-    status: report.ok ? "passed" : "failed",
+    status: report.ok || (own.length === 0 && others.length > 0) ? "passed" : "failed",
     counted: attribution.counted,
-    inherited: attribution.inherited,
+    inherited: [...attribution.inherited, ...others],
   };
 }
 
@@ -1605,9 +1448,8 @@ export async function withCwdLock<T>(cwd: string, fn: () => Promise<T>): Promise
 // `debate-engine.ts` keeps only short calls into this section.
 // ---------------------------------------------------------------------------
 
-import type { AdeRun, WorkspaceTaskPlan, WorkspaceTargetInput } from "../../shared/contracts";
-import { firstExecutionTarget, isExecutionTarget } from "../../shared/contracts";
-import { forumThreadIdForTask, GENERAL_THREAD_ID } from "../../shared/forum";
+import type { WorkspaceTaskPlan } from "../../shared/contracts";
+import { forumThreadIdForTask } from "../../shared/forum";
 import type { AdeRunStore } from "../store";
 
 /** Per-task gate configuration resolved once per execution phase. */
@@ -1647,90 +1489,48 @@ export interface GateSettingsSlice {
   };
 }
 
-function gateExecutionTarget(
-  run: AdeRun,
-  task: WorkspaceTaskPlan,
-): { target?: WorkspaceTargetInput; matched: boolean } {
-  const executionTargets = run.targets.filter(isExecutionTarget);
-  const matchedTarget =
-    executionTargets.find((t) => t.cwd === task.targetCwd) ??
-    executionTargets.find((t) => t.workspaceId === task.targetWorkspaceId);
-  const target = matchedTarget ?? firstExecutionTarget(run.targets);
-  return { target, matched: Boolean(matchedTarget) };
+/** One repository of a job. End-to-end commands belong to a whole worktree, not to the submodules in it. */
+export interface GatePlace {
+  plan: WorkspaceTaskPlan;
+  cwd: string;
+  submodule: boolean;
 }
 
 /**
- * Compute every deslop baseline before any task executor starts. Worktree tasks baseline a
- * detached checkout of the source cwd's HEAD; non-worktree tasks baseline the cwd as-is (with
- * a Run coordination warning that uncommitted debt is included). Baseline failures become
- * `error` gate results at gate time rather than blocking execution.
+ * Resolves the configured gates of every repository, by directory, and notes the debt that is there. A baseline that fails
+ * becomes an `error` result at gate time and does not stop the work.
  */
-export async function buildTaskGateContexts(input: {
+export async function buildGateContexts(input: {
   store: AdeRunStore;
   runId: string;
-  run: AdeRun;
+  places: readonly GatePlace[];
   settings: GateSettingsSlice | null;
   signal: AbortSignal;
 }): Promise<Map<string, TaskGateContext>> {
-  const { store, runId, run, settings: s, signal } = input;
+  const { store, runId, places, settings, signal } = input;
   const contexts = new Map<string, TaskGateContext>();
-  const qg = s?.qualityGates;
-  const deslopConfig: DeslopGateConfig | undefined = qg?.deslop?.enabled
-    ? {
-        binaryPath: qg.deslop.binaryPath ?? "deslop-please",
-        lang: qg.deslop.lang ?? "auto",
-        ignoreLints: qg.deslop.ignoreLints ?? [],
-        timeoutSeconds: qg.deslop.timeoutSeconds ?? 120,
-      }
-    : undefined;
-  const e2eConfig: E2eGateConfig | undefined = qg?.e2e?.enabled
-    ? {
-        command: qg.e2e.command ?? [],
-        commandSource: qg.e2e.commandSource ?? "settings",
-        timeoutSeconds: qg.e2e.timeoutSeconds ?? 300,
-      }
-    : undefined;
-  if (!deslopConfig && !e2eConfig) return contexts;
-
-  for (const task of run.tasksPlan) {
-    const { target } = gateExecutionTarget(run, task);
-    if (!target) continue;
+  const { deslop, e2e } = settings?.qualityGates ?? {};
+  for (const { cwd, submodule } of places) {
     const context: TaskGateContext = {};
-    if (deslopConfig) {
-      const useWorktree = target.isGit;
+    if (deslop?.enabled) {
+      const config: DeslopGateConfig = {
+        binaryPath: deslop.binaryPath ?? "deslop-please",
+        lang: deslop.lang ?? "auto",
+        ignoreLints: deslop.ignoreLints ?? [],
+        timeoutSeconds: deslop.timeoutSeconds ?? 120,
+      };
       try {
-        const baseline = await computeDeslopBaseline({
-          runId,
-          cwd: target.cwd,
-          useWorktree,
-          config: deslopConfig,
-          signal,
-        });
-        if (baseline.warning) {
-          store.appendLog(runId, "warn", `Task "${task.title}": ${baseline.warning}`);
-          store.ensureForumThread(runId, {
-            id: GENERAL_THREAD_ID,
-            kind: "general",
-            title: "Run coordination",
-          });
-          store.addForumPost(runId, {
-            threadId: GENERAL_THREAD_ID,
-            authorRole: "system",
-            agentId: null,
-            kind: "status",
-            summary: `Deslop baseline warning for "${task.title}"`,
-            body: baseline.warning,
-          });
-        }
-        context.deslop = { config: deslopConfig, baseline };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        store.appendLog(runId, "warn", `Deslop baseline for "${task.title}" failed: ${message}`);
-        context.deslop = { config: deslopConfig, baselineError: message };
+        context.deslop = { config, baseline: await computeDeslopBaseline({ runId, cwd, config, signal }) };
+      } catch (error) {
+        const baselineError = error instanceof Error ? error.message : String(error);
+        store.appendLog(runId, "warn", `Không ghi được nợ deslop có sẵn của ${cwd}: ${baselineError}`);
+        context.deslop = { config, baselineError };
       }
     }
-    if (e2eConfig) context.e2e = e2eConfig;
-    contexts.set(task.id, context);
+    if (e2e?.enabled && !submodule) {
+      context.e2e = { command: e2e.command ?? [], commandSource: e2e.commandSource ?? "settings", timeoutSeconds: e2e.timeoutSeconds ?? 300 };
+    }
+    contexts.set(cwd, context);
   }
   return contexts;
 }

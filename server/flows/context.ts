@@ -42,6 +42,8 @@ export interface FlowDeps {
   formalState: (root: string, properties: readonly FormalProperty[]) => Promise<FormalState>;
   /** Proves the properties; resolves with what is still wrong. */
   prove: (flowId: string, signal: AbortSignal) => Promise<string[]>;
+  /** Notes for the quality gates what is wrong before anybody codes. */
+  prepareGates: (signal: AbortSignal) => Promise<void>;
   /** The configured quality gates on the finished job. */
   qualityGates: (signal: AbortSignal) => Promise<string[]>;
   /** Puts a question to the person. */

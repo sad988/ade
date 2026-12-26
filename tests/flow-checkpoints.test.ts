@@ -17,7 +17,7 @@ let repo: string;
 let nested: string;
 const write = (file: string, text: string) => writeFile(path.join(repo, file), text);
 const read = (file: string) => readFile(path.join(repo, file), "utf8").catch(() => null);
-const checkpoints = () => gitCheckpoints({ cwd: repo, patchDir: path.join(dir, "patches"), exec });
+const checkpoints = () => gitCheckpoints({ cwd: repo, patchDir: path.join(dir, "patches"), formalDir: "formal", exec });
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "ade-checkpoints-"));
@@ -115,4 +115,20 @@ it("refuses files that lead out of the worktree", async () => {
   await expect(checkpoints().putAside(owner, "L1-1")).rejects.toThrow("nằm ngoài worktree");
   await expect(checkpoints().commit(owner, "x")).rejects.toThrow("nằm ngoài worktree");
   expect(await readFile(path.join(outside, "x.ts"), "utf8")).toBe("mine\n");
+});
+
+it("keeps models and new artifacts out of the commit, also a model an earlier job committed", async () => {
+  await mkdir(path.join(repo, "formal/flows/L1"), { recursive: true });
+  await mkdir(path.join(repo, ".artifacts"));
+  await write("formal/flows/L1/Lib.antt", "old\n");
+  await write(".artifacts/known.mjs", "1\n");
+  await git(repo, "add", "-A");
+  await git(repo, "commit", "-qm", "earlier job");
+  await write("a.ts", "a2\n");
+  await write("formal/flows/L1/Lib.antt", "new\n");
+  await write(".artifacts/known.mjs", "2\n");
+  await write(".artifacts/report.json", "{}\n");
+  await checkpoints().commit({ targetCwd: "/planned", files: ["a.ts", "formal/flows/L1/", ".artifacts/"] }, "feat: L1");
+  expect((await git(repo, "show", "--name-only", "--format=", "HEAD")).split("\n")).toEqual([".artifacts/known.mjs", "a.ts"]);
+  expect(await read("formal/flows/L1/Lib.antt")).toBe("new\n");
 });

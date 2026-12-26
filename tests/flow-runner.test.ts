@@ -124,6 +124,9 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
       throw new Error("not used");
     },
     prove: async () => [],
+    prepareGates: async () => {
+      events.push("gates noted");
+    },
     qualityGates: async () => [],
     ask: (id) => {
       asked.push(id);
@@ -273,7 +276,7 @@ describe("a job of flows", () => {
   it("goes on when every flow waits for another one", async () => {
     // ADE lost the means to put code aside after L2 was coded: L2 holds the file of L1, and L1 has to be coded before L2 is tested.
     const now = "2026-01-01T00:00:00Z";
-    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/a.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }], untestedBugs: [] };
+    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/a.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }], untestedBugs: [], reuse: [] };
     const w = world([{ id: "L1" }, { id: "L2", dependsOn: ["L1"] }], {
       checkpoints: false,
       board: {
@@ -430,7 +433,7 @@ describe("a job of flows", () => {
   it("goes on when a coded flow blocks the one it builds on", async () => {
     // As stored by a version that let L10 code first: it holds the file L3 needs, and breaks the tests of L1.
     const now = "2026-01-01T00:00:00Z";
-    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/shared.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }], untestedBugs: [] };
+    const contract = { answer: "a", inputs: [], outputs: [], errors: [], rules: [], files: ["src/shared.ts"], tests: [{ selector: "tests/x.test.ts", covers: [] }], untestedBugs: [], reuse: [] };
     const w = world([{ id: "L1" }, { id: "L3", files: ["src/shared.ts"] }, { id: "L10", files: ["src/shared.ts"], dependsOn: ["L3"] }], {
       board: {
         setupDone: true,
