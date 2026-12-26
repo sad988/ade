@@ -24,6 +24,7 @@ import {
 import { summarizeMemoryStatus } from "../lib/memory-status";
 import { relativeTime } from "../lib/queue-helpers";
 import { spacing } from "../lib/ui-tokens";
+import { takesJobs } from "../lib/home";
 import { Dropdown } from "./Dropdown";
 import { TopBar } from "./TopBar";
 import { ActionButton, fontSizes, inputStyle } from "./ui-primitives";
@@ -280,7 +281,7 @@ export function ProjectConfigPanel({
   compact: boolean;
   onBack: () => void;
 }) {
-  const projectRefs = useProjects({ hosts: [host.id] });
+  const projectRefs = useProjects({ hosts: [host.id], where: takesJobs });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selected = projectRefs.find(({ id }) => id === selectedId) ?? projectRefs[0];
 

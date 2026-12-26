@@ -91,26 +91,3 @@ export function StatusBadge({
     </View>
   );
 }
-
-export function runStatusMeta(status: string): { label: string; tone: BadgeTone } {
-  switch (status) {
-    case "queued":
-      return { label: "Đang chờ", tone: "neutral" };
-    case "reading_docs":
-      return { label: "Đọc tài liệu", tone: "accent" };
-    case "debating":
-      return { label: "Phân tích & cắt luồng", tone: "accent" };
-    case "executing":
-      return { label: "Đang làm các luồng", tone: "accent" };
-    case "awaiting_final_approval":
-      return { label: "Chờ bạn quyết định", tone: "warning" };
-    case "completed":
-      return { label: "Hoàn thành", tone: "success" };
-    case "failed":
-      return { label: "Thất bại", tone: "danger" };
-    case "canceled":
-      return { label: "Đã hủy", tone: "neutral" };
-    default:
-      return { label: status, tone: "neutral" };
-  }
-}

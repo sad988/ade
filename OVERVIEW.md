@@ -32,7 +32,7 @@ ADE runs continuously: hand it work at any time and each job runs its own full A
 
 ## The screens & per-project configuration
 
-The ADE screen is one list, the same on a phone: jobs that need an answer, running jobs with a block per flow, waiting jobs in the order they start, and finished ones with their branch. A question is answered in the list; a job opens to its flows, talk, request and log. Details: `docs/ui.md`; queue and project config: `docs/phase2-kanban.md`.
+The ADE screen is one list, the same on a phone: jobs that need an answer, running jobs with a block per flow, waiting jobs in the order they start, and finished ones with their branch. A question is answered in the list; a job opens to its flows, talk, request and log. It is a tab in every workspace, and the Paseo project named "ADE" is its home, which opens when Paseo starts. Details: `docs/ui.md`; queue and project config: `docs/phase2-kanban.md`.
 
 - **"Việc mới"** needs only a goal and a project; the path of a job file is imported instead. Three priority levels for people (2, 5, 8), `0–9` for agents and job files.
 - **Waiting jobs** can be dragged into another order, edited and canceled.

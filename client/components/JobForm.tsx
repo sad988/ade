@@ -17,6 +17,7 @@ import {
   submitJobRpc,
   updateRunRpc,
 } from "../../shared/contracts";
+import { takesJobs } from "../lib/home";
 import { buildSubmitJobInput, buildUpdateRunInput, canSubmitJobForm, eligibleDependencies, type JobFormState, PRIORITY_PRESETS, priorityLevel } from "../lib/job-form";
 import { COMMIT_TYPE_OPTIONS, importRequestFromText } from "../lib/queue-helpers";
 import { spacing } from "../lib/ui-tokens";
@@ -91,16 +92,18 @@ interface FormProps {
   touch: boolean;
   runs: readonly AdeRunSummary[];
   queue: QueueState | null;
+  /** Chosen from the start. */
+  projectId?: string;
   onClose: () => void;
   /** The long form: several workspaces, a specification, models for this job only. */
   onFullForm: () => void;
 }
 
-function FormBody({ run, theme, host, touch, runs, queue, onClose, onFullForm }: FormProps & { run: AdeRun | null }) {
+function FormBody({ run, theme, host, touch, runs, queue, projectId, onClose, onFullForm }: FormProps & { run: AdeRun | null }) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const projectRefs = useProjects({ hosts: [host.id] });
-  const [form, setForm] = useState(() => initialForm(run, projectRefs.length === 1 ? projectRefs[0]!.id : null));
+  const projectRefs = useProjects({ hosts: [host.id], where: takesJobs });
+  const [form, setForm] = useState(() => initialForm(run, projectId ?? (projectRefs.length === 1 ? projectRefs[0]!.id : null)));
   const [more, setMore] = useState(false);
   const [isList, setIsList] = useState(false);
   const [sequential, setSequential] = useState(false);

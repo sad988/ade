@@ -9,6 +9,7 @@ import {
   type ProjectTargetInput,
   type WorkspaceTargetRole,
 } from "../../shared/contracts";
+import { takesJobs } from "../lib/home";
 import { reconcileProjectTargetsAndPrimary } from "../lib/ade-helpers";
 
 function ProjectTargetRoleControls({
@@ -296,7 +297,7 @@ export function ProjectPicker({
     primaryProjectId: string | undefined;
   }) => void;
 }) {
-  const projectRefs = useProjects({ hosts: [host.id] });
+  const projectRefs = useProjects({ hosts: [host.id], where: takesJobs });
   const [search, setSearch] = useState("");
 
   const selectedById = useMemo(() => {

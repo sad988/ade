@@ -1,146 +1,62 @@
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { type PluginScreenProps, useWorkspaceLayout, useWorkspaces } from "@getpaseo/plugin/client";
 import { Loading } from "@getpaseo/plugin/client/ui";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
-import { adeEventsSub, type AdeRun, type AdeRunSummary, getRunRpc, listRunsRpc } from "../shared/contracts";
-import { JobDetail } from "./components/JobDetail";
-import { JobForm } from "./components/JobForm";
-import { NewRunForm } from "./components/NewRunForm";
-import { ProjectConfigPanel } from "./components/ProjectConfigPanel";
-import { TopBar } from "./components/TopBar";
-import { WorkList } from "./components/WorkList";
-import { useQueueState } from "./lib/use-queue";
+import { View } from "react-native";
+import { AdeView } from "./AdeView";
+import { isHome, PANEL_ID } from "./lib/home";
 
-type Place =
-  | { at: "list" }
-  | { at: "config" }
-  | { at: "job"; runId: string }
-  /** The long form: a new job for chosen workspaces, or a finished one to change and run again. */
-  | { at: "form"; run: AdeRun | null };
+/** How long the host may take to tell its workspaces after the app has started. */
+const WAIT_MS = 4_000;
 
-const CLOCK_MS = 30_000;
+/** Requests to go to the ADE workspace that were carried out, so that "back" stays on this screen. */
+const carriedOut = new Set<string>();
 
-function placeFor({ runId, compose, view }: PluginScreenProps["params"]): Place {
-  if (runId) return { at: "job", runId };
-  if (compose === "1") return { at: "form", run: null };
-  return { at: view === "config" ? "config" : "list" };
+function OpenWorkspace({ workspaceId, onOpen, onFail }: { workspaceId: string; onOpen: () => void; onFail: () => void }) {
+  const tabs = useWorkspaceLayout(workspaceId);
+  useEffect(() => {
+    try {
+      tabs.open({ panelId: PANEL_ID });
+      onOpen();
+    } catch {
+      onFail();
+    }
+    // Once: this component is there for nothing else.
+  }, []);
+  return null;
 }
 
+/** ADE on a page of its own. With `home` in the params it goes on to the workspace of the project "ADE", if there is one. */
 export function AdeScreen(props: PluginScreenProps) {
-  const { theme, host, layout, params } = props;
-  const queryClient = useQueryClient();
-  const listRuns = useRpc(listRunsRpc);
-  const getRun = useRpc(getRunRpc);
-  const [place, setPlace] = useState<Place>(() => placeFor(params));
-  /** The short form over the list; `runId` for a waiting job that is changed. */
-  const [form, setForm] = useState<{ runId: string | null } | null>(null);
-  const [now, setNow] = useState(() => Date.now());
-  const queue = useQueueState(host.id);
+  const { host, navigation, params, theme } = props;
+  const { home } = params;
+  const [, setDone] = useState(home);
+  const all = useWorkspaces({ hosts: [host.id] });
+  const [target] = useWorkspaces({ hosts: [host.id], where: isHome });
+  const going = Boolean(home && navigation && !carriedOut.has(home));
+  const known = all.length > 0;
 
-  useEffect(() => {
-    if (params.runId || params.compose || params.view) setPlace(placeFor(params));
-  }, [params.runId, params.compose, params.view]);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), CLOCK_MS);
-    return () => clearInterval(timer);
-  }, []);
-
-  const runsQuery = useQuery({ queryKey: ["ade", "runs", host.id], queryFn: () => listRuns({}) });
-  const runs = runsQuery.data?.runs ?? [];
-  const jobId = place.at === "job" ? place.runId : null;
-  const jobQuery = useQuery({
-    queryKey: ["ade", "run", host.id, jobId],
-    queryFn: () => getRun({ runId: jobId! }),
-    enabled: jobId !== null,
-  });
-
-  useSubscription(adeEventsSub, {}, (event) => {
-    if (event.type === "runs_updated") {
-      queryClient.setQueryData<{ runs: AdeRunSummary[] }>(["ade", "runs", host.id], { runs: event.runs });
-    } else if (event.type === "run_updated") {
-      queryClient.setQueryData<{ run: AdeRun | null }>(["ade", "run", host.id, event.run.id], { run: event.run });
-    }
-  });
-
-  const toList = () => setPlace({ at: "list" });
-  const openJob = (runId: string) => setPlace({ at: "job", runId });
-  const saved = (run: AdeRun) => {
-    queryClient.setQueryData<{ run: AdeRun | null }>(["ade", "run", host.id, run.id], { run });
-    void queryClient.invalidateQueries({ queryKey: ["ade", "runs", host.id] });
-    openJob(run.id);
+  const finish = () => {
+    if (home) carriedOut.add(home);
+    setDone(`${home} done`);
   };
+  useEffect(() => {
+    if (!going || target) return;
+    const timer = setTimeout(finish, known ? 0 : WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [going, known, target?.id]);
 
-  const content = () => {
-    if (place.at === "config") return <ProjectConfigPanel theme={theme} host={host} compact={layout.compact} onBack={toList} />;
-    if (place.at === "form") {
-      const { run } = place;
-      return (
-        <NewRunForm
-          key={run?.id ?? "new"}
-          theme={theme}
-          host={host}
-          layout={layout}
-          templateRun={run}
-          defaultWorkspaceId={run ? undefined : params.workspaceId}
-          onCreated={saved}
-          onUpdated={saved}
-          onCancel={() => (run ? openJob(run.id) : toList())}
-        />
-      );
-    }
-    if (place.at === "job") {
-      const run = jobQuery.data?.run;
-      if (run) {
-        return <JobDetail key={run.id} {...props} run={run} runs={runs} now={now} onBack={toList} onEdit={(edited) => setPlace({ at: "form", run: edited })} onOpenRun={openJob} />;
-      }
-      return (
-        <>
-          <TopBar title={jobQuery.isLoading ? "Đang mở việc" : "Không tìm thấy việc này"} onBack={toList} theme={theme} touch={layout.compact} />
-          {jobQuery.isLoading ? (
-            <Loading />
-          ) : (
-            <Text style={{ paddingHorizontal: 28, color: theme.colors.foregroundMuted }}>
-              {jobQuery.error ? jobQuery.error.message : "Việc có thể đã bị xóa. Quay lại danh sách để chọn việc khác."}
-            </Text>
-          )}
-        </>
-      );
-    }
-    return (
-      <WorkList
-        runs={runs}
-        loading={runsQuery.isLoading}
-        queue={queue}
-        now={now}
-        host={host}
-        theme={theme}
-        touch={layout.compact}
-        onOpen={openJob}
-        onEditWaiting={(runId) => setForm({ runId })}
-        onNew={() => setForm({ runId: null })}
-        onConfig={() => setPlace({ at: "config" })}
-      />
-    );
-  };
-
+  if (!going) return <AdeView {...props} />;
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {content()}
-      {form ? (
-        <JobForm
-          editRunId={form.runId}
-          theme={theme}
-          host={host}
-          touch={layout.compact}
-          runs={runs}
-          queue={queue}
-          onClose={() => setForm(null)}
-          onFullForm={() => {
-            setForm(null);
-            setPlace({ at: "form", run: null });
+      <Loading />
+      {target ? (
+        <OpenWorkspace
+          workspaceId={target.id}
+          onOpen={() => {
+            finish();
+            navigation!.openWorkspace({ workspaceId: target.id, serverId: host.id });
           }}
+          onFail={finish}
         />
       ) : null}
     </View>

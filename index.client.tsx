@@ -7,9 +7,11 @@ import { useRpc, useSubscription, useWorkspace } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Text, View } from "react-native";
+import { AdePanel } from "./client/AdePanel";
 import { AdeScreen } from "./client/AdeScreen";
 import { AdeSettingsScreen } from "./client/AdeSettingsScreen";
-import { AdeWorkspacePanel } from "./client/AdeWorkspacePanel";
+import { homeParams, PANEL_ID } from "./client/lib/home";
+import { takeAppStart } from "./client/web";
 import { adeEventsSub, type AdeRunSummary, listRunsRpc } from "./shared/contracts";
 
 function AdeSidebarItem({ currentScreen, openScreen, host, theme }: PluginSidebarItemProps) {
@@ -34,7 +36,7 @@ function AdeSidebarItem({ currentScreen, openScreen, host, theme }: PluginSideba
     <SidebarRow
       icon="MessagesSquare"
       active={currentScreen?.screenId === "ade-main"}
-      onPress={() => openScreen({ screenId: "ade-main" })}
+      onPress={() => openScreen({ screenId: "ade-main", params: homeParams() })}
       trailing={
         pendingGates > 0 ? (
           <View
@@ -107,11 +109,11 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const stopPanel = client.addWorkspacePanel({
-    id: "ade-workspace",
-    title: "ADE Tranh luận",
+    id: PANEL_ID,
+    title: "ADE",
     icon: "MessagesSquare",
     locations: ["workspace", "explorer"],
-    Component: AdeWorkspacePanel,
+    Component: AdePanel,
   });
 
   const stopSettings = client.addSettingsScreen({
@@ -135,7 +137,7 @@ export default function contribute(client: PluginClientContext) {
     keywords: ["ade", "debate", "autonomous", "agents", "docs", "tranh luận", "tự động"],
     context: "global",
     onSelect({ openScreen }) {
-      openScreen({ screenId: "ade-main" });
+      openScreen({ screenId: "ade-main", params: homeParams() });
     },
   });
 
@@ -153,7 +155,13 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  // The screen is registered only after this function has returned.
+  const start = setTimeout(() => {
+    if (takeAppStart()) client.openScreen({ screenId: "ade-main", params: homeParams() });
+  }, 0);
+
   return () => {
+    clearTimeout(start);
     stopWsCmd();
     stopGlobalCmd();
     stopBadge();

@@ -10,6 +10,9 @@ Settings schema: v14.
 
 ### Added
 
+- **ADE has a place among the projects, and opens when Paseo starts.** The tab "ADE" of a workspace is now the full interface, starting
+  with the jobs of its project. The workspace of a Paseo project named "ADE" shows every job; the sidebar entry and the start of the desktop or web app
+  lead there. Without such a project ADE opens as a page, as before. See [docs/ui.md](docs/ui.md).
 - **Office files are read with [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI), and only with it.** Knowledge paths and
   `ade_read_doc` now give the text of `.docx`, `.xlsx` and `.pptx` files (before: raw bytes, or skipped in a folder), and every ADE
   agent is told to use `officecli`. It must be installed on the host; without it the document is listed with the error.

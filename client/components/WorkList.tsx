@@ -112,6 +112,7 @@ function Progress({ run, theme }: { run: AdeRunSummary; theme: Theme }) {
 /** Every job in one list: what needs the person, what runs, what waits, what is done. */
 export function WorkList({
   runs,
+  project: ownProject,
   loading,
   queue,
   now,
@@ -124,6 +125,8 @@ export function WorkList({
   onConfig,
 }: {
   runs: readonly AdeRunSummary[];
+  /** The project whose jobs are shown first. */
+  project?: string;
   loading: boolean;
   queue: QueueState | null;
   now: number;
@@ -137,7 +140,7 @@ export function WorkList({
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const [project, setProject] = useState<string | null>(null);
+  const [project, setProject] = useState<string | null>(ownProject ?? null);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [search, setSearch] = useState("");
@@ -150,11 +153,11 @@ export function WorkList({
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
 
-  const projects = useMemo(() => [...new Set(runs.flatMap((run) => run.projects ?? []))].sort(), [runs]);
+  const projects = useMemo(() => [...new Set([...(ownProject ? [ownProject] : []), ...runs.flatMap((run) => run.projects ?? [])])].sort(), [runs, ownProject]);
   // The last job of the chosen project may be gone.
   const chosen = project && projects.includes(project) ? project : null;
   const { asking, running, waiting, finished } = useMemo(() => groupWork(runs, queue, chosen), [runs, queue, chosen]);
-  const found = filterRuns(finished, { search });
+  const found = filterRuns(finished, search);
   const shown = showAll ? found : finished.slice(0, FINISHED_SHOWN);
   const empty = asking.length + running.length + waiting.length + finished.length === 0;
   const gutter = touch ? spacing.sm : 28;

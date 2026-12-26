@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
-import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { MOBILE_CHIP_HEIGHT, MOBILE_MIN_TOUCH, hitSlopFor } from "../lib/mobile-helpers";
 import { radius, spacing, withAlpha } from "../lib/ui-tokens";
 
@@ -233,47 +233,6 @@ export function inputStyle(theme: PluginTheme, touch?: boolean) {
     paddingVertical: 9,
     fontSize: touch ? 16 : fontSizes(theme).base,
   } as const;
-}
-
-export function ProgressBar({
-  ratio,
-  theme,
-  color,
-  height = 6,
-  style,
-}: {
-  /** Fraction 0–1 (values are clamped). */
-  ratio: number;
-  theme: PluginTheme;
-  color?: string;
-  height?: number;
-  style?: StyleProp<ViewStyle>;
-}) {
-  const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
-  return (
-    <View
-      style={[
-        {
-          height,
-          borderRadius: radius.pill,
-          backgroundColor: theme.colors.surface2,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          overflow: "hidden",
-        },
-        style,
-      ]}
-    >
-      <View
-        style={{
-          width: `${clamped * 100}%`,
-          height: "100%",
-          borderRadius: radius.pill,
-          backgroundColor: color ?? theme.colors.accent,
-        }}
-      />
-    </View>
-  );
 }
 
 export function StatusDot({
