@@ -7,6 +7,7 @@ import {
   isExecutionTarget,
   type WorkspaceTargetInput,
 } from "../shared/contracts";
+import { isOfficeFile, OFFICE_EXTENSIONS, readOfficeText } from "./office-reader";
 import { detectWorkspaceSignals } from "./workspace-profiles";
 
 const SKIP_DIRS = new Set([
@@ -24,7 +25,9 @@ const SKIP_DIRS = new Set([
   "target",
 ]);
 
-const DOC_EXTENSIONS = new Set([".md", ".mdx", ".txt", ".rst", ".adoc"]);
+const DOC_EXTENSIONS: ReadonlySet<string> = new Set([".md", ".mdx", ".txt", ".rst", ".adoc"]);
+/** Knowledge folders hold documents on purpose; in a workspace an Office file is often test data. */
+const KNOWLEDGE_EXTENSIONS: ReadonlySet<string> = new Set([...DOC_EXTENSIONS, ...OFFICE_EXTENSIONS]);
 const PRIORITY_FILENAMES = new Set([
   "agents.md",
   "claude.md",
@@ -123,10 +126,15 @@ function scoreDocFile(relativePath: string): number {
   return 40 - lower.split("/").length;
 }
 
+function readDocument(filePath: string, signal?: AbortSignal): Promise<string> {
+  return isOfficeFile(filePath) ? readOfficeText(filePath, signal) : readFile(filePath, { encoding: "utf8", signal });
+}
+
 async function collectCandidateFiles(
   rootDir: string,
-  maxDepth = 4,
+  extensions: ReadonlySet<string>,
   signal?: AbortSignal,
+  maxDepth = 4,
 ): Promise<{ fullPath: string; relPath: string; score: number }[]> {
   const results: { fullPath: string; relPath: string; score: number }[] = [];
 
@@ -151,10 +159,11 @@ async function collectCandidateFiles(
         continue;
       }
 
-      if (!entry.isFile()) continue;
+      // `~$name.docx` is the lock file of a document open in Office.
+      if (!entry.isFile() || entry.name.startsWith("~$")) continue;
       const lower = entry.name.toLowerCase();
       const ext = path.extname(lower);
-      if (PRIORITY_FILENAMES.has(lower) || DOC_EXTENSIONS.has(ext)) {
+      if (PRIORITY_FILENAMES.has(lower) || extensions.has(ext)) {
         results.push({
           fullPath,
           relPath,
@@ -201,7 +210,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
     seenPaths.add(resolved);
 
     try {
-      const content = await readFile(resolved, "utf8");
+      const content = await readDocument(resolved, options.signal);
       const trimmed = content.trim();
       if (!trimmed) return;
       const remainingBudget = Math.max(500, limits.totalChars - totalChars);
@@ -276,7 +285,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
       });
     }
 
-    const candidates = await collectCandidateFiles(rootDir, 4, options.signal);
+    const candidates = await collectCandidateFiles(rootDir, DOC_EXTENSIONS, options.signal);
     const perTargetCap = Math.max(4, Math.ceil(limits.files / Math.max(1, options.targets.length)));
     for (const candidate of candidates.slice(0, perTargetCap)) {
       await tryReadFile(candidate.fullPath, {
@@ -319,7 +328,7 @@ export async function scanDocumentation(options: DocScanOptions): Promise<DocSca
   for (const rawKnowledgePath of options.knowledgePaths) {
     if (!rawKnowledgePath.trim()) continue;
     const rootDir = resolveUserPath(rawKnowledgePath);
-    const candidates = await collectCandidateFiles(rootDir, 4, options.signal);
+    const candidates = await collectCandidateFiles(rootDir, KNOWLEDGE_EXTENSIONS, options.signal);
     for (const candidate of candidates) {
       if (docs.length >= limits.files || totalChars >= limits.totalChars) break;
       await tryReadFile(candidate.fullPath, {
@@ -377,7 +386,7 @@ export async function readDocSafe(
   if (!allowed) {
     throw new Error(`Access denied: ${resolved} is outside the configured workspace/knowledge roots.`);
   }
-  const content = await readFile(resolved, { encoding: "utf8", signal });
+  const content = await readDocument(resolved, signal);
   const truncated = content.length > maxChars;
   return {
     path: resolved,

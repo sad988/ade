@@ -35,6 +35,7 @@ import {
 import { finishedTreesOf, isAllowedCleanup, ownTreesOf } from "./engine/cleanup-guard";
 import { resultLines } from "./engine/run-delivery";
 import { questionLine } from "./flows/questions";
+import { OFFICE_HINT } from "./office-reader";
 import type { AdeRunStore } from "./store";
 
 type PermissionRequest = PluginHookEvents["agent.permission.before"]["request"];
@@ -682,7 +683,7 @@ export function registerAdeHooks(
     name: "ade_read_doc",
     title: "Read ADE Documentation",
     description:
-      "Read a documentation file from the run's target workspaces or configured central knowledge paths.",
+      "Read a documentation file from the run's target workspaces or configured central knowledge paths. Office files (.docx, .xlsx, .pptx) are returned as text, read with OfficeCLI.",
     input: z.object({
       path: z.string().min(1).describe("Absolute path to the documentation file to read."),
       maxChars: z
@@ -883,7 +884,7 @@ export function registerAdeHooks(
             ? `You are acting as ADE PROVER for run ${runId}. Work only inside the formal model folder${formalRoot ? ` ${formalRoot}` : ""}; never edit antt-project.json; use the ade_antt_check tool to check your work.${SAFETY_HINT}${memoryHint}`
             : `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Stay within your assigned workspace and follow the agreed plan and documentation.${formalRoot ? ` The proved formal model in ${formalRoot} is read-only for you.` : ""}${SAFETY_HINT}${memoryHint}`;
     const skill = role === "prover" ? await readSkill() : "";
-    const promptAdditions = [roleHint, ...(skill ? [`# AnTT skill reference\n\n${skill}`] : [])];
+    const promptAdditions = [`${roleHint}${OFFICE_HINT}`, ...(skill ? [`# AnTT skill reference\n\n${skill}`] : [])];
 
     const canAppendPrompt = request.capabilities.appendSystemPrompt;
     const canAttach = (name: string) =>

@@ -98,6 +98,7 @@ Each run is displayed as a forum (**Forum** tab in run details) so you can follo
 ## Knowledge Paths Semantics
 
 - Global `knowledgePaths` configured in plugin settings and per-run `knowledgePaths` configured on a run are combined as a deduplicated union (`mergeUniqueStrings(settings.knowledgePaths, run.knowledgePaths)`) during doc preview (`ade.docs.scan`), run execution, and `ade_read_doc` root authorization, while each run persists its own `run.knowledgePaths` inputs.
+- Office files (`.docx`, `.xlsx`, `.pptx` and their macro variants) in knowledge paths, and any given to `ade_read_doc`, are read with `officecli view <file> text` (`server/office-reader.ts`; `ADE_OFFICECLI_COMMAND` names another binary). There is no other reader: when OfficeCLI is missing or refuses the file, the document carries its error. The workspace scan does not pick up Office files by itself; agents read those with `officecli`, as their instructions require.
 
 ## Edit & Rerun Lineage
 
