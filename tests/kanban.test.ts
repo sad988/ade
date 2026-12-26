@@ -1,5 +1,5 @@
 /**
- * Phase 2 Kanban ticket kit: column mapping, the unstarted-queued-run edit
+ * Tickets: titles, the unstarted-queued-run edit
  * guard, `ade.jobs.submit` project inheritance + non-UI gate cap, per-role
  * providerModel forwarding to `paseo.agents.create` (with auto fallback),
  * safe TODO edit/reprioritize/cancel, and `ade.loop.ping`.
@@ -14,15 +14,9 @@ import { ProjectMemoryStatusStore } from "../server/memory-status-store";
 import { ProjectPrefsStore } from "../server/project-prefs";
 import { AdeRunStore } from "../server/store";
 import {
-  deriveKanbanColumn,
   deriveTicketTitle,
   isUnstartedQueuedRun,
-  KANBAN_COLUMNS,
-  kanbanColumnLabel,
-  KanbanColumnSchema,
-  RunStatusSchema,
   type AdeRun,
-  type KanbanColumn,
   type SubmitJobInput,
   type UnstartedQueuedRunProbe,
   type WorkspaceTargetInput,
@@ -263,37 +257,7 @@ function makeTemplateStore(dir: string): JobTemplateStore {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-describe("kanban columns", () => {
-  it("maps every RunStatus to exactly one kanban column", () => {
-    const expected: Record<string, KanbanColumn> = {
-      queued: "todo",
-      reading_docs: "reading_docs",
-      debating: "debating",
-      awaiting_plan_approval: "awaiting_approval",
-      awaiting_final_approval: "awaiting_approval",
-      executing: "executing",
-      completed: "done",
-      failed: "failed",
-      canceled: "failed",
-    };
-    for (const status of RunStatusSchema.options) {
-      expect(deriveKanbanColumn(status), `status ${status}`).toBe(expected[status]);
-    }
-    // Every column is reachable.
-    expect(new Set(Object.values(expected))).toEqual(new Set(KanbanColumnSchema.options));
-  });
-
-  it("exposes the Vietnamese column labels in board order", () => {
-    expect(KANBAN_COLUMNS.map((c) => c.id)).toEqual([...KanbanColumnSchema.options]);
-    expect(kanbanColumnLabel("todo")).toBe("TODO");
-    expect(kanbanColumnLabel("reading_docs")).toBe("Đọc tài liệu");
-    expect(kanbanColumnLabel("debating")).toBe("Trao đổi / Phân tích");
-    expect(kanbanColumnLabel("awaiting_approval")).toBe("Chờ bạn trả lời");
-    expect(kanbanColumnLabel("executing")).toBe("Đang thực thi");
-    expect(kanbanColumnLabel("done")).toBe("Hoàn thành");
-    expect(kanbanColumnLabel("failed")).toBe("Lỗi / Hủy");
-  });
-
+describe("ticket titles", () => {
   it("deriveTicketTitle takes the first non-empty line, collapsed and capped", () => {
     expect(deriveTicketTitle("Fix the login crash\nwith details")).toBe("Fix the login crash");
     expect(deriveTicketTitle("\n\n  Add   retry logic  \nmore")).toBe("Add retry logic");

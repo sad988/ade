@@ -43,9 +43,15 @@ export function toneColors(theme: PluginTheme, tone: UiTone): { fg: string; bg: 
   }
 }
 
+/** The host's text sizes, with a fallback for hosts that do not tell. */
+export function fontSizes({ fontSize }: PluginTheme): { sm: number; base: number; lg: number; xl: number } {
+  return { sm: fontSize?.sm ?? 12, base: fontSize?.base ?? 14, lg: fontSize?.lg ?? 16, xl: fontSize?.xl ?? 20 };
+}
+
 export function ActionButton({
   label,
   icon,
+  iconAfter,
   onPress,
   theme,
   variant = "secondary",
@@ -56,6 +62,8 @@ export function ActionButton({
 }: {
   label?: string;
   icon?: string;
+  /** Stands behind the label, e.g. the arrow of something that opens. */
+  iconAfter?: string;
   onPress: () => void;
   theme: PluginTheme;
   variant?: "primary" | "secondary" | "ghost" | "danger";
@@ -71,8 +79,15 @@ export function ActionButton({
 }) {
   const primary = variant === "primary";
   const danger = variant === "danger";
-  const accent = danger ? theme.colors.statusDanger : theme.colors.accent;
-  const fg = primary ? theme.colors.accentForeground : danger ? theme.colors.statusDanger : theme.colors.foreground;
+  const quiet = variant === "ghost";
+  const { sm, base } = fontSizes(theme);
+  const fg = primary
+    ? theme.colors.accentForeground
+    : danger
+      ? theme.colors.statusDanger
+      : quiet
+        ? theme.colors.foregroundMuted
+        : theme.colors.foreground;
   return (
     <Pressable
       accessibilityRole="button"
@@ -83,29 +98,141 @@ export function ActionButton({
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: spacing.xs,
-        paddingHorizontal: compact ? spacing.md : spacing.lg,
-        paddingVertical: compact ? spacing.xs + 1 : spacing.sm + 2,
-        minHeight: touch ? MOBILE_MIN_TOUCH : undefined,
+        justifyContent: "center",
+        gap: 6,
+        paddingHorizontal: quiet ? spacing.sm + 2 : compact ? spacing.md : 14,
+        minHeight: touch ? MOBILE_MIN_TOUCH : compact ? 30 : 34,
         minWidth: touch && !label ? MOBILE_MIN_TOUCH : undefined,
-        justifyContent: touch ? "center" : undefined,
-        borderRadius: radius.md,
-        borderWidth: variant === "ghost" ? 0 : 1,
-        borderColor: primary || danger ? accent : theme.colors.border,
-        backgroundColor: primary
-          ? accent
-          : variant === "ghost"
-            ? "transparent"
-            : theme.colors.surface2,
-        opacity: disabled ? 0.45 : pressed ? 0.75 : 1,
+        borderRadius: 8,
+        borderWidth: primary || quiet ? 0 : 1,
+        borderColor: danger ? withAlpha(theme.colors.statusDanger, 0.5) : theme.colors.border,
+        backgroundColor: primary ? theme.colors.accent : pressed ? theme.colors.surface2 : "transparent",
+        opacity: disabled ? 0.45 : pressed && primary ? 0.8 : 1,
       })}
     >
-      {icon ? <Icon name={icon} size={13} color={fg} /> : null}
+      {icon ? <Icon name={icon} size={14} color={fg} /> : null}
       {label ? (
-        <Text style={{ color: fg, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "700" }}>{label}</Text>
+        <Text numberOfLines={1} style={{ color: fg, fontSize: compact ? sm : base, fontWeight: quiet ? "500" : "600" }}>
+          {label}
+        </Text>
       ) : null}
+      {iconAfter ? <Icon name={iconAfter} size={14} color={fg} /> : null}
     </Pressable>
   );
+}
+
+/** A square button that is only an icon; `label` is what screen readers say. */
+export function IconButton({
+  icon,
+  label,
+  onPress,
+  theme,
+  touch,
+  disabled,
+  expanded,
+}: {
+  icon: string;
+  label: string;
+  onPress: () => void;
+  theme: PluginTheme;
+  touch?: boolean;
+  disabled?: boolean;
+  expanded?: boolean;
+}) {
+  const size = touch ? MOBILE_MIN_TOUCH : 34;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: Boolean(disabled), ...(expanded === undefined ? {} : { expanded }) }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        width: size,
+        height: size,
+        borderRadius: 8,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+        opacity: disabled ? 0.3 : 1,
+      })}
+    >
+      <Icon name={icon} size={16} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+}
+
+/** One choice out of a few that are all worth seeing. */
+export function Segmented<Value extends string>({
+  options,
+  value,
+  onChange,
+  theme,
+  touch,
+}: {
+  options: readonly { value: Value; label: string }[];
+  value: Value;
+  onChange: (value: Value) => void;
+  theme: PluginTheme;
+  touch?: boolean;
+}) {
+  return (
+    <View
+      accessibilityRole="radiogroup"
+      style={{
+        flexDirection: "row",
+        padding: 2,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      }}
+    >
+      {options.map((option) => {
+        const on = option.value === value;
+        return (
+          <Pressable
+            key={option.value}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: on }}
+            onPress={() => onChange(option.value)}
+            style={{
+              flex: 1,
+              height: touch ? MOBILE_MIN_TOUCH - 6 : 32,
+              alignItems: "center",
+              justifyContent: "center",
+              borderRadius: 6,
+              backgroundColor: on ? theme.colors.surface2 : "transparent",
+            }}
+          >
+            <Text
+              style={{
+                color: on ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: fontSizes(theme).base,
+                fontWeight: on ? "600" : "400",
+              }}
+            >
+              {option.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/** The look of every text box. 16 px on phones, because iOS zooms into smaller ones. */
+export function inputStyle(theme: PluginTheme, touch?: boolean) {
+  return {
+    backgroundColor: theme.colors.surface1,
+    color: theme.colors.foreground,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    fontSize: touch ? 16 : fontSizes(theme).base,
+  } as const;
 }
 
 export function ProgressBar({
@@ -424,32 +551,6 @@ export function EmptyState({
         </Text>
       ) : null}
       {action}
-    </View>
-  );
-}
-
-export function SectionHeader({
-  title,
-  subtitle,
-  trailing,
-  theme,
-}: {
-  title: string;
-  subtitle?: string;
-  trailing?: ReactNode;
-  theme: PluginTheme;
-}) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.md }}>
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 13, fontWeight: "800" }}>
-          {title}
-        </Text>
-        {subtitle ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{subtitle}</Text>
-        ) : null}
-      </View>
-      {trailing}
     </View>
   );
 }

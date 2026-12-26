@@ -28,7 +28,7 @@ describe("a job with flows", () => {
     const waiting = await job.waitFor(id, (run) => run.flows?.flows.map(({ phase }) => phase).join() === "passed,asking,passed", "the question");
     expect(waiting.status).toBe("executing");
     expect(waiting.flows!.flows[1]!.question!.text).toBe("Who may reject?");
-    expect(job.store.listSummaries()[0]!.askingCount).toBe(1);
+    expect(job.store.listSummaries()[0]).toMatchObject({ askingCount: 1, flowPhases: ["passed", "asking", "passed"], projects: [waiting.targets[0]!.projectName] });
     // Nothing is left to do, so another job may run meanwhile.
     expect(job.engine.getQueueState().activeRunIds).not.toContain(id);
 

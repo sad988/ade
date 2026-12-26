@@ -6,7 +6,6 @@ import {
   matchesWorkspaceFilter,
   parseGraphifyPathMappingsText,
   reconcileTargetsAndPrimary,
-  resolveSourceRunLink,
   type WorkspaceCardSnapshot,
 } from "../client/lib/ade-helpers";
 import { projectBankSlugForPath } from "../shared/project-config";
@@ -176,33 +175,9 @@ describe("ADE client helpers", () => {
     expect(isTerminalRunStatus("awaiting_final_approval")).toBe(false);
   });
 
-  it("resolves sourceRunId lineage and degrades gracefully when source run is missing", () => {
-    expect(resolveSourceRunLink(undefined, [])).toEqual({ kind: "none" });
-    expect(resolveSourceRunLink("  ", [])).toEqual({ kind: "none" });
-    expect(resolveSourceRunLink("ade-1", undefined)).toEqual({
-      kind: "loading",
-      runId: "ade-1",
-    });
-    expect(
-      resolveSourceRunLink("ade-1", [
-        { id: "ade-1", title: "Original Run" },
-        { id: "ade-2", title: "Rerun" },
-      ]),
-    ).toEqual({
-      kind: "available",
-      runId: "ade-1",
-      title: "Original Run",
-    });
-    expect(
-      resolveSourceRunLink("ade-evicted", [{ id: "ade-2", title: "Rerun" }]),
-    ).toEqual({
-      kind: "missing",
-      runId: "ade-evicted",
-    });
-  });
 });
 
-import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, importRequestFromText, parseDependsOnInput, queueSections, relativeTime } from "../client/lib/queue-helpers";
+import { COMMIT_TYPE_OPTIONS, dependencyWaitTitles, importRequestFromText, queueSections, relativeTime } from "../client/lib/queue-helpers";
 import type { AdeRunSummary } from "../shared/contracts";
 
 describe("queue helpers (Continuous Mode)", () => {
@@ -282,13 +257,6 @@ describe("queue helpers (Continuous Mode)", () => {
     expect(dependencyWaitTitles(run, null, (id) => titles.get(id))).toEqual([]);
   });
 
-  it("parses the Quick-add dependsOn field into a deduped id list", () => {
-    expect(parseDependsOnInput("")).toEqual([]);
-    expect(parseDependsOnInput("   \n ,  ")).toEqual([]);
-    expect(parseDependsOnInput("run_abc")).toEqual(["run_abc"]);
-    expect(parseDependsOnInput("run_a, run_b\nrun_c;run_a")).toEqual(["run_a", "run_b", "run_c"]);
-    expect(parseDependsOnInput("job-1 job-2  job-1")).toEqual(["job-1", "job-2"]);
-  });
 });
 
 describe("import box", () => {
@@ -303,334 +271,19 @@ describe("import box", () => {
   });
 });
 
-import {
-  canEditTodo,
-  canEditTodoRun,
-  graphifyStatusMeta,
-  groupRunsByKanbanColumn,
-  HINDSIGHT_BANK_CHECK_META,
-  hindsightBankCheckMeta,
-  isCircuitBreakerPause,
-  KANBAN_LOOP_STATE_META,
-  kanbanBoardColumns,
-  kanbanDropAction,
-  loopState,
-  PRIORITY_OPTIONS,
-  priorityBadgeLabel,
-  priorityBadgeTone,
-  priorityTier,
-  priorityTierLabel,
-  runMatchesProject,
-  runProjectLabel,
-  sortKanbanRuns,
-  summarizeMemoryStatus,
-  summarizeProjectPrefs,
-  todoDropPlan,
-  todoQueueBadges,
-} from "../client/lib/kanban-helpers";
-import type {
-  LoopPingResult,
-  ProjectMemoryStatus,
-  ProjectPrefs,
-  QueueState,
-  UnstartedQueuedRunProbe,
-} from "../shared/contracts";
+import { summarizeMemoryStatus } from "../client/lib/memory-status";
+import type { ProjectMemoryStatus, ProjectPrefs } from "../shared/contracts";
 
-describe("kanban board helpers", () => {
-  const summary = (id: string, status: AdeRunSummary["status"], extra: Partial<AdeRunSummary> = {}): AdeRunSummary => ({
-    id,
-    title: id,
-    goal: id,
-    status,
-    createdAt: "2026-12-20T00:00:00.000Z",
-    updatedAt: "2026-12-20T00:00:00.000Z",
-    targetCount: 1,
-    targetNames: ["Demo/ws"],
-    currentRound: 0,
-    consensusReached: false,
-    taskCount: 0,
-    completedTaskCount: 0,
-    hasPendingGate: false,
-    ...extra,
-  });
-
-  const queue = (overrides: Partial<QueueState> = {}): QueueState => ({
-    paused: false,
-    consecutiveFailures: 0,
-    maxActiveRuns: 2,
-    activeRunIds: [],
-    waitingRunIds: [],
-    waitingOnDependencyRunIds: [],
-    gateRunIds: [],
-    engineReady: true,
-    ...overrides,
-  });
-
-  const ping = (overrides: Partial<LoopPingResult> = {}): LoopPingResult => ({
-    engineStarted: true,
-    paused: false,
-    failureStreak: 0,
-    pauseQueueAfterFailures: 3,
-    activeCount: 0,
-    limit: 2,
-    waitingCount: 0,
-    ...overrides,
-  });
-
-  it("groups every status into its column and sorts TODO by priority then queue time", () => {
-    const runs = [
-      summary("low", "queued", { priority: 2, queuedAt: "2026-12-20T00:00:01.000Z" }),
-      summary("hi", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
-      summary("docs", "reading_docs", { startedAt: "2026-12-20T00:02:00.000Z" }),
-      summary("plan", "awaiting_final_approval", { hasPendingGate: true }),
-      summary("exec", "executing"),
-      summary("done", "completed"),
-      summary("cxl", "canceled"),
-    ];
-    const grouped = groupRunsByKanbanColumn(runs);
-    expect(grouped.todo.map((r) => r.id)).toEqual(["hi", "low"]);
-    expect(grouped.reading_docs.map((r) => r.id)).toEqual(["docs"]);
-    expect(grouped.awaiting_approval.map((r) => r.id)).toEqual(["plan"]);
-    expect(grouped.executing.map((r) => r.id)).toEqual(["exec"]);
-    expect(grouped.done.map((r) => r.id)).toEqual(["done"]);
-    expect(grouped.failed.map((r) => r.id)).toEqual(["cxl"]);
-    expect(grouped.debating).toEqual([]);
-  });
-
-  it("honors the scheduler waiting order over priority in the TODO column", () => {
-    const runs = [
-      summary("a", "queued", { priority: 9, queuedAt: "2026-12-20T00:00:02.000Z" }),
-      summary("b", "queued", { priority: 1, queuedAt: "2026-12-20T00:00:01.000Z" }),
-      summary("c", "queued", { priority: 5, queuedAt: "2026-12-20T00:00:03.000Z" }),
-    ];
-    const grouped = groupRunsByKanbanColumn(runs, { waitingOrder: ["b", "a", "c"] });
-    expect(grouped.todo.map((r) => r.id)).toEqual(["b", "a", "c"]);
-    // Without the queue order, priority wins.
-    expect(groupRunsByKanbanColumn(runs).todo.map((r) => r.id)).toEqual(["a", "c", "b"]);
-  });
-
-  it("sorts working columns oldest-first and done/failed newest-first", () => {
-    const runs = [
-      summary("new", "executing", { startedAt: "2026-12-20T00:05:00.000Z" }),
-      summary("old", "executing", { startedAt: "2026-12-20T00:01:00.000Z" }),
-      summary("d1", "completed", { updatedAt: "2026-12-20T00:10:00.000Z" }),
-      summary("d2", "completed", { updatedAt: "2026-12-20T00:20:00.000Z" }),
-    ];
-    const grouped = groupRunsByKanbanColumn(runs);
-    expect(grouped.executing.map((r) => r.id)).toEqual(["old", "new"]);
-    expect(grouped.done.map((r) => r.id)).toEqual(["d2", "d1"]);
-  });
-
-  it("kanbanBoardColumns toggles the failed column and filters by project", () => {
-    const runs = [
-      summary("a", "queued", { targetNames: ["Alpha/api"] }),
-      summary("b", "failed", { targetNames: ["Beta/web"] }),
-      summary("c", "completed", { targetNames: ["Alpha/batch"] }),
-    ];
-    const all = kanbanBoardColumns(runs);
-    expect(all.map((c) => c.id)).toEqual([
-      "todo",
-      "reading_docs",
-      "debating",
-      "awaiting_approval",
-      "executing",
-      "done",
-      "failed",
-    ]);
-    expect(all.find((c) => c.id === "failed")?.runs.map((r) => r.id)).toEqual(["b"]);
-
-    const noFailed = kanbanBoardColumns(runs, { includeFailed: false });
-    expect(noFailed.some((c) => c.id === "failed")).toBe(false);
-
-    const alpha = kanbanBoardColumns(runs, { projectName: "Alpha" });
-    expect(alpha.flatMap((c) => c.runs.map((r) => r.id)).sort()).toEqual(["a", "c"]);
-  });
-
-  it("sortKanbanRuns is a pure copy (does not mutate input)", () => {
-    const runs = [summary("b", "queued", { priority: 1 }), summary("a", "queued", { priority: 9 })];
-    const out = sortKanbanRuns("todo", runs);
-    expect(out.map((r) => r.id)).toEqual(["a", "b"]);
-    expect(runs.map((r) => r.id)).toEqual(["b", "a"]);
-  });
-
-  it("derives project labels and matches runs to a project filter", () => {
-    expect(runProjectLabel(summary("x", "queued", { targetNames: ["My App/web"] }))).toBe("My App");
-    expect(runProjectLabel(summary("x", "queued", { targetNames: [] }))).toBe("");
-    expect(runMatchesProject(summary("x", "queued", { targetNames: ["Alpha/api"] }), "Alpha")).toBe(true);
-    expect(runMatchesProject(summary("x", "queued", { targetNames: ["Alpha/api"] }), "Beta")).toBe(false);
-    expect(runMatchesProject(summary("x", "queued"), null)).toBe(true);
-    expect(runMatchesProject(summary("x", "queued"), "  ")).toBe(true);
-  });
-});
-
-describe("priority badges", () => {
-  it("maps priorities 0–9 to Vietnamese tiers", () => {
-    expect(priorityTier(9)).toBe("critical");
-    expect(priorityTier(8)).toBe("high");
-    expect(priorityTier(7)).toBe("high");
-    expect(priorityTier(5)).toBe("normal");
-    expect(priorityTier(4)).toBe("normal");
-    expect(priorityTier(3)).toBe("low");
-    expect(priorityTier(0)).toBe("minimal");
-    expect(priorityTierLabel(9)).toBe("Khẩn cấp");
-    expect(priorityBadgeLabel(7)).toBe("P7 · Cao");
-    expect(priorityBadgeLabel(undefined)).toBe("P5 · Bình thường");
-    expect(priorityBadgeTone(9)).toBe("danger");
-    expect(priorityBadgeTone(5)).toBe("accent");
-    expect(priorityBadgeTone(1)).toBe("neutral");
-    expect(PRIORITY_OPTIONS).toHaveLength(10);
-    expect(PRIORITY_OPTIONS[9]).toEqual({ value: 9, label: "9 — Khẩn cấp" });
-    expect(PRIORITY_OPTIONS[0]).toEqual({ value: 0, label: "0 — Rất thấp" });
-  });
-});
-
-describe("24/7 loop status & TODO markers", () => {
-  const queue = (overrides: Partial<QueueState> = {}): QueueState => ({
-    paused: false,
-    consecutiveFailures: 0,
-    maxActiveRuns: 2,
-    activeRunIds: [],
-    waitingRunIds: [],
-    waitingOnDependencyRunIds: [],
-    gateRunIds: [],
-    engineReady: true,
-    ...overrides,
-  });
-  const ping = (overrides: Partial<LoopPingResult> = {}): LoopPingResult => ({
-    engineStarted: true,
-    paused: false,
-    failureStreak: 0,
-    pauseQueueAfterFailures: 3,
-    activeCount: 0,
-    limit: 2,
-    waitingCount: 0,
-    ...overrides,
-  });
-
-  it("reports waiting until the engine is ready", () => {
-    expect(loopState(null)).toBe("waiting");
-    expect(loopState(queue({ engineReady: false }))).toBe("waiting");
-    expect(KANBAN_LOOP_STATE_META.waiting.label).toBe("Chờ kích hoạt đầu tiên");
-  });
-
-  it("reports active / paused / breaker states", () => {
-    expect(loopState(queue())).toBe("active");
-    expect(KANBAN_LOOP_STATE_META.active.label).toBe("Đang hoạt động 24/7");
-
-    expect(loopState(queue({ paused: true, pausedReason: "Paused by user." }))).toBe("paused");
-    expect(todoQueueBadges(queue({ paused: true, pausedReason: "Paused by user." }))).toEqual([
-      { label: "Tạm dừng", tone: "warning" },
-    ]);
-
-    const breakerReason = "3 runs failed in a row; queue paused automatically. Check provider status.";
-    expect(loopState(queue({ paused: true, pausedReason: breakerReason }))).toBe("breaker");
-    expect(todoQueueBadges(queue({ paused: true, pausedReason: breakerReason }))).toEqual([
-      { label: "Ngắt mạch lỗi", tone: "danger" },
-    ]);
-    expect(isCircuitBreakerPause(queue({ paused: true, pausedReason: breakerReason }))).toBe(true);
-
-    // Ping fallback: failure streak at the threshold marks a breaker pause
-    // even without the auto-pause reason text.
-    const manualPause = queue({ paused: true, pausedReason: "maintenance" });
-    expect(loopState(manualPause, ping({ failureStreak: 3, pauseQueueAfterFailures: 3 }))).toBe("breaker");
-    expect(loopState(manualPause, ping({ failureStreak: 1, pauseQueueAfterFailures: 3 }))).toBe("paused");
-    expect(loopState(manualPause)).toBe("paused");
-    expect(isCircuitBreakerPause(queue({ paused: false }), ping({ failureStreak: 9 }))).toBe(false);
-
-    // No badges while running.
-    expect(todoQueueBadges(queue())).toEqual([]);
-    expect(todoQueueBadges(null)).toEqual([]);
-  });
-});
-
-describe("canEditTodo", () => {
-  const fresh: UnstartedQueuedRunProbe & { id: string } = {
-    id: "ade-1",
-    status: "queued",
-    startedAt: undefined,
-    interruptedAt: undefined,
-    decidedGate: undefined,
-    activeRevision: undefined,
-    currentRound: 0,
-    debateMessages: [],
-    forum: { threads: [], posts: [] },
-    spec: null,
-    executions: [],
-    pendingGate: null,
-    gateHistory: [],
-  };
-  const queue = (activeRunIds: string[] = []): QueueState => ({
-    paused: false,
-    consecutiveFailures: 0,
-    maxActiveRuns: 2,
-    activeRunIds,
-    waitingRunIds: [],
-    waitingOnDependencyRunIds: [],
-    gateRunIds: [],
-    engineReady: true,
-  });
-
-  it("allows editing only fresh unstarted queued runs without a slot", () => {
-    expect(canEditTodo(fresh, false)).toBe(true);
-    expect(canEditTodo(fresh, true)).toBe(false);
-    expect(canEditTodo(null, false)).toBe(false);
-    expect(canEditTodo(undefined, false)).toBe(false);
-    expect(canEditTodo({ ...fresh, startedAt: "2026-01-01T00:00:00Z" }, false)).toBe(false);
-    expect(canEditTodo({ ...fresh, status: "executing" }, false)).toBe(false);
-    expect(canEditTodo({ ...fresh, status: "debating" }, false)).toBe(false);
-  });
-
-  it("canEditTodoRun resolves scheduler activity from the queue", () => {
-    expect(canEditTodoRun(fresh, queue())).toBe(true);
-    expect(canEditTodoRun(fresh, queue(["ade-1"]))).toBe(false);
-    expect(canEditTodoRun(fresh, null)).toBe(true);
-    expect(canEditTodoRun(null, queue())).toBe(false);
-  });
-});
-
-describe("project config summaries", () => {
-  const pref = (overrides: Partial<ProjectPrefs> = {}): ProjectPrefs => ({
-    projectId: "prj_1",
-    projectName: "Demo",
-    rootPath: "/tmp/demo",
-    knowledgePaths: [],
-    updatedAt: "2026-12-20T00:00:00.000Z",
-    ...overrides,
-  });
-
-  it("returns no lines for missing or empty prefs", () => {
-    expect(summarizeProjectPrefs(null)).toEqual([]);
-    expect(summarizeProjectPrefs(undefined)).toEqual([]);
-    expect(summarizeProjectPrefs(pref())).toEqual([]);
-  });
-
-  it("counts the documents and the roles with a model of their own", () => {
-    const models = { proposer: { providerId: "p1", provider: "prov", model: "m1" }, critic: "auto", executor: "legacy/model" };
-    expect(summarizeProjectPrefs(pref({ knowledgePaths: ["/docs"], models }))).toEqual(["Tài liệu: 1 đường dẫn", "Mô hình riêng: 2/4 vai trò"]);
-    expect(summarizeProjectPrefs(pref({ models: { reviewer: "auto" } }))).toEqual([]);
-  });
-});
-
-describe("memory status presentation", () => {
-  it("maps graphify statuses to Vietnamese badges", () => {
-    expect(graphifyStatusMeta("ready")).toEqual({ label: "Sẵn sàng", tone: "success" });
-    expect(graphifyStatusMeta("missing")).toEqual({ label: "Chưa có", tone: "neutral" });
-    expect(graphifyStatusMeta("unavailable")).toEqual({ label: "Không khả dụng", tone: "warning" });
-    expect(graphifyStatusMeta(undefined)).toEqual({ label: "Chưa kiểm tra", tone: "neutral" });
-  });
-
-  it("maps hindsight bank checks and summarizes stored status", () => {
-    expect(hindsightBankCheckMeta("okEmpty")).toEqual({ label: "Ngân hàng trống", tone: "warning" });
-    expect(hindsightBankCheckMeta(undefined)).toBeNull();
-    expect(HINDSIGHT_BANK_CHECK_META.error.tone).toBe("danger");
-
+describe("memory status", () => {
+  it("sums the last check up in one line", () => {
     const status: ProjectMemoryStatus = {
       projectId: "prj_1",
       hindsight: { bankCheck: "okWithMission", sharedBank: true },
-      graphify: { status: "ready" },
+      graphify: { status: "missing" },
       updatedAt: "2026-12-20T00:00:00.000Z",
     };
-    expect(summarizeMemoryStatus(status)).toBe("Hindsight: ngân hàng sẵn sàng · Graphify: sẵn sàng");
+    expect(summarizeMemoryStatus(status)).toBe("Hindsight ngân hàng sẵn sàng, chưa có đồ thị code");
+    expect(summarizeMemoryStatus({ projectId: "prj_1", updatedAt: status.updatedAt })).toBeNull();
     expect(summarizeMemoryStatus(null)).toBeNull();
   });
 });
@@ -687,68 +340,6 @@ describe("project config form helpers", () => {
     });
     // Unknown id stays a legacy string so nothing is lost.
     expect(pickerValueToRoleSelection("other/x", providers)).toBe("other/x");
-  });
-});
-
-describe("kanban drag-and-drop drop plans", () => {
-  const ids = ["a", "b", "c", "d"];
-
-  it("plans before/after drops onto another TODO card", () => {
-    expect(todoDropPlan(ids, "a", "c", "before")).toEqual({
-      kind: "reorder",
-      targetRunId: "c",
-      position: "before",
-    });
-    expect(todoDropPlan(ids, "d", "b", "after")).toEqual({
-      kind: "reorder",
-      targetRunId: "b",
-      position: "after",
-    });
-  });
-
-  it("treats drops on empty column space as append-at-end", () => {
-    expect(todoDropPlan(ids, "a", null, null)).toEqual({
-      kind: "reorder",
-      targetRunId: "d",
-      position: "after",
-    });
-    expect(todoDropPlan(["a"], "a", null, null)).toBeNull();
-  });
-
-  it("returns null for same-slot no-ops and self-hovers", () => {
-    expect(todoDropPlan(ids, "a", "a", "before")).toBeNull();
-    // a already sits before b: dropping "before b" changes nothing.
-    expect(todoDropPlan(ids, "a", "b", "before")).toBeNull();
-    // d already sits after c: dropping "after c" changes nothing.
-    expect(todoDropPlan(ids, "d", "c", "after")).toBeNull();
-    // but moving a after b is a real change.
-    expect(todoDropPlan(ids, "a", "b", "after")?.kind).toBe("reorder");
-  });
-
-  it("rejects hovers outside the fresh TODO set", () => {
-    expect(todoDropPlan(["a", "b"], "a", "zzz", "before")).toEqual({
-      kind: "reject",
-      reason: "Thẻ đích không còn trong cột TODO",
-    });
-  });
-
-  it("kanbanDropAction only allows intra-TODO moves", () => {
-    const base = { dragRunId: "a", orderedTodoIds: ids };
-    expect(
-      kanbanDropAction({ ...base, fromColumn: "todo", toColumn: "executing" }),
-    ).toEqual({ kind: "reject", reason: expect.stringContaining("chỉ đổi cột") });
-    expect(
-      kanbanDropAction({ ...base, fromColumn: "done", toColumn: "todo" }),
-    ).toEqual({ kind: "reject", reason: expect.stringContaining("TODO") });
-    expect(
-      kanbanDropAction({
-        ...base,
-        fromColumn: "todo",
-        toColumn: "todo",
-        hoverRunId: "c",
-        position: "before",
-      }),
-    ).toEqual({ kind: "reorder", targetRunId: "c", position: "before" });
   });
 });
 

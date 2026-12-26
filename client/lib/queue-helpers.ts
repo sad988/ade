@@ -49,19 +49,6 @@ export function dependencyWaitTitles(
   return ids.map((id) => titleOf(id) ?? id);
 }
 
-/**
- * Parse the Quick-add "depends on" field: run ids / external job ids separated by commas,
- * spaces or newlines. Deduped, order preserved, empties dropped.
- */
-export function parseDependsOnInput(text: string): string[] {
-  const out: string[] = [];
-  for (const part of text.split(/[\s,;]+/)) {
-    const id = part.trim();
-    if (id && !out.includes(id)) out.push(id);
-  }
-  return out;
-}
-
 /** "vừa xong", "5 phút trước", "3 giờ trước", "2 ngày trước". */
 export function relativeTime(iso: string, nowMs = Date.now()): string {
   const t = Date.parse(iso);

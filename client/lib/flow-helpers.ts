@@ -1,13 +1,8 @@
 import type { AdeRun } from "../../shared/contracts";
-import type { FlowFinal, FlowPhase, FlowState } from "../../shared/flows";
+import { FLOW_PHASE_LABELS, type FlowFinal, type FlowPhase, type FlowState } from "../../shared/flows";
+import { isTerminalRunStatus } from "./ade-helpers";
 
 export type FlowTone = "neutral" | "accent" | "success" | "warning" | "danger";
-
-export function flowPhaseTone(phase: FlowPhase): FlowTone {
-  if (phase === "passed") return "success";
-  if (phase === "asking") return "warning";
-  return phase === "ready" || phase === "queued" ? "neutral" : "accent";
-}
 
 const GROUPS: readonly { label: string; phases: readonly FlowPhase[] }[] = [
   { label: "hỏi bạn", phases: ["asking"] },
@@ -50,6 +45,12 @@ export function flowWaitsFor(flow: FlowState, run: Pick<AdeRun, "flows" | "tasks
   }
   if (flow.phase === "queued" && flow.blockedBy.length > 0) return `Chờ ${flow.blockedBy.join(", ")} sửa xong lỗi biên dịch`;
   return null;
+}
+
+/** Where a flow stands, in words. In a job that is over nothing is at work and nothing waits any more. */
+export function flowStateText(flow: FlowState, run: Pick<AdeRun, "flows" | "tasksPlan" | "status">): string {
+  if (isTerminalRunStatus(run.status)) return flow.phase === "passed" ? "Đạt" : "Đã dừng";
+  return flowWaitsFor(flow, run) ?? FLOW_PHASE_LABELS[flow.phase];
 }
 
 /** Flows with a question for the person. */

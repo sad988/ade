@@ -69,6 +69,8 @@ export function runsDirFor(filePath: string): string {
 
 export function toRunSummary(run: AdeRun): AdeRunSummary {
   const completedTaskCount = run.executions.filter((t) => t.status === "completed").length;
+  const projects = [...run.targets, ...(run.deferredProjects?.projectTargets ?? [])].map(({ projectName }) => projectName);
+  const branches = (run.delivery ?? []).flatMap(({ branch, commit }) => (branch && commit ? [branch] : []));
   const asking = run.status === "executing" ? (run.flows?.flows.filter((flow) => flow.phase === "asking").length ?? 0) : 0;
   return {
     id: run.id,
@@ -79,12 +81,15 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
     updatedAt: run.updatedAt,
     targetCount: run.targets.length,
     targetNames: run.targets.map((t) => `${t.projectName}/${t.name}`),
+    projects: [...new Set(projects)],
     currentRound: run.currentRound,
     consensusReached: run.consensusReached,
     taskCount: run.executions.length > 0 ? run.executions.length : run.tasksPlan.length,
     completedTaskCount,
     hasPendingGate: run.pendingGate !== null,
     ...(asking > 0 ? { askingCount: asking } : {}),
+    ...(run.flows ? { flowPhases: run.flows.flows.map(({ phase }) => phase) } : {}),
+    ...(branches.length > 0 ? { branches } : {}),
     sourceRunId: run.sourceRunId,
     spec: run.spec ?? null,
     inputsUpdatedAt: run.inputsUpdatedAt,

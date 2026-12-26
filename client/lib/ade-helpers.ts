@@ -14,31 +14,6 @@ export function isTerminalRunStatus(status: RunStatus): boolean {
   return status === "completed" || status === "failed" || status === "canceled";
 }
 
-export type SourceRunResolution =
-  | { kind: "none" }
-  | { kind: "loading"; runId: string }
-  | { kind: "available"; runId: string; title: string }
-  | { kind: "missing"; runId: string };
-
-/** Resolves sourceRunId lineage against currently known runs so missing/evicted runs degrade gracefully. */
-export function resolveSourceRunLink(
-  sourceRunId: string | undefined,
-  runs: readonly Pick<AdeRunSummary, "id" | "title">[] | undefined,
-): SourceRunResolution {
-  const trimmed = sourceRunId?.trim();
-  if (!trimmed) {
-    return { kind: "none" };
-  }
-  if (!runs) {
-    return { kind: "loading", runId: trimmed };
-  }
-  const match = runs.find((r) => r.id === trimmed);
-  if (match) {
-    return { kind: "available", runId: match.id, title: match.title };
-  }
-  return { kind: "missing", runId: trimmed };
-}
-
 /** One host→server path mapping for the Graphify `project_path` hint. */
 export interface GraphifyPathMappingDraft {
   hostPath: string;

@@ -1031,7 +1031,7 @@ export class AdeDebateEngine {
 
     const updated = this.store.mutate(input.runId, (run) => {
       if (!TERMINAL_RUN_STATUSES.has(run.status)) {
-        // Kanban TODO ticket: title/goal/priority edits are allowed only while the
+        // Waiting job: title/goal/priority edits are allowed only while the
         // run is still a fresh queued ticket — never once it started, resumed,
         // holds a gate decision, or accumulated any debate/execution state.
         if (!isUnstartedQueuedRun(run, this.scheduler.isActive(run.id))) {

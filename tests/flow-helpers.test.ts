@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { askingFlows, flowCounts, flowPhaseTone, flowWaitsFor, formatMinutes } from "../client/lib/flow-helpers";
+import { askingFlows, flowCounts, flowWaitsFor, formatMinutes } from "../client/lib/flow-helpers";
 import type { WorkspaceTaskPlan } from "../shared/contracts";
-import { type FlowPhase, FlowPhaseSchema, type FlowState } from "../shared/flows";
+import type { FlowPhase, FlowState } from "../shared/flows";
 import { storedFlows } from "./support/fake-job";
 
 const task = (id: string, extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan => ({
@@ -19,10 +19,6 @@ describe("flow helpers", () => {
     const flows = (["passed", "asking", "drafting", "proving", "coding", "queued"] as const).map((phase) => ({ phase }));
     expect(flowCounts(flows)).toBe("1/6 đạt · 1 hỏi bạn · 2 tranh luận · 1 code · 1 chờ test");
     expect(flowCounts([])).toBe("0/0 đạt");
-  });
-
-  it("only draws attention to a question", () => {
-    expect(FlowPhaseSchema.options.filter((phase) => flowPhaseTone(phase) === "warning")).toEqual(["asking"]);
   });
 
   describe("what a flow waits for", () => {

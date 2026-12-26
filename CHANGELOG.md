@@ -29,6 +29,10 @@ Settings schema: v14.
 
 ### Changed
 
+- **New interface, the same on desktop and phone.** One list replaces the Kanban, run and queue views: jobs that need an answer, running jobs
+  with a block per flow, waiting jobs to drag into order, finished ones with their branch. Questions are answered in the list. A job
+  opens to a table of its flows with four steps each. The form asks for a goal and a project; the rest is under "Tùy chọn thêm".
+  People choose from three priorities; agents and job files keep 0–9. Run summaries carry `projects`, `flowPhases` and `branches`. See [docs/ui.md](docs/ui.md).
 - The deslop gate checks every submodule of a job, compares with the state after the setup, and fails only for files the job changed.
   A repository without code it can read is skipped.
 - **Mandatory: a flow tests only its contract**, with AnTT and fast unit tests. ADE refuses integration and end-to-end tests

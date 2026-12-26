@@ -1,5 +1,7 @@
 # Phase 2 Kanban — live-app verification checklist
 
+> The Kanban board was replaced by the list in `docs/ui.md`; the items about its columns and cards no longer apply.
+
 > Written for settings v9. Gate policies, reference URLs, debate, execution, scan and memory options left the project
 > configuration in settings v14, so item 4 no longer applies and items that set them need only documents and models.
 

@@ -1,4 +1,4 @@
-import { DirectiveSchema, FlowBoardSchema } from "./flows";
+import { DirectiveSchema, FlowBoardSchema, FlowPhaseSchema } from "./flows";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
@@ -505,6 +505,8 @@ export const AdeRunSummarySchema = z.object({
   updatedAt: z.string(),
   targetCount: z.number().int().nonnegative(),
   targetNames: z.array(z.string()),
+  /** Names of its projects; a waiting job has them before it has workspaces. */
+  projects: z.array(z.string()).optional(),
   currentRound: z.number().int().nonnegative(),
   consensusReached: z.boolean(),
   taskCount: z.number().int().nonnegative(),
@@ -512,6 +514,10 @@ export const AdeRunSummarySchema = z.object({
   hasPendingGate: z.boolean(),
   /** Flows waiting for an answer from the person. */
   askingCount: z.number().int().positive().optional(),
+  /** What each flow is doing, in the order of the list; absent until the job is cut up. */
+  flowPhases: z.array(FlowPhaseSchema).optional(),
+  /** Local branches the finished job was committed on. */
+  branches: z.array(z.string()).optional(),
   sourceRunId: z.string().optional(),
   spec: SpecDocumentSchema.nullable().optional(),
   inputsUpdatedAt: z.string().optional(),
@@ -1198,7 +1204,7 @@ export type AdeEvent = z.infer<typeof AdeEventSchema>;
 
 export * from "./forum";
 export * from "./formal";
-export * from "./kanban";
+export * from "./tickets";
 
 export const adeEventsSub = defineSubscription({
   name: "ade.events",

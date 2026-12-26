@@ -1,43 +1,13 @@
-# Phase 2 — 24/7 Kanban agent kit & per-project configuration
+# Phase 2 — the 24/7 job queue & per-project configuration
 
-Phase 2 turns ADE into a Kanban board: the user drops a ticket (requirement, priority, target
-Paseo project) into **TODO**, and ADE claims it, reads the project's docs, debates/analyzes,
-executes with review, and completes it — around the clock, driven by per-project configuration
-and safe Hindsight + Graphify memory. It is built on Continuous Mode
-(`docs/continuous-mode.md`): a ticket **is** an `AdeRun` created through the single intake path
-`ade.jobs.submit` with `source: "ui"`. There is no separate ticket store and no
-`ade.tickets.create` RPC.
+A person or an agent hands ADE a job (goal, priority, Paseo project), and ADE claims it, reads the project's docs, debates,
+codes with review, and completes it around the clock, driven by per-project configuration and safe Hindsight + Graphify memory.
+It is built on Continuous Mode (`docs/continuous-mode.md`): a job **is** an `AdeRun` created through the single intake path
+`ade.jobs.submit` with `source: "ui"`. The Kanban board this phase began with is gone; the screens are described in `docs/ui.md`.
 
-## Kanban workflow
+## Waiting jobs
 
-The main ADE screen has four views: **Kanban** (default), **Lượt chạy**, **Hàng đợi**, and
-**Cấu hình** (project config). Columns are derived purely from `RunStatus`
-(`shared/kanban.ts` → `deriveKanbanColumn`):
-
-| Column | Label | Run statuses |
-|---|---|---|
-| `todo` | TODO | `queued` |
-| `reading_docs` | Đọc tài liệu | `reading_docs` |
-| `debating` | Trao đổi / Phân tích | `debating` |
-| `awaiting_approval` | Chờ bạn trả lời | `awaiting_final_approval` |
-| `executing` | Đang thực thi | `executing` |
-| `done` | Hoàn thành | `completed` |
-| `failed` | Lỗi / Hủy | `failed`, `canceled` (toggleable filter) |
-
-- The **TODO** column header and its cards carry explicit markers while the queue is stopped:
-  **Tạm dừng** (manually paused) or **Ngắt mạch lỗi** (circuit breaker tripped after
-  `pauseQueueAfterFailures` consecutive failures). Runs that wait for you give their scheduler
-  slot back, so they sit in *Chờ bạn trả lời* without blocking the queue.
-- **+ Ticket mới** opens the minimal Create Ticket modal requiring only **Yêu cầu** (the
-  requirement; the first non-empty line also becomes the card title via `deriveTicketTitle`),
-  **Ưu tiên** (`0–9`, higher first), and **Dự án** (live Paseo projects). Submitting calls
-  `ade.jobs.submit` with `source: "ui"`, `goal` = the requirement, `projectId`/`projectPath`
-  = the chosen project, and optional per-ticket overrides; the modal previews the project's
-  saved config summary (`summarizeProjectPrefs`) so the user sees what the ticket inherits.
-- TODO cards expose **Sửa** (edit), priority change, **Hủy** (cancel → `ade.runs.cancel`),
-  and drag-and-drop reordering (see below).
-
-### Safe TODO editing
+### Safe editing
 
 `ade.runs.update` accepts `title`/`goal`/`priority` edits on a non-terminal run **only** when
 `isUnstartedQueuedRun(run, scheduler.isActive(run.id))` is true — i.e. `status === "queued"`,
@@ -53,13 +23,9 @@ write succeeds.
 
 ### Drag-and-drop reorder (`ade.queue.reorder`)
 
-Fresh TODO tickets can be reordered by dragging the **⠿** grip on the card (a sibling of the
-card body — never a nested pressable) onto another TODO card; a 2 px accent insertion bar
-shows the live drop slot. The same reorder is available without dragging via the **↑/↓**
-buttons on editable cards. Drops are resolved by `todoDropPlan`/`kanbanDropAction`
-(`client/lib/kanban-helpers.ts`): only intra-TODO moves are allowed — a drop onto any other
-column is rejected with an explanation (tickets change columns by executing, not by
-dragging), and dropping back into the same slot is a no-op.
+Fresh waiting jobs are reordered by dragging the grip of a row (a sibling of the row's text, never a nested pressable) or with
+its arrows; a line shows where the row lands. `reorderPlan` and `dropIndex` (`client/lib/work-helpers.ts`) turn that into a
+request; the same place is a no-op.
 
 `ade.queue.reorder { runId, targetRunId, position: "before" | "after" }` returns
 `{ run, queue, waitingRunIds }`. The engine (`reorderQueue`) requires **both** runs to be
@@ -240,11 +206,10 @@ scheduled agent on `ade_job_status` so the hooks (not just a status read) fire.
   `server/memory-provision.ts`, `server/memory-status-store.ts`, `server/memory-registry.ts`, `server/memory.ts`,
   `server/scheduler.ts`, `server/engine/job-intake.ts` (`prepareJob`),
   `server/debate-engine.ts` (`updateRun`, `prepareRunContext`).
-- Shared: `shared/kanban.ts` (columns, `isUnstartedQueuedRun`),
+- Shared: `shared/tickets.ts` (`deriveTicketTitle`, `isUnstartedQueuedRun`),
   `shared/project-config.ts` (schemas), `shared/contracts.ts` (RPCs).
-- Client: `client/components/KanbanBoard.tsx`, `CreateTicketModal.tsx`,
-  `ProjectConfigPanel.tsx`, `client/lib/kanban-helpers.ts`,
-  `client/lib/project-config-form.ts`; view switch in `client/AdeScreen.tsx`.
+- Client: `client/components/WaitingRows.tsx`, `JobForm.tsx`, `ProjectConfigPanel.tsx`,
+  `client/lib/work-helpers.ts`, `job-form.ts`, `project-config-form.ts`.
 - Proofs: `proofs/src/Gate.antt` models when a result is accepted without a person; re-checked by `npm test` when AnTT is available.
 - Tests: `tests/kanban.test.ts`, `tests/project-config.test.ts`,
   `tests/project-defaults.test.ts`, `tests/memory-registry.test.ts`,
