@@ -82,7 +82,7 @@ Cố định cho mọi job, không có ô cài đặt:
 | Lệnh kiểm tra không có đầu ra và gần như không dùng CPU | Sau 5 phút thì ghi cảnh báo, sau 15 phút thì dừng lệnh và ghi rõ là treo. Lệnh cần chờ lâu hơn đặt `stallMinutes`. Chỉ có trên Linux |
 | Coder chỉ vướng mô hình AnTT, vốn chỉ đọc | Ghi lại lưu ý, code đi tiếp, test contract quyết định |
 | Mọi luồng đều chờ nhau | ADE cho một luồng đi trước. Sau 5 lần vẫn kẹt thì hỏi bạn |
-| Job dừng vì lỗi | Chạy tiếp được từ chỗ dừng, giữ luồng đã đạt |
+| Job dừng vì lỗi | Bấm "Chạy tiếp" để làm tiếp từ chỗ dừng, giữ luồng đã đạt |
 | Contract đổi sau khi đã khoá | Chỉ test lại các luồng dùng contract đó |
 | Hai contract trái nhau | Chỉ mở lại các luồng liên quan |
 | Đang code mới thấy cần thêm file | File rảnh thì cấp thêm. File bận thì cất code, nhả khoá, xếp hàng lại |
@@ -91,7 +91,7 @@ Cố định cho mọi job, không có ô cài đặt:
 
 ## Chỉ đạo khi job đang chạy
 
-Gửi chỉ đạo cho cả job hoặc cho một luồng (RPC `ade.runs.direct`). Mọi bước sau của các luồng liên quan đều đọc chỉ đạo, và
+Gửi chỉ đạo cho cả job hoặc cho một luồng ở khung "Chỉ đạo" trong màn chi tiết job (RPC `ade.runs.direct`). Mọi bước sau của các luồng liên quan đều đọc chỉ đạo, và
 chỉ đạo đứng trên yêu cầu ban đầu, tài liệu và contract.
 
 - **Cho một luồng:** luồng đó làm lại khi bước hiện tại xong. Luồng đang hỏi thì nhận chỉ đạo làm câu trả lời.

@@ -26,12 +26,14 @@ import {
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
 import { isTerminalRunStatus, resolveSourceRunLink } from "../lib/ade-helpers";
+import { canContinue } from "../lib/direction-helpers";
 import {
   pipelineStagesForRun,
   type PipelineStage,
   type PipelineStageStatus,
 } from "../lib/run-board-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
+import { StoppedCard } from "./DirectionPanel";
 import { FlowPanel } from "./FlowPanel";
 import { FormalHeaderBadges, FormalPanel } from "./FormalPanel";
 import { ForumView } from "./ForumView";
@@ -856,7 +858,9 @@ export function RunDetailView({
         </View>
       </View>
 
-      {run.error ? (
+      {canContinue(run) ? (
+        <StoppedCard run={run} theme={theme} touch={layout.compact} />
+      ) : run.error ? (
         <View
           style={{
             padding: 12,
@@ -874,7 +878,7 @@ export function RunDetailView({
 
       <PipelineStepper stages={pipelineStages} theme={theme} />
 
-      <FlowPanel run={run} theme={theme} />
+      <FlowPanel run={run} theme={theme} touch={layout.compact} />
 
       {/* Target Workspaces & Roles */}
       <CollapsibleCard

@@ -1,12 +1,10 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import { type AdeRun, forumPostRpc } from "../../shared/contracts";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useRef, useState } from "react";
+import { Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
+import type { AdeRun } from "../../shared/contracts";
 import { FLOW_DIFFICULTY_LABELS, FLOW_PHASE_LABELS, MAX_RETURNS, type FlowState } from "../../shared/flows";
-import { forumThreadIdForTask } from "../../shared/forum";
+import { canDirect, clock } from "../lib/direction-helpers";
 import {
   askingFlows,
   FINAL_STATUS_META,
@@ -17,79 +15,12 @@ import {
   formatMinutes,
 } from "../lib/flow-helpers";
 import { radius, rail, spacing } from "../lib/ui-tokens";
+import { DirectionPanel } from "./DirectionPanel";
+import { FlowQuestion } from "./FlowQuestion";
 import { StatusBadge } from "./StatusBadge";
 import { ActionButton, toneColors } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
-
-const time = (iso: string) => iso.slice(11, 19);
-
-/** The question of one flow with a box for the answer. The other flows go on meanwhile. */
-function FlowQuestion({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Theme }) {
-  const toast = useToast();
-  const [answer, setAnswer] = useState("");
-  const post = useRpc(forumPostRpc);
-  const send = useMutation({
-    mutationFn: () => post({ runId: run.id, threadId: forumThreadIdForTask(flow.id), body: answer.trim() }),
-    onSuccess: () => {
-      setAnswer("");
-      toast.show(`Đã gửi câu trả lời cho ${flow.id}`, { variant: "success" });
-    },
-    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
-  });
-  const smSize = theme.fontSize?.sm ?? 12;
-  const colors = toneColors(theme, "warning");
-  const title = run.tasksPlan.find(({ id }) => id === flow.id)?.title ?? "";
-  return (
-    <View
-      style={{
-        padding: spacing.md,
-        borderRadius: radius.md,
-        backgroundColor: colors.bg,
-        borderWidth: 1,
-        borderColor: colors.border,
-        gap: spacing.sm,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon name="MessageCircleQuestion" size={15} color={colors.fg} />
-        <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: smSize, fontWeight: "800" }}>
-          {flow.id} · {title} cần bạn trả lời
-        </Text>
-      </View>
-      <Markdown>{flow.question?.text ?? "Luồng này cần hướng dẫn để làm tiếp."}</Markdown>
-      <TextInput
-        value={answer}
-        onChangeText={setAnswer}
-        multiline
-        placeholder="Câu trả lời của bạn…"
-        placeholderTextColor={theme.colors.foregroundMuted}
-        style={{
-          minHeight: 60,
-          backgroundColor: theme.colors.surface0,
-          color: theme.colors.foreground,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          borderRadius: radius.md,
-          paddingHorizontal: spacing.md,
-          paddingVertical: spacing.sm,
-          fontSize: smSize,
-        }}
-      />
-      <View style={{ flexDirection: "row" }}>
-        <ActionButton
-          label={send.isPending ? "Đang gửi…" : "Gửi trả lời"}
-          icon="Send"
-          variant="primary"
-          compact
-          theme={theme}
-          disabled={send.isPending || !answer.trim()}
-          onPress={() => send.mutate()}
-        />
-      </View>
-    </View>
-  );
-}
 
 function List({ label, items, theme }: { label: string; items: readonly string[]; theme: Theme }) {
   const smSize = theme.fontSize?.sm ?? 12;
@@ -106,7 +37,20 @@ function List({ label, items, theme }: { label: string; items: readonly string[]
   );
 }
 
-function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Theme }) {
+function FlowRow({
+  run,
+  flow,
+  theme,
+  touch,
+  onDirect,
+}: {
+  run: AdeRun;
+  flow: FlowState;
+  theme: Theme;
+  touch: boolean;
+  /** Absent when the job takes no directions now. */
+  onDirect?: (() => void) | undefined;
+}) {
   const [open, setOpen] = useState(false);
   const smSize = theme.fontSize?.sm ?? 12;
   const plan = run.tasksPlan.find(({ id }) => id === flow.id);
@@ -128,36 +72,49 @@ function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Th
     >
       <View style={{ width: rail.width, backgroundColor: toneColors(theme, tone).fg }} />
       <View style={{ flex: 1, padding: spacing.sm, gap: spacing.xs }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded: open }}
-          onPress={() => setOpen((value) => !value)}
-          style={{ gap: 4 }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
-            <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
-              {flow.id} · {plan?.title ?? ""}
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
-            <StatusBadge label={FLOW_PHASE_LABELS[flow.phase]} tone={tone} theme={theme} dot />
-            {flow.difficulty === "normal" ? null : (
-              <StatusBadge label={FLOW_DIFFICULTY_LABELS[flow.difficulty]} tone="accent" theme={theme} />
-            )}
-            {flow.returns > 0 ? (
-              <StatusBadge label={`Quay về ${flow.returns}/${MAX_RETURNS}`} tone="warning" theme={theme} />
-            ) : null}
-            {properties > 0 ? (
-              <StatusBadge
-                label={`AnTT ${proved}/${properties}`}
-                tone={proved === properties ? "success" : "neutral"}
-                theme={theme}
-              />
-            ) : null}
-            {waits ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>{waits}</Text> : null}
-          </View>
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: spacing.sm }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: open }}
+            onPress={() => setOpen((value) => !value)}
+            style={{ flex: 1, gap: 4 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
+              <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: smSize, fontWeight: "700" }}>
+                {flow.id} · {plan?.title ?? ""}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+              <StatusBadge label={FLOW_PHASE_LABELS[flow.phase]} tone={tone} theme={theme} dot />
+              {flow.difficulty === "normal" ? null : (
+                <StatusBadge label={FLOW_DIFFICULTY_LABELS[flow.difficulty]} tone="accent" theme={theme} />
+              )}
+              {flow.returns > 0 ? (
+                <StatusBadge label={`Quay về ${flow.returns}/${MAX_RETURNS}`} tone="warning" theme={theme} />
+              ) : null}
+              {properties > 0 ? (
+                <StatusBadge
+                  label={`AnTT ${proved}/${properties}`}
+                  tone={proved === properties ? "success" : "neutral"}
+                  theme={theme}
+                />
+              ) : null}
+              {waits ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>{waits}</Text> : null}
+            </View>
+          </Pressable>
+          {onDirect ? (
+            <ActionButton
+              label="Chỉ đạo"
+              accessibilityLabel={`Chỉ đạo ${flow.id}`}
+              variant="ghost"
+              compact
+              touch={touch}
+              theme={theme}
+              onPress={onDirect}
+            />
+          ) : null}
+        </View>
         {open ? (
           <View style={{ gap: spacing.sm, paddingTop: spacing.xs }}>
             {plan ? <Text style={{ color: theme.colors.foreground, fontSize: smSize }}>{plan.description}</Text> : null}
@@ -183,7 +140,7 @@ function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Th
             <List label="Bạn đã trả lời" items={flow.answers} theme={theme} />
             <List
               label="Diễn biến"
-              items={flow.history.slice(-8).map(({ at, text }) => `${time(at)} ${text}`)}
+              items={flow.history.slice(-8).map(({ at, text }) => `${clock(at)} ${text}`)}
               theme={theme}
             />
           </View>
@@ -193,13 +150,41 @@ function FlowRow({ run, flow, theme }: { run: AdeRun; flow: FlowState; theme: Th
   );
 }
 
+/** The questions of the flows, directions to the job, and the flows themselves. */
+export function FlowPanel({ run, theme, touch }: { run: AdeRun; theme: Theme; touch: boolean }) {
+  const [target, setTarget] = useState<string | null>(null);
+  const input = useRef<NativeTextInput>(null);
+  const directFlow = (id: string) => {
+    setTarget(id);
+    input.current?.focus();
+  };
+  return (
+    <>
+      {askingFlows(run).map((flow) => (
+        <FlowQuestion key={`${flow.id}-${flow.question?.askedAt}`} run={run} flow={flow} theme={theme} touch={touch} />
+      ))}
+      <DirectionPanel run={run} target={target} onTarget={setTarget} inputRef={input} theme={theme} touch={touch} />
+      <FlowBoardCard run={run} theme={theme} touch={touch} onDirect={canDirect(run) ? directFlow : undefined} />
+    </>
+  );
+}
+
 /** Every flow of the job, the test runs and the final tests. */
-export function FlowPanel({ run, theme }: { run: AdeRun; theme: Theme }) {
+function FlowBoardCard({
+  run,
+  theme,
+  touch,
+  onDirect,
+}: {
+  run: AdeRun;
+  theme: Theme;
+  touch: boolean;
+  onDirect: ((flowId: string) => void) | undefined;
+}) {
   const board = run.flows;
   if (!board) return null;
   const smSize = theme.fontSize?.sm ?? 12;
   const baseSize = theme.fontSize?.base ?? 14;
-  const asking = askingFlows(run);
   const batches = board.batches.slice(-5).reverse();
   const { final } = board;
   return (
@@ -220,11 +205,8 @@ export function FlowPanel({ run, theme }: { run: AdeRun; theme: Theme }) {
         </Text>
       </View>
 
-      {asking.map((flow) => (
-        <FlowQuestion key={flow.id} run={run} flow={flow} theme={theme} />
-      ))}
       {board.flows.map((flow) => (
-        <FlowRow key={flow.id} run={run} flow={flow} theme={theme} />
+        <FlowRow key={flow.id} run={run} flow={flow} theme={theme} touch={touch} onDirect={onDirect ? () => onDirect(flow.id) : undefined} />
       ))}
 
       {batches.length > 0 ? (
@@ -243,7 +225,7 @@ export function FlowPanel({ run, theme }: { run: AdeRun; theme: Theme }) {
                   .join(" · ");
             return (
               <Text key={batch.id} style={{ color: theme.colors.foreground, fontSize: smSize }}>
-                {time(batch.startedAt)} {batch.flowIds.join(" + ")}: {result}
+                {clock(batch.startedAt)} {batch.flowIds.join(" + ")}: {result}
               </Text>
             );
           })}

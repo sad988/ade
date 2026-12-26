@@ -10,9 +10,9 @@ Settings schema: v14.
 
 ### Added
 
-- A running job, or one flow of it, can be directed (`ade.runs.direct`). Every later step reads the direction; flows that go against
+- A running job, or one flow of it, can be directed: "Chỉ đạo" in the job view, or `ade.runs.direct`. Every later step reads the direction; flows that go against
   it go back to their debate, and work no flow covers becomes a new flow.
-- A failed job can go on from where it stopped (`ade.runs.continue`); flows that passed stay as they are.
+- A failed job can go on from where it stopped: "Chạy tiếp" in the job view, or `ade.runs.continue`; flows that passed stay as they are.
 - A check command that hangs (no output, no CPU use) is reported after 5 minutes and stopped after 15. Linux only.
 - Integration tests are an option when a job is created: in the forms, `ade_submit_job`, job files and templates
   (`integrationTests`). Off by default; the result says when they did not run.
@@ -28,7 +28,7 @@ Settings schema: v14.
   4 or 6 for a hard one) and says how many run side by side (1 to 16).
 - A flow goes on by itself while its failures change. ADE asks when the same failure came 3 times in a row, or after 8 returns. Hung
   tests do not count.
-- Questions to the person are one short sentence with 2 or 3 options and a recommendation; evidence is in the details.
+- Questions to the person are one short sentence with 2 or 3 options and a recommendation, answered with one press; evidence is in the details.
 - Stopping or reloading the plugin normally no longer counts towards the restart limit of a job.
 - **No approval steps.** A green result is accepted, committed on a local branch and reported with branch and commit. ADE asks
   only what it cannot decide: a business question at its flow, or a result that is not green or touches files of another job.
