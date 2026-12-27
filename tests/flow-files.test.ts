@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { ExecFn } from "../server/continuous-extras";
+import { FlowJob, type JobHost } from "../server/flows/job";
+import { newFlow } from "../server/flows/runner";
 import { modifiedSelectors, normalizeTaskFiles, ownedDiff, tasksConflict, unownedFiles, weakeningLoss } from "../server/flows/workspace/files";
-import type { WorkspaceTaskPlan } from "../shared/contracts";
+import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
+import type { FlowState } from "../shared/flows";
 
 function task(id: string, files?: string[], extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan {
   return {
@@ -162,15 +166,110 @@ describe("ownedDiff and unownedFiles", () => {
 
 describe("modifiedSelectors", () => {
   const lines = ["M tests/old.test.ts", " M src/a.ts", "?? tests/new.test.ts", "A  tests/staged.test.ts", "R  tests/old2.test.ts -> tests/new2.test.ts"];
+  /** Each selector with the path a status line shows for it, in the form the status lines use. */
+  const CASES: [selector: string, path: string][] = [
+    ["tests/a.test.ts", "tests/a.test.ts"],
+    ["tests/b/c.spec.ts", "packages/x/tests/b/c.spec.ts"],
+    ["com.acme.FooTest#bar", "src/test/java/com/acme/FooTest.java"],
+  ];
+  const NEW_CODES = ["??", "A ", "AM", "AD"];
+  const TRACKED_CODES = [" M", "M ", "MM", " D", "D ", "R ", " T", "T "];
+  const others = [" M src/a.ts", "?? tests/other.test.ts"];
 
   it("finds tracked test files the flow changed, not new ones", () => {
     const selectors = ["tests/old.test.ts", "tests/new.test.ts", "tests/staged.test.ts", "tests/old2.test.ts", "src/a.test.ts"];
-    expect(modifiedSelectors(lines, selectors)).toEqual(["tests/old.test.ts", "tests/old2.test.ts"]);
+    expect(modifiedSelectors(lines, selectors)).toEqual([
+      { selector: "tests/old.test.ts", files: ["tests/old.test.ts"] },
+      { selector: "tests/old2.test.ts", files: ["tests/old2.test.ts", "tests/new2.test.ts"] },
+    ]);
+  });
+
+  it("reports a rename under its new name, with both paths", () => {
+    expect(modifiedSelectors(lines, ["tests/new2.test.ts"])).toEqual([
+      { selector: "tests/new2.test.ts", files: ["tests/old2.test.ts", "tests/new2.test.ts"] },
+    ]);
   });
 
   it("matches a selector below the repository root", () => {
-    expect(modifiedSelectors(["M packages/app/tests/x.test.ts"], ["tests/x.test.ts"])).toEqual(["tests/x.test.ts"]);
+    expect(modifiedSelectors(["M packages/app/tests/x.test.ts"], ["tests/x.test.ts"])).toEqual([
+      { selector: "tests/x.test.ts", files: ["packages/app/tests/x.test.ts"] },
+    ]);
     expect(modifiedSelectors(["M tests/x.test.ts"], ["other/x.test.ts"])).toEqual([]);
+  });
+
+  it("keeps a path selector literal, without wildcards", () => {
+    expect(modifiedSelectors(["M tests/a.test.ts"], ["tests/*.test.ts"])).toEqual([]);
+  });
+
+  it("reports a Java, Kotlin, Scala or C# test named by its class, with a method, line or inner class suffix", () => {
+    const changed = ["M src/test/java/com/acme/FooTest.java", "D src/test/kotlin/com/acme/BarTest.kt"];
+    expect(modifiedSelectors(changed, ["com.acme.FooTest#bar", "com.acme.FooTest$Inner", "com.acme.FooTest:12", "com.acme.BarTest"])).toEqual([
+      { selector: "com.acme.FooTest#bar", files: ["src/test/java/com/acme/FooTest.java"] },
+      { selector: "com.acme.FooTest$Inner", files: ["src/test/java/com/acme/FooTest.java"] },
+      { selector: "com.acme.FooTest:12", files: ["src/test/java/com/acme/FooTest.java"] },
+      { selector: "com.acme.BarTest", files: ["src/test/kotlin/com/acme/BarTest.kt"] },
+    ]);
+  });
+
+  it("matches a class only on whole path segments", () => {
+    expect(modifiedSelectors(["M src/test/java/xcom/acme/FooTest.java", "M src/test/java/com/acme/FooTests.java"], ["com.acme.FooTest"])).toEqual([]);
+  });
+
+  it("never reports a new file, wherever it stands among the status lines", () => {
+    for (const [selector, path] of CASES) {
+      for (const code of NEW_CODES) {
+        for (let at = 0; at <= others.length; at++) {
+          const withNew = [...others.slice(0, at), `${code} ${path}`, ...others.slice(at)];
+          expect(modifiedSelectors(withNew, [selector])).toEqual(modifiedSelectors(others, [selector]));
+        }
+      }
+    }
+  });
+
+  it("always reports a tracked file that matches the selector, wherever it stands among the status lines", () => {
+    for (const [selector, path] of CASES) {
+      for (const code of TRACKED_CODES) {
+        for (let at = 0; at <= others.length; at++) {
+          const withTracked = [...others.slice(0, at), `${code} ${path}`, ...others.slice(at)];
+          expect(modifiedSelectors(withTracked, [selector])).toEqual([{ selector, files: [path] }]);
+        }
+      }
+    }
+  });
+});
+
+describe("a flow's edits to a test it already had", () => {
+  const JAVA_TEST = "src/test/java/com/acme/FooTest.java";
+  const JAVA_SELECTOR = "com.acme.FooTest#bar";
+
+  /** Records the edit of one flow to the Java test, with a diff that drops an assertion. */
+  async function recordJavaEdit(statusLines: string[]): Promise<{ flow: FlowState; calls: string[][] }> {
+    const flow = newFlow("A", "2026-12-27T00:00:00.000Z");
+    flow.contract = { tests: [{ selector: JAVA_SELECTOR }] } as FlowState["contract"];
+    const run = { flows: { flows: [flow] }, tasksPlan: [task("A", [JAVA_TEST])], executions: [], forum: { threads: [] } } as never as AdeRun;
+    const calls: string[][] = [];
+    const exec: ExecFn = async (_command, args) => {
+      calls.push(args);
+      return { stdout: "-  assertEquals(1, value);\n", stderr: "" };
+    };
+    const store = {
+      get: () => run,
+      mutate: (_runId: string, fn: (changed: AdeRun) => void) => {
+        fn(run);
+        return run;
+      },
+      appendLog: () => run,
+    };
+    const host = { store, stopping: () => false, exec, collectDiff: async () => ({ diffStat: "", diffFiles: statusLines }) } as never as JobHost;
+    await new FlowJob(host, "run-1", "/tmp/patches")["recordChanges"]("A", "/repo", "report");
+    return { flow, calls };
+  }
+
+  it("reads the diff of a Java test named by its class, along its own path, and records the selector as weakened", async () => {
+    const { flow, calls } = await recordJavaEdit(["M src/test/java/com/acme/FooTest.java", "M other/src/test/java/com/acme/FooTest.java"]);
+    expect(calls).toEqual([["diff", "HEAD", "--", JAVA_TEST]]);
+    expect(flow.testEdits).toEqual([JAVA_SELECTOR]);
+    expect(flow.weakenedTests).toEqual([JAVA_SELECTOR]);
   });
 });
 

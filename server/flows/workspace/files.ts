@@ -197,18 +197,36 @@ export function unownedFiles(diffFiles: readonly string[], tasks: readonly FileO
   return [...paths].filter((path) => !tasks.some((task) => ownsPath(task, path)));
 }
 
+const CLASS_SELECTOR = /^(\w+\.)*[A-Z]\w*(\$\w+)*$/;
+const CLASS_FILE_EXTENSIONS = [".java", ".kt", ".scala", ".cs"];
+
+/** Paths a selector may name: the file itself, or a class in the languages above (`com.acme.FooTest`). */
+function selectorPaths(selector: string): string[] {
+  const head = selector.split(/[#:]/, 1)[0];
+  if (head.includes("/") || !CLASS_SELECTOR.test(head)) return [head];
+  const file = head.replace(/\$\w+/g, "").split(".").join("/");
+  return CLASS_FILE_EXTENSIONS.map((extension) => file + extension);
+}
+
 /**
- * Selectors of files git already tracked that these `git status --short` lines show as changed.
- * A new test ("??" or staged "A") is the flow's own work; a modified one may be weakened to pass.
+ * Selectors of files git already tracked that these `git status --short` lines show as changed, with the
+ * paths of those lines (both names of a rename). A new file ("??", or "A" in the first column such as "AM"
+ * and "AD") is the flow's own work; a modified one may be weakened to pass.
  */
-export function modifiedSelectors(statusLines: readonly string[], selectors: readonly string[]): string[] {
-  return selectors.filter((selector) =>
-    statusLines.some((line) => {
-      const xy = line.trim().slice(0, 2);
-      if (xy.includes("?") || xy.trim() === "A" || !/[MDRTC]/.test(xy)) return false;
-      return statusPaths(line).some((path) => path === selector || path.endsWith(`/${selector}`));
-    }),
-  );
+export function modifiedSelectors(statusLines: readonly string[], selectors: readonly string[]): { selector: string; files: string[] }[] {
+  const tracked = statusLines.filter((line) => {
+    const code = line.trimStart().slice(0, 2);
+    return !code.includes("?") && !code.startsWith("A") && /[MDRTC]/.test(code);
+  });
+  return selectors.flatMap((selector) => {
+    const paths = selectorPaths(selector);
+    const matches = (path: string) => paths.some((target) => path === target || path.endsWith(`/${target}`));
+    const files = tracked.flatMap((line) => {
+      const lineFiles = statusPaths(line);
+      return lineFiles.some(matches) ? lineFiles : [];
+    });
+    return files.length > 0 ? [{ selector, files: [...new Set(files)] }] : [];
+  });
 }
 
 // ---------------------------------------------------------------------------

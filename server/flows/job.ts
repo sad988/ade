@@ -439,12 +439,12 @@ export class FlowJob {
     const owner: FileOwner = ownerOf(flow, new Map(run.tasksPlan.map((plan) => [plan.id, plan])));
     const diff = await this.host.collectDiff(cwd);
     const { diffStat, diffFiles } = ownedDiff(diff, owner);
-    const edits = modifiedSelectors(diff.diffFiles, flow.contract?.tests.map(({ selector }) => selector) ?? []);
+    const edits = modifiedSelectors(diffFiles, flow.contract?.tests.map(({ selector }) => selector) ?? []);
     // A tracked test that lost assertions is not an edit, it is the referee being bought.
     const weakened: string[] = [];
-    for (const selector of edits) {
+    for (const { selector, files } of edits) {
       try {
-        const { stdout } = await this.host.exec("git", ["diff", "HEAD", "--", selector], { cwd, timeoutMs: 10_000 });
+        const { stdout } = await this.host.exec("git", ["diff", "HEAD", "--", ...files], { cwd, timeoutMs: 10_000 });
         const loss = weakeningLoss(stdout);
         if (loss.assertions > 0 || loss.cases > 0) weakened.push(selector);
       } catch {
@@ -455,10 +455,10 @@ export class FlowJob {
       const execution = r.executions.find(({ taskId }) => taskId === flowId);
       const current = r.flows?.flows.find(({ id }) => id === flowId);
       if (current && edits.length > 0) {
-        const fresh = edits.filter((selector) => !current.testEdits.includes(selector));
+        const fresh = edits.map(({ selector }) => selector).filter((selector) => !current.testEdits.includes(selector));
         if (fresh.length > 0) {
           current.testEdits = [...current.testEdits, ...fresh];
-          this.log("warn", `${flowId}: sửa ${fresh.length} test có sẵn từ trước job: ${fresh.join(", ")}`);
+          this.log("warn", `${flowId}: sửa ${fresh.length} test đã có trong git: ${fresh.join(", ")}`);
         }
       }
       if (current && weakened.length > 0) {
