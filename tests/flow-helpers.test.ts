@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { askingFlows, flowCounts, flowWaitsFor, formatMinutes } from "../client/lib/flow-helpers";
+import { sortFlows, stepMarks } from "../client/lib/work-helpers";
 import type { WorkspaceTaskPlan } from "../shared/contracts";
-import type { FlowPhase, FlowState } from "../shared/flows";
+import { FLOW_PHASE_LABELS, type FlowPhase, type FlowState } from "../shared/flows";
 import { storedFlows } from "./support/fake-job";
 
 const task = (id: string, extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan => ({
@@ -45,6 +46,22 @@ describe("flow helpers", () => {
     const { flows } = storedFlows([task("L1")], "asking");
     expect(askingFlows({ status: "executing", flows }).map(({ id }) => id)).toEqual(["L1"]);
     expect(askingFlows({ status: "canceled", flows })).toEqual([]);
+  });
+
+  it("names the check of the tests and puts it right after the questions", () => {
+    expect(FLOW_PHASE_LABELS.checking).toBe("Critic soi test");
+    expect(flowCounts([{ phase: "asking" }, { phase: "checking" }])).toBe("0/2 đạt · 1 hỏi bạn · 1 soi test");
+    expect(sortFlows([{ phase: "passed" }, { phase: "testing" }, { phase: "checking" }, { phase: "asking" }]).map(({ phase }) => phase)).toEqual([
+      "asking",
+      "checking",
+      "testing",
+      "passed",
+    ]);
+  });
+
+  it("shows the check of the tests as the test step", () => {
+    expect(stepMarks({ phase: "checking" })).toEqual(["passed", "passed", "passed", "working"]);
+    expect(stepMarks({ phase: "checking" }, true)).toEqual(["passed", "passed", "passed", "waiting"]);
   });
 
   it("writes durations", () => {

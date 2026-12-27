@@ -89,6 +89,7 @@ const EXECUTION_STATUS: Record<FlowPhase, AdeRun["executions"][number]["status"]
   coding: "executing",
   queued: "reviewing",
   testing: "reviewing",
+  checking: "reviewing",
   passed: "completed",
   asking: "pending",
 };
@@ -149,6 +150,8 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
       delete flow.recall;
       delete flow.directed;
       delete flow.failure;
+      flow.testFixes = 0;
+      flow.weakTests = [];
       flow.phase = "drafting";
       flow.round = 1;
       flow.returns = 0;
@@ -231,17 +234,21 @@ export async function sendBack(
   const returns = before.returns + (counts ? 1 : 0);
   const key = failure ? failureKey(why, failure) : undefined;
   const times = key !== undefined && before.failure?.key === key ? before.failure.times + 1 : 1;
+  const at = ctx.deps.now();
   const change = (flow: FlowState) => {
     flow.evidence = evidence;
     flow.concerns = [];
     flow.round = 1;
     flow.returns = returns;
     flow.blockedBy = [];
+    flow.testFixes = 0;
+    flow.weakTests = [];
+    flow.sendBacks = [...flow.sendBacks, { at, why, counts }];
     delete flow.recall;
     delete flow.directed;
     if (key === undefined) delete flow.failure;
     else flow.failure = { key, times };
-    if (bug) noteBug(flow, { text: bug, key: key ?? failureKey(why, [bug]), at: ctx.deps.now() });
+    if (bug) noteBug(flow, { text: bug, key: key ?? failureKey(why, [bug]), at });
   };
   const same = times >= MAX_SAME_FAILURES;
   if (same || returns > MAX_RETURNS) {

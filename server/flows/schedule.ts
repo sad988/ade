@@ -5,10 +5,10 @@ import { type FileOwner, tasksConflict } from "./workspace/files";
 
 export type Plans = ReadonlyMap<string, WorkspaceTaskPlan>;
 
-const LOCKED: readonly FlowPhase[] = ["ready", "coding", "queued", "testing", "passed"];
-const CODED: readonly FlowPhase[] = ["queued", "testing", "passed"];
-/** Its files are being changed or tested. */
-const IN_CODE: readonly FlowPhase[] = ["coding", "queued", "testing"];
+const LOCKED: readonly FlowPhase[] = ["ready", "coding", "queued", "testing", "checking", "passed"];
+const CODED: readonly FlowPhase[] = ["queued", "testing", "checking", "passed"];
+/** Its files are being changed, tested or checked. */
+const IN_CODE: readonly FlowPhase[] = ["coding", "queued", "testing", "checking"];
 
 /** Others may build on its contract. */
 export const isLocked = (flow: FlowState): boolean => LOCKED.includes(flow.phase) && !flow.recall;

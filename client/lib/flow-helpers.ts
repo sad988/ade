@@ -6,6 +6,7 @@ export type FlowTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
 const GROUPS: readonly { label: string; phases: readonly FlowPhase[] }[] = [
   { label: "hỏi bạn", phases: ["asking"] },
+  { label: "soi test", phases: ["checking"] },
   { label: "tranh luận", phases: ["drafting", "reviewing", "proving"] },
   { label: "chờ file", phases: ["ready"] },
   { label: "code", phases: ["coding"] },
