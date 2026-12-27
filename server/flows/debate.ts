@@ -6,7 +6,7 @@ import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
 import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewEvidencePrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
-import { isFirstDraft, noteFirstBug } from "./judge";
+import { isFirstDraft, noteFirstBug } from "./workspace/judge";
 import { disagreementQuestion } from "./questions";
 import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan, vacuousAgreement } from "./replies";
 import { allDependents, isLocked } from "./schedule";

@@ -2,7 +2,7 @@
 import type { FlowBoard, FlowCheckStep } from "../../../shared/flows";
 import { blame, commandText, returnBlamed, run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
-import { baselineOf, errorLines, excerpt, newErrors } from "../judge";
+import { baselineOf, errorLines, excerpt, newErrors } from "./judge";
 import type { Assignment } from "../replies";
 import { newlyPassed } from "./early-plan";
 

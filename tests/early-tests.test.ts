@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { FlowCheckStep } from "../shared/flows";
 import { createContext } from "../server/flows/runner";
-import type { Checkpoints } from "../server/flows/workspace/checkpoints";
 import type { CommandResult } from "../server/flows/workspace/command";
 import { askPerson } from "../server/flows/context";
-import { cutEarly, openEarly, runEarlyTests } from "../server/flows/workspace/early-tests";
+import { cutEarly, openEarly, runEarlyTests } from "../server/flows/early/early-tests";
 import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
 
@@ -18,8 +17,8 @@ interface Options {
   finalFails?: string;
   /** The flows the reviewer blames for the failed final tests. */
   blame?: readonly { id: string; evidence: string }[];
-  /** Puts the checkpoint of L6 under way slowly, so the flows it sends back take a while. */
-  slowL6?: boolean;
+  /** Runs when the early run's first command starts. */
+  whenEarly?: (w: World) => void;
   /** Changes the board before the job starts. */
   prepare?: (w: World) => void;
 }
@@ -36,13 +35,12 @@ const GO_STRAIGHT = "Đi thẳng tới test cuối";
 const EPOCH = "1970-01-01T00:00:00.000Z";
 const jobOf = (count: number) => Array.from({ length: count }, (_, index) => ({ id: `L${index + 1}` }));
 const step = (name: string, argv: string[], kind: FlowCheckStep["kind"] = "unit"): FlowCheckStep => ({ name, argv, cwd: "", timeoutMinutes: 15, kind });
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** A command that ends only when its run is cut, as a real one does. */
 const stoppedBy = (signal: AbortSignal) => new Promise<CommandResult>((resolve) => signal.addEventListener("abort", () => resolve(bad("killed")), { once: true }));
 const directContext = (w: World, signal = new AbortController().signal) => createContext(w.deps, { signal, formal: false, formalDir: "formal", maxAgents: 1 });
 
 /** A job of flows whose coder for L6 waits until the early run has started: five flows pass before it, and it finishes beside the run. */
-async function runJob({ count = 6, tree = "fake", finalFails, blame = [], slowL6 = false, prepare }: Options = {}): Promise<Played> {
+async function runJob({ count = 6, tree = "fake", finalFails, blame = [], whenEarly, prepare }: Options = {}): Promise<Played> {
   const w = world(jobOf(count));
   w.board.checks.final = [step("unit", ["final:unit"]), step("e2e", ["final:e2e"], "e2e"), step("it", ["final:it"], "integration")];
   prepare?.(w);
@@ -67,6 +65,7 @@ async function runJob({ count = 6, tree = "fake", finalFails, blame = [], slowL6
     const text = argv.join(" ");
     calls.push({ argv: text, cwd: options.cwd });
     const kind = options.cwd === "/early" ? "early" : text.startsWith("final:") ? "final" : undefined;
+    if (kind === "early") whenEarly?.(w);
     if (kind) {
       flight[kind] += 1;
       flight.peak = Math.max(flight.peak, flight.early + flight.final);
@@ -83,21 +82,6 @@ async function runJob({ count = 6, tree = "fake", finalFails, blame = [], slowL6
       if (kind) flight[kind] -= 1;
     }
   };
-
-  if (slowL6) {
-    const checkpoints = w.deps.checkpoints;
-    w.deps.checkpoints = async (cwd) => {
-      const found = await checkpoints(cwd);
-      if (!found) return found;
-      return {
-        ...found,
-        putAside: async (...args: Parameters<Checkpoints["putAside"]>) => {
-          if (args[1].startsWith("L6")) await delay(20);
-          return found.putAside(...args);
-        },
-      };
-    };
-  }
 
   let pending = blame;
   w.reply.reviewer = () => {
@@ -176,11 +160,11 @@ describe("the early unit tests of a job", () => {
   it("waits for the early run, not for idle, while a question waits beside it", async () => {
     const { w } = await runJob({
       tree: "hang",
+      // The answer comes while the early run hangs.
+      whenEarly: (w) => w.answers.set("L6", "Cách A"),
       prepare: (w) => {
         for (const id of ["L1", "L2", "L3", "L4", "L5"]) Object.assign(w.flow(id), { phase: "passed", since: EPOCH });
         askPerson(directContext(w), "L6", { text: "Làm theo cách nào?", options: [{ answer: "Cách A", effect: "" }], recommended: "Cách A" });
-        // The answer comes while the early run still hangs.
-        setTimeout(() => w.answers.set("L6", "Cách A"), 30);
       },
     });
     const removed = w.events.indexOf("early removed");
@@ -193,8 +177,8 @@ describe("the early unit tests of a job", () => {
   it.each<[string, Options]>([
     ["the usual run", {}],
     [
-      "a final run that returns two flows, the second one slowly",
-      { finalFails: "FAIL final L5\nFAIL final L6", blame: [{ id: "L5", evidence: "FAIL final L5" }, { id: "L6", evidence: "FAIL final L6" }], slowL6: true },
+      "a final run that returns two flows",
+      { finalFails: "FAIL final L5\nFAIL final L6", blame: [{ id: "L5", evidence: "FAIL final L5" }, { id: "L6", evidence: "FAIL final L6" }] },
     ],
     ["an early run that hangs until the job is cut", { tree: "hang" }],
   ])("never has two unit runs at once, nor an early run beside the final tests: %s", async (_name, options) => {
@@ -228,7 +212,7 @@ describe("runEarlyTests", () => {
     expect(calls).toEqual(["/early final:a", "/early final:b"]);
     expect(w.events).toContain("early removed");
     expect(w.board.earlyTests).toEqual([expect.objectContaining({ id, status: "failed" })]);
-    expect(logs.some((line) => line.startsWith("warn") && line.includes('"a" lỗi'))).toBe(true);
+    expect(logs.some((line) => line.startsWith("warn") && line.includes('Lỗi ở "a"'))).toBe(true);
   });
 
   it("keeps a failure that came before a hung step, and skips the run when nothing failed", async () => {

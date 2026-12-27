@@ -1,7 +1,7 @@
 /** Reads failures: which flow caused them, and which bugs of a flow need a test that stays. */
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { FlowBug, FlowContract, FlowState } from "../../shared/flows";
+import type { FlowBug, FlowContract, FlowState } from "../../../shared/flows";
 
 export interface CommandOutput {
   name: string;

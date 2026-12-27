@@ -16,7 +16,7 @@ import {
 } from "./context";
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
-import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./judge";
+import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
 import { codeKeyOf } from "./code";
 import { assignPrompt, contractText, directionsFor, setupPrompt } from "./prompts";
 import { flowPayoffNow } from "../payoff";

@@ -14,7 +14,7 @@ import {
 import type { FormalProperty } from "../../shared/formal";
 import { normalizeFormalProperties } from "../formal";
 import { argvExe, DANGEROUS_ARGV } from "../process-runner";
-import { ANSI, FIRST_BUG, openBugs } from "./judge";
+import { ANSI, FIRST_BUG, openBugs } from "./workspace/judge";
 import { normalizeTaskFiles } from "./workspace/files";
 import { readQuestion } from "./questions";
 import { dependencyCycle } from "./schedule";

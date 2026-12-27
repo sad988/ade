@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ownsFile, patternDirectory } from "../server/flows/workspace/files";
-import { baselineOf, errorLines, judge, newErrors, type Suspect } from "../server/flows/judge";
+import { baselineOf, errorLines, judge, newErrors, type Suspect } from "../server/flows/workspace/judge";
 import { dependencyCycle, flowsToCode, flowsToRelease, mayReview, nextBatch } from "../server/flows/schedule";
 import type { WorkspaceTaskPlan } from "../shared/contracts";
 import { type FlowBoard, FlowBoardSchema, type FlowPhase } from "../shared/flows";

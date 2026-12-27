@@ -7,7 +7,7 @@ import { brokenStepQuestion } from "./questions";
 import { draft, prove, review } from "./debate";
 import { dependencies, flowsToCode, flowsToRelease, isCoded, mayCheck, mayReview, nextBatch, ownerOf } from "./schedule";
 import { earlyPlan, newlyPassed } from "./workspace/early-plan";
-import { abandonEarly, cutEarly, goStraight, openEarly, runEarlyTests } from "./workspace/early-tests";
+import { abandonEarly, cutEarly, goStraight, openEarly, runEarlyTests } from "./early/early-tests";
 import { tasksConflict } from "./workspace/files";
 
 const ANSWER_POLL_MS = 2_000;

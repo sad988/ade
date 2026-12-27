@@ -6,7 +6,7 @@ import type { Checkpoints } from "./workspace/checkpoints";
 import type { EarlyWorktree } from "./workspace/early-worktree";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
-import { failureKey, noteBug } from "./judge";
+import { failureKey, noteBug } from "./workspace/judge";
 import { retryPrompt } from "./prompts";
 import { stuckQuestion } from "./questions";
 import { dependents, ownerOf, type Plans } from "./schedule";

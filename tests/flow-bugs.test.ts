@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { closedBugs, isFirstDraft, linesNaming, noteBug, noteFirstBug } from "../server/flows/judge";
+import { closedBugs, isFirstDraft, linesNaming, noteBug, noteFirstBug } from "../server/flows/workspace/judge";
 import { parseContract } from "../server/flows/replies";
 import { newFlow } from "../server/flows/runner";
 import { bugLine, FlowBoardSchema, FlowContractSchema, FlowStateSchema } from "../shared/flows";
