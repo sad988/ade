@@ -24,6 +24,8 @@ export const MAX_TEST_FIXES = 1;
 /** Passed flows after which the unit tests of the whole job run early. They never make the job green: the final tests do. */
 export const EARLY_UNIT_FLOWS = 5;
 export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
+/** Flows of one model, role and difficulty below which its statistics are only a first look. */
+export const MIN_MODEL_FLOWS = 10;
 
 /** Agents at work at the same time when the job does not say. */
 export const DEFAULT_PARALLEL = 6;
@@ -198,7 +200,8 @@ export const StrayWatchSchema = z.object({
 });
 export type StrayWatch = z.infer<typeof StrayWatchSchema>;
 
-const FlowModelRoleSchema = z.enum(["proposer", "critic", "executor", "reviewer", "prover"]);
+export const FlowModelRoleSchema = z.enum(["proposer", "critic", "executor", "reviewer", "prover"]);
+export type FlowModelRole = z.infer<typeof FlowModelRoleSchema>;
 
 export const FlowStateSchema = z.object({
   /** Id of its entry in `run.tasksPlan`. */

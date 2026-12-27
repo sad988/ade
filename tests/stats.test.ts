@@ -6,8 +6,8 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { defaultExec } from "../server/continuous-extras";
 import { newFlow } from "../server/flows/runner";
-import { flowStats, measureFlow, unmeasuredFlows } from "../server/model-stats";
-import type { AdeRun } from "../shared/contracts";
+import { type FlowStat, flowStats, measureFlow, modelStats, unmeasuredFlows } from "../server/model-stats";
+import type { AdeRun, ModelStatRow } from "../shared/contracts";
 import { FlowBoardSchema, type FlowState } from "../shared/flows";
 import { type JobEngine, jobEngine, waitUntil } from "./support/job-engine";
 
@@ -187,6 +187,142 @@ describe("unmeasuredFlows", () => {
       flow({ id: "L4", measure: { at: NOW, codeLines: 1, testLines: 1 } }),
     ]);
     expect(unmeasuredFlows(run).map(({ id }) => id)).toEqual(["L1"]);
+  });
+});
+
+describe("modelStats", () => {
+  const stat = (changes: Partial<FlowStat> = {}): FlowStat => ({
+    flowId: "L1",
+    models: [{ role: "proposer", providerModel: "a/x", at: NOW }],
+    difficulty: "normal",
+    returns: 0,
+    weakTests: 0,
+    flags: 0,
+    ...changes,
+  });
+  const find = (rows: ModelStatRow[], role: string, model: string, difficulty = "normal") =>
+    rows.find((row) => row.role === role && row.model === model && row.difficulty === difficulty);
+
+  it("averages returns, weak tests and flags over every flow, lines only over the flows that have them", () => {
+    const rows = modelStats([
+      stat({ returns: 2, weakTests: 1, flags: 0, codeLines: 10, testLines: 4 }),
+      stat({ flowId: "L2", returns: 0, weakTests: 0, flags: 3 }),
+    ]);
+    expect(rows).toEqual([
+      { role: "proposer", model: "a/x", difficulty: "normal", flows: 2, score: null, returns: 1, weakTests: 0.5, flags: 1.5, codeLines: 10, testLines: 4 },
+    ]);
+  });
+
+  it("averages the score over the flows that have one", () => {
+    const row = find(modelStats([stat({ score: 80 }), stat({ flowId: "L2", score: 60 }), stat({ flowId: "L3" })]), "proposer", "a/x");
+    expect(row).toMatchObject({ flows: 3, score: 70 });
+  });
+
+  it("gives null, not zero, for lines and score when no flow has them", () => {
+    const row = find(modelStats([stat()]), "proposer", "a/x");
+    expect(row).toMatchObject({ flows: 1, score: null, codeLines: null, testLines: null });
+  });
+
+  it("counts a flow once in a group however often it answered there, and in every group it answered", () => {
+    const rows = modelStats([
+      stat({
+        models: [
+          { role: "proposer", providerModel: "a/x", at: NOW },
+          { role: "proposer", providerModel: "a/x", at: NOW },
+          { role: "critic", providerModel: "b/y", at: NOW },
+        ],
+      }),
+    ]);
+    expect(rows.map(({ role, model, flows }) => ({ role, model, flows }))).toEqual([
+      { role: "proposer", model: "a/x", flows: 1 },
+      { role: "critic", model: "b/y", flows: 1 },
+    ]);
+  });
+
+  it("keeps each difficulty apart", () => {
+    const rows = modelStats([stat({ difficulty: "hard" }), stat({ flowId: "L2" })]);
+    expect(find(rows, "proposer", "a/x", "hard")?.flows).toBe(1);
+    expect(find(rows, "proposer", "a/x", "normal")?.flows).toBe(1);
+  });
+
+  it("orders by role, difficulty and model, never by score", () => {
+    const rows = modelStats([
+      stat({ models: [{ role: "critic", providerModel: "z/z", at: NOW }], difficulty: "very_hard", score: 99 }),
+      stat({ flowId: "L2", models: [{ role: "proposer", providerModel: "b/b", at: NOW }], score: 1 }),
+      stat({ flowId: "L3", models: [{ role: "proposer", providerModel: "a/a", at: NOW }], difficulty: "very_hard", score: 50 }),
+      stat({ flowId: "L4", models: [{ role: "proposer", providerModel: "a/a", at: NOW }], score: 10 }),
+      stat({ flowId: "L5", models: [{ role: "proposer", providerModel: "c/c", at: NOW }], score: 90 }),
+      stat({ flowId: "L6", models: [{ role: "proposer", providerModel: "d/d", at: NOW }], difficulty: "hard", score: 5 }),
+    ]);
+    expect(rows.map(({ role, model, difficulty }) => [role, model, difficulty])).toEqual([
+      ["proposer", "a/a", "normal"],
+      ["proposer", "b/b", "normal"],
+      ["proposer", "c/c", "normal"],
+      ["proposer", "d/d", "hard"],
+      ["proposer", "a/a", "very_hard"],
+      ["critic", "z/z", "very_hard"],
+    ]);
+  });
+
+  it("gives no rows without flows", () => {
+    expect(modelStats([])).toEqual([]);
+  });
+
+  it("counts each flow once per group and averages lines over measured flows only (FP-1)", () => {
+    let seed = 11;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed % n;
+    };
+    const roles = ["proposer", "critic"] as const;
+    const providers = ["a/x", "b/y", "c/z"];
+    const difficulties = ["normal", "hard"] as const;
+    const key = (row: { role: string; model: string; difficulty: string }) => `${row.role}|${row.model}|${row.difficulty}`;
+    for (let round = 0; round < 300; round += 1) {
+      const stats = Array.from({ length: random(6) }, (_, index) =>
+        stat({
+          flowId: `F${index}`,
+          models: Array.from({ length: random(4) }, () => ({ role: roles[random(2)]!, providerModel: providers[random(3)]!, at: NOW })),
+          difficulty: difficulties[random(2)]!,
+          returns: random(4),
+          weakTests: random(3),
+          flags: random(3),
+          ...(random(2) === 0 ? { score: random(100) } : {}),
+          ...(random(2) === 0 ? { codeLines: random(50), testLines: random(50) } : {}),
+        }),
+      );
+      const rows = modelStats(stats);
+      const groups = new Set(stats.flatMap((s) => s.models.map(({ role, providerModel }) => `${role}|${providerModel}|${s.difficulty}`)));
+      expect(rows.length).toBe(groups.size);
+      for (const row of rows) {
+        const touching = stats.filter((s) => s.difficulty === row.difficulty && s.models.some((m) => m.role === row.role && m.providerModel === row.model));
+        const measured = touching.filter((s) => s.codeLines !== undefined && s.testLines !== undefined);
+        expect(row.flows).toBe(touching.length);
+        expect(row.returns).toBeCloseTo(touching.reduce((sum, s) => sum + s.returns, 0) / touching.length, 9);
+        if (measured.length === 0) {
+          expect(row.codeLines).toBeNull();
+          expect(row.testLines).toBeNull();
+        } else {
+          expect(row.codeLines).toBeCloseTo(measured.reduce((sum, s) => sum + s.codeLines!, 0) / measured.length, 9);
+          expect(row.testLines).toBeCloseTo(measured.reduce((sum, s) => sum + s.testLines!, 0) / measured.length, 9);
+        }
+      }
+
+      const extra = stat({ flowId: "X", models: [{ role: "proposer", providerModel: "a/x", at: NOW }] });
+      const before = new Map(rows.map((row) => [key(row), row]));
+      for (const row of modelStats([...stats, extra])) {
+        const old = before.get(key(row));
+        const touched = row.role === "proposer" && row.model === "a/x" && row.difficulty === "normal";
+        if (!old) {
+          expect(touched).toBe(true);
+          expect(row.flows).toBe(1);
+          continue;
+        }
+        expect(row.flows).toBe(old.flows + (touched ? 1 : 0));
+        expect(row.codeLines).toEqual(old.codeLines);
+        expect(row.testLines).toEqual(old.testLines);
+      }
+    }
   });
 });
 

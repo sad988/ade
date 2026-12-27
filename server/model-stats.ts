@@ -1,5 +1,5 @@
-import type { AdeRun } from "../shared/contracts";
-import type { FlowState } from "../shared/flows";
+import type { AdeRun, ModelStatRow } from "../shared/contracts";
+import { FLOW_DIFFICULTY_LABELS, FlowModelRoleSchema, type FlowDifficulty, type FlowModelRole, type FlowState } from "../shared/flows";
 import type { ExecFn } from "./continuous-extras";
 import { isTestFile } from "./flows/workspace/test-kinds";
 import { TERMINAL_RUN_STATUSES } from "./store";
@@ -77,4 +77,87 @@ export function flowStats(run: AdeRun): FlowStat[] {
       flags: flow.strayFiles.length + flow.weakenedTests.length,
       ...(flow.measure ? { codeLines: flow.measure.codeLines, testLines: flow.measure.testLines } : {}),
     }));
+}
+
+interface ModelGroup {
+  role: FlowModelRole;
+  model: string;
+  difficulty: FlowDifficulty;
+  flows: number;
+  scoreSum: number;
+  scoreCount: number;
+  returns: number;
+  weakTests: number;
+  flags: number;
+  codeSum: number;
+  testSum: number;
+  measured: number;
+}
+
+const DIFFICULTIES = Object.keys(FLOW_DIFFICULTY_LABELS) as FlowDifficulty[];
+const ROLES = FlowModelRoleSchema.options;
+
+const emptyGroup = (role: FlowModelRole, model: string, difficulty: FlowDifficulty): ModelGroup => ({
+  role,
+  model,
+  difficulty,
+  flows: 0,
+  scoreSum: 0,
+  scoreCount: 0,
+  returns: 0,
+  weakTests: 0,
+  flags: 0,
+  codeSum: 0,
+  testSum: 0,
+  measured: 0,
+});
+
+/**
+ * Per role, model and difficulty: how many flows answered there and their averages. A flow counts once in each group it
+ * answered in, however often; a flow without a score or lines adds nothing to those averages.
+ */
+export function modelStats(stats: readonly FlowStat[]): ModelStatRow[] {
+  const groups = new Map<string, ModelGroup>();
+  for (const stat of stats) {
+    const answered = new Map<string, { role: FlowModelRole; model: string }>();
+    for (const { role, providerModel } of stat.models) answered.set(JSON.stringify([role, providerModel]), { role, model: providerModel });
+    for (const { role, model } of answered.values()) {
+      const key = JSON.stringify([role, model, stat.difficulty]);
+      const group = groups.get(key) ?? emptyGroup(role, model, stat.difficulty);
+      groups.set(key, group);
+      group.flows += 1;
+      group.returns += stat.returns;
+      group.weakTests += stat.weakTests;
+      group.flags += stat.flags;
+      if (stat.score !== undefined) {
+        group.scoreSum += stat.score;
+        group.scoreCount += 1;
+      }
+      if (stat.codeLines !== undefined && stat.testLines !== undefined) {
+        group.codeSum += stat.codeLines;
+        group.testSum += stat.testLines;
+        group.measured += 1;
+      }
+    }
+  }
+  const average = (sum: number, count: number) => (count > 0 ? sum / count : null);
+  return [...groups.values()]
+    .map((group) => ({
+      role: group.role,
+      model: group.model,
+      difficulty: group.difficulty,
+      flows: group.flows,
+      score: average(group.scoreSum, group.scoreCount),
+      returns: group.returns / group.flows,
+      weakTests: group.weakTests / group.flows,
+      flags: group.flags / group.flows,
+      codeLines: average(group.codeSum, group.measured),
+      testLines: average(group.testSum, group.measured),
+    }))
+    .sort(
+      (a, b) =>
+        ROLES.indexOf(a.role) - ROLES.indexOf(b.role) ||
+        DIFFICULTIES.indexOf(a.difficulty) - DIFFICULTIES.indexOf(b.difficulty) ||
+        a.model.localeCompare(b.model),
+    );
 }

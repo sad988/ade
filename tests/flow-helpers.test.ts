@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { askingFlows, flowCounts, flowWaitsFor, formatMinutes } from "../client/lib/flow-helpers";
+import { askingFlows, flowCounts, flowWaitsFor, formatMinutes, modelStatText } from "../client/lib/flow-helpers";
 import { sortFlows, stepMarks } from "../client/lib/work-helpers";
-import type { WorkspaceTaskPlan } from "../shared/contracts";
-import { FLOW_PHASE_LABELS, type FlowPhase, type FlowState } from "../shared/flows";
+import type { ModelStatRow, WorkspaceTaskPlan } from "../shared/contracts";
+import { FLOW_PHASE_LABELS, type FlowPhase, type FlowState, MIN_MODEL_FLOWS } from "../shared/flows";
 import { storedFlows } from "./support/fake-job";
 
 const task = (id: string, extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan => ({
@@ -62,6 +62,46 @@ describe("flow helpers", () => {
   it("shows the check of the tests as the test step", () => {
     expect(stepMarks({ phase: "checking" })).toEqual(["passed", "passed", "passed", "working"]);
     expect(stepMarks({ phase: "checking" }, true)).toEqual(["passed", "passed", "passed", "waiting"]);
+  });
+
+  it("tells one row of the model statistics in a line", () => {
+    const row: ModelStatRow = {
+      role: "critic",
+      model: "a/x",
+      difficulty: "hard",
+      flows: 12,
+      score: null,
+      returns: 1.25,
+      weakTests: 0,
+      flags: 2,
+      codeLines: null,
+      testLines: null,
+    };
+    expect(modelStatText(row)).toBe(
+      "Phản biện · a/x · Khó: 12 luồng · chưa có điểm · trung bình 1.3 lần trả về · 0 test yếu · 2 cờ · dòng code chưa đo được dòng · dòng test chưa đo được dòng",
+    );
+  });
+
+  it("says a row has too few flows only below ten flows, and gives the numbers it has", () => {
+    expect(MIN_MODEL_FLOWS).toBe(10);
+    const row: ModelStatRow = {
+      role: "proposer",
+      model: "b/y",
+      difficulty: "normal",
+      flows: 9,
+      score: 71.46,
+      returns: 0,
+      weakTests: 0,
+      flags: 0,
+      codeLines: 12.4,
+      testLines: 3.6,
+    };
+    expect(modelStatText(row)).toBe(
+      "Đề xuất · b/y · Thường: 9 luồng · chưa đủ dữ liệu · điểm 71.5 · trung bình 0 lần trả về · 0 test yếu · 0 cờ · dòng code 12 · dòng test 4",
+    );
+    expect(modelStatText({ ...row, flows: 10 })).toBe(
+      "Đề xuất · b/y · Thường: 10 luồng · điểm 71.5 · trung bình 0 lần trả về · 0 test yếu · 0 cờ · dòng code 12 · dòng test 4",
+    );
   });
 
   it("writes durations", () => {

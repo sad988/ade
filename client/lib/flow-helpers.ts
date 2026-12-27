@@ -1,5 +1,13 @@
-import type { AdeRun } from "../../shared/contracts";
-import { FLOW_PHASE_LABELS, type FlowFinal, type FlowPhase, type FlowState } from "../../shared/flows";
+import type { AdeRun, ModelStatRow } from "../../shared/contracts";
+import {
+  FLOW_DIFFICULTY_LABELS,
+  FLOW_PHASE_LABELS,
+  type FlowFinal,
+  type FlowModelRole,
+  type FlowPhase,
+  type FlowState,
+  MIN_MODEL_FLOWS,
+} from "../../shared/flows";
 import { isTerminalRunStatus } from "./ade-helpers";
 
 export type FlowTone = "neutral" | "accent" | "success" | "warning" | "danger";
@@ -72,6 +80,32 @@ export const FINAL_STEP_META: Record<FlowFinal["steps"][number]["status"], { lab
   passed: { label: "Đạt", tone: "success" },
   failed: { label: "Lỗi", tone: "danger" },
 };
+
+const MODEL_ROLE_LABELS: Record<FlowModelRole, string> = {
+  proposer: "Đề xuất",
+  critic: "Phản biện",
+  executor: "Viết code",
+  reviewer: "Đánh giá",
+  prover: "Chứng minh",
+};
+
+/** One line of the model statistics; a missing number says so instead of a zero. */
+export function modelStatText(row: ModelStatRow): string {
+  const rounded = (value: number) => String(Math.round(value * 10) / 10);
+  const lines = (value: number | null) => (value === null ? "chưa đo được dòng" : String(Math.round(value)));
+  const flows = `${row.flows} luồng${row.flows < MIN_MODEL_FLOWS ? " · chưa đủ dữ liệu" : ""}`;
+  const score = row.score === null ? "chưa có điểm" : `điểm ${rounded(row.score)}`;
+  const parts = [
+    flows,
+    score,
+    `trung bình ${rounded(row.returns)} lần trả về`,
+    `${rounded(row.weakTests)} test yếu`,
+    `${rounded(row.flags)} cờ`,
+    `dòng code ${lines(row.codeLines)}`,
+    `dòng test ${lines(row.testLines)}`,
+  ];
+  return `${MODEL_ROLE_LABELS[row.role]} · ${row.model} · ${FLOW_DIFFICULTY_LABELS[row.difficulty]}: ${parts.join(" · ")}`;
+}
 
 export function formatMinutes(milliseconds: number): string {
   const seconds = Math.round(milliseconds / 1000);
