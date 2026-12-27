@@ -160,6 +160,14 @@ export function bugLine({ id, text, fixedAt, tests, noTestReason }: FlowBug): st
   return `${id}: ${short} (${fixedAt ? guard : "đang sửa"})`;
 }
 
+/** The changed files of one worktree at the last look, and the coders that worked there since. */
+export const StrayWatchSchema = z.object({
+  /** Per changed file: `size:mtimeMs`, or `gone`. */
+  files: z.record(z.string(), z.string()),
+  coders: z.array(z.string()),
+});
+export type StrayWatch = z.infer<typeof StrayWatchSchema>;
+
 export const FlowStateSchema = z.object({
   /** Id of its entry in `run.tasksPlan`. */
   id: z.string(),
@@ -204,7 +212,7 @@ export const FlowStateSchema = z.object({
   formal: FormalStateSchema.nullable().optional(),
   proverAgentId: z.string().optional(),
   commits: z.array(z.object({ cwd: z.string(), sha: z.string() })).default([]),
-  /** Files changed in the worktree that no flow's contract or plan owns. */
+  /** Files changed in the worktree that no contract owns, while this flow was the only coder at work. */
   strayFiles: z.array(z.string()).default([]),
   /** Times the Critic agreed without naming anything it checked; the contract tests still decide. */
   consensusStrikes: z.number().int().nonnegative().default(0),
@@ -277,6 +285,10 @@ export const FlowBoardSchema = z.object({
   unblocked: z.number().int().nonnegative().default(0),
   /** False once a checkpoint commit failed: failed code then stays in place with its files locked. */
   checkpoints: z.boolean().default(true),
+  /** Last look at the changed files of each worktree, by cwd. */
+  strayWatch: z.record(z.string(), StrayWatchSchema).default({}),
+  /** Files no contract owns that changed while several coders were at work: no flow is blamed for them. */
+  unplacedStrays: z.array(z.string()).default([]),
 });
 export type FlowBoard = z.infer<typeof FlowBoardSchema>;
 

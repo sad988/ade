@@ -10,8 +10,8 @@ import {
 } from "../../shared/contracts";
 import { bugLine, DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
-import { commitTypeForRun, type ExecFn, isSecretPath } from "../continuous-extras";
-import { isByProduct, submodulesOf } from "../by-products";
+import { commitTypeForRun, type ExecFn } from "../continuous-extras";
+import { submodulesOf } from "../by-products";
 import type { AnttConfig } from "../formal";
 import type { GatePlace } from "../gates/quality-gates";
 import { markDebate } from "../engine/run-timings";
@@ -22,7 +22,7 @@ import { type Checkpoints, gitCheckpoints } from "./workspace/checkpoints";
 import { programExists, runCommand } from "./workspace/command";
 import type { FlowContext, FlowDeps, FlowTurn } from "./context";
 import { splitJob } from "./debate";
-import { type FileOwner, modifiedSelectors, ownedDiff, unownedFiles, weakeningLoss } from "./workspace/files";
+import { type FileOwner, modifiedSelectors, ownedDiff, weakeningLoss } from "./workspace/files";
 import { mergedFormal, newFormalState, type ProofHost, prove, recheckProofs } from "./proofs";
 import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
@@ -30,6 +30,7 @@ import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
 import { isIntegrationStep } from "./workspace/test-kinds";
 import { createSharedWorktree, isRunWorktree } from "./workspace/worktree";
+import { StrayTracker } from "./stray";
 
 export interface JobHost extends AgentHost {
   exec: ExecFn;
@@ -68,6 +69,7 @@ export class FlowJob {
   private readonly agents: JobAgents;
   private readonly places = new Map<string, Promise<Place>>();
   private readonly checkpoints = new Map<string, Checkpoints>();
+  private readonly strays: StrayTracker;
   /** Directory of the AnTT models, relative to the worktree; set by `context`. */
   private modelDir = "formal";
 
@@ -78,6 +80,12 @@ export class FlowJob {
     private readonly patchDir: string,
   ) {
     this.agents = new JobAgents(host, runId);
+    this.strays = new StrayTracker({
+      exec: host.exec,
+      mutate: (fn) => this.mutate(fn),
+      modelDir: () => this.modelDir,
+      log: this.log,
+    });
   }
 
   private get store(): AdeRunStore {
@@ -416,8 +424,10 @@ export class FlowJob {
     const place = planning ? null : await this.place(flowId ?? first!);
     const debateWorkspace = run.debateWorkspaceId ?? run.primaryWorkspaceId ?? firstExecutionTarget(run.targets)?.workspaceId;
     const workspace = place?.workspace ?? this.host.paseo.workspaces.ref(debateWorkspace ?? run.targets[0]!.workspaceId);
-    const text = await this.agents.turn({ ...turn, workspace }, signal);
-    if (role === "executor" && flowId && place) await this.recordChanges(flowId, place.cwd, text);
+    const work = () => this.agents.turn({ ...turn, workspace }, signal);
+    if (role !== "executor" || !flowId || !place) return work();
+    const text = await this.strays.turn(place.cwd, flowId, work);
+    await this.recordChanges(flowId, place.cwd, text);
     return text;
   }
 
@@ -429,10 +439,6 @@ export class FlowJob {
     const owner: FileOwner = ownerOf(flow, new Map(run.tasksPlan.map((plan) => [plan.id, plan])));
     const diff = await this.host.collectDiff(cwd);
     const { diffStat, diffFiles } = ownedDiff(diff, owner);
-    const plans = new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
-    const stray = unownedFiles(diff.diffFiles, (run.flows?.flows ?? []).map((other) => ownerOf(other, plans))).filter(
-      (file) => !isSecretPath(file) && !isByProduct(file, true, this.modelDir),
-    );
     const edits = modifiedSelectors(diff.diffFiles, flow.contract?.tests.map(({ selector }) => selector) ?? []);
     // A tracked test that lost assertions is not an edit, it is the referee being bought.
     const weakened: string[] = [];
@@ -460,13 +466,6 @@ export class FlowJob {
         if (fresh.length > 0) {
           current.weakenedTests = [...current.weakenedTests, ...fresh];
           this.log("warn", `${flowId}: làm yếu ${fresh.length} test đã có: ${fresh.join(", ")}`);
-        }
-      }
-      if (current && stray.length > 0) {
-        const fresh = stray.filter((file) => !current.strayFiles.includes(file));
-        if (fresh.length > 0) {
-          current.strayFiles = [...current.strayFiles, ...fresh];
-          this.log("warn", `${flowId}: code chạm ${fresh.length} file ngoài mọi contract: ${fresh.slice(0, 5).join(", ")}${fresh.length > 5 ? "…" : ""}`);
         }
       }
       if (!execution) return;

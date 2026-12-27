@@ -130,20 +130,26 @@ export function isRunGreen(run: AdeRun): boolean {
 }
 
 /**
- * Green is not the whole story: a flow that weakened a pre-existing test or edited files outside
- * every contract bent the rules, so the person still decides even when every test passed.
+ * Green is not the whole story: a flow that weakened a pre-existing test or edited files outside every
+ * contract bent the rules, and so did a stray file no single flow can be blamed for. The person still
+ * decides even when every test passed.
  */
 export function bentRules(run: AdeRun): boolean {
+  if ((run.flows?.unplacedStrays.length ?? 0) > 0) return true;
   return (run.flows?.flows ?? []).some((flow) => flow.weakenedTests.length > 0 || flow.strayFiles.length > 0);
 }
 
 /** Why the person is asked, and what the three answers do. */
 function gateQuestion(run: AdeRun, conflicts: number): string {
+  const unplaced = run.flows?.unplacedStrays ?? [];
   const reasons = [
     ...(run.flows?.final?.status !== "passed" ? ["test cuối chưa đạt"] : []),
     ...(run.formal?.properties.some(({ status }) => status !== "proved") ? ["còn tính chất AnTT chưa được chứng minh"] : []),
     ...(!gatesOk(run.gates ?? []) ? ["cổng chất lượng chưa đạt"] : []),
     ...(conflicts > 0 ? [`sửa trùng file với ${conflicts} job khác chưa merge`] : []),
+    ...(unplaced.length > 0
+      ? [`file ngoài contract chưa rõ luồng nào sửa (${unplaced.slice(0, 3).join(", ")}${unplaced.length > 3 ? ", …" : ""})`]
+      : []),
     ...(bentRules(run) ? ["điểm luồng cho thấy có luồng bẻ luật (file ngoài contract hoặc test bị làm yếu)"] : []),
   ];
   return `**Câu hỏi:** ${reasons.join(", ") || "kết quả chưa đạt đủ điều kiện tự duyệt"}. Bạn nhận kết quả này, muốn sửa thêm (ghi rõ cần sửa gì) hay hủy job?`;
