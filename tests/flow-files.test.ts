@@ -4,7 +4,7 @@ import { FlowJob, type JobHost } from "../server/flows/job";
 import { newFlow } from "../server/flows/runner";
 import { modifiedSelectors, normalizeTaskFiles, ownedDiff, tasksConflict, unownedFiles, weakeningLoss } from "../server/flows/workspace/files";
 import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
-import type { FlowState } from "../shared/flows";
+import { FlowBoardSchema, type FlowState } from "../shared/flows";
 
 function task(id: string, files?: string[], extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan {
   return {
@@ -246,7 +246,8 @@ describe("a flow's edits to a test it already had", () => {
   async function recordJavaEdit(statusLines: string[]): Promise<{ flow: FlowState; calls: string[][] }> {
     const flow = newFlow("A", "2026-12-27T00:00:00.000Z");
     flow.contract = { tests: [{ selector: JAVA_SELECTOR }] } as FlowState["contract"];
-    const run = { flows: { flows: [flow] }, tasksPlan: [task("A", [JAVA_TEST])], executions: [], forum: { threads: [] } } as never as AdeRun;
+    const board = { ...FlowBoardSchema.parse({ checks: {} }), flows: [flow] };
+    const run = { flows: board, tasksPlan: [task("A", [JAVA_TEST])], executions: [], forum: { threads: [] } } as never as AdeRun;
     const calls: string[][] = [];
     const exec: ExecFn = async (_command, args) => {
       calls.push(args);
