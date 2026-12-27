@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { answer, sendBack, update } from "../server/flows/context";
 import { concernFixPrompt, contractText, draftPrompt, redraftPrompt, reviewEvidencePrompt, reviewPrompt } from "../server/flows/prompts";
 import { createContext, newFlow } from "../server/flows/runner";
+import { isCoded } from "../server/flows/schedule";
 import type { CommandResult } from "../server/flows/workspace/command";
 import type { FlowDifficulty, FlowState } from "../shared/flows";
 import { block, QUESTION, testReviewReply } from "./support/fake-job";
@@ -461,7 +462,7 @@ describe("a job of flows", () => {
       })).sort(() => random(3) - 1);
       const w = world(jobs, { checkpoints: random(4) > 0 });
       const uncoded = (id: string): boolean =>
-        jobs.find((job) => job.id === id)!.dependsOn.some((base) => !["queued", "testing", "passed"].includes(w.flow(base).phase) || uncoded(base));
+        jobs.find((job) => job.id === id)!.dependsOn.some((base) => !isCoded(w.flow(base)) || uncoded(base));
       const returns = new Map(jobs.map(({ id }) => [id, random(3)]));
       let runs = 0;
       w.command.run = (argv) => {
