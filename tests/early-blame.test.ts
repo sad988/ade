@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { FlowCheckStep } from "../shared/flows";
 import type { FlowContext } from "../server/flows/context";
 import { createContext } from "../server/flows/runner";
-import { handleFailures } from "../server/flows/workspace/early-blame";
+import { handleFailures } from "../server/flows/early/early-blame";
 import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
 
@@ -41,6 +41,7 @@ interface Scene {
   trees: { commit: string; steps: string[] }[];
   rootRuns: string[];
   prompts: string[];
+  gitCalls: string[];
   removed: () => number;
   check: (output: string) => Promise<void>;
 }
@@ -52,12 +53,14 @@ function scene(ids: readonly string[], options: Options = {}): Scene {
   const logs: string[] = [];
   const trees: Scene["trees"] = [];
   const rootRuns: string[] = [];
+  const gitCalls: string[] = [];
   const prompts: string[] = [];
   let removed = 0;
   w.deps.log = (level, message) => void logs.push(`${level} ${message}`);
   for (const id of ids) Object.assign(w.flow(id), { phase: "passed", since: SINCE_BEFORE, commits: [{ cwd: "/work", sha: `c-${id}` }] });
   w.deps.command = async (argv, { cwd }) => {
     if (argv[0] === "git") {
+      gitCalls.push(argv.join(" "));
       if (!git) return bad("fatal: not a git repository");
       return { ...OK, output: argv[1] === "merge-base" ? "base0000" : ROOT };
     }
@@ -89,6 +92,7 @@ function scene(ids: readonly string[], options: Options = {}): Scene {
     trees,
     rootRuns,
     prompts,
+    gitCalls,
     removed: () => removed,
     check: (output) => handleFailures(ctx, EARLY_RUN, [{ step: UNIT, output, dir: "/early" }]),
   };
@@ -178,8 +182,15 @@ describe("handleFailures: R2, only an error line that the commit before the job 
     expect(noteOf(s)).toContain("không so được");
   });
 
-  it("cannot compare when the early run fails without an error line: nothing is blamed", async () => {
+  it("a failure without an error line is blamed on its excerpt when the commit before the job passed", async () => {
     const s = scene(["ALPHA", "BETA"], { root: { kind: "pass" } });
+    await s.check("something went wrong with the setup");
+    expect(s.w.count("reviewer:job")).toBe(1);
+    expect(s.prompts[0]).toContain("something went wrong with the setup");
+  });
+
+  it("cannot compare when the commit before the job has error lines but the early run has none: nothing is blamed", async () => {
+    const s = scene(["ALPHA", "BETA"], { root: { kind: "fail", output: lineOf("ALPHA") } });
     await s.check("something went wrong with the setup");
     expect(s.w.count("reviewer:job")).toBe(0);
     expect(noteOf(s)).toContain("không so được");
@@ -201,6 +212,15 @@ describe("handleFailures: R2, only an error line that the commit before the job 
     expect(s.trees).toEqual([]);
     expect(s.w.count("reviewer:job")).toBe(0);
     expect(noteOf(s)).toContain("Không tìm được commit gốc");
+  });
+});
+
+describe("handleFailures: R1, the commit before the job comes from every flow on the board", () => {
+  it("puts the commits of flows outside the early run into the merge base", async () => {
+    const s = scene(["ALPHA", "BETA"], { runIds: ["ALPHA"] });
+    await s.check(lineOf("ALPHA"));
+    expect(s.gitCalls[0]).toBe("git merge-base --octopus c-ALPHA c-BETA");
+    expect(s.trees).toEqual([{ commit: ROOT, steps: ["unit"] }]);
   });
 });
 
@@ -330,7 +350,7 @@ describe("handleFailures: FP-1, a flow goes back only if a new error line exists
 
       const eligible = ids.filter((_id, position) => {
         const shape = shapes[position]!;
-        return shape.inRun && shape.passed && !shape.recalled && shape.early && !shape.seen;
+        return shape.inRun && shape.passed && !shape.recalled && shape.early;
       });
       const expected = ids.filter((id) => eligible.includes(id) && fresh.includes(id));
       expect(returned(s).slice().sort()).toEqual(expected.slice().sort());

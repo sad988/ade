@@ -2,7 +2,7 @@
 import type { FlowBoard, FlowCheckStep } from "../../../shared/flows";
 import { run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
-import { type EarlyFailure, handleFailures } from "../workspace/early-blame";
+import { type EarlyFailure, handleFailures } from "./early-blame";
 import type { CommandResult } from "../workspace/command";
 
 /** The note of a run that is not needed: the final tests go straight on. */

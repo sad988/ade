@@ -2,9 +2,9 @@
 import type { FlowBoard, FlowCheckStep } from "../../../shared/flows";
 import { blame, commandText, returnBlamed, run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
-import { baselineOf, errorLines, excerpt, newErrors } from "./judge";
 import type { Assignment } from "../replies";
-import { newlyPassed } from "./early-plan";
+import { newlyPassed } from "../workspace/early-plan";
+import { baselineOf, errorLines, excerpt, newErrors } from "../workspace/judge";
 
 const GIT_TIMEOUT_MS = 60_000;
 const PROBLEM_CHARS = 12_000;
@@ -23,7 +23,7 @@ export interface EarlyFailure {
 type EarlyRun = FlowBoard["earlyTests"][number];
 type AtRoot = { ok: boolean; output: string; dir: string } | { problem: string };
 
-/** The commit before the job's first flow commit: the parent of the octopus merge base of the commits. Null when git cannot tell. */
+/** The commit before the job's first flow commit: the parent of the octopus merge base of the commits on the board. Null when git cannot tell. */
 async function rootOf(ctx: FlowContext, cwd: string, commits: readonly string[]): Promise<string | null> {
   if (commits.length === 0) return null;
   const git = (args: string[]) => ctx.deps.command(["git", ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS, signal: ctx.signal });
@@ -52,11 +52,10 @@ async function atRoot(ctx: FlowContext, commit: string, step: FlowCheckStep): Pr
 const withoutDir = (output: string, dir: string): string => output.split(dir).join("");
 
 /** Why a flow may not go back, or null when it may. */
-function ineligible(board: FlowBoard, entry: EarlyRun, fresh: ReadonlySet<string>, id: string): string | null {
+function ineligible(board: FlowBoard, entry: EarlyRun, id: string): string | null {
   const flow = board.flows.find((other) => other.id === id);
   if (!entry.flowIds.includes(id) || !flow) return "không thuộc lượt này";
   if (flow.phase !== "passed" || flow.recall) return "không còn đạt";
-  if (!fresh.has(id)) return "đã được một lượt sớm trước kiểm";
   if (Date.parse(flow.since) > Date.parse(entry.startedAt)) return "đã đổi sau khi lượt này bắt đầu";
   return null;
 }
@@ -75,7 +74,7 @@ function record(ctx: FlowContext, id: string, returned: readonly string[], notes
 
 /**
  * Blames a failed early run. Each failed step runs again alone at the commit before the job; an error line that commit already had is old.
- * Only a new line makes the reviewer name flows, and only a passed flow that has not changed since the run began goes back.
+ * Only a failure that is new makes the reviewer name flows, and only a passed flow that has not changed since the run began goes back.
  */
 export async function handleFailures(ctx: FlowContext, id: string, failures: readonly EarlyFailure[]): Promise<void> {
   const board = boardOf(ctx);
@@ -84,7 +83,7 @@ export async function handleFailures(ctx: FlowContext, id: string, failures: rea
   if (!current) return;
   const notes: string[] = [];
   const cwd = await ctx.deps.directory(board.flows[0]!.id);
-  const commits = board.flows.filter((flow) => current.flowIds.includes(flow.id)).flatMap((flow) => flow.commits.map(({ sha }) => sha));
+  const commits = board.flows.flatMap((flow) => flow.commits.map(({ sha }) => sha));
   const commit = await rootOf(ctx, cwd, commits);
   if (ctx.signal.aborted) throw new Error("Run canceled.");
   if (!commit) {
@@ -109,6 +108,11 @@ export async function handleFailures(ctx: FlowContext, id: string, failures: rea
       if (live.flows) live.flows.baseline[`early:${step.name}`] = baseline;
     });
     const clean = withoutDir(output, dir);
+    // The commit before the job passed: the whole output is new, so the reviewer reads it.
+    if (original.ok) {
+      failed.push({ step, fresh: errorLines(clean), body: [excerpt(clean, PROBLEM_CHARS)] });
+      continue;
+    }
     if (errorLines(clean).length === 0) {
       notes.push(`"${step.name}" lỗi nhưng không in dòng lỗi nào, không so được.`);
       continue;
@@ -118,7 +122,7 @@ export async function handleFailures(ctx: FlowContext, id: string, failures: rea
       notes.push(`"${step.name}": mọi dòng lỗi đã có ở commit gốc, không luồng nào bị quy.`);
       continue;
     }
-    failed.push({ step, fresh, body: original.ok ? [excerpt(clean, PROBLEM_CHARS)] : fresh });
+    failed.push({ step, fresh, body: fresh });
   }
   if (failed.length === 0) {
     record(ctx, id, [], notes);
@@ -142,9 +146,8 @@ export async function handleFailures(ctx: FlowContext, id: string, failures: rea
   if (ctx.signal.aborted) throw new Error("Run canceled.");
 
   const after = boardOf(ctx);
-  const freshNow = new Set(newlyPassed(after, previous).filter(inRun));
   const kept = assignment.flows.filter((entry) => {
-    const why = ineligible(after, current, freshNow, entry.id);
+    const why = ineligible(after, current, entry.id);
     if (why) notes.push(`${entry.id} không bị trả về: ${why}.`);
     return why === null;
   });
