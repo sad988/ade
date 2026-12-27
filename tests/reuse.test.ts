@@ -192,7 +192,10 @@ it.each([
   const w = world([{ id: "L1" }]);
   w.reply.proposer = () => contract("L1", reuse);
   w.reply.critic = () =>
-    block("ade_contract_review", { summary: "R1 is covered by its test", concerns: objects ? ["the rule is loose"] : [] });
+    block("ade_contract_review", {
+      summary: "R1 is covered by its test",
+      concerns: objects ? [{ severity: "blocking", text: "the rule is loose", where: "R1" }] : [],
+    });
   const stop = new AbortController();
   w.deps.ask = (id) => {
     w.asked.push(id);
@@ -204,4 +207,49 @@ it.each([
   expect(w.flow("L1").blockingFindings).toBe(objects ? 2 : 0);
   expect(w.flow("L1")).toMatchObject({ version: 0 });
   expect(w.flow("L1").lockedKey).toBeUndefined();
+});
+
+it("keeps drafting when a direction adds a flow while another flow's Proposer is working", async () => {
+  const now = "2026-01-01T00:00:00Z";
+  const w = world([{ id: "L1" }]);
+  const propose = w.reply.proposer!;
+  let added = false;
+  w.reply.proposer = (turn, prompt) => {
+    if (!added) {
+      added = true;
+      w.deps.mutate((run) => {
+        run.flows?.flows.push(newFlow("L4", now));
+        run.tasksPlan.push({
+          id: "L4",
+          title: "Question L4",
+          description: "",
+          targetCwd: "/repo",
+          useWorktree: false,
+          acceptanceCriteria: [],
+          dependsOn: [],
+          files: ["src/L4.ts"],
+        });
+        run.executions.push({
+          taskId: "L4",
+          title: "L4",
+          description: "",
+          targetCwd: "/repo",
+          executionCwd: "/work",
+          status: "pending",
+          reviewCycles: 0,
+        });
+      });
+    }
+    return propose(turn, prompt);
+  };
+  const stop = new AbortController();
+  w.deps.ask = (id) => {
+    w.asked.push(id);
+    stop.abort();
+  };
+  await w.start({ signal: stop.signal }).catch(() => undefined);
+  expect(w.asked).toEqual([]);
+  expect(w.flow("L1").phase).toBe("passed");
+  expect(w.flow("L4").phase).toBe("passed");
+  expect(w.board.final?.status).toBe("passed");
 });
