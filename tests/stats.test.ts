@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
-import { defaultExec } from "../server/continuous-extras";
+import { type ExecFn, defaultExec } from "../server/continuous-extras";
 import { newFlow } from "../server/flows/runner";
 import { type FlowStat, flowStats, measureFlow, modelStats, unmeasuredFlows } from "../server/model-stats";
 import type { AdeRun, ModelStatRow } from "../shared/contracts";
@@ -349,6 +349,35 @@ function plantLines(je: JobEngine, id: string, commits: { cwd: string; sha: stri
   });
 }
 
+type EngineInternals = {
+  measureFlows(runId: string, report: (message: string) => void): Promise<void>;
+  dependencies: { wakeDependencyWaiters(runId: string): void };
+};
+
+/**
+ * Holds the first `git show` (the count) until the test opens the gate, and says when that count has started.
+ * With `fails`, the count then fails, as git does for a commit it cannot read.
+ */
+function holdShow(fails: boolean): { exec: ExecFn; shown: Promise<void>; release: () => void } {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = () => resolve();
+  });
+  let markShown: () => void = () => {};
+  const shown = new Promise<void>((resolve) => {
+    markShown = () => resolve();
+  });
+  const exec: ExecFn = async (cmd, args, opts) => {
+    if (args.includes("show")) {
+      markShown();
+      await gate;
+      if (fails) throw new Error("fatal: bad object");
+    }
+    return defaultExec(cmd, args, opts);
+  };
+  return { exec, shown, release };
+}
+
 describe("the engine counts lines of finished jobs", () => {
   it("writes the counts of a job that ends failed, when the final tests fail", async () => {
     const repo = await mkdtemp(path.join(tmpdir(), "ade-stats-"));
@@ -409,21 +438,53 @@ describe("the engine counts lines of finished jobs", () => {
     }
   });
 
-  it("writes no counts once the plugin has stopped", async () => {
-    const je = await jobEngine();
+  it.each(["start", "onRunFinished"] as const)("writes no counts and no log once the plugin stops while counting (%s)", async (lane) => {
+    const repo = await mkdtemp(path.join(tmpdir(), "ade-stats-"));
+    const sha = await gitRepo(repo, { "src/a.ts": "1\n2\n", "tests/a.test.ts": "1\n2\n3\n" });
+    const hold = holdShow(lane === "onRunFinished");
+    let id = "";
+    let plant = () => {};
+    const je = await jobEngine({
+      exec: hold.exec,
+      onCommand: ([program]) => {
+        if (lane === "onRunFinished" && program === "final-tests") plant();
+        return undefined;
+      },
+    });
+    plant = () => plantLines(je, id, [{ cwd: repo, sha }]);
+    const internals = je.engine as unknown as EngineInternals;
+    const counting = vi.spyOn(internals, "measureFlows");
+    const wakes = vi.spyOn(internals.dependencies, "wakeDependencyWaiters");
     try {
-      const id = await je.start();
-      await je.settled(id);
-      await je.waitFor(id, (r) => Boolean(r.deliverySettledAt), "the delivery of the ended job");
-      const repo = path.join(je.dir, "repo");
-      const sha = await gitRepo(repo, { "src/a.ts": "1\n2\n", "tests/a.test.ts": "1\n2\n3\n" });
-      plantLines(je, id, [{ cwd: repo, sha }]);
-      await je.engine.start();
-      je.engine.dispose();
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(je.store.get(id)!.flows!.flows[0]!.measure).toBeUndefined();
+      id = await je.start();
+      if (lane === "start") {
+        await je.settled(id);
+        await je.waitFor(id, (r) => Boolean(r.deliverySettledAt), "the delivery of the ended job");
+        plantLines(je, id, [{ cwd: repo, sha }]);
+        const logs = je.store.get(id)!.logs;
+        await je.engine.start();
+        await hold.shown;
+        je.engine.dispose();
+        hold.release();
+        await counting.mock.results.at(-1)!.value;
+        const run = je.store.get(id)!;
+        expect(run.flows!.flows[0]!.measure).toBeUndefined();
+        expect(run.logs).toEqual(logs);
+      } else {
+        await hold.shown;
+        const logs = je.store.get(id)!.logs;
+        je.engine.dispose();
+        hold.release();
+        await waitUntil(() => (wakes.mock.calls.length > 0 ? true : null), "the end of the job");
+        const run = je.store.get(id)!;
+        expect(run.flows!.flows[0]!.measure).toBeUndefined();
+        expect(run.deliverySettledAt).toBeUndefined();
+        expect(run.logs).toEqual(logs);
+      }
     } finally {
+      hold.release();
       await je.close();
+      await rm(repo, { recursive: true, force: true });
     }
   });
 

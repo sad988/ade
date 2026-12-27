@@ -743,7 +743,8 @@ export class AdeDebateEngine {
     await this.measureFlows(runId, (message) => this.store.appendLog(runId, "warn", message)).catch((err) =>
       console.error(`[ADE] Line count failed for ${runId}:`, err),
     );
-    if (run.status === "completed") {
+    // A plugin that stops while the lines are counted leaves the delivery to the next start().
+    if (run.status === "completed" && !this.disposing) {
       await this.delivery.settleDelivery(runId).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.store.appendLog(runId, "warn", `Delivery settle failed: ${msg}`);
@@ -790,17 +791,18 @@ export class AdeDebateEngine {
    */
   private async measureFlows(runId: string, report: (message: string) => void): Promise<void> {
     const run = this.store.get(runId);
-    if (!run || !TERMINAL_RUN_STATUSES.has(run.status) || this.disposing) return;
+    if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return;
     const counted = new Map<string, { lines: { codeLines: number; testLines: number }; commits: string }>();
     for (const flow of unmeasuredFlows(run)) {
       const lines = await measureFlow(flow, this.exec);
+      if (this.disposing) return;
       if (lines) counted.set(flow.id, { lines, commits: JSON.stringify(flow.commits) });
       else report(`Không đo được dòng của luồng ${flow.id}: git không đọc được hết commit.`);
     }
-    if (counted.size === 0 || this.disposing) return;
+    if (counted.size === 0) return;
     const at = new Date().toISOString();
     this.store.mutate(runId, (r) => {
-      if (this.disposing || !TERMINAL_RUN_STATUSES.has(r.status)) return;
+      if (!TERMINAL_RUN_STATUSES.has(r.status)) return;
       for (const flow of r.flows?.flows ?? []) {
         const done = counted.get(flow.id);
         if (done && !flow.measure && JSON.stringify(flow.commits) === done.commits) flow.measure = { at, ...done.lines };
