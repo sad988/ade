@@ -2,6 +2,7 @@
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
 import type { FlowBoard, FlowState } from "../../shared/flows";
 import type { FormalPropertyState } from "../../shared/formal";
+import { PAYOFF } from "../payoff";
 import { capSpecMarkdown } from "./text";
 import { dependencies, isLocked, type Plans } from "./schedule";
 
@@ -223,6 +224,43 @@ function flowContext(input: FlowPromptInput): string {
   );
 }
 
+const signed = (value: number): string => `${value > 0 ? "+" : ""}${value}`;
+
+/** What a role is told about the score of its flow. The numbers come from PAYOFF; ADE computes the score from its record. */
+export function scoreSection(role: "proposer" | "critic" | "coder", formal: boolean): string {
+  const record = "ADE works out this score from what it records, not from what you report. The score does not decide pass or fail; the tests do.";
+  const contractPass = `Contract tests pass: ${signed(PAYOFF.contractPass)}.`;
+  const sendBack = `Each send-back of the flow into the debate: ${signed(PAYOFF.perReturn)}. A change the person asks for does not count.`;
+  const finalPass = `The final tests and quality gates of the job pass: ${signed(PAYOFF.finalPass)}.`;
+  const formalTested = `Every formal property tested (property or differential test): ${signed(PAYOFF.formalTested)}, once.`;
+  const items = {
+    proposer: [
+      contractPass,
+      sendBack,
+      `Each bug fixed with a test that keeps it from coming back: ${signed(PAYOFF.guardedBug)}, at most ${PAYOFF.guardedBugCap} in all.`,
+      `Each bug fixed without a test of its own: ${signed(PAYOFF.unguardedBug)}.`,
+      ...(formal ? [formalTested] : []),
+      finalPass,
+    ],
+    critic: [
+      sendBack,
+      "You have no points of your own. ADE records, for the person to see and not scored: whether you agreed without naming evidence, whether a blocking concern changed the contract, and whether each reopen was right.",
+      "Still block a contract that is wrong: a send-back never justifies letting it pass.",
+    ],
+    coder: [
+      contractPass,
+      `${sendBack} A contract problem sends the flow back as well.`,
+      `Each changed file that no flow owns: ${signed(PAYOFF.strayFile)}.`,
+      `Each existing test you weaken (assertions or cases lost, or skipped): ${signed(PAYOFF.weakenedTest)}.`,
+      ...(formal ? [formalTested] : []),
+      finalPass,
+      "Still report a contract problem or needFiles when you need one; never hide it to keep the score.",
+      "A stray file or a weakened test makes ADE ask the person even when the tests pass.",
+    ],
+  };
+  return section("How this flow is scored", list([record, ...items[role]]));
+}
+
 const CONTRACT_EXAMPLE = {
   answer: "Only a level-2 approver may ...",
   cause: "Fixes only: why it goes wrong today",
@@ -257,6 +295,7 @@ export function draftPrompt(input: FlowPromptInput & { formal: boolean }): strin
   return join(
     "You answer one small question of a job and write it down as a contract. A Critic checks it, then it is locked, coded and tested.",
     flowContext(input),
+    scoreSection("proposer", formal),
     evidenceSection(flow),
     bugsSection(flow),
     flow.contract && (flow.evidence || flow.concerns.length > 0) ? section("The contract so far", contractText(flow)) : "",
@@ -298,6 +337,7 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
   return join(
     fresh ? "You are the Critic of one small flow of a job. You check its contract against the documents and the real code." : "The Proposer sends a new version.",
     fresh ? flowContext(input) : join(directionsFor(input.run, flow.id), section("Contracts already locked", otherContracts(input))),
+    fresh && scoreSection("critic", formal),
     fresh ? section("Why this flow is back in the debate", flow.evidence?.slice(0, MAX_EVIDENCE)) : "",
     bugsSection(flow),
     section("Contract to check", contractText(flow)),
@@ -375,6 +415,7 @@ export function codePrompt(input: CodePromptInput): string {
   return join(
     "You code one small flow of a job. Its contract is agreed and locked.",
     flowContext(input),
+    scoreSection("coder", properties.length > 0),
     section("Contract", contractText(flow)),
     section("Files you may change, relative to the target directory", list(files)),
     properties.length > 0 &&
