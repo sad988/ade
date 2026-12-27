@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readRed } from "../server/flows/early/red";
+import { readRed } from "../server/flows/workspace/red";
 
 const SELECTED = ["tests/red.test.ts#compares"];
 const ESC = "\u001b[31m";

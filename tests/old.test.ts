@@ -8,7 +8,7 @@ import type { FlowBug, FlowContract } from "../shared/flows";
 import { checkTests } from "../server/flows/checks";
 import { sendBack } from "../server/flows/context";
 import { createContext } from "../server/flows/runner";
-import { redLogOf } from "../server/flows/early/old-code";
+import { redLogOf } from "../server/flows/old-code";
 import { baselineOf } from "../server/flows/workspace/judge";
 import { testDigestOf, testFilesOf } from "../server/flows/workspace/old-tree";
 import { testReviewReply } from "./support/fake-job";
@@ -186,8 +186,7 @@ describe("the code before a fix", () => {
     answer(committed.w, "red", false);
     await checkTests(committed.ctx, "L1");
     expect(committed.flow.bugs[0]!.oldCode).toBeUndefined();
-    expect(committed.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown" });
-    expect(committed.flow.bugs[0]!.oldRun?.reason).toContain("không có bản code cũ");
+    expect(committed.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown", reason: expect.stringContaining("không có bản code cũ") });
   });
 
   test("a cause keeps the code it was given when HEAD has moved since", async () => {
@@ -257,17 +256,15 @@ describe("the code before a fix", () => {
     noTree.w.deps.oldTree = async () => ({ reason: "commit có submodule" });
     answer(noTree.w, "red", false);
     await checkTests(noTree.ctx, "L1");
-    expect(noTree.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown" });
-    expect(noTree.flow.bugs[0]!.oldRun?.reason).toContain("commit có submodule");
-    expect(noTree.flow.bugs[0]!.oldRun?.reason).not.toContain("lượt test sớm");
+    expect(noTree.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown", reason: expect.stringContaining("commit có submodule") });
+    expect(noTree.flow.bugs[0]!.oldRun).not.toMatchObject({ reason: expect.stringContaining("lượt test sớm") });
 
     const build = await setup();
     answer(build.w, "red", false);
     const run = build.w.command.run;
     build.w.command.run = (argv) => (argv[0] === "tsc" ? bad("error TS2305: no such export") : run(argv));
     await checkTests(build.ctx, "L1");
-    expect(build.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown" });
-    expect(build.flow.bugs[0]!.oldRun?.reason).toContain("build lỗi trên code cũ");
+    expect(build.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown", reason: expect.stringContaining("build lỗi trên code cũ") });
     expect(runs(build.w)).toBe(0);
     expect(build.removed).toEqual([HEAD]);
   });
@@ -355,8 +352,7 @@ describe("the code before a fix", () => {
     const base = w.command.run;
     w.command.run = (argv) => (argv[0] === "git" && argv[1] === "apply" ? bad("patch does not apply") : base(argv));
     await checkTests(ctx, "L1");
-    expect(flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown" });
-    expect(flow.bugs[0]!.oldRun?.reason).toContain("không áp được");
+    expect(flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown", reason: expect.stringContaining("không áp được") });
     expect(runs(w)).toBe(0);
     expect(removed).toEqual([HEAD]);
   });
@@ -370,8 +366,7 @@ describe("the code before a fix", () => {
       return base(argv);
     };
     await checkTests(ctx, "L1");
-    expect(flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown" });
-    expect(flow.bugs[0]!.oldRun?.reason).toContain("spawn failed");
+    expect(flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown", reason: expect.stringContaining("spawn failed") });
     expect(removed).toEqual([HEAD]);
   });
 
@@ -451,5 +446,20 @@ describe("the code before a fix", () => {
     await checkTests(ctx, "L1");
     expect(seen).toEqual([true, true]);
     expect(runs(w)).toBe(2);
+  });
+});
+
+describe("R7: old-code.ts does not import checks.ts or early/", () => {
+  test("every import path of server/flows/old-code.ts is read, and none is ./checks or ./early", () => {
+    const source = readFileSync(new URL("../server/flows/old-code.ts", import.meta.url), "utf8");
+    const paths = [
+      ...source.matchAll(/\bfrom\s+["']([^"']+)["']/g),
+      ...source.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g),
+      ...source.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
+    ].map((match) => match[1]!);
+    // Guard: the file was really read, so an empty list cannot pass.
+    expect(paths).toContain("./context");
+    expect(paths.length).toBeGreaterThan(0);
+    expect(paths.filter((item) => item === "./checks" || item.startsWith("./early"))).toEqual([]);
   });
 });

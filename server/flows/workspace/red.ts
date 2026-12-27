@@ -1,6 +1,6 @@
 /** Reads a test run against the old code: red only when the test named by the bug failed on a wrong comparison, not on missing code (REQ-1, L2). */
-import type { CommandResult } from "../workspace/command";
-import { ANSI, linesNaming } from "../workspace/judge";
+import type { CommandResult } from "./command";
+import { ANSI, linesNaming } from "./judge";
 
 export type RedReading = { result: "red" | "green" } | { result: "unknown"; reason: string };
 

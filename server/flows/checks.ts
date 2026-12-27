@@ -14,7 +14,7 @@ import {
   update,
   withoutCheckpoints,
 } from "./context";
-import { judgeOldCode, type OldCheck, redLogOf } from "./early/old-code";
+import { judgeOldCode, type OldCheck, redLogOf } from "./old-code";
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";

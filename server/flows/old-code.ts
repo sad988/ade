@@ -1,12 +1,12 @@
 /** Runs the tests of each bug on the code before its fix: red when the test catches the bug, green when it does not (REQ-1, L3). */
 import path from "node:path";
-import type { FlowBug, FlowCheckGroup, FlowCheckStep, FlowState } from "../../../shared/flows";
-import { flowOf, headOf, type FlowContext } from "../context";
-import type { CommandResult } from "../workspace/command";
-import type { EarlyWorktree } from "../workspace/early-worktree";
-import { excerpt, newErrors, testsOf } from "../workspace/judge";
-import { fileDigest, keyOf, syncTests, type TestFiles, testDigestOf, testFilesOf } from "../workspace/old-tree";
-import { readRed } from "./red";
+import type { FlowBug, FlowCheckGroup, FlowCheckStep, FlowState } from "../../shared/flows";
+import { flowOf, headOf, type FlowContext } from "./context";
+import type { CommandResult } from "./workspace/command";
+import type { EarlyWorktree } from "./workspace/early-worktree";
+import { excerpt, newErrors, testsOf } from "./workspace/judge";
+import { fileDigest, keyOf, syncTests, type TestFiles, testDigestOf, testFilesOf } from "./workspace/old-tree";
+import { readRed } from "./workspace/red";
 
 export type OldRun = NonNullable<FlowBug["oldRun"]>;
 export type RedLog = NonNullable<FlowBug["redLog"]>;
