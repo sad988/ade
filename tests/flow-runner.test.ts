@@ -162,6 +162,48 @@ function failing(w: ReturnType<typeof world>, id: string, times: number, output 
   };
 }
 
+/** What the Critic weighs in a draft of L1; wording and the order of files, tests and covers weigh nothing. */
+type Surface = "base" | "files" | "tests" | "rules";
+interface Draft {
+  surface: Surface;
+  wording?: boolean;
+  reordered?: boolean;
+}
+const DRAFTS: Draft[] = (["base", "files", "tests", "rules"] as const).flatMap((surface) =>
+  [false, true].flatMap((wording) => [false, true].map((reordered) => ({ surface, wording, reordered }))),
+);
+const BLOCKED_CHANGES: Array<{ change: string; second: Draft; productive: number }> = [
+  { change: "identical", second: { surface: "base" }, productive: 0 },
+  { change: "only the wording", second: { surface: "base", wording: true }, productive: 0 },
+  { change: "only the order of files, tests and covers", second: { surface: "base", reordered: true }, productive: 0 },
+  { change: "a rule", second: { surface: "rules" }, productive: 1 },
+  { change: "only the tests", second: { surface: "tests" }, productive: 1 },
+  { change: "only the files", second: { surface: "files" }, productive: 1 },
+];
+
+function contractOf({ surface, wording = false, reordered = false }: Draft) {
+  const files = surface === "files" ? ["src/L1.ts", "src/L1.extra.ts"] : ["src/L1.ts", "src/L1.helper.ts"];
+  const tests =
+    surface === "tests"
+      ? [
+          { selector: "tests/L1.test.ts", covers: ["R1"] },
+          { selector: "tests/L1.more.test.ts", covers: ["R2"] },
+        ]
+      : [{ selector: "tests/L1.test.ts", covers: ["R1", "R2"] }];
+  return {
+    answer: wording ? "answer L1, reworded" : "answer L1",
+    rules: [
+      { id: "R1", text: surface === "rules" ? "rule, now pinned" : "rule" },
+      { id: "R2", text: "second rule" },
+    ],
+    files: reordered ? [...files].reverse() : files,
+    tests: reordered ? tests.map(({ selector, covers }) => ({ selector, covers: [...covers].reverse() })).reverse() : tests,
+  };
+}
+
+const blocking = block("ade_contract_review", { summary: "R1 is not covered", concerns: [{ text: "rule unchecked" }] });
+const agreeing = block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
+
 describe("a job of flows", () => {
   it("debates, codes, tests together and finishes with the final tests", async () => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
@@ -229,61 +271,72 @@ describe("a job of flows", () => {
     expect(w.flow("L1").consensusStrikes).toBe(0);
   });
 
-  it("counts a blocking finding and whether it changed the contract", async () => {
+  it.each(BLOCKED_CHANGES)("scores a blocking finding by whether the next draft changes the contract: $change", async ({ second, productive }) => {
     const w = world([{ id: "L1" }]);
     let reviews = 0;
-    w.reply.critic = ({ flowId }) =>
-      block(
-        "ade_contract_review",
-        flowId === "L1" && ++reviews === 1
-          ? { summary: "R1 is not covered", concerns: [{ text: "rule unchecked" }] }
-          : { summary: "R1 is covered by its test", concerns: [] },
-      );
-    await w.start();
-    // The proposer redrafts the same contract, so the finding changed nothing.
-    expect(w.flow("L1")).toMatchObject({ blockingFindings: 1, productiveFindings: 0, phase: "passed" });
-  });
-
-  it("counts a blocking finding as productive when the contract changes", async () => {
-    const w = world([{ id: "L1" }]);
-    let reviews = 0;
-    let drafts = 0;
-    w.reply.critic = ({ flowId }) =>
-      block(
-        "ade_contract_review",
-        flowId === "L1" && ++reviews === 1
-          ? { summary: "R1 is not covered", concerns: [{ text: "rule unchecked" }] }
-          : { summary: "R1 is covered by its test", concerns: [] },
-      );
+    w.reply.critic = ({ flowId }) => (flowId === "L1" && ++reviews === 1 ? blocking : agreeing);
+    const drafts = [contractOf({ surface: "base" }), contractOf(second)];
     const propose = w.reply.proposer!;
-    w.reply.proposer = (turn, prompt) => {
-      if (turn.flowId === "L1" && ++drafts === 2) {
-        return block("ade_contract", {
-          answer: "answer L1",
-          rules: [{ id: "R1", text: "rule, now pinned" }],
-          files: ["src/L1.ts"],
-          tests: [{ selector: "tests/L1.test.ts", covers: ["R1"] }],
-        });
-      }
-      return propose(turn, prompt);
-    };
+    let l1Drafts = 0;
+    w.reply.proposer = (turn, prompt) => (turn.flowId === "L1" ? block("ade_contract", drafts[l1Drafts++]!) : propose(turn, prompt));
     await w.start();
-    expect(w.flow("L1")).toMatchObject({ blockingFindings: 1, productiveFindings: 1, phase: "passed" });
+    expect(w.flow("L1")).toMatchObject({ blockingFindings: 1, productiveFindings: productive, phase: "passed" });
   });
 
-  it("judges a reopen claim by whether the other contract changed", async () => {
+  it("counts every productive round of a contract that goes back and forth", async () => {
+    // Hard, so that a second blocking finding is still debated rather than put to a person.
+    const w = world([{ id: "L1" }], { board: { flows: [{ ...newFlow("L1", "2026-01-01T00:00:00Z"), difficulty: "hard" }] } });
+    let reviews = 0;
+    w.reply.critic = () => (++reviews <= 2 ? blocking : agreeing);
+    const drafts = [contractOf({ surface: "base" }), contractOf({ surface: "rules" }), contractOf({ surface: "base" })];
+    const propose = w.reply.proposer!;
+    let l1Drafts = 0;
+    w.reply.proposer = (turn, prompt) => (turn.flowId === "L1" ? block("ade_contract", drafts[l1Drafts++]!) : propose(turn, prompt));
+    await w.start();
+    expect(w.flow("L1")).toMatchObject({ blockingFindings: 2, productiveFindings: 2, phase: "passed" });
+  });
+
+  it("scores each blocking finding at most once, and only when the next draft differs from the one criticized", async () => {
+    let state = 20261227;
+    const pick = (n: number) => {
+      state = (state * 16807) % 2147483647;
+      return state % n;
+    };
+    for (let round = 0; round < 40; round++) {
+      const blocks = pick(4);
+      const sequence = Array.from({ length: blocks + 1 }, () => DRAFTS[pick(DRAFTS.length)]!);
+      const w = world([{ id: "L1" }], { board: { flows: [{ ...newFlow("L1", "2026-01-01T00:00:00Z"), difficulty: "hard" }] } });
+      let reviews = 0;
+      w.reply.critic = () => (reviews++ < blocks ? blocking : agreeing);
+      const propose = w.reply.proposer!;
+      const seen: Array<{ productiveFindings: number; pending: boolean }> = [];
+      let drafts = 0;
+      w.reply.proposer = (turn, prompt) => {
+        if (turn.flowId !== "L1") return propose(turn, prompt);
+        const flow = w.flow("L1");
+        seen.push({ productiveFindings: flow.productiveFindings, pending: flow.pendingFindingKey !== undefined });
+        return block("ade_contract", contractOf(sequence[drafts++]!));
+      };
+      await w.start();
+      // Draft i answers a blocking finding on draft i-1; it is productive when the surface the Critic weighs changed.
+      const productiveBefore = (count: number) => sequence.slice(1, count).filter((draft, i) => draft.surface !== sequence[i]!.surface).length;
+      expect(seen).toEqual(Array.from({ length: blocks + 1 }, (_, count) => ({ productiveFindings: productiveBefore(count), pending: count > 0 })));
+      expect(w.flow("L1")).toMatchObject({ blockingFindings: blocks, productiveFindings: productiveBefore(blocks + 1), phase: "passed" });
+      expect(w.flow("L1").pendingFindingKey).toBeUndefined();
+    }
+  });
+
+  it.each([
+    { change: "a rule", relock: { rules: [{ id: "R1", text: "rule, now aligned" }], files: ["src/L1.ts"] }, hits: 1, misses: 0 },
+    { change: "only its files", relock: { rules: [{ id: "R1", text: "rule" }], files: ["src/L1.extra.ts"] }, hits: 0, misses: 1 },
+  ])("judges a reopen claim by whether the other contract changed: $change", async ({ relock, hits, misses }) => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
     let reopened = false;
     let l1Drafts = 0;
     const propose = w.reply.proposer!;
     w.reply.proposer = (turn, prompt) => {
       if (turn.flowId === "L1" && ++l1Drafts === 2) {
-        return block("ade_contract", {
-          answer: "answer L1",
-          rules: [{ id: "R1", text: "rule, now aligned" }],
-          files: ["src/L1.ts"],
-          tests: [{ selector: "tests/L1.test.ts", covers: ["R1"] }],
-        });
+        return block("ade_contract", { answer: "answer L1", ...relock, tests: [{ selector: "tests/L1.test.ts", covers: ["R1"] }] });
       }
       return propose(turn, prompt);
     };
@@ -294,7 +347,7 @@ describe("a job of flows", () => {
       return block("ade_contract_review", { concerns: [], reopen: [{ id: "L1", reason: "other status code" }] });
     };
     await w.start();
-    expect(w.flow("L2")).toMatchObject({ reopenHits: 1, reopenMisses: 0 });
+    expect(w.flow("L2")).toMatchObject({ reopenHits: hits, reopenMisses: misses });
     expect(w.flow("L1").version).toBe(2);
     expect(w.board.final?.status).toBe("passed");
   });

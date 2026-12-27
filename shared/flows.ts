@@ -133,9 +133,20 @@ export type Directive = z.infer<typeof DirectiveSchema>;
 
 export const FlowEventSchema = z.object({ at: z.string(), text: z.string() });
 
-/** What identifies a contract for "did the criticism change anything": its rules and surface, not its prose. */
+/** What identifies a locked contract for reopen checks and retests: its rules and surface, not its prose, files or tests. */
 export const contractKey = (contract: Pick<FlowContract, "inputs" | "outputs" | "errors" | "rules">): string =>
   JSON.stringify({ inputs: contract.inputs, outputs: contract.outputs, errors: contract.errors, rules: contract.rules });
+
+/**
+ * What a criticism changed: contractKey plus files and tests, in any order. Not part of it: the statements of formal properties and
+ * untestedBugs, so a criticism that only rewrites those scores as unproductive.
+ */
+export const findingKey = (contract: Pick<FlowContract, "inputs" | "outputs" | "errors" | "rules" | "files" | "tests">): string =>
+  JSON.stringify({
+    contract: contractKey(contract),
+    files: [...contract.files].sort(),
+    tests: contract.tests.map(({ selector, covers }) => JSON.stringify({ selector, covers: [...covers].sort() })).sort(),
+  });
 
 /** Something that went wrong in the code of a flow. A test of the contract covers it, so it cannot come back unnoticed. */
 export const FlowBugSchema = z.object({
@@ -222,9 +233,9 @@ export const FlowStateSchema = z.object({
   weakenedTests: z.array(z.string()).default([]),
   /** Reviews of this flow that raised blocking concerns. */
   blockingFindings: z.number().int().nonnegative().default(0),
-  /** Of those, rounds after which the contract actually changed. */
+  /** Of those, rounds whose next draft changed the contract (see findingKey). */
   productiveFindings: z.number().int().nonnegative().default(0),
-  /** The contract key last criticized; compared with the locked one to score the finding. */
+  /** The findingKey of the contract last criticized; the next draft is compared with it to score the finding. */
   pendingFindingKey: z.string().optional(),
   /** Locked contracts this flow's Critic claimed contradict its own, checked when they relock. */
   reopenChecks: z.array(z.object({ target: z.string(), key: z.string() })).default([]),
