@@ -18,6 +18,7 @@ import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./judge";
 import { assignPrompt, setupPrompt } from "./prompts";
+import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
 import { allDependents, ownerOf } from "./schedule";
 
@@ -156,7 +157,7 @@ async function pass(ctx: FlowContext, id: string): Promise<void> {
   update(
     ctx,
     id,
-    (f) => {
+    (f, run) => {
       f.bugs = bugs;
       f.phase = "passed";
       f.holdsFiles = false;
@@ -168,6 +169,7 @@ async function pass(ctx: FlowContext, id: string): Promise<void> {
         property.conformance = "property_tested";
         property.conformanceEvidence = tests.map(({ selector }) => selector);
       }
+      f.score = flowPayoffNow(f, run.flows, ctx.deps.now());
     },
     `Test contract đạt${commits.length > 0 ? `, commit ${commits.map(({ sha }) => sha.slice(0, 7)).join(", ")}` : ""}${kept.length > 0 ? `, giữ test cho ${kept.join(", ")}` : ""}. Đợi test cuối.`,
   );
@@ -341,6 +343,8 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
   if (failures.length === 0) {
     ctx.deps.mutate((r) => {
       r.flows!.final!.status = "passed";
+      const at = ctx.deps.now();
+      for (const flow of r.flows!.flows) flow.score = flowPayoffNow(flow, r.flows, at);
     });
     ctx.deps.log("info", "Test cuối đạt hết.");
     return;

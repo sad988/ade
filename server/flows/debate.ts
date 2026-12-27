@@ -1,14 +1,14 @@
 /** The debates: how the job is cut into flows, and the contract of each flow. */
 import path from "node:path";
 import type { AdeRun } from "../../shared/contracts";
-import { DEBATE_ROUNDS, type FlowState } from "../../shared/flows";
+import { contractKey, DEBATE_ROUNDS, type FlowState } from "../../shared/flows";
 import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
-import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
+import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewEvidencePrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
 import { isFirstDraft, noteFirstBug } from "./judge";
 import { disagreementQuestion } from "./questions";
-import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan } from "./replies";
+import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan, vacuousAgreement } from "./replies";
 import { allDependents, isLocked } from "./schedule";
 
 // ---------------------------------------------------------------------------
@@ -124,7 +124,8 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
 export async function review(ctx: FlowContext, id: string): Promise<void> {
   const input = await promptInput(ctx, id);
   const { flow } = input;
-  const reply = await askAgent(
+  const read = (raw: string, last: boolean) => parseContractReview(raw, { last });
+  let reply = await askAgent(
     ctx,
     {
       role: "critic",
@@ -132,12 +133,33 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
       label: `${roundLabel(flow)} · Phản biện`,
       prompt: (fresh) => reviewPrompt({ ...input, formal: ctx.formal, fresh: fresh || flow.round === 1 }),
     },
-    (raw, last) => parseContractReview(raw, { last }),
+    read,
   );
+  // Consensus without evidence gets one chance to name what was checked; the contract tests still decide.
+  if (vacuousAgreement(reply, flowOf(ctx, id).contract)) {
+    ctx.deps.log("warn", `${id}: phản biện đồng ý nhưng không nêu rule, test hay file nào — yêu cầu nêu bằng chứng.`);
+    const again = await askAgent(
+      ctx,
+      { role: "critic", flowId: id, label: `${roundLabel(flow)} · Phản biện`, prompt: () => reviewEvidencePrompt(flowOf(ctx, id)) },
+      read,
+    );
+    if (vacuousAgreement(again, flowOf(ctx, id).contract)) {
+      update(ctx, id, (f) => {
+        f.consensusStrikes += 1;
+      }, "Phản biện vẫn không nêu bằng chứng; test contract sẽ quyết định.");
+    }
+    reply = again;
+  }
   if (reply.question) return askPerson(ctx, id, reply.question);
 
   const blocking = [...reply.blocking];
   const recalled: string[] = [];
+  if (blocking.length > 0) {
+    update(ctx, id, (f) => {
+      f.blockingFindings += 1;
+      if (f.contract) f.pendingFindingKey = contractKey(f.contract);
+    });
+  }
   for (const { id: other, reason } of reply.reopen) {
     const target = boardOf(ctx).flows.find((candidate) => candidate.id === other && candidate.id !== id);
     // A flow that builds on this one cannot be waited for; this one has to give way.
@@ -146,6 +168,9 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
       continue;
     }
     recalled.push(other);
+    update(ctx, id, (f) => {
+      f.reopenChecks.push({ target: other, key: target.lockedKey ?? "" });
+    });
     update(ctx, other, (f) => {
       const clash = `Contract này trái với ${id}: ${reason}`;
       f.recall = f.directed ? `${f.recall}\n\n${clash}` : clash;

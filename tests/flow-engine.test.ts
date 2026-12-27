@@ -72,7 +72,7 @@ describe("a job with flows", () => {
         await new Promise((resolve) => setImmediate(resolve));
         working -= 1;
         if (step === "split") return flowsReply(appDir, flows(8), { parallel });
-        return step === "review" ? block("ade_contract_review", { summary: "fine", concerns: [] }) : undefined;
+        return step === "review" ? block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] }) : undefined;
       },
     });
     const done = await job.settled(await job.start());

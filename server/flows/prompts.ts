@@ -318,6 +318,21 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
   );
 }
 
+/** Sent once when the Critic agreed without naming anything it checked. */
+export function reviewEvidencePrompt(flow: FlowState): string {
+  return join(
+    `You are the Critic of flow ${flow.id}. Your last review agreed with the contract but named nothing you actually checked. An agreement without anchors is not a review.`,
+    section("Contract to check", contractText(flow)),
+    "Check it against the documents and the real code, then reply with the same `<ade_contract_review>` block: either raise `blocking` concerns, or name in `summary` or `minor` the concrete things you verified — rule ids (R1…), test selectors, file paths.",
+    `Reply with exactly one block:\n${json("ade_contract_review", {
+      summary: "What you checked, naming rule ids, test selectors or files",
+      concerns: [{ severity: "blocking", text: "..." }],
+      reopen: [],
+      businessQuestion: null,
+    })}`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Code
 // ---------------------------------------------------------------------------

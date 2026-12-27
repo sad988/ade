@@ -197,6 +197,48 @@ export function unownedFiles(diffFiles: readonly string[], tasks: readonly FileO
   return [...paths].filter((path) => !tasks.some((task) => ownsPath(task, path)));
 }
 
+/**
+ * Selectors of files git already tracked that these `git status --short` lines show as changed.
+ * A new test ("??" or staged "A") is the flow's own work; a modified one may be weakened to pass.
+ */
+export function modifiedSelectors(statusLines: readonly string[], selectors: readonly string[]): string[] {
+  return selectors.filter((selector) =>
+    statusLines.some((line) => {
+      const xy = line.trim().slice(0, 2);
+      if (xy.includes("?") || xy.trim() === "A" || !/[MDRTC]/.test(xy)) return false;
+      return statusPaths(line).some((path) => path === selector || path.endsWith(`/${selector}`));
+    }),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Weakening a test that already existed
+// ---------------------------------------------------------------------------
+
+/** An assertion in the common JS/Python test spellings; `-`/`+` lines only, never context. */
+const ASSERTION =
+  /expect\s*\(|\bassert\w*\s*\(|\.(toBe|toEqual|toStrictEqual|toThrow\w*|toMatch\w*|toContain|toHaveBeen\w*|toBeTruthy|toBeFalsy|toBeNull|toBeUndefined|toBeGreaterThan\w*|toBeLessThan\w*|toHaveLength|toMatchObject|toBeCloseTo|toInclude|toContainEqual)\s*\(/;
+const TEST_CASE = /\b(?:it|test|describe|suite)\s*\(\s*['"`]/;
+
+/**
+ * Net loss of assertions and test cases in a unified diff: how many more `-` lines carry them
+ * than `+` lines do. Positive means the edit removed checks; zero or less means it kept or added.
+ * A rewrite that moves or rewords assertions nets out, while deleting a case or loosening an
+ * expectation shows up. Filler assertions can still fool it — the count is a signal, not proof.
+ */
+export function weakeningLoss(diff: string): { assertions: number; cases: number } {
+  let assertions = 0;
+  let cases = 0;
+  for (const line of diff.split("\n")) {
+    const sign = line.startsWith("---") || line.startsWith("+++") ? 0 : line.startsWith("-") ? -1 : line.startsWith("+") ? 1 : 0;
+    if (sign === 0) continue;
+    const text = line.slice(1);
+    if (ASSERTION.test(text)) assertions -= sign;
+    if (TEST_CASE.test(text)) cases -= sign;
+  }
+  return { assertions: Math.max(0, assertions), cases: Math.max(0, cases) };
+}
+
 /** Exact, unlike `ownsPath`: decides what is committed or put aside. `file` is absolute, `cwd` replaces `targetCwd`. */
 export function ownsFile(owner: FileOwner, cwd: string, file: string): boolean {
   const relative = toSegments(path.relative(cwd, file));

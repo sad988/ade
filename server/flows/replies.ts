@@ -236,6 +236,43 @@ export function parseContract(raw: string, targetCwd: string, options: ContractO
   return { ok: true, value: { contract: contract.data, properties, question } };
 }
 
+const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/g;
+
+/**
+ * An agreement counts as a review only when it names what was checked: a rule id, a bug id, a
+ * test selector or a contract file. Anything vaguer ("looks good") is no evidence at all.
+ */
+export function hasContractAnchor(text: string, contract: FlowContract): boolean {
+  const haystack = text.toLowerCase();
+  const cites = (anchor: string) => {
+    const a = anchor.toLowerCase();
+    if (a.length === 0) return false;
+    // Paths and selectors are cited verbatim; bare ids need word boundaries so "R1" is not "R10".
+    return /[\s/.*?[\]]/.test(a) ? haystack.includes(a) : new RegExp(`\\b${a.replace(REGEX_SPECIAL, "\\$&")}\\b`, "i").test(text);
+  };
+  const paths = (entry: string) => [entry, entry.split(/[*?[]/)[0]!.replace(/\/+$/, "")].filter((part) => part.length > 3);
+  return [
+    ...contract.rules.map(({ id }) => id),
+    ...contract.untestedBugs.map(({ id }) => id),
+    ...contract.tests.flatMap(({ selector }) => [selector, selector.split("/").pop() ?? selector]),
+    ...contract.files.flatMap(paths),
+  ].some(cites);
+}
+
+const reviewText = ({ summary, minor, blocking, reopen }: ContractReview): string =>
+  [summary, ...minor, ...blocking, ...reopen.map(({ reason }) => reason)].join("\n");
+
+/** True when the review agrees yet cites nothing of the contract: consensus without evidence. */
+export function vacuousAgreement(review: ContractReview, contract: FlowContract | undefined): boolean {
+  return (
+    contract !== undefined &&
+    review.blocking.length === 0 &&
+    review.reopen.length === 0 &&
+    !review.question &&
+    !hasContractAnchor(reviewText(review), contract)
+  );
+}
+
 export interface ContractReview {
   summary: string;
   blocking: string[];

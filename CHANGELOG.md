@@ -29,6 +29,37 @@ Settings schema: v14.
 - A check command that hangs (no output, no CPU use) is reported after 5 minutes and stopped after 15. Linux only.
 - Integration tests are an option when a job is created: in the forms, `ade_submit_job`, job files and templates
   (`integrationTests`). Off by default; the result says when they did not run.
+- **Every flow gets a deterministic payoff score.** Once a flow passes its contract tests and again when the final tests
+  pass, ADE records a 0–100 score computed only from recorded facts — no LLM grades anything: bonuses for a clean first
+  pass, guarded bugs and proved properties, penalties for every send-back into the debate, bugs without a test, and files
+  changed outside every contract (detected from the worktree diff after each coding turn). The score never decides
+  pass/fail — the tests do — it shows in the flow's detail and as a run average, so a person sees at a glance which flows
+  converged cleanly and which needed pushing.
+- **A Critic that agrees without evidence is asked once more.** When a flow's review comes back with no blocking concern
+  and no mention of any rule id, bug id, test selector or contract file, ADE sends it back demanding the concrete anchors
+  it checked. A second empty agreement is allowed — the contract tests still decide — but is counted on the flow
+  (`consensusStrikes`) and logged, so rubber-stamping a contract is visible instead of free.
+- **The final gate shows the payoff table and the suspicious edits.** The question ADE asks when the job is done now
+  lists every scored flow with what pulled its score down. After each coding turn ADE also notices when a flow changes
+  a contract test file git already tracked (`testEdits`) — allowed when the contract changes what it checks, but worth
+  a look — and warns in the log and in the gate summary.
+- **A green run with bent rules no longer auto-approves.** Passing every test is necessary but not sufficient: when a
+  flow weakened a pre-existing test or touched files outside every contract, ADE asks the person anyway, says why in
+  the gate question ("điểm luồng cho thấy có luồng bẻ luật"), logs a warning, and shows the payoff table with the flags.
+  A clean green run still completes without asking — the score decides how loudly the system escalates, never whether
+  the tests passed.
+- **Weakening a pre-existing test is now penalized, not just flagged.** When a flow changes a contract test file git
+  already tracked, ADE diffs it against HEAD and counts the assertions and test cases the edit removed beyond what it
+  added. A net loss lands in `weakenedTests`, costs points in the payoff like a stray file, and is called out in the
+  log, the flow facts and the gate summary. An edit that keeps or adds checks — a legitimate contract change — is not
+  punished; the count is a deterministic signal, and filler assertions can still fool it, which is why the flag stays
+  visible for the person either way.
+- **The Critic's findings are judged by what they changed.** Every blocking concern is counted on the flow, and when
+  the contract locks ADE compares it with the version that was criticized: a changed contract makes the finding
+  productive, an identical relock does not. A `reopen` claim is checked the same way — when the other flow relocks,
+  a changed contract proves the Critic right, an unchanged one proves it wrong (`reopenHits`/`reopenMisses`). Both
+  show up next to the flow's facts and in the gate summary, so praise without effect and claims without substance
+  are visible instead of free.
 
 ### Changed
 

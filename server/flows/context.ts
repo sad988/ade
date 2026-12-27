@@ -1,6 +1,6 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import { type FlowBoard, type FlowPhase, type FlowState, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
+import { type FlowBoard, type FlowPhase, type FlowState, contractKey, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
 import type { CommandOptions, CommandResult } from "./workspace/command";
@@ -270,8 +270,7 @@ export function sendBackRecalled(ctx: FlowContext, id: string): Promise<void> {
 /** Locks the contract. Flows that passed with another version of it are tested again. */
 export function lockContract(ctx: FlowContext, id: string): void {
   const { contract, lockedKey, formal } = flowOf(ctx, id);
-  const { inputs, outputs, errors, rules } = contract!;
-  const key = JSON.stringify({ inputs, outputs, errors, rules });
+  const key = contractKey(contract!);
   update(
     ctx,
     id,
@@ -279,9 +278,24 @@ export function lockContract(ctx: FlowContext, id: string): void {
       flow.version += 1;
       flow.lockedKey = key;
       flow.phase = "ready";
+      // A criticism that changed the contract was productive; an identical relock was not.
+      if (flow.pendingFindingKey !== undefined) {
+        if (flow.pendingFindingKey !== key) flow.productiveFindings += 1;
+        delete flow.pendingFindingKey;
+      }
     },
     `Đã khoá contract${formal?.properties.length ? `, AnTT chứng minh ${formal.properties.length} tính chất` : ""}.`,
   );
+  // Reopen claims waiting on this contract are judged by whether it changed.
+  ctx.deps.mutate((run) => {
+    for (const flow of run.flows?.flows ?? []) {
+      const mine = flow.reopenChecks.filter((check) => check.target === id);
+      if (mine.length === 0) continue;
+      flow.reopenChecks = flow.reopenChecks.filter((check) => check.target !== id);
+      flow.reopenHits += mine.filter((check) => check.key !== key).length;
+      flow.reopenMisses += mine.filter((check) => check.key === key).length;
+    }
+  });
   if (lockedKey === undefined || lockedKey === key) return;
   for (const other of dependents(id, boardOf(ctx), plansOf(ctx))) {
     if (other.phase !== "passed") continue;

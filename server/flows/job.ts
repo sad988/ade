@@ -10,8 +10,8 @@ import {
 } from "../../shared/contracts";
 import { bugLine, DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
-import { commitTypeForRun, type ExecFn } from "../continuous-extras";
-import { submodulesOf } from "../by-products";
+import { commitTypeForRun, type ExecFn, isSecretPath } from "../continuous-extras";
+import { isByProduct, submodulesOf } from "../by-products";
 import type { AnttConfig } from "../formal";
 import type { GatePlace } from "../gates/quality-gates";
 import { markDebate } from "../engine/run-timings";
@@ -22,7 +22,7 @@ import { type Checkpoints, gitCheckpoints } from "./workspace/checkpoints";
 import { programExists, runCommand } from "./workspace/command";
 import type { FlowContext, FlowDeps, FlowTurn } from "./context";
 import { splitJob } from "./debate";
-import { type FileOwner, ownedDiff } from "./workspace/files";
+import { type FileOwner, modifiedSelectors, ownedDiff, unownedFiles, weakeningLoss } from "./workspace/files";
 import { mergedFormal, newFormalState, type ProofHost, prove, recheckProofs } from "./proofs";
 import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
@@ -68,6 +68,8 @@ export class FlowJob {
   private readonly agents: JobAgents;
   private readonly places = new Map<string, Promise<Place>>();
   private readonly checkpoints = new Map<string, Checkpoints>();
+  /** Directory of the AnTT models, relative to the worktree; set by `context`. */
+  private modelDir = "formal";
 
   constructor(
     private readonly host: JobHost,
@@ -344,10 +346,11 @@ export class FlowJob {
   private async context(signal: AbortSignal): Promise<FlowContext> {
     const run = this.run();
     const { formalDir } = await this.host.antt(null);
+    this.modelDir = modelDirectory(formalDir);
     return createContext(this.deps(signal), {
       signal,
       formal: run.config.verification?.mode === "antt",
-      formalDir: modelDirectory(formalDir),
+      formalDir: this.modelDir,
       maxAgents: run.flows?.parallel ?? DEFAULT_PARALLEL,
     });
   }
@@ -424,9 +427,48 @@ export class FlowJob {
     const flow = run.flows?.flows.find(({ id }) => id === flowId);
     if (!flow) return;
     const owner: FileOwner = ownerOf(flow, new Map(run.tasksPlan.map((plan) => [plan.id, plan])));
-    const { diffStat, diffFiles } = ownedDiff(await this.host.collectDiff(cwd), owner);
+    const diff = await this.host.collectDiff(cwd);
+    const { diffStat, diffFiles } = ownedDiff(diff, owner);
+    const plans = new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
+    const stray = unownedFiles(diff.diffFiles, (run.flows?.flows ?? []).map((other) => ownerOf(other, plans))).filter(
+      (file) => !isSecretPath(file) && !isByProduct(file, true, this.modelDir),
+    );
+    const edits = modifiedSelectors(diff.diffFiles, flow.contract?.tests.map(({ selector }) => selector) ?? []);
+    // A tracked test that lost assertions is not an edit, it is the referee being bought.
+    const weakened: string[] = [];
+    for (const selector of edits) {
+      try {
+        const { stdout } = await this.host.exec("git", ["diff", "HEAD", "--", selector], { cwd, timeoutMs: 10_000 });
+        const loss = weakeningLoss(stdout);
+        if (loss.assertions > 0 || loss.cases > 0) weakened.push(selector);
+      } catch {
+        // No diff, no verdict: the edit is still recorded as a testEdits flag.
+      }
+    }
     this.mutate((r) => {
       const execution = r.executions.find(({ taskId }) => taskId === flowId);
+      const current = r.flows?.flows.find(({ id }) => id === flowId);
+      if (current && edits.length > 0) {
+        const fresh = edits.filter((selector) => !current.testEdits.includes(selector));
+        if (fresh.length > 0) {
+          current.testEdits = [...current.testEdits, ...fresh];
+          this.log("warn", `${flowId}: sửa ${fresh.length} test có sẵn từ trước job: ${fresh.join(", ")}`);
+        }
+      }
+      if (current && weakened.length > 0) {
+        const fresh = weakened.filter((selector) => !current.weakenedTests.includes(selector));
+        if (fresh.length > 0) {
+          current.weakenedTests = [...current.weakenedTests, ...fresh];
+          this.log("warn", `${flowId}: làm yếu ${fresh.length} test đã có: ${fresh.join(", ")}`);
+        }
+      }
+      if (current && stray.length > 0) {
+        const fresh = stray.filter((file) => !current.strayFiles.includes(file));
+        if (fresh.length > 0) {
+          current.strayFiles = [...current.strayFiles, ...fresh];
+          this.log("warn", `${flowId}: code chạm ${fresh.length} file ngoài mọi contract: ${fresh.slice(0, 5).join(", ")}${fresh.length > 5 ? "…" : ""}`);
+        }
+      }
       if (!execution) return;
       execution.lastExecutorOutput = report;
       execution.diffStat = diffStat || execution.diffStat;
@@ -479,15 +521,33 @@ function integrationNote(run: AdeRun): string {
     : "Test IT không chạy vì job không chọn.";
 }
 
+/** One line of the payoff table: the score and what pulled it down. */
+function payoffLine(flow: FlowState): string {
+  const { score } = flow;
+  if (!score) return `- ${flow.id}: chưa chấm`;
+  const flags = [
+    ...score.parts.filter(({ points }) => points < 0).map(({ text }) => text),
+    ...(flow.consensusStrikes > 0 ? [`phản biện không bằng chứng ×${flow.consensusStrikes}`] : []),
+    ...(flow.testEdits.length > 0 ? [`sửa ${flow.testEdits.length} test có sẵn` + (flow.weakenedTests.length > 0 ? `, làm yếu ${flow.weakenedTests.length}` : "")] : []),
+    ...(flow.blockingFindings > 0 ? [`phản biện ${flow.productiveFindings}/${flow.blockingFindings} đổi contract`] : []),
+    ...(flow.reopenHits + flow.reopenMisses > 0 ? [`reopen ${flow.reopenHits}✓/${flow.reopenMisses}✗`] : []),
+  ];
+  return `- ${flow.id}: ${score.value}/100${flags.length > 0 ? ` (${flags.join(", ")})` : ""}`;
+}
+
 /** The text of the final gate about the flows. */
 export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
   if (!final) return "";
   const bugs = run.flows!.flows.flatMap((flow) => flow.bugs.map((bug) => `- ${flow.id} ${bugLine(bug)}`));
+  const scored = run.flows!.flows.filter((flow) => flow.score);
   const icon = { passed: "✓", failed: "✗", running: "…", pending: "–" } as const;
   return [
     "## Test cuối",
     final.steps.map(({ name, status }) => `- ${icon[status]} ${name}`).join("\n"),
+    scored.length > 0
+      ? `## Điểm luồng\n${scored.map(payoffLine).join("\n")}`
+      : "",
     integrationNote(run),
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
     bugs.length > 0 ? `## Bug đã sửa\n${bugs.join("\n")}` : "",

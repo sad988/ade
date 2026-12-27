@@ -64,7 +64,7 @@ function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?:
         files: jobs.find(({ id }) => id === flowId)?.files ?? [`src/${flowId}.ts`],
         tests: [{ selector: `tests/${flowId}.test.ts`, covers: ["R1", ...board.flows.find(({ id }) => id === flowId)!.bugs.map(({ id }) => id)] }],
       }),
-    critic: () => block("ade_contract_review", { summary: "fine", concerns: [] }),
+    critic: () => block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] }),
     executor: () => "done",
     reviewer: () => block("ade_assign", { flows: [], open: ["nobody"] }),
   };
@@ -198,6 +198,104 @@ describe("a job of flows", () => {
     expect(w.board.batches[0]).toMatchObject({ failedIds: ["L1"] });
     expect(w.events).toContain("vitest tests/L2.test.ts");
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1 });
+    expect(w.board.final?.status).toBe("passed");
+  });
+
+  it("records a deterministic payoff score per flow", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    failing(w, "L1", 1);
+    await w.start();
+    expect(w.flow("L1").score).toMatchObject({ value: 52 });
+    expect(w.flow("L1").score!.parts.map(({ id }) => id)).toEqual(["contract-pass", "returns", "guarded-bugs", "final"]);
+    expect(w.flow("L2").score).toMatchObject({ value: 60 });
+  });
+
+  it("makes a critic that agrees without evidence name what it checked", async () => {
+    const w = world([{ id: "L1" }]);
+    w.reply.critic = () => block("ade_contract_review", { summary: "fine", concerns: [] });
+    await w.start();
+    expect(w.count("critic:L1")).toBe(2);
+    expect(w.flow("L1").consensusStrikes).toBe(1);
+    expect(w.flow("L1").phase).toBe("passed");
+  });
+
+  it("accepts the evidence on the second review without a strike", async () => {
+    const w = world([{ id: "L1" }]);
+    let reviews = 0;
+    w.reply.critic = ({ flowId }) =>
+      block("ade_contract_review", flowId === "L1" && ++reviews === 1 ? { summary: "fine", concerns: [] } : { summary: "R1 covered by tests/L1.test.ts", concerns: [] });
+    await w.start();
+    expect(w.count("critic:L1")).toBe(2);
+    expect(w.flow("L1").consensusStrikes).toBe(0);
+  });
+
+  it("counts a blocking finding and whether it changed the contract", async () => {
+    const w = world([{ id: "L1" }]);
+    let reviews = 0;
+    w.reply.critic = ({ flowId }) =>
+      block(
+        "ade_contract_review",
+        flowId === "L1" && ++reviews === 1
+          ? { summary: "R1 is not covered", concerns: [{ text: "rule unchecked" }] }
+          : { summary: "R1 is covered by its test", concerns: [] },
+      );
+    await w.start();
+    // The proposer redrafts the same contract, so the finding changed nothing.
+    expect(w.flow("L1")).toMatchObject({ blockingFindings: 1, productiveFindings: 0, phase: "passed" });
+  });
+
+  it("counts a blocking finding as productive when the contract changes", async () => {
+    const w = world([{ id: "L1" }]);
+    let reviews = 0;
+    let drafts = 0;
+    w.reply.critic = ({ flowId }) =>
+      block(
+        "ade_contract_review",
+        flowId === "L1" && ++reviews === 1
+          ? { summary: "R1 is not covered", concerns: [{ text: "rule unchecked" }] }
+          : { summary: "R1 is covered by its test", concerns: [] },
+      );
+    const propose = w.reply.proposer!;
+    w.reply.proposer = (turn, prompt) => {
+      if (turn.flowId === "L1" && ++drafts === 2) {
+        return block("ade_contract", {
+          answer: "answer L1",
+          rules: [{ id: "R1", text: "rule, now pinned" }],
+          files: ["src/L1.ts"],
+          tests: [{ selector: "tests/L1.test.ts", covers: ["R1"] }],
+        });
+      }
+      return propose(turn, prompt);
+    };
+    await w.start();
+    expect(w.flow("L1")).toMatchObject({ blockingFindings: 1, productiveFindings: 1, phase: "passed" });
+  });
+
+  it("judges a reopen claim by whether the other contract changed", async () => {
+    const w = world([{ id: "L1" }, { id: "L2" }]);
+    let reopened = false;
+    let l1Drafts = 0;
+    const propose = w.reply.proposer!;
+    w.reply.proposer = (turn, prompt) => {
+      if (turn.flowId === "L1" && ++l1Drafts === 2) {
+        return block("ade_contract", {
+          answer: "answer L1",
+          rules: [{ id: "R1", text: "rule, now aligned" }],
+          files: ["src/L1.ts"],
+          tests: [{ selector: "tests/L1.test.ts", covers: ["R1"] }],
+        });
+      }
+      return propose(turn, prompt);
+    };
+    w.reply.critic = async ({ flowId }) => {
+      if (flowId !== "L2" || reopened) return block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
+      while (w.flow("L1").version === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+      reopened = true;
+      return block("ade_contract_review", { concerns: [], reopen: [{ id: "L1", reason: "other status code" }] });
+    };
+    await w.start();
+    expect(w.flow("L2")).toMatchObject({ reopenHits: 1, reopenMisses: 0 });
+    expect(w.flow("L1").version).toBe(2);
     expect(w.board.final?.status).toBe("passed");
   });
 
@@ -418,7 +516,7 @@ describe("a job of flows", () => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
     let reopened = false;
     w.reply.critic = async ({ flowId }) => {
-      if (flowId !== "L2" || reopened) return block("ade_contract_review", { concerns: [] });
+      if (flowId !== "L2" || reopened) return block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
       while (w.flow("L1").version === 0) await new Promise((resolve) => setTimeout(resolve, 1));
       reopened = true;
       return block("ade_contract_review", { concerns: [], reopen: [{ id: "L1", reason: "other status code" }] });

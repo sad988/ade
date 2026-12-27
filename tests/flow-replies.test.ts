@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type FlowPlan, parseAssignment, parseCodeReport, parseContractReview, parseFlowPlan, type Parsed, replyGist } from "../server/flows/replies";
+import { type FlowPlan, hasContractAnchor, parseAssignment, parseCodeReport, parseContractReview, parseFlowPlan, type Parsed, replyGist, vacuousAgreement } from "../server/flows/replies";
 import type { WorkspaceTargetInput } from "../shared/contracts";
 import { block, contractReply, type FakeFlow, flowsReply, QUESTION } from "./support/fake-job";
 
@@ -129,5 +129,38 @@ describe("answers during the debate, the code and the final tests", () => {
     expect(replyGist(contractReply(["a.ts"]))).toEqual({ summary: "It works like this", agrees: false });
     expect(replyGist(block("ade_contract_review", { summary: "fine", concerns: [] }))).toEqual({ summary: "fine", agrees: true });
     expect(replyGist("Coded\n  it.<ade_code>{}</ade_code>")).toEqual({ summary: "Coded it.", agrees: false });
+  });
+});
+
+describe("hasContractAnchor and vacuousAgreement", () => {
+  const contract = {
+    answer: "a",
+    inputs: [],
+    outputs: [],
+    errors: [],
+    rules: [{ id: "R1", text: "rule" }],
+    files: ["src/a.ts", "src/widgets/"],
+    reuse: [],
+    tests: [{ selector: "tests/a.test.ts", covers: ["R1"] }],
+    untestedBugs: [],
+  };
+  const review = (value: Record<string, unknown>) => {
+    const parsed = parseContractReview(block("ade_contract_review", { summary: "", concerns: [], ...value }));
+    if (!parsed.ok) throw new Error(parsed.problem);
+    return parsed.value;
+  };
+
+  it("accepts citations of rule ids, test selectors and files, rejects vagueness", () => {
+    expect(hasContractAnchor("R1 holds because a.test.ts covers it", contract)).toBe(true);
+    expect(hasContractAnchor("checked src/a.ts and the widgets dir", contract)).toBe(true);
+    expect(hasContractAnchor("looks good, ship it", contract)).toBe(false);
+    expect(hasContractAnchor("R10 is fine", contract)).toBe(false);
+  });
+
+  it("flags only agreements that cite nothing", () => {
+    expect(vacuousAgreement(review({ summary: "fine" }), contract)).toBe(true);
+    expect(vacuousAgreement(review({ summary: "R1 verified against tests/a.test.ts" }), contract)).toBe(false);
+    expect(vacuousAgreement(review({ summary: "fine", concerns: [{ text: "R2 missing" }] }), contract)).toBe(false);
+    expect(vacuousAgreement(review({ summary: "fine" }), undefined)).toBe(false);
   });
 });

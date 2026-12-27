@@ -129,6 +129,14 @@ function FinalTests({ run, theme }: { run: AdeRun; theme: Theme }) {
         ) : (
           <Text style={muted}>{isTerminalRunStatus(run.status) ? "Chưa chạy" : "Bắt đầu khi mọi luồng đạt"}</Text>
         )}
+        {(() => {
+          const scores = board.flows.map(({ score }) => score?.value).filter((value): value is number => value !== undefined);
+          return scores.length > 0 ? (
+            <Text style={muted}>
+              Điểm TB: {Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length)}/100
+            </Text>
+          ) : null;
+        })()}
       </View>
       {final?.open.map((failure) => (
         <Text key={failure} style={{ color: theme.colors.statusDanger, fontSize: sm }}>

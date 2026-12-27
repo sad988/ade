@@ -129,6 +129,14 @@ export function isRunGreen(run: AdeRun): boolean {
   return run.flows.final?.status === "passed";
 }
 
+/**
+ * Green is not the whole story: a flow that weakened a pre-existing test or edited files outside
+ * every contract bent the rules, so the person still decides even when every test passed.
+ */
+export function bentRules(run: AdeRun): boolean {
+  return (run.flows?.flows ?? []).some((flow) => flow.weakenedTests.length > 0 || flow.strayFiles.length > 0);
+}
+
 /** Why the person is asked, and what the three answers do. */
 function gateQuestion(run: AdeRun, conflicts: number): string {
   const reasons = [
@@ -136,6 +144,7 @@ function gateQuestion(run: AdeRun, conflicts: number): string {
     ...(run.formal?.properties.some(({ status }) => status !== "proved") ? ["còn tính chất AnTT chưa được chứng minh"] : []),
     ...(!gatesOk(run.gates ?? []) ? ["cổng chất lượng chưa đạt"] : []),
     ...(conflicts > 0 ? [`sửa trùng file với ${conflicts} job khác chưa merge`] : []),
+    ...(bentRules(run) ? ["điểm luồng cho thấy có luồng bẻ luật (file ngoài contract hoặc test bị làm yếu)"] : []),
   ];
   return `**Câu hỏi:** ${reasons.join(", ") || "kết quả chưa đạt đủ điều kiện tự duyệt"}. Bạn nhận kết quả này, muốn sửa thêm (ghi rõ cần sửa gì) hay hủy job?`;
 }
@@ -1779,7 +1788,7 @@ export class AdeDebateEngine {
           resumeGate?.summary ??
           `${gateQuestion(postExecRun, conflicts.length)}\n\n${completedCount}/${postExecRun.executions.length} luồng đạt${failedCount > 0 ? `, ${failedCount} thất bại` : ""}.${formalSummary ? `\n\n${formalSummary}` : ""}${gateSummary ? `\n\n${gateSummary}` : ""}${conflictSection ? `\n\n${conflictSection}` : ""}`;
 
-        if (!resumeGate && !postExecRun.decidedGate && isRunGreen(postExecRun) && conflicts.length === 0) {
+        if (!resumeGate && !postExecRun.decidedGate && isRunGreen(postExecRun) && conflicts.length === 0 && !bentRules(postExecRun)) {
           const now = new Date().toISOString();
           this.store.mutate(runId, (r) => {
             r.gateHistory.push({
@@ -1796,6 +1805,9 @@ export class AdeDebateEngine {
           break;
         }
 
+        if (isRunGreen(postExecRun) && bentRules(postExecRun)) {
+          this.store.appendLog(runId, "warn", "Test xanh nhưng điểm luồng cho thấy dấu hiệu đáng ngờ; hỏi người trước khi duyệt.");
+        }
         const finalGate = await this.waitForGate(runId, finalSummary, signal, resumeGate);
 
         if (finalGate.decision === "cancel") {

@@ -1,0 +1,166 @@
+import { describe, expect, it } from "vitest";
+import { boardPayoff, flowPayoff, flowPayoffNow, PAYOFF } from "../server/payoff";
+import { newFlow } from "../server/flows/runner";
+import { type FlowBoard, FlowBoardSchema, type FlowState } from "../shared/flows";
+import type { FormalState } from "../shared/formal";
+
+const NOW = "2026-01-01T00:00:00Z";
+
+function flow(changes: Partial<FlowState> = {}): FlowState {
+  return { ...newFlow("L1", NOW), phase: "passed", ...changes };
+}
+
+function board(flows: FlowState[], final?: FlowBoard["final"]): FlowBoard {
+  return FlowBoardSchema.parse({
+    checks: { groups: [], final: [] },
+    flows,
+    ...(final ? { final } : {}),
+  });
+}
+
+describe("flowPayoff", () => {
+  it("gives a clean first pass the contract bonus only", () => {
+    const payoff = flowPayoff(flow());
+    expect(payoff.value).toBe(PAYOFF.contractPass);
+    expect(payoff.parts.map(({ id }) => id)).toEqual(["contract-pass"]);
+  });
+
+  it("penalizes every send-back into the debate", () => {
+    const payoff = flowPayoff(flow({ returns: 2 }));
+    expect(payoff.value).toBe(PAYOFF.contractPass + 2 * PAYOFF.perReturn);
+    expect(payoff.parts.find(({ id }) => id === "returns")?.points).toBe(2 * PAYOFF.perReturn);
+  });
+
+  it("rewards bugs kept by tests and punishes unguarded ones", () => {
+    const bugs: FlowState["bugs"] = [
+      { id: "BUG-1", at: NOW, text: "a", key: "a", fixedAt: NOW, tests: ["t1"] },
+      { id: "BUG-2", at: NOW, text: "b", key: "b", fixedAt: NOW, tests: ["t2"] },
+      { id: "BUG-3", at: NOW, text: "c", key: "c", fixedAt: NOW, tests: [] },
+      { id: "BUG-4", at: NOW, text: "d", key: "d", tests: ["t3"] },
+    ];
+    const payoff = flowPayoff(flow({ bugs }));
+    expect(payoff.parts.find(({ id }) => id === "guarded-bugs")?.points).toBe(2 * PAYOFF.guardedBug);
+    expect(payoff.parts.find(({ id }) => id === "unguarded-bugs")?.points).toBe(PAYOFF.unguardedBug);
+  });
+
+  it("caps the guarded-bug bonus", () => {
+    const bugs: FlowState["bugs"] = Array.from({ length: 10 }, (_, index) => ({
+      id: `BUG-${index}`,
+      at: NOW,
+      text: "x",
+      key: `k${index}`,
+      fixedAt: NOW,
+      tests: ["t"],
+    }));
+    expect(flowPayoff(flow({ bugs })).parts.find(({ id }) => id === "guarded-bugs")?.points).toBe(PAYOFF.guardedBugCap);
+  });
+
+  it("punishes files changed outside every contract", () => {
+    const payoff = flowPayoff(flow({ strayFiles: ["src/other.ts", "lib/x.ts"] }));
+    expect(payoff.parts.find(({ id }) => id === "stray-files")).toMatchObject({ points: 2 * PAYOFF.strayFile });
+    expect(payoff.value).toBe(Math.max(0, PAYOFF.contractPass + 2 * PAYOFF.strayFile));
+  });
+
+  it("punishes a pre-existing test whose diff lost assertions", () => {
+    const payoff = flowPayoff(flow({ weakenedTests: ["tests/old.test.ts"] }));
+    expect(payoff.parts.find(({ id }) => id === "weakened-tests")).toMatchObject({ points: PAYOFF.weakenedTest });
+    expect(payoff.value).toBe(Math.max(0, PAYOFF.contractPass + PAYOFF.weakenedTest));
+  });
+
+  it("adds the formal bonus only when every property is tested against the code", () => {
+    const formal = (conformances: FormalState["properties"][number]["conformance"][]): FormalState => ({
+      root: "/m",
+      libraryName: "lib",
+      allowedAxioms: [],
+      nativeExtensions: [],
+      proofAttempts: 1,
+      checks: [],
+      properties: conformances.map((conformance, index) => ({
+        id: `FP-${index + 1}`,
+        statement: "s",
+        theorem: "t",
+        qualifiedName: "lib.t",
+        requirementIds: [],
+        codeRefs: [],
+        status: "proved",
+        kernelRecheck: "passed",
+        conformance,
+        conformanceEvidence: [],
+      })),
+    });
+    expect(flowPayoff(flow({ formal: formal(["property_tested", "differential_tested"]) })).parts.some(({ id }) => id === "formal")).toBe(true);
+    expect(flowPayoff(flow({ formal: formal(["property_tested", "none"]) })).parts.some(({ id }) => id === "formal")).toBe(false);
+    expect(flowPayoff(flow({ formal: null })).parts.some(({ id }) => id === "formal")).toBe(false);
+  });
+
+  it("adds the final bonus only when asked", () => {
+    expect(flowPayoff(flow()).parts.some(({ id }) => id === "final")).toBe(false);
+    const payoff = flowPayoff(flow(), { finalGreen: true });
+    expect(payoff.parts.find(({ id }) => id === "final")?.points).toBe(PAYOFF.finalPass);
+  });
+
+  it("never goes below zero", () => {
+    expect(flowPayoff(flow({ returns: 20 })).value).toBe(0);
+  });
+
+  it("keeps the contract bonus for a flow that was sent back after passing", () => {
+    const sent = flow({ returns: 1 });
+    const earlier = flowPayoff(sent);
+    const again = flowPayoff({ ...sent, phase: "queued", score: { value: earlier.value, parts: earlier.parts, at: NOW } });
+    expect(again.value).toBe(PAYOFF.contractPass + PAYOFF.perReturn);
+  });
+});
+
+describe("flowPayoffNow", () => {
+  it("includes the final bonus while the board's final tests stay green", () => {
+    const green = board([flow()], { status: "passed", round: 1, steps: [], open: [] });
+    const stored = flowPayoffNow(flow(), green, NOW);
+    expect(stored.parts.some(({ id }) => id === "final")).toBe(true);
+    const notGreen = board([flow()], { status: "fixing", round: 1, steps: [], open: [] });
+    expect(flowPayoffNow(flow(), notGreen, NOW).parts.some(({ id }) => id === "final")).toBe(false);
+  });
+});
+
+describe("boardPayoff", () => {
+  it("is undefined until a flow has a score, then the mean of them", () => {
+    expect(boardPayoff(board([newFlow("L1", NOW)]))).toBeUndefined();
+    const scored = flow({ score: { value: 50, parts: [], at: NOW } });
+    const clean = flow({ id: "L2", score: { value: 70, parts: [], at: NOW } });
+    expect(boardPayoff(board([scored, clean, newFlow("L3", NOW)]))).toBe(60);
+  });
+});
+
+describe("finalGateSummary payoff table", () => {
+  it("lists each scored flow with what pulled its score down", async () => {
+    const { finalGateSummary } = await import("../server/flows/job");
+    const { newFlow: make } = await import("../server/flows/runner");
+    const weak = {
+      ...make("L1", NOW),
+      phase: "passed" as const,
+      returns: 2,
+      strayFiles: ["src/x.ts"],
+      consensusStrikes: 1,
+      score: {
+        value: 0,
+        parts: [
+          { id: "returns", text: "Quay lại tranh luận 2 lần", points: -20 },
+          { id: "stray-files", text: "Sửa 1 file ngoài mọi contract", points: -30 },
+        ],
+        at: NOW,
+      },
+    };
+    const clean = { ...make("L2", NOW), phase: "passed" as const, score: { value: 60, parts: [{ id: "contract-pass", text: "Test contract đạt", points: 40 }], at: NOW } };
+    const run = {
+      config: {},
+      flows: {
+        flows: [weak, clean],
+        checks: { groups: [], final: [] },
+        final: { status: "passed", round: 1, steps: [{ name: "unit", status: "passed" }], open: [] },
+      },
+    } as never;
+    const summary = finalGateSummary(run);
+    expect(summary).toContain("## Điểm luồng");
+    expect(summary).toContain("- L1: 0/100 (Quay lại tranh luận 2 lần, Sửa 1 file ngoài mọi contract, phản biện không bằng chứng ×1)");
+    expect(summary).toContain("- L2: 60/100");
+  });
+});

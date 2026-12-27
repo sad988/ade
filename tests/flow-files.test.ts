@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeTaskFiles, ownedDiff, tasksConflict, unownedFiles } from "../server/flows/workspace/files";
+import { modifiedSelectors, normalizeTaskFiles, ownedDiff, tasksConflict, unownedFiles, weakeningLoss } from "../server/flows/workspace/files";
 import type { WorkspaceTaskPlan } from "../shared/contracts";
 
 function task(id: string, files?: string[], extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan {
@@ -157,5 +157,52 @@ describe("ownedDiff and unownedFiles", () => {
     const tasks = [task("a", ["src/a.ts", "src/old.ts"]), task("b", ["tests/x/y.test.ts"])];
     expect(unownedFiles(status, tasks)).toEqual(["src/b.ts", "lib/new.ts", 'src/mới t".ts']);
     expect(unownedFiles(status, [...tasks, task("c")])).toEqual([]);
+  });
+});
+
+describe("modifiedSelectors", () => {
+  const lines = ["M tests/old.test.ts", " M src/a.ts", "?? tests/new.test.ts", "A  tests/staged.test.ts", "R  tests/old2.test.ts -> tests/new2.test.ts"];
+
+  it("finds tracked test files the flow changed, not new ones", () => {
+    const selectors = ["tests/old.test.ts", "tests/new.test.ts", "tests/staged.test.ts", "tests/old2.test.ts", "src/a.test.ts"];
+    expect(modifiedSelectors(lines, selectors)).toEqual(["tests/old.test.ts", "tests/old2.test.ts"]);
+  });
+
+  it("matches a selector below the repository root", () => {
+    expect(modifiedSelectors(["M packages/app/tests/x.test.ts"], ["tests/x.test.ts"])).toEqual(["tests/x.test.ts"]);
+    expect(modifiedSelectors(["M tests/x.test.ts"], ["other/x.test.ts"])).toEqual([]);
+  });
+});
+
+describe("weakeningLoss", () => {
+  it("counts assertions and cases removed beyond what was added", () => {
+    const diff = [
+      "--- a/tests/x.test.ts",
+      "+++ b/tests/x.test.ts",
+      "@@ -1,6 +1,3 @@",
+      " it(\"works\", () => {",
+      "-  expect(a).toBe(1);",
+      "-  expect(b).toEqual([2]);",
+      "   expect(c).toBeTruthy();",
+      "-  it(\"edge\", () => { expect(d).toThrow(); });",
+      "+  expect(c).toBeTruthy();",
+    ].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 2, cases: 1 });
+  });
+
+  it("nets out a rewrite that keeps or adds checks", () => {
+    const diff = [
+      "@@ -1,3 +1,4 @@",
+      "-  expect(old).toBe(1);",
+      "+  expect(old).toBe(2);",
+      "+  expect(extra).toHaveLength(3);",
+      "   expect(keep).toBeTruthy();",
+    ].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 0 });
+  });
+
+  it("ignores file headers and context lines", () => {
+    const diff = ["--- a/x", "+++ b/x", " expect(stays).toBe(1);", "-removed line without check", "+added line without check"].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 0 });
   });
 });

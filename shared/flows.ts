@@ -133,6 +133,10 @@ export type Directive = z.infer<typeof DirectiveSchema>;
 
 export const FlowEventSchema = z.object({ at: z.string(), text: z.string() });
 
+/** What identifies a contract for "did the criticism change anything": its rules and surface, not its prose. */
+export const contractKey = (contract: Pick<FlowContract, "inputs" | "outputs" | "errors" | "rules">): string =>
+  JSON.stringify({ inputs: contract.inputs, outputs: contract.outputs, errors: contract.errors, rules: contract.rules });
+
 /** Something that went wrong in the code of a flow. A test of the contract covers it, so it cannot come back unnoticed. */
 export const FlowBugSchema = z.object({
   /** `BUG-1`, as the tests of the contract name it in `covers`. */
@@ -198,6 +202,34 @@ export const FlowStateSchema = z.object({
   formal: FormalStateSchema.nullable().optional(),
   proverAgentId: z.string().optional(),
   commits: z.array(z.object({ cwd: z.string(), sha: z.string() })).default([]),
+  /** Files changed in the worktree that no flow's contract or plan owns. */
+  strayFiles: z.array(z.string()).default([]),
+  /** Times the Critic agreed without naming anything it checked; the contract tests still decide. */
+  consensusStrikes: z.number().int().nonnegative().default(0),
+  /** Contract test selectors whose file git already tracked and the flow changed. */
+  testEdits: z.array(z.string()).default([]),
+  /** Of those, the ones whose diff lost assertions or test cases: the check itself was weakened. */
+  weakenedTests: z.array(z.string()).default([]),
+  /** Reviews of this flow that raised blocking concerns. */
+  blockingFindings: z.number().int().nonnegative().default(0),
+  /** Of those, rounds after which the contract actually changed. */
+  productiveFindings: z.number().int().nonnegative().default(0),
+  /** The contract key last criticized; compared with the locked one to score the finding. */
+  pendingFindingKey: z.string().optional(),
+  /** Locked contracts this flow's Critic claimed contradict its own, checked when they relock. */
+  reopenChecks: z.array(z.object({ target: z.string(), key: z.string() })).default([]),
+  /** Reopen claims that proved right: the other contract changed when it relocked. */
+  reopenHits: z.number().int().nonnegative().default(0),
+  /** Reopen claims that proved wrong: the other contract locked unchanged. */
+  reopenMisses: z.number().int().nonnegative().default(0),
+  /** Deterministic payoff score (server/payoff.ts); absent until the flow first passes its contract tests. */
+  score: z
+    .object({
+      value: z.number(),
+      parts: z.array(z.object({ id: z.string(), text: z.string(), points: z.number() })),
+      at: z.string(),
+    })
+    .optional(),
   /** Newest last. */
   history: z.array(FlowEventSchema).default([]),
 });

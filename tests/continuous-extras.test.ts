@@ -21,7 +21,7 @@ import {
   splitCommitPrefix,
   stagedRemovalsFromStatusZ,
 } from "../server/continuous-extras";
-import { AdeDebateEngine, isRunGreen } from "../server/debate-engine";
+import { AdeDebateEngine, bentRules, isRunGreen } from "../server/debate-engine";
 import { inboxJobFromText } from "../server/jobs/inbox";
 import { BUILT_IN_TEMPLATES, JobTemplateStore } from "../server/jobs/job-templates";
 import { AdeRunStore } from "../server/store";
@@ -340,6 +340,22 @@ describe("result", () => {
     expect(isRunGreen(run(storedFlows([task], "passed")))).toBe(false);
     expect(isRunGreen(run(storedFlows([task], "queued", { final } as never)))).toBe(false);
     expect(isRunGreen(run({ executions: [exec("t", [], { lastReviewVerdict: "APPROVED" })] }))).toBe(false);
+  });
+
+  it("still asks when a green run shows bent rules", () => {
+    const task = { id: "t", title: "t", description: "", targetCwd: "/w/a", acceptanceCriteria: [], dependsOn: [] };
+    const final = { status: "passed", round: 1, steps: [] };
+    const green = () => run(storedFlows([task], "passed", { final } as never));
+    expect(bentRules(green())).toBe(false);
+    const weakened = storedFlows([task], "passed", { final } as never);
+    weakened.flows!.flows[0]!.weakenedTests = ["tests/old.test.ts"];
+    expect(bentRules(run(weakened))).toBe(true);
+    const stray = storedFlows([task], "passed", { final } as never);
+    stray.flows!.flows[0]!.strayFiles = ["src/other.ts"];
+    expect(bentRules(run(stray))).toBe(true);
+    const edited = storedFlows([task], "passed", { final } as never);
+    edited.flows!.flows[0]!.testEdits = ["tests/old.test.ts"];
+    expect(bentRules(run(edited))).toBe(false);
   });
 });
 

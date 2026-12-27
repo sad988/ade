@@ -113,7 +113,7 @@ export function fakeJobReply(options: FakeJobOptions): (title: string, prompt: s
     const special = await options.onStep?.(step, prompt, title);
     if (special !== undefined) return special;
     if (step === "split") return flowsReply(workspaceIn(prompt), flows);
-    if (step === "split-review" || step === "review") return block("ade_contract_review", { summary: "fine", concerns: [] });
+    if (step === "split-review" || step === "review") return block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
     if (step === "contract") {
       const flow = flows.find(({ id }) => title.includes(`${id} ·`));
       const files = flow ? filesOf(flow) : ["src/new.ts"];

@@ -81,6 +81,11 @@ export function FlowSide({ run, flow, onClose, theme, touch }: { run: AdeRun; fl
     flowStateText(flow, run),
     ...(flow.difficulty === "normal" ? [] : [FLOW_DIFFICULTY_LABELS[flow.difficulty].toLowerCase()]),
     ...(flow.returns > 0 ? [`làm lại ${flow.returns}/${MAX_RETURNS} lần`] : []),
+    ...(flow.consensusStrikes > 0 ? [`phản biện không bằng chứng ×${flow.consensusStrikes}`] : []),
+    ...(flow.blockingFindings > 0 ? [`phản biện: ${flow.productiveFindings}/${flow.blockingFindings} phát hiện đổi contract`] : []),
+    ...(flow.reopenHits + flow.reopenMisses > 0 ? [`reopen ${flow.reopenHits} đúng, ${flow.reopenMisses} sai`] : []),
+    ...(flow.testEdits.length > 0 ? [`sửa ${flow.testEdits.length} test có sẵn`] : []),
+    ...(flow.weakenedTests.length > 0 ? [`làm yếu ${flow.weakenedTests.length} test đã có`] : []),
   ];
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 20, gap: 20 }}>
@@ -112,6 +117,16 @@ export function FlowSide({ run, flow, onClose, theme, touch }: { run: AdeRun; fl
       <Lines title="Test" items={contract?.tests.map(({ selector }) => selector) ?? []} theme={theme} mono />
       <Lines title="Bug đã gặp" items={flow.bugs.map(bugLine)} theme={theme} />
       <Lines title="File" items={contract?.files ?? plan?.files ?? []} theme={theme} mono />
+      {flow.score ? (
+        <Section title={`Điểm ${flow.score.value}/100`} theme={theme}>
+          {flow.score.parts.map((part) => (
+            <Text key={part.id} style={{ color: part.points < 0 ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: sm }}>
+              {part.points > 0 ? "+" : ""}
+              {part.points} · {part.text}
+            </Text>
+          ))}
+        </Section>
+      ) : null}
       <Lines title="Bạn đã trả lời" items={flow.answers} theme={theme} />
       <Lines title="Diễn biến" items={flow.history.slice(-8).reverse().map(({ at, text }) => `${clock(at)}  ${text}`)} theme={theme} />
     </ScrollView>
