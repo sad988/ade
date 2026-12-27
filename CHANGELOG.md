@@ -16,6 +16,12 @@ Settings schema: v14.
 - **Office files are read with [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI), and only with it.** Knowledge paths and
   `ade_read_doc` now give the text of `.docx`, `.xlsx` and `.pptx` files (before: raw bytes, or skipped in a folder), and every ADE
   agent is told to use `officecli`. It must be installed on the host; without it the document is listed with the error.
+- **Passed flows get a test review.** Before a flow passes, the Critic reads its real test code against its contract and says
+  which rule or bug a test would not catch. A weak test is fixed once by the coder and checked again; if it stays weak, the flow goes back to its debate.
+- **Failures return a flow only with evidence.** A final or early unit test failure returns a flow only when the agent quotes one line of the log
+  that the flow caused. Shared evidence returns only the root flow; failures without evidence go to the open list.
+- **Early unit tests.** After every 5 passed flows, the unit steps of the final tests run early in a temporary worktree of the passed commits.
+  Their failures are blamed on the flows passed since the previous early run; failures already there before the job are not blamed. They never make the job green.
 - **Less surplus code in the result.** A contract names the existing code to use (`reuse`), keeps tests few, and the Critic refuses
   repeated or unrequested work. AnTT models and new `.artifacts` are no longer committed: they move to `$PASEO_HOME/ade-job-files/<run>/`,
   and the result says so. Uncommitted code left in a submodule is reported.
@@ -86,7 +92,8 @@ Settings schema: v14.
 - **Memory is always on.** A project without a Hindsight bank entry or a code graph gets both before its first job.
 - Destructive commands are denied except for cleanup: caches, build output and surplus documents in a worktree of the job, and
   worktrees of completed, committed jobs. Unattended agents are also told this rule.
-- ADE runs contract tests for 2 or 3 flows together, and unit and end-to-end tests once at the end.
+- ADE runs contract tests for 2 or 3 flows together, and unit and end-to-end tests once at the end. Approved exception: unit tests
+  also run early after every 5 passed flows; integration and end-to-end tests still run only at the end, and the final tests still run in full.
 - "Green" now means: every flow passed, the final tests passed, every property proved, every quality gate passed.
 - Unfinished runs from an earlier version start again with cutting the job into flows.
 
