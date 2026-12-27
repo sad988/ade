@@ -5,11 +5,22 @@ import { DEBATE_ROUNDS, findingKey, type FlowState } from "../../shared/flows";
 import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
-import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewEvidencePrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
+import {
+  draftPrompt,
+  type FlowPromptInput,
+  redraftPrompt,
+  retryPrompt,
+  reviewEvidencePrompt,
+  reviewPrompt,
+  splitPrompt,
+  splitReviewPrompt,
+  splitRevisionPrompt,
+} from "./prompts";
 import { isFirstDraft, noteFirstBug } from "./workspace/judge";
+import { type ReuseCheck, type ReuseOwner, checkReuse } from "./workspace/reuse";
 import { disagreementQuestion } from "./questions";
 import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan, vacuousAgreement } from "./replies";
-import { allDependents, isLocked } from "./schedule";
+import { allDependents, isLocked, ownerOf } from "./schedule";
 
 // ---------------------------------------------------------------------------
 // Splitting the job
@@ -75,6 +86,33 @@ export async function promptInput(ctx: FlowContext, id: string): Promise<FlowPro
   };
 }
 
+/** The `reuse` of a contract, checked against the code: before setup also where the code is copied from. */
+async function reuseCheck(
+  ctx: FlowContext,
+  input: FlowPromptInput,
+  id: string,
+  reuse: readonly string[],
+  include: (flow: FlowState) => boolean,
+): Promise<ReuseCheck> {
+  const roots = [input.cwd, ...(input.board.setupDone ? [] : [planOf(ctx, id).targetCwd, input.sourceCwd])].filter(
+    (root): root is string => Boolean(root),
+  );
+  const owners = input.board.flows.filter(include);
+  const others: ReuseOwner[] = await Promise.all(
+    owners.map(async (flow) => ({
+      id: flow.id,
+      cwd: await ctx.deps.directory(flow.id),
+      files: ownerOf(flow, input.plans).files ?? [],
+    })),
+  );
+  return checkReuse(reuse, { roots, others });
+}
+
+const reuseProblem = (wrong: readonly string[]): string => {
+  const lines = wrong.map((line) => `- ${line}`).join("\n");
+  return retryPrompt(`these reuse entries do not match the code:\n${lines}\nName only files and names that exist, or remove the entry.`);
+};
+
 /** The model of a flow lives in its own directory, which belongs to the flow like its code. */
 const formalDirectory = (ctx: FlowContext, id: string): string => `${ctx.formalDir}/flows/${id}/`;
 
@@ -92,23 +130,45 @@ async function formalFor(ctx: FlowContext, flow: FlowState, draft: ContractDraft
 export async function draft(ctx: FlowContext, id: string): Promise<void> {
   const input = await promptInput(ctx, id);
   const { flow } = input;
-  const reply = await askAgent(
+  const label = `${roundLabel(flow)} · Đề xuất`;
+  const read = (raw: string, last: boolean) =>
+    parseContract(raw, planOf(ctx, id).targetCwd, {
+      formal: ctx.formal,
+      formalFiles: formalDirectory(ctx, id),
+      bugs: isFirstDraft(flow) ? "first" : flow.bugs.map((bug) => bug.id),
+      last,
+    });
+  const first = await askAgent(
     ctx,
     {
       role: "proposer",
       flowId: id,
-      label: `${roundLabel(flow)} · Đề xuất`,
+      label,
       // A later round only answers the Critic; a return or a new agent needs the whole picture.
       prompt: (fresh) => (fresh || flow.round === 1 ? draftPrompt({ ...input, formal: ctx.formal }) : redraftPrompt(input)),
     },
-    (raw, last) =>
-      parseContract(raw, planOf(ctx, id).targetCwd, {
-        formal: ctx.formal,
-        formalFiles: formalDirectory(ctx, id),
-        bugs: isFirstDraft(flow) ? "first" : flow.bugs.map((bug) => bug.id),
-        last,
-      }),
+    read,
   );
+  // Sent back once; what is still wrong at the review blocks the contract.
+  const check = await reuseCheck(ctx, input, id, first.contract.reuse, (other) => other.id !== id);
+  const reply =
+    check.wrong.length === 0
+      ? first
+      : await askAgent(
+          ctx,
+          {
+            role: "proposer",
+            flowId: id,
+            label,
+            // A new agent has not seen the contract it sent, so it gets that as well.
+            prompt: (fresh) => {
+              if (!fresh) return reuseProblem(check.wrong);
+              const earlier = JSON.stringify(first.contract, null, 2);
+              return `${draftPrompt({ ...input, formal: ctx.formal })}\n\nYour first version:\n${earlier}\n\n${reuseProblem(check.wrong)}`;
+            },
+          },
+          read,
+        );
   const formal = await formalFor(ctx, flow, reply);
   update(ctx, id, (f) => {
     // Files it still holds stay its own, or nobody would ever release them.
@@ -130,6 +190,10 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
 export async function review(ctx: FlowContext, id: string): Promise<void> {
   const input = await promptInput(ctx, id);
   const { flow } = input;
+  // Before the Critic and any reopen: a file that a locked contract is about to create is still there to be named.
+  const reuse = await reuseCheck(ctx, input, id, flow.contract?.reuse ?? [], (other) =>
+    other.id === id ? other.patches.length > 0 : isLocked(other),
+  );
   const read = (raw: string, last: boolean) => parseContractReview(raw, { last });
   let reply = await askAgent(
     ctx,
@@ -186,6 +250,8 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
       if (plan && !plan.dependsOn.includes(other)) plan.dependsOn.push(other);
     });
   }
+  // Counted as blocking so the contract is not locked, but not as a finding of the Critic.
+  blocking.push(...reuse.wrong);
   if (blocking.length > 0) {
     if (flow.round >= DEBATE_ROUNDS[flow.difficulty]) {
       update(ctx, id, (f) => (f.concerns = blocking));
@@ -205,11 +271,16 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
   // Reviewed again once the other contract is locked anew.
   if (recalled.length > 0) return update(ctx, id, () => {}, `Đợi ${recalled.join(", ")} sửa contract đang trái nhau.`);
 
-  update(ctx, id, (f) => {
-    f.concerns = [];
-    f.remarks = reply.minor;
-    f.phase = "proving";
-  });
+  update(
+    ctx,
+    id,
+    (f) => {
+      f.concerns = [];
+      f.remarks = [...reply.minor, ...reuse.notes];
+      f.phase = "proving";
+    },
+    reuse.notes.length > 0 ? `Chưa kiểm được reuse: ${reuse.notes.join("; ")}` : undefined,
+  );
 }
 
 export async function prove(ctx: FlowContext, id: string): Promise<void> {
