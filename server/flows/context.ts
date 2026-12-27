@@ -151,6 +151,7 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
       delete flow.failure;
       flow.phase = "drafting";
       flow.round = 1;
+      flow.pastReturns += flow.returns;
       flow.returns = 0;
     },
     "Đã nhận câu trả lời, quay lại tranh luận.",
@@ -278,11 +279,6 @@ export function lockContract(ctx: FlowContext, id: string): void {
       flow.version += 1;
       flow.lockedKey = key;
       flow.phase = "ready";
-      // A criticism that changed the contract was productive; an identical relock was not.
-      if (flow.pendingFindingKey !== undefined) {
-        if (flow.pendingFindingKey !== key) flow.productiveFindings += 1;
-        delete flow.pendingFindingKey;
-      }
     },
     `Đã khoá contract${formal?.properties.length ? `, AnTT chứng minh ${formal.properties.length} tính chất` : ""}.`,
   );

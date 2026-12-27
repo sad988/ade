@@ -346,12 +346,15 @@ describe("result", () => {
     const task = { id: "t", title: "t", description: "", targetCwd: "/w/a", acceptanceCriteria: [], dependsOn: [] };
     const final = { status: "passed", round: 1, steps: [] };
     const green = () => run(storedFlows([task], "passed", { final } as never));
+    expect(isRunGreen(green())).toBe(true);
     expect(bentRules(green())).toBe(false);
     const weakened = storedFlows([task], "passed", { final } as never);
     weakened.flows!.flows[0]!.weakenedTests = ["tests/old.test.ts"];
+    expect(isRunGreen(run(weakened))).toBe(true);
     expect(bentRules(run(weakened))).toBe(true);
     const stray = storedFlows([task], "passed", { final } as never);
     stray.flows!.flows[0]!.strayFiles = ["src/other.ts"];
+    expect(isRunGreen(run(stray))).toBe(true);
     expect(bentRules(run(stray))).toBe(true);
     const edited = storedFlows([task], "passed", { final } as never);
     edited.flows!.flows[0]!.testEdits = ["tests/old.test.ts"];

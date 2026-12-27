@@ -63,6 +63,18 @@ Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết qu�
 
 Mã nguồn: `server/by-products.ts`.
 
+## Điểm và luật từng vai
+
+Mỗi luồng có một điểm (`server/payoff.ts`, `PAYOFF`), ADE tính từ dữ kiện đã ghi, không theo lời agent. Điểm không quyết định
+đạt hay trượt, chỉ cho biết luồng đi thế nào. Mỗi vai nhận đúng luật tác động đến mình, ghi trong mục `## How this flow is scored`
+ở prompt đầu (`scoreSection` trong `server/flows/prompts.ts`); các prompt sau không lặp lại.
+
+| Vai | Luật được báo | Ghi chú |
+|---|---|---|
+| Proposer | Test contract đạt +40; mỗi lần quay lại tranh luận −10; mỗi lỗi có test giữ lại +2 (tối đa +10); mỗi lỗi không có test riêng −3; test cuối đạt +20; tính chất hình thức đã kiểm chứng +10 (chỉ khi formal) | Chỉ đạo của người không tính là lần quay lại |
+| Critic | Mỗi lần quay lại tranh luận −10 | Không có điểm riêng. ADE ghi lại, chỉ để người xem: có đồng ý khi không nêu bằng chứng không, phản biện chặn có đổi contract không, reopen đúng hay sai |
+| Coder | Test contract đạt +40; mỗi lần quay lại −10; mỗi file không thuộc contract nào −30; mỗi test có sẵn bị làm yếu −30; test cuối đạt +20; tính chất hình thức +10 (khi có tính chất) | Báo contractProblem hoặc needFiles khi cần, không giấu để giữ điểm. File lạ hoặc test bị làm yếu thì ADE hỏi người dù test xanh |
+
 ## Test IT là lựa chọn của job
 
 Mặc định tắt. Bật khi tạo job: nút "Chạy test IT ở cuối job" trong các form, `integrationTests` của

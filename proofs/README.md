@@ -18,9 +18,10 @@ A model of ADE's run scheduler, acceptance of results, circuit breaker and commi
 - **I1, I2:** `acquire` of a waiting run changes nothing; there is at most one waiter per run.
 - **L1–L3 (liveness):** with the queue running, a waiting run with base score *b* (priority + 10 if resumed) starts within 2·(20 − *b*) starts plus the number of waiters still ahead of it once it has aged. The bound is tight. It counts starts, not time, and is not first-come-first-served. **L4:** the round-1 starvation cases end.
 - **B1, B2:** the breaker trips at its threshold, and pauses the queue before the failed run's slot is freed.
-- **G1–G3, G7, G8, G15, G16:**
-  - A green result never waits for a person (G1); a flow with an open question, or anything else not green, always does (G2).
-  - Without a person only a green result is accepted (G3), so it was tested (G8).
+- **G1–G3, G7, G8, G15, G16, G17:**
+  - A green result with no open question, no file conflict and no bent rules never waits for a person (G1); an open question always waits (G2).
+  - A flow that bent the rules (weakened a test or edited a file outside every contract) always waits for a person, even when green (G17).
+  - Without a person only a green result with no file conflict and no bent rules is accepted (G3), so it was tested (G8).
   - Green means every flow and the final tests passed, every property is proved (G7) and every quality gate passed (G15).
   - A commit after a failed gate needs a person's approval (G16).
 - **C1–C5:** normalization is idempotent; the title-prefix regex accepts exactly the words `normalizeCommitType` accepts, and strips them.

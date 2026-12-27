@@ -54,12 +54,13 @@ Settings schema: v14.
   log, the flow facts and the gate summary. An edit that keeps or adds checks — a legitimate contract change — is not
   punished; the count is a deterministic signal, and filler assertions can still fool it, which is why the flag stays
   visible for the person either way.
-- **The Critic's findings are judged by what they changed.** Every blocking concern is counted on the flow, and when
-  the contract locks ADE compares it with the version that was criticized: a changed contract makes the finding
-  productive, an identical relock does not. A `reopen` claim is checked the same way — when the other flow relocks,
-  a changed contract proves the Critic right, an unchanged one proves it wrong (`reopenHits`/`reopenMisses`). Both
-  show up next to the flow's facts and in the gate summary, so praise without effect and claims without substance
-  are visible instead of free.
+- **The Critic's findings are judged by what they changed.** Every blocking review is counted on the flow, and the
+  next draft is compared with the contract that was criticized: a draft that changes its rules, inputs, outputs,
+  errors, files or tests makes the finding productive; wording and the order of files, tests and covers do not. Each
+  blocking review is scored once, even when a contract goes back and forth. A `reopen` claim is still checked when the
+  other flow relocks, by its rules and surface only: a changed contract proves the Critic right, an unchanged one proves
+  it wrong (`reopenHits`/`reopenMisses`). Both show up next to the flow's facts and in the gate summary, so praise
+  without effect and claims without substance are visible instead of free.
 
 ### Changed
 

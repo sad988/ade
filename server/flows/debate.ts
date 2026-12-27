@@ -1,7 +1,7 @@
 /** The debates: how the job is cut into flows, and the contract of each flow. */
 import path from "node:path";
 import type { AdeRun } from "../../shared/contracts";
-import { contractKey, DEBATE_ROUNDS, type FlowState } from "../../shared/flows";
+import { DEBATE_ROUNDS, findingKey, type FlowState } from "../../shared/flows";
 import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
@@ -113,7 +113,13 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
   update(ctx, id, (f) => {
     // Files it still holds stay its own, or nobody would ever release them.
     const held = f.holdsFiles ? (f.contract?.files ?? []) : [];
-    f.contract = { ...reply.contract, files: [...new Set([...held, ...reply.contract.files])] };
+    const contract = { ...reply.contract, files: [...new Set([...held, ...reply.contract.files])] };
+    f.contract = contract;
+    // The criticism last answered is productive when this redraft differs from the one it criticized.
+    if (f.pendingFindingKey !== undefined) {
+      if (f.pendingFindingKey !== findingKey(contract)) f.productiveFindings += 1;
+      delete f.pendingFindingKey;
+    }
     f.formal = formal;
     if (isFirstDraft(f)) noteFirstBug(f, reply.contract.cause, ctx.deps.now());
     f.phase = "reviewing";
@@ -157,7 +163,7 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
   if (blocking.length > 0) {
     update(ctx, id, (f) => {
       f.blockingFindings += 1;
-      if (f.contract) f.pendingFindingKey = contractKey(f.contract);
+      if (f.contract) f.pendingFindingKey = findingKey(f.contract);
     });
   }
   for (const { id: other, reason } of reply.reopen) {

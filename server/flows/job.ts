@@ -1,4 +1,5 @@
 /** One job in the outside world: worktrees, agents, proofs and commits for the steps of its flows. */
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import type { PaseoWorkspaceHandle } from "@getpaseo/client";
 import {
@@ -8,7 +9,16 @@ import {
   type WorkspaceTargetInput,
   type WorkspaceTaskPlan,
 } from "../../shared/contracts";
-import { bugLine, DEFAULT_PARALLEL, type Directive, FlowBoardSchema, type FlowCheckStep, type FlowState, type PersonQuestion } from "../../shared/flows";
+import {
+  bugLine,
+  DEFAULT_PARALLEL,
+  type Directive,
+  FlowBoardSchema,
+  type FlowBoard,
+  type FlowCheckStep,
+  type FlowState,
+  type PersonQuestion,
+} from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
 import { commitTypeForRun, type ExecFn, isSecretPath } from "../continuous-extras";
 import { isByProduct, submodulesOf } from "../by-products";
@@ -16,6 +26,7 @@ import type { AnttConfig } from "../formal";
 import type { GatePlace } from "../gates/quality-gates";
 import { markDebate } from "../engine/run-timings";
 import { makeId, runShortId } from "../engine/run-ids";
+import { flowPayoffNow } from "../payoff";
 import type { AdeRunStore } from "../store";
 import { type AgentHost, JobAgents } from "./agents";
 import { type Checkpoints, gitCheckpoints } from "./workspace/checkpoints";
@@ -30,6 +41,7 @@ import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
 import { isIntegrationStep } from "./workspace/test-kinds";
 import { createSharedWorktree, isRunWorktree } from "./workspace/worktree";
+import { StrayTracker } from "./workspace/stray";
 
 export interface JobHost extends AgentHost {
   exec: ExecFn;
@@ -64,10 +76,132 @@ function closeDoneThreads(run: AdeRun): void {
   }
 }
 
+/** Flags of one flow that the worktree no longer backs; `dropFlags` removes them. */
+export interface ClearedFlags {
+  strays: string[];
+  unplaced: string[];
+  tests: string[];
+}
+
+interface ClearedInput {
+  run: AdeRun;
+  flowId: string;
+  cwd: string;
+  /** Changed files of the worktree now, as `collectDiff` lists them. */
+  diffFiles: readonly string[];
+  /** Changed files no flow owns, without secrets and by-products. */
+  unowned: readonly string[];
+  /** Selectors this turn weakened: their flags stay. */
+  weakened: readonly string[];
+  exec: ExecFn;
+}
+
+const plansOf = (run: Pick<AdeRun, "tasksPlan">): Map<string, WorkspaceTaskPlan> => new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
+
+function flowOwners(run: Pick<AdeRun, "tasksPlan" | "flows">): FileOwner[] {
+  const plans = plansOf(run);
+  return (run.flows?.flows ?? []).map((flow) => ownerOf(flow, plans));
+}
+
+/** Flows coded in `cwd`. */
+const codedIn = (run: AdeRun, cwd: string): Set<string> =>
+  new Set(run.executions.filter(({ executionCwd }) => executionCwd === cwd).map(({ taskId }) => taskId));
+
+const watchedElsewhere = (board: FlowBoard, cwd: string, file: string): boolean =>
+  Object.entries(board.strayWatch).some(([dir, watch]) => dir !== cwd && Object.keys(watch.files).includes(file));
+
+/** A failed read is not clean. */
+async function isClean(cwd: string, exec: ExecFn): Promise<boolean> {
+  try {
+    const { stdout } = await exec("git", ["status", "--short", "-uall"], { cwd, timeoutMs: 10_000 });
+    return stdout.trim() === "";
+  } catch {
+    return false;
+  }
+}
+
+/** Before the flow's first commit in `real`, else HEAD. */
+function baseOf(flow: FlowState, real: string): string {
+  const commit = flow.commits.find(({ cwd }) => real === cwd || real.startsWith(`${cwd}/`));
+  return commit ? `${commit.sha}^` : "HEAD";
+}
+
+/** The selectors whose tests lose no assertion and no case against their base. */
+async function clearedTests(flow: FlowState, owner: FileOwner, cwd: string, selectors: readonly string[], exec: ExecFn): Promise<string[]> {
+  if (selectors.length === 0) return [];
+  const base = baseOf(flow, await realpath(cwd).catch(() => cwd));
+  if (base === "HEAD") return [];
+  let lines: string[];
+  try {
+    const { stdout } = await exec("git", ["diff", "--name-status", "--no-renames", "--relative", base], { cwd, timeoutMs: 10_000 });
+    lines = stdout.split("\n").filter((line) => line.trim() !== "");
+  } catch {
+    return [];
+  }
+  const owned = ownedDiff({ diffStat: "", diffFiles: lines }, owner).diffFiles;
+  const cleared: string[] = [];
+  for (const selector of selectors) {
+    const [match] = modifiedSelectors(owned, [selector]);
+    if (!match) {
+      // The contract no longer names the file, but the unfiltered diff still does: the test is in play.
+      if (modifiedSelectors(lines, [selector]).length === 0) cleared.push(selector);
+      continue;
+    }
+    try {
+      const { stdout } = await exec("git", ["diff", base, "--", ...match.files], { cwd, timeoutMs: 10_000 });
+      const loss = weakeningLoss(stdout);
+      if (loss.assertions === 0 && loss.cases === 0) cleared.push(selector);
+    } catch {
+      // No diff, no verdict: the flag stays.
+    }
+  }
+  return cleared;
+}
+
+/**
+ * The flags of a flow that the worktree no longer backs. A failed git read keeps them. Strays are judged only when
+ * every flow lists its files: with one that lists none, an empty `unowned` proves nothing.
+ */
+export async function clearedFlags({ run, flowId, cwd, diffFiles, unowned, weakened, exec }: ClearedInput): Promise<ClearedFlags> {
+  const cleared: ClearedFlags = { strays: [], unplaced: [], tests: [] };
+  const board = run.flows;
+  const flow = board?.flows.find(({ id }) => id === flowId);
+  if (!board || !flow) return cleared;
+  if (flowOwners(run).every((owner) => owner.files?.length)) {
+    const coded = codedIn(run, cwd);
+    const strays = board.flows.filter(({ id }) => coded.has(id)).flatMap(({ strayFiles }) => strayFiles);
+    if ((strays.length > 0 || board.unplacedStrays.length > 0) && (diffFiles.length > 0 || (await isClean(cwd, exec)))) {
+      const gone = (file: string) => !unowned.includes(file);
+      cleared.strays = strays.filter(gone);
+      cleared.unplaced = board.unplacedStrays.filter((file) => gone(file) && !watchedElsewhere(board, cwd, file));
+    }
+  }
+  const pending = flow.weakenedTests.filter((selector) => !weakened.includes(selector));
+  cleared.tests = await clearedTests(flow, ownerOf(flow, plansOf(run)), cwd, pending, exec);
+  return cleared;
+}
+
+/** Removes the cleared flags; a flow whose flags changed and has a score is scored again. */
+export function dropFlags(run: AdeRun, flowId: string, cwd: string, cleared: ClearedFlags, at: string): void {
+  const board = run.flows;
+  if (!board) return;
+  const coded = codedIn(run, cwd);
+  board.unplacedStrays = board.unplacedStrays.filter((file) => !cleared.unplaced.includes(file));
+  for (const flow of board.flows) {
+    const strays = coded.has(flow.id) ? flow.strayFiles.filter((file) => !cleared.strays.includes(file)) : flow.strayFiles;
+    const tests = flow.id === flowId ? flow.weakenedTests.filter((selector) => !cleared.tests.includes(selector)) : flow.weakenedTests;
+    if (strays.length === flow.strayFiles.length && tests.length === flow.weakenedTests.length) continue;
+    flow.strayFiles = strays;
+    flow.weakenedTests = tests;
+    if (flow.score) flow.score = flowPayoffNow(flow, board, at);
+  }
+}
+
 export class FlowJob {
   private readonly agents: JobAgents;
   private readonly places = new Map<string, Promise<Place>>();
   private readonly checkpoints = new Map<string, Checkpoints>();
+  private readonly strays: StrayTracker;
   /** Directory of the AnTT models, relative to the worktree; set by `context`. */
   private modelDir = "formal";
 
@@ -78,6 +212,13 @@ export class FlowJob {
     private readonly patchDir: string,
   ) {
     this.agents = new JobAgents(host, runId);
+    this.strays = new StrayTracker({
+      exec: host.exec,
+      mutate: (fn) => this.mutate(fn),
+      owners: flowOwners,
+      modelDir: () => this.modelDir,
+      log: this.log,
+    });
   }
 
   private get store(): AdeRunStore {
@@ -416,8 +557,10 @@ export class FlowJob {
     const place = planning ? null : await this.place(flowId ?? first!);
     const debateWorkspace = run.debateWorkspaceId ?? run.primaryWorkspaceId ?? firstExecutionTarget(run.targets)?.workspaceId;
     const workspace = place?.workspace ?? this.host.paseo.workspaces.ref(debateWorkspace ?? run.targets[0]!.workspaceId);
-    const text = await this.agents.turn({ ...turn, workspace }, signal);
-    if (role === "executor" && flowId && place) await this.recordChanges(flowId, place.cwd, text);
+    const work = () => this.agents.turn({ ...turn, workspace }, signal);
+    if (role !== "executor" || !flowId || !place) return work();
+    const text = await this.strays.turn(place.cwd, flowId, work);
+    await this.recordChanges(flowId, place.cwd, text);
     return text;
   }
 
@@ -426,49 +569,44 @@ export class FlowJob {
     const run = this.run();
     const flow = run.flows?.flows.find(({ id }) => id === flowId);
     if (!flow) return;
-    const owner: FileOwner = ownerOf(flow, new Map(run.tasksPlan.map((plan) => [plan.id, plan])));
+    const owner: FileOwner = ownerOf(flow, plansOf(run));
     const diff = await this.host.collectDiff(cwd);
     const { diffStat, diffFiles } = ownedDiff(diff, owner);
-    const plans = new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
-    const stray = unownedFiles(diff.diffFiles, (run.flows?.flows ?? []).map((other) => ownerOf(other, plans))).filter(
-      (file) => !isSecretPath(file) && !isByProduct(file, true, this.modelDir),
-    );
-    const edits = modifiedSelectors(diff.diffFiles, flow.contract?.tests.map(({ selector }) => selector) ?? []);
+    const edits = modifiedSelectors(diffFiles, flow.contract?.tests.map(({ selector }) => selector) ?? []);
     // A tracked test that lost assertions is not an edit, it is the referee being bought.
     const weakened: string[] = [];
-    for (const selector of edits) {
+    for (const { selector, files } of edits) {
       try {
-        const { stdout } = await this.host.exec("git", ["diff", "HEAD", "--", selector], { cwd, timeoutMs: 10_000 });
+        const { stdout } = await this.host.exec("git", ["diff", "HEAD", "--", ...files], { cwd, timeoutMs: 10_000 });
         const loss = weakeningLoss(stdout);
         if (loss.assertions > 0 || loss.cases > 0) weakened.push(selector);
       } catch {
         // No diff, no verdict: the edit is still recorded as a testEdits flag.
       }
     }
+    const latest = this.run();
+    const unowned = unownedFiles(diff.diffFiles, flowOwners(latest)).filter((file) => !isSecretPath(file) && !isByProduct(file, true, this.modelDir));
+    const cleared = await clearedFlags({ run: latest, flowId, cwd, diffFiles: diff.diffFiles, unowned, weakened, exec: this.host.exec });
     this.mutate((r) => {
+      const at = new Date().toISOString();
       const execution = r.executions.find(({ taskId }) => taskId === flowId);
       const current = r.flows?.flows.find(({ id }) => id === flowId);
       if (current && edits.length > 0) {
-        const fresh = edits.filter((selector) => !current.testEdits.includes(selector));
+        const fresh = edits.map(({ selector }) => selector).filter((selector) => !current.testEdits.includes(selector));
         if (fresh.length > 0) {
           current.testEdits = [...current.testEdits, ...fresh];
-          this.log("warn", `${flowId}: sửa ${fresh.length} test có sẵn từ trước job: ${fresh.join(", ")}`);
+          this.log("warn", `${flowId}: sửa ${fresh.length} test đã có trong git: ${fresh.join(", ")}`);
         }
       }
       if (current && weakened.length > 0) {
         const fresh = weakened.filter((selector) => !current.weakenedTests.includes(selector));
         if (fresh.length > 0) {
           current.weakenedTests = [...current.weakenedTests, ...fresh];
+          if (current.score) current.score = flowPayoffNow(current, r.flows, at);
           this.log("warn", `${flowId}: làm yếu ${fresh.length} test đã có: ${fresh.join(", ")}`);
         }
       }
-      if (current && stray.length > 0) {
-        const fresh = stray.filter((file) => !current.strayFiles.includes(file));
-        if (fresh.length > 0) {
-          current.strayFiles = [...current.strayFiles, ...fresh];
-          this.log("warn", `${flowId}: code chạm ${fresh.length} file ngoài mọi contract: ${fresh.slice(0, 5).join(", ")}${fresh.length > 5 ? "…" : ""}`);
-        }
-      }
+      dropFlags(r, flowId, cwd, cleared, at);
       if (!execution) return;
       execution.lastExecutorOutput = report;
       execution.diffStat = diffStat || execution.diffStat;

@@ -133,9 +133,20 @@ export type Directive = z.infer<typeof DirectiveSchema>;
 
 export const FlowEventSchema = z.object({ at: z.string(), text: z.string() });
 
-/** What identifies a contract for "did the criticism change anything": its rules and surface, not its prose. */
+/** What identifies a locked contract for reopen checks and retests: its rules and surface, not its prose, files or tests. */
 export const contractKey = (contract: Pick<FlowContract, "inputs" | "outputs" | "errors" | "rules">): string =>
   JSON.stringify({ inputs: contract.inputs, outputs: contract.outputs, errors: contract.errors, rules: contract.rules });
+
+/**
+ * What a criticism changed: contractKey plus files and tests, in any order. Not part of it: the statements of formal properties and
+ * untestedBugs, so a criticism that only rewrites those scores as unproductive.
+ */
+export const findingKey = (contract: Pick<FlowContract, "inputs" | "outputs" | "errors" | "rules" | "files" | "tests">): string =>
+  JSON.stringify({
+    contract: contractKey(contract),
+    files: [...contract.files].sort(),
+    tests: contract.tests.map(({ selector, covers }) => JSON.stringify({ selector, covers: [...covers].sort() })).sort(),
+  });
 
 /** Something that went wrong in the code of a flow. A test of the contract covers it, so it cannot come back unnoticed. */
 export const FlowBugSchema = z.object({
@@ -160,6 +171,14 @@ export function bugLine({ id, text, fixedAt, tests, noTestReason }: FlowBug): st
   return `${id}: ${short} (${fixedAt ? guard : "đang sửa"})`;
 }
 
+/** The changed files of one worktree at the last look, and the coders that worked there since. */
+export const StrayWatchSchema = z.object({
+  /** Per changed file: `size:mtimeMs`, or `gone`. */
+  files: z.record(z.string(), z.string()),
+  coders: z.array(z.string()),
+});
+export type StrayWatch = z.infer<typeof StrayWatchSchema>;
+
 export const FlowStateSchema = z.object({
   /** Id of its entry in `run.tasksPlan`. */
   id: z.string(),
@@ -171,6 +190,8 @@ export const FlowStateSchema = z.object({
   round: z.number().int().positive().default(1),
   /** Times tests sent it back since a person last answered. */
   returns: z.number().int().nonnegative().default(0),
+  /** Times sent back before the person's last answer; only the payoff counts them. */
+  pastReturns: z.number().int().nonnegative().default(0),
   /** The last failure and how many times in a row it came. */
   failure: z.object({ key: z.string(), times: z.number().int().positive() }).optional(),
   /** Agreed only once `version` counts it; before that it is the draft under discussion. */
@@ -202,7 +223,7 @@ export const FlowStateSchema = z.object({
   formal: FormalStateSchema.nullable().optional(),
   proverAgentId: z.string().optional(),
   commits: z.array(z.object({ cwd: z.string(), sha: z.string() })).default([]),
-  /** Files changed in the worktree that no flow's contract or plan owns. */
+  /** Files changed in the worktree that no contract owns, while this flow was the only coder at work. */
   strayFiles: z.array(z.string()).default([]),
   /** Times the Critic agreed without naming anything it checked; the contract tests still decide. */
   consensusStrikes: z.number().int().nonnegative().default(0),
@@ -212,9 +233,9 @@ export const FlowStateSchema = z.object({
   weakenedTests: z.array(z.string()).default([]),
   /** Reviews of this flow that raised blocking concerns. */
   blockingFindings: z.number().int().nonnegative().default(0),
-  /** Of those, rounds after which the contract actually changed. */
+  /** Of those, rounds whose next draft changed the contract (see findingKey). */
   productiveFindings: z.number().int().nonnegative().default(0),
-  /** The contract key last criticized; compared with the locked one to score the finding. */
+  /** The findingKey of the contract last criticized; the next draft is compared with it to score the finding. */
   pendingFindingKey: z.string().optional(),
   /** Locked contracts this flow's Critic claimed contradict its own, checked when they relock. */
   reopenChecks: z.array(z.object({ target: z.string(), key: z.string() })).default([]),
@@ -275,6 +296,10 @@ export const FlowBoardSchema = z.object({
   unblocked: z.number().int().nonnegative().default(0),
   /** False once a checkpoint commit failed: failed code then stays in place with its files locked. */
   checkpoints: z.boolean().default(true),
+  /** Last look at the changed files of each worktree, by cwd. */
+  strayWatch: z.record(z.string(), StrayWatchSchema).default({}),
+  /** Files no contract owns that changed while several coders were at work: no flow is blamed for them. */
+  unplacedStrays: z.array(z.string()).default([]),
 });
 export type FlowBoard = z.infer<typeof FlowBoardSchema>;
 

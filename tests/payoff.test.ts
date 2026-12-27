@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { boardPayoff, flowPayoff, flowPayoffNow, PAYOFF } from "../server/payoff";
 import { newFlow } from "../server/flows/runner";
+import { answer, type FlowContext } from "../server/flows/context";
 import { type FlowBoard, FlowBoardSchema, type FlowState } from "../shared/flows";
 import type { FormalState } from "../shared/formal";
 
@@ -162,5 +163,69 @@ describe("finalGateSummary payoff table", () => {
     expect(summary).toContain("## Điểm luồng");
     expect(summary).toContain("- L1: 0/100 (Quay lại tranh luận 2 lần, Sửa 1 file ngoài mọi contract, phản biện không bằng chứng ×1)");
     expect(summary).toContain("- L2: 60/100");
+  });
+});
+
+/** A board with one flow and its execution, and a context that has only what answer() reads. */
+function workspace(state: FlowState) {
+  const run = {
+    flows: board([state]),
+    executions: [{ taskId: "L1", status: "completed", reviewCycles: state.returns, updatedAt: NOW }],
+  };
+  const ctx = {
+    deps: {
+      mutate: (fn: (target: unknown) => void) => fn(run),
+      now: () => NOW,
+      log: () => undefined,
+    },
+  } as unknown as FlowContext;
+  return { ctx, run };
+}
+
+const returnsPart = (state: FlowState) => flowPayoff(state).parts.find(({ id }) => id === "returns");
+
+describe("answer and the send-back penalty", () => {
+  it("moves returns into pastReturns and adds up over several answers", () => {
+    const { ctx, run } = workspace(flow({ returns: 2 }));
+    answer(ctx, "L1", "Làm tiếp");
+    expect(run.flows.flows[0]).toMatchObject({ pastReturns: 2, returns: 0 });
+    run.flows.flows[0]!.returns = 1;
+    answer(ctx, "L1", "Làm tiếp");
+    expect(run.flows.flows[0]).toMatchObject({ pastReturns: 3, returns: 0 });
+  });
+
+  it("leaves the returns part of the payoff unchanged when the person answers", () => {
+    const { ctx, run } = workspace(flow({ returns: 2 }));
+    const before = returnsPart(run.flows.flows[0]!);
+    answer(ctx, "L1", "Làm tiếp");
+    expect(returnsPart(run.flows.flows[0]!)).toEqual(before);
+  });
+
+  it("reopens the send-back limit after an answer and keeps the past returns", () => {
+    const { ctx, run } = workspace(flow({ pastReturns: 5, returns: 3 }));
+    answer(ctx, "L1", "Làm tiếp");
+    expect(run.flows.flows[0]).toMatchObject({ returns: 0, pastReturns: 8 });
+    expect(run.executions[0]).toMatchObject({ reviewCycles: 0 });
+  });
+
+  it("keeps pastReturns plus returns and clears returns for every state", () => {
+    for (let pastReturns = 0; pastReturns <= 10; pastReturns += 1) {
+      for (let returns = 0; returns <= 10; returns += 1) {
+        const { ctx, run } = workspace(flow({ pastReturns, returns }));
+        answer(ctx, "L1", "Làm tiếp");
+        const after = run.flows.flows[0]!;
+        expect(after.pastReturns + after.returns).toBe(pastReturns + returns);
+        expect(after.returns).toBe(0);
+      }
+    }
+  });
+
+  it("does not forgive the send-backs before an answer in the payoff", () => {
+    const { ctx, run } = workspace(flow({ returns: 2 }));
+    answer(ctx, "L1", "Làm tiếp");
+    expect(returnsPart(run.flows.flows[0]!)?.points).toBe(2 * PAYOFF.perReturn);
+    run.flows.flows[0]!.returns = 1;
+    answer(ctx, "L1", "Làm tiếp");
+    expect(returnsPart(run.flows.flows[0]!)?.points).toBe(3 * PAYOFF.perReturn);
   });
 });

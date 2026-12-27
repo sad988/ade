@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { ExecFn } from "../server/continuous-extras";
+import { FlowJob, type JobHost } from "../server/flows/job";
+import { newFlow } from "../server/flows/runner";
 import { modifiedSelectors, normalizeTaskFiles, ownedDiff, tasksConflict, unownedFiles, weakeningLoss } from "../server/flows/workspace/files";
-import type { WorkspaceTaskPlan } from "../shared/contracts";
+import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
+import { FlowBoardSchema, type FlowState } from "../shared/flows";
 
 function task(id: string, files?: string[], extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan {
   return {
@@ -162,15 +166,111 @@ describe("ownedDiff and unownedFiles", () => {
 
 describe("modifiedSelectors", () => {
   const lines = ["M tests/old.test.ts", " M src/a.ts", "?? tests/new.test.ts", "A  tests/staged.test.ts", "R  tests/old2.test.ts -> tests/new2.test.ts"];
+  /** Each selector with the path a status line shows for it, in the form the status lines use. */
+  const CASES: [selector: string, path: string][] = [
+    ["tests/a.test.ts", "tests/a.test.ts"],
+    ["tests/b/c.spec.ts", "packages/x/tests/b/c.spec.ts"],
+    ["com.acme.FooTest#bar", "src/test/java/com/acme/FooTest.java"],
+  ];
+  const NEW_CODES = ["??", "A ", "AM", "AD"];
+  const TRACKED_CODES = [" M", "M ", "MM", " D", "D ", "R ", " T", "T "];
+  const others = [" M src/a.ts", "?? tests/other.test.ts"];
 
   it("finds tracked test files the flow changed, not new ones", () => {
     const selectors = ["tests/old.test.ts", "tests/new.test.ts", "tests/staged.test.ts", "tests/old2.test.ts", "src/a.test.ts"];
-    expect(modifiedSelectors(lines, selectors)).toEqual(["tests/old.test.ts", "tests/old2.test.ts"]);
+    expect(modifiedSelectors(lines, selectors)).toEqual([
+      { selector: "tests/old.test.ts", files: ["tests/old.test.ts"] },
+      { selector: "tests/old2.test.ts", files: ["tests/old2.test.ts", "tests/new2.test.ts"] },
+    ]);
+  });
+
+  it("reports a rename under its new name, with both paths", () => {
+    expect(modifiedSelectors(lines, ["tests/new2.test.ts"])).toEqual([
+      { selector: "tests/new2.test.ts", files: ["tests/old2.test.ts", "tests/new2.test.ts"] },
+    ]);
   });
 
   it("matches a selector below the repository root", () => {
-    expect(modifiedSelectors(["M packages/app/tests/x.test.ts"], ["tests/x.test.ts"])).toEqual(["tests/x.test.ts"]);
+    expect(modifiedSelectors(["M packages/app/tests/x.test.ts"], ["tests/x.test.ts"])).toEqual([
+      { selector: "tests/x.test.ts", files: ["packages/app/tests/x.test.ts"] },
+    ]);
     expect(modifiedSelectors(["M tests/x.test.ts"], ["other/x.test.ts"])).toEqual([]);
+  });
+
+  it("keeps a path selector literal, without wildcards", () => {
+    expect(modifiedSelectors(["M tests/a.test.ts"], ["tests/*.test.ts"])).toEqual([]);
+  });
+
+  it("reports a Java, Kotlin, Scala or C# test named by its class, with a method, line or inner class suffix", () => {
+    const changed = ["M src/test/java/com/acme/FooTest.java", "D src/test/kotlin/com/acme/BarTest.kt"];
+    expect(modifiedSelectors(changed, ["com.acme.FooTest#bar", "com.acme.FooTest$Inner", "com.acme.FooTest:12", "com.acme.BarTest"])).toEqual([
+      { selector: "com.acme.FooTest#bar", files: ["src/test/java/com/acme/FooTest.java"] },
+      { selector: "com.acme.FooTest$Inner", files: ["src/test/java/com/acme/FooTest.java"] },
+      { selector: "com.acme.FooTest:12", files: ["src/test/java/com/acme/FooTest.java"] },
+      { selector: "com.acme.BarTest", files: ["src/test/kotlin/com/acme/BarTest.kt"] },
+    ]);
+  });
+
+  it("matches a class only on whole path segments", () => {
+    expect(modifiedSelectors(["M src/test/java/xcom/acme/FooTest.java", "M src/test/java/com/acme/FooTests.java"], ["com.acme.FooTest"])).toEqual([]);
+  });
+
+  it("never reports a new file, wherever it stands among the status lines", () => {
+    for (const [selector, path] of CASES) {
+      for (const code of NEW_CODES) {
+        for (let at = 0; at <= others.length; at++) {
+          const withNew = [...others.slice(0, at), `${code} ${path}`, ...others.slice(at)];
+          expect(modifiedSelectors(withNew, [selector])).toEqual(modifiedSelectors(others, [selector]));
+        }
+      }
+    }
+  });
+
+  it("always reports a tracked file that matches the selector, wherever it stands among the status lines", () => {
+    for (const [selector, path] of CASES) {
+      for (const code of TRACKED_CODES) {
+        for (let at = 0; at <= others.length; at++) {
+          const withTracked = [...others.slice(0, at), `${code} ${path}`, ...others.slice(at)];
+          expect(modifiedSelectors(withTracked, [selector])).toEqual([{ selector, files: [path] }]);
+        }
+      }
+    }
+  });
+});
+
+describe("a flow's edits to a test it already had", () => {
+  const JAVA_TEST = "src/test/java/com/acme/FooTest.java";
+  const JAVA_SELECTOR = "com.acme.FooTest#bar";
+
+  /** Records the edit of one flow to the Java test, with a diff that drops an assertion. */
+  async function recordJavaEdit(statusLines: string[]): Promise<{ flow: FlowState; calls: string[][] }> {
+    const flow = newFlow("A", "2026-12-27T00:00:00.000Z");
+    flow.contract = { tests: [{ selector: JAVA_SELECTOR }] } as FlowState["contract"];
+    const board = { ...FlowBoardSchema.parse({ checks: {} }), flows: [flow] };
+    const run = { flows: board, tasksPlan: [task("A", [JAVA_TEST])], executions: [], forum: { threads: [] } } as never as AdeRun;
+    const calls: string[][] = [];
+    const exec: ExecFn = async (_command, args) => {
+      calls.push(args);
+      return { stdout: "-  assertEquals(1, value);\n", stderr: "" };
+    };
+    const store = {
+      get: () => run,
+      mutate: (_runId: string, fn: (changed: AdeRun) => void) => {
+        fn(run);
+        return run;
+      },
+      appendLog: () => run,
+    };
+    const host = { store, stopping: () => false, exec, collectDiff: async () => ({ diffStat: "", diffFiles: statusLines }) } as never as JobHost;
+    await new FlowJob(host, "run-1", "/tmp/patches")["recordChanges"]("A", "/repo", "report");
+    return { flow, calls };
+  }
+
+  it("reads the diff of a Java test named by its class, along its own path, and records the selector as weakened", async () => {
+    const { flow, calls } = await recordJavaEdit(["M src/test/java/com/acme/FooTest.java", "M other/src/test/java/com/acme/FooTest.java"]);
+    expect(calls).toEqual([["diff", "HEAD", "--", JAVA_TEST]]);
+    expect(flow.testEdits).toEqual([JAVA_SELECTOR]);
+    expect(flow.weakenedTests).toEqual([JAVA_SELECTOR]);
   });
 });
 
@@ -204,5 +304,83 @@ describe("weakeningLoss", () => {
   it("ignores file headers and context lines", () => {
     const diff = ["--- a/x", "+++ b/x", " expect(stays).toBe(1);", "-removed line without check", "+added line without check"].join("\n");
     expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 0 });
+  });
+
+  it("counts a test turned into a skip as lost even when a new case is added", () => {
+    const diff = ['-it("a")', '+it.skip("a")', '+it("b")'].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 1 });
+  });
+
+  it.each([
+    "it.skip(\"a\", () => {});",
+    "test.skipIf(ci)(\"a\", () => {});",
+    "describe.only(\"suite\", () => {});",
+    "it.concurrent.skip(\"a\", () => {});",
+    "t.todo(\"a\");",
+    "ctx.skip();",
+    "this.skip();",
+    "xit(\"a\", () => {});",
+    "xtest(\"a\", () => {});",
+    "xdescribe(\"suite\", () => {});",
+    "it(\"a\", { skip: true }, () => {});",
+    "@pytest.mark.skip(reason=\"later\")",
+    "@unittest.skip(\"later\")",
+    "@Disabled",
+    "@Ignore(\"later\")",
+    "self.skipTest(\"later\")",
+  ])("counts a skip written as %s", (line) => {
+    expect(weakeningLoss(`+  ${line}`)).toEqual({ assertions: 0, cases: 1 });
+  });
+
+  it.each<[string, string[]]>([
+    ["un-skipping a test", ['-it.skip("a", () => {});', '+it("a", () => {});']],
+    ["editing a skipped test", ['-it.skip("a", () => {});', '+it.skip("a", () => { done(); });']],
+    ["removing a skip line", ['-it.skip("a", () => {});']],
+    ["removing a skip option", ['-it("a", { skip: true }, () => {});', '+it("a", () => {});']],
+    ["a skip word in a string", ['+const hint = "use it.skip for slow tests";']],
+    ["a commented-out skip", ['+// it.skip("a", () => {});']],
+    ["a skip call on another object", ['+const first = stream.skip(1);']],
+    ["a new case named with skip: true", ['+it("skip: true is ignored", () => {});']],
+    ["a new case named in Vietnamese with skip: true", ['+it("từ chối skip: true", () => {});']],
+  ])("does not count %s", (_label, diff) => {
+    expect(weakeningLoss(diff.join("\n"))).toEqual({ assertions: 0, cases: 0 });
+  });
+
+  it("loses when more skips are added than removed, whatever the number of added cases", () => {
+    for (let added = 0; added <= 4; added++) {
+      for (let removedSkips = 0; removedSkips <= 3; removedSkips++) {
+        for (let addedSkips = removedSkips + 1; addedSkips <= removedSkips + 3; addedSkips++) {
+          const diff = [
+            ...Array.from({ length: removedSkips }, (_, i) => `-it.skip("old ${i}", () => {});`),
+            ...Array.from({ length: addedSkips }, (_, i) => `+it.skip("new ${i}", () => {});`),
+            ...Array.from({ length: added }, (_, i) => `+it("case ${i}", () => {});`),
+          ].join("\n");
+          expect(weakeningLoss(diff).cases).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it("keeps cases at zero when net removed cases and net added skips are not positive", () => {
+    for (let removedCases = 0; removedCases <= 3; removedCases++) {
+      for (let extraCases = 0; extraCases <= 3; extraCases++) {
+        for (let removedSkips = 0; removedSkips <= 3; removedSkips++) {
+          for (let addedSkips = 0; addedSkips <= removedSkips; addedSkips++) {
+            const diff = [
+              ...Array.from({ length: removedCases }, (_, i) => `-it("old ${i}", () => {});`),
+              ...Array.from({ length: removedCases + extraCases }, (_, i) => `+it("new ${i}", () => {});`),
+              ...Array.from({ length: removedSkips }, (_, i) => `-it.skip("old skip ${i}", () => {});`),
+              ...Array.from({ length: addedSkips }, (_, i) => `+it.skip("new skip ${i}", () => {});`),
+            ].join("\n");
+            expect(weakeningLoss(diff).cases).toBe(0);
+          }
+        }
+      }
+    }
+  });
+
+  it("does not let an added assertion pay for an added skip", () => {
+    const diff = ['+it.skip("a", () => {', "+  expect(x).toBe(1);", "+});"].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 1 });
   });
 });

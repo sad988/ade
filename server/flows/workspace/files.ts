@@ -197,18 +197,36 @@ export function unownedFiles(diffFiles: readonly string[], tasks: readonly FileO
   return [...paths].filter((path) => !tasks.some((task) => ownsPath(task, path)));
 }
 
+const CLASS_SELECTOR = /^(\w+\.)*[A-Z]\w*(\$\w+)*$/;
+const CLASS_FILE_EXTENSIONS = [".java", ".kt", ".scala", ".cs"];
+
+/** Paths a selector may name: the file itself, or a class in the languages above (`com.acme.FooTest`). */
+function selectorPaths(selector: string): string[] {
+  const head = selector.split(/[#:]/, 1)[0];
+  if (head.includes("/") || !CLASS_SELECTOR.test(head)) return [head];
+  const file = head.replace(/\$\w+/g, "").split(".").join("/");
+  return CLASS_FILE_EXTENSIONS.map((extension) => file + extension);
+}
+
 /**
- * Selectors of files git already tracked that these `git status --short` lines show as changed.
- * A new test ("??" or staged "A") is the flow's own work; a modified one may be weakened to pass.
+ * Selectors of files git already tracked that these `git status --short` lines show as changed, with the
+ * paths of those lines (both names of a rename). A new file ("??", or "A" in the first column such as "AM"
+ * and "AD") is the flow's own work; a modified one may be weakened to pass.
  */
-export function modifiedSelectors(statusLines: readonly string[], selectors: readonly string[]): string[] {
-  return selectors.filter((selector) =>
-    statusLines.some((line) => {
-      const xy = line.trim().slice(0, 2);
-      if (xy.includes("?") || xy.trim() === "A" || !/[MDRTC]/.test(xy)) return false;
-      return statusPaths(line).some((path) => path === selector || path.endsWith(`/${selector}`));
-    }),
-  );
+export function modifiedSelectors(statusLines: readonly string[], selectors: readonly string[]): { selector: string; files: string[] }[] {
+  const tracked = statusLines.filter((line) => {
+    const code = line.trimStart().slice(0, 2);
+    return !code.includes("?") && !code.startsWith("A") && /[MDRTC]/.test(code);
+  });
+  return selectors.flatMap((selector) => {
+    const paths = selectorPaths(selector);
+    const matches = (path: string) => paths.some((target) => path === target || path.endsWith(`/${target}`));
+    const files = tracked.flatMap((line) => {
+      const lineFiles = statusPaths(line);
+      return lineFiles.some(matches) ? lineFiles : [];
+    });
+    return files.length > 0 ? [{ selector, files: [...new Set(files)] }] : [];
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -219,24 +237,42 @@ export function modifiedSelectors(statusLines: readonly string[], selectors: rea
 const ASSERTION =
   /expect\s*\(|\bassert\w*\s*\(|\.(toBe|toEqual|toStrictEqual|toThrow\w*|toMatch\w*|toContain|toHaveBeen\w*|toBeTruthy|toBeFalsy|toBeNull|toBeUndefined|toBeGreaterThan\w*|toBeLessThan\w*|toHaveLength|toMatchObject|toBeCloseTo|toInclude|toContainEqual)\s*\(/;
 const TEST_CASE = /\b(?:it|test|describe|suite)\s*\(\s*['"`]/;
+/** A test skipped where it stands: a call or decorator that starts a line, after indentation. */
+const SKIP_CALL =
+  /^\s*(?:(?:it|test|describe|suite|t|ctx|context|this|pytest)(?:\.\w+)*\.(?:skip|skipIf|runIf|only|todo)\b|x(?:it|test|describe)\s*\(|self\.skipTest\s*\(|@pytest\.mark\.skip\w*|@unittest\.skip\w*|@(?:Disabled|Ignore)\b)/;
+/** The name string is matched first, so `it("says skip: true", …)` does not count; the options come before the callback. */
+const SKIP_OPTION_CALL = /^\s*(?:it|test|describe|suite)\s*\(\s*(['"`])(?:\\.|(?!\1).)*\1\s*,((?:(?!=>|\bfunction\b).)*)/;
+const SKIP_OPTION = /\bskip\s*:\s*true\b/;
+
+function skipsTest(text: string): boolean {
+  if (SKIP_CALL.test(text)) return true;
+  const options = SKIP_OPTION_CALL.exec(text);
+  return options !== null && SKIP_OPTION.test(options[2]);
+}
 
 /**
  * Net loss of assertions and test cases in a unified diff: how many more `-` lines carry them
  * than `+` lines do. Positive means the edit removed checks; zero or less means it kept or added.
  * A rewrite that moves or rewords assertions nets out, while deleting a case or loosening an
  * expectation shows up. Filler assertions can still fool it — the count is a signal, not proof.
+ * `cases` is the larger of the net removed cases and the net added skips, floored at 0. A skip is a call
+ * or decorator that starts a line (`it.skip`, `xit(`, `{ skip: true }` among the options, `@pytest.mark.skip`,
+ * `self.skipTest(`). Skips inside a body (`if (x) this.skip()`, `return t.skip()`) are not seen, and turning
+ * a test into a comment is not counted here.
  */
 export function weakeningLoss(diff: string): { assertions: number; cases: number } {
   let assertions = 0;
-  let cases = 0;
+  let caseLoss = 0;
+  let skipGain = 0;
   for (const line of diff.split("\n")) {
     const sign = line.startsWith("---") || line.startsWith("+++") ? 0 : line.startsWith("-") ? -1 : line.startsWith("+") ? 1 : 0;
     if (sign === 0) continue;
     const text = line.slice(1);
     if (ASSERTION.test(text)) assertions -= sign;
-    if (TEST_CASE.test(text)) cases -= sign;
+    if (TEST_CASE.test(text)) caseLoss -= sign;
+    if (skipsTest(text)) skipGain += sign;
   }
-  return { assertions: Math.max(0, assertions), cases: Math.max(0, cases) };
+  return { assertions: Math.max(0, assertions), cases: Math.max(0, caseLoss, skipGain) };
 }
 
 /** Exact, unlike `ownsPath`: decides what is committed or put aside. `file` is absolute, `cwd` replaces `targetCwd`. */
