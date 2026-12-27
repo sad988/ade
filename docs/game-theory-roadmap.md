@@ -12,6 +12,8 @@ Thứ tự là bắt buộc: nếu điểm còn lách được (H2–H6 còn), m
 
 **Cách đo:** Tạo fixture từ từng lỗ (contract không liệt kê file, `toBe` đổi thành `toBeTruthy`, `assert x == 1` trong Python). Sau khi vá, mỗi fixture phải ghi cờ tương ứng; trước khi vá, cùng fixture phải cho 0/0. Đếm số cờ bị bỏ sót trên job cũ trước và sau.
 
+**Đã xong (2026-12-28):** H5, H6 và phần quy nhầm luồng của H4. Còn lại: H2, H3, phần file lạ bị ẩn của H4 và hai lỗ mới.
+
 **Thứ tự vá:**
 
 - H2: kẹp 0 làm mất tín hiệu vi phạm, `server/payoff.ts#flowPayoff`

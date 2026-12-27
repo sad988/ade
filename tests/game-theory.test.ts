@@ -36,7 +36,7 @@ function greenRun(changes: Partial<FlowState> = {}): Parameters<typeof isRunGree
     id: "run_g",
     title: "Run G",
     status: "completed",
-    flows: { flows: [flow(changes)], checks: { groups: [], final: [] }, final: greenFinal },
+    flows: { flows: [flow(changes)], unplacedStrays: [], checks: { groups: [], final: [] }, final: greenFinal },
   } as never;
 }
 

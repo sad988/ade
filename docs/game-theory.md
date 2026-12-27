@@ -1,5 +1,7 @@
 # Đánh giá cơ chế điểm và phạt bẻ luật bằng lý thuyết trò chơi
 
+> Đánh giá viết ngày 2026-12-27, trước khi vá H4–H6; phần mô tả và số dòng là của thời điểm đó. Dòng "Trạng thái" ở mỗi lỗ hổng cho biết hiện nay.
+
 Tài liệu này đánh giá một câu hỏi: cơ chế điểm hiện tại có khuyến khích đúng hành vi không? Chỉ đánh giá, không sửa `server/`. Mọi khẳng định gắn với `file#hàm` và có test trong `tests/game-theory.test.ts`.
 
 ## Người chơi
@@ -58,6 +60,8 @@ Việc hỏi người không dựa trên điểm mà dựa trên cờ `strayFile
 
 Thang hiển thị 0–100 nhưng điểm cao nhất là 80. Luồng sạch không lỗi, không formal chỉ đạt 60. Người đọc dễ hiểu 80 là chưa đạt đủ. Test: `R2` trong `tests/game-theory.test.ts`.
 
+**Trạng thái (2026-12-28):** Còn. Điểm tối đa vẫn là 80.
+
 ### H2: Kẹp về 0 làm mất tín hiệu vi phạm (`server/payoff.ts#flowPayoff`)
 
 Khi điểm đã chạm 0, thêm vi phạm không làm điểm giảm nữa. Điều kiện cụ thể:
@@ -67,12 +71,16 @@ Khi điểm đã chạm 0, thêm vi phạm không làm điểm giảm nữa. Đi
 
 Hệ quả: điểm mất tín hiệu, nhưng việc hỏi người không mất vì `bentRules` vẫn đúng. Test: `R3` trong `tests/game-theory.test.ts`.
 
+**Trạng thái (2026-12-28):** Còn. `flowPayoff` vẫn kẹp về 0.
+
 ### H3: `weakeningLoss` bỏ sót assert Python và việc nới `toBe` (`server/flows/workspace/files.ts#weakeningLoss`)
 
 - `ASSERTION` chỉ nhận `assert...(` có ngoặc, nên xoá dòng `assert x == 1` của Python cho kết quả 0/0.
 - Đổi `expect(x).toBe(1)` thành `expect(x).toBeTruthy()` là một dòng bị xoá và một dòng thêm, nên ròng 0/0.
 
 Hệ quả: `weakenedTests` không được ghi, không bị trừ 30 và `bentRules` không bật. Test: `R4` trong `tests/game-theory.test.ts`.
+
+**Trạng thái (2026-12-28):** Còn cả hai ví dụ trên. Đã thêm phần bắt test bị bỏ qua (`it.skip`, `@pytest.mark.skip`…).
 
 ### H4: File lạ quy cho luồng đang chạy (`server/flows/workspace/files.ts#unownedFiles`, `server/flows/job.ts#recordChanges`)
 
@@ -82,6 +90,8 @@ Hệ quả: `weakenedTests` không được ghi, không bị trừ 30 và `bentR
 
 Hệ quả: file lạ có thể bị gán nhầm cho luồng vừa code, hoặc bị ẩn. Test: `R5` trong `tests/game-theory.test.ts`.
 
+**Trạng thái (2026-12-28):** Đã sửa phần quy nhầm luồng: `server/flows/workspace/stray.ts` chỉ quy file lạ cho luồng khi nó là coder duy nhất đang làm; không rõ ai sửa thì ghi vào `unplacedStrays` và hỏi người. Còn phần file lạ bị ẩn khi có luồng không liệt kê file.
+
 ### H5: Mô hình G1 thiếu `bentRules` (`proofs/src/Gate.antt`, `server/debate-engine.ts#bentRules`)
 
 - `finalStep rg green conflict` chỉ nhận `rg`, `green`, `conflict`. Mô hình chứng minh `G1-green-never-asks`: `finalStep false true false ≡ autoApproved`.
@@ -90,12 +100,16 @@ Hệ quả: file lạ có thể bị gán nhầm cho luồng vừa code, hoặc 
 
 Hệ quả: chứng minh G1 không bao phủ hành vi thật của code. Code an toàn hơn mô hình. Test: `R6` trong `tests/game-theory.test.ts`.
 
+**Trạng thái (2026-12-28):** Đã sửa. `finalStep` trong `proofs/src/Gate.antt` có thêm `bent`, và G17 chứng minh kết quả bẻ luật luôn hỏi người.
+
 ### H6: Cờ chỉ được thêm, không được gỡ; chấm lại vẫn trừ (`server/payoff.ts#flowPayoffNow`, `server/flows/job.ts#recordChanges`)
 
 - `recordChanges` chỉ nối thêm vào `strayFiles` và `weakenedTests` (lọc `fresh`), không có đường xoá.
 - `flowPayoffNow` (gọi ở `server/flows/checks.ts:172` và `:347`) chấm lại theo cờ đã ghi. Khi test cuối đã xanh, điểm vẫn bị trừ 30 mỗi cờ, dù file đã được hoàn tác.
 
 Hệ quả: điểm không phản ánh trạng thái hiện tại. Với `bentRules`, người dùng vẫn bị hỏi sau khi đã sửa, và đây là hành vi bảo thủ có chủ đích hay không thì mã không nói rõ. Test: `R7` trong `tests/game-theory.test.ts`.
+
+**Trạng thái (2026-12-28):** Đã sửa. `server/flows/job.ts#dropFlags` gỡ cờ khi file đã hoàn tác hoặc test không còn yếu, rồi chấm lại điểm.
 
 ## Kết luận
 
