@@ -15,7 +15,6 @@ time-in-test ade/tests/kanban.test/waitFor
 time-in-test ade/tests/memory-wiring.test/startFakeMcp
 time-in-test ade/tests/provider-fallback-engine.test/waitFor
 time-in-test ade/tests/support/fake-job/fakeJobReply
-time-in-test ade/tests/support/flow-world/world
 time-in-test ade/tests/support/job-engine/jobEngine
 time-in-test ade/tests/support/job-engine/waitUntil
 time-in-test tests/ade.test.ts

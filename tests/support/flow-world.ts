@@ -90,7 +90,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
       const role = turn.label.endsWith("· Soi test") ? "test-review" : turn.role;
       const name = `${role}:${turn.flowId ?? "job"}`;
       events.push(name);
-      await new Promise((resolve) => setTimeout(resolve, 1));
+      await new Promise((resolve) => setImmediate(resolve));
       const text = await untilStopped(reply[role]!(turn, turn.prompt(true)), signal, () => {
         events.push(`${name} stopped`);
         throw new Error("stopped");
@@ -101,7 +101,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
     directory: async () => "/work",
     command: async (argv, { signal }) => {
       events.push(argv.join(" "));
-      await new Promise((resolve) => setTimeout(resolve, 1));
+      await new Promise((resolve) => setImmediate(resolve));
       return untilStopped(command.run(argv), signal, () => {
         events.push(`${argv.join(" ")} stopped`);
         return bad("killed");

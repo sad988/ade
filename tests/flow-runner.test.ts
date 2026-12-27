@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { answer, sendBack, update } from "../server/flows/context";
 import { createContext, newFlow } from "../server/flows/runner";
 import type { CommandResult } from "../server/flows/workspace/command";
@@ -778,5 +778,23 @@ describe("the check of the tests before a flow passes", () => {
     expect(w.count("test-review:L1")).toBe(1);
     expect(w.count("commit L1")).toBe(1);
     expect(w.board.final?.status).toBe("passed");
+  });
+});
+
+describe("the fake job of the tests", () => {
+  it("lets an agent turn and a command finish without a timer of their own", async () => {
+    const w = world([{ id: "L1" }]);
+    const signal = new AbortController().signal;
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const turn = w.deps.turn({ role: "proposer", flowId: "L1", label: "L1 · Vòng 1", prompt: () => "draft" }, signal);
+      expect(vi.getTimerCount()).toBe(0);
+      const command = w.deps.command(["vitest", "tests/L1.test.ts"], { cwd: "/work", timeoutMs: 1000, signal });
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(turn).resolves.toContain("<ade_contract>");
+      await expect(command).resolves.toMatchObject({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
