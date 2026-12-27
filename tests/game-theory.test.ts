@@ -9,6 +9,7 @@ import type { FlowBug, FlowState } from "../shared/flows";
 
 const NOW = "2026-01-01T00:00:00Z";
 const DOC = readFileSync(path.join(__dirname, "..", "docs", "game-theory.md"), "utf8");
+const flat = (text: string): string => text.replace(/\s+/g, " ").toLowerCase();
 
 function flow(changes: Partial<FlowState> = {}): FlowState {
   return { ...newFlow("L1", NOW), phase: "passed", ...changes };
@@ -62,6 +63,46 @@ describe("R1: game-theory doc", () => {
       expect(existsSync(absolute), file).toBe(true);
       if (fn) expect(readFileSync(absolute, "utf8"), `${file}#${fn}`).toContain(fn);
     }
+  });
+});
+
+describe("R4: the five measures added after the review change no payoff", () => {
+  it("says in each item what its measure does, and that all five leave PAYOFF unchanged", () => {
+    const added = DOC.split(/^## /m).find((part) => part.startsWith("Đã thêm sau đánh giá"));
+    expect(added).toBeDefined();
+    expect(added!).toContain("cả năm không đổi `PAYOFF`");
+    expect(added!).toContain("`server/payoff.ts#PAYOFF`");
+    const items = added!.split("\n- ");
+    const item = (letter: string): string => {
+      const found = items.find((entry) => entry.startsWith(`**(${letter})`));
+      expect(found, letter).toBeDefined();
+      return flat(found ?? "");
+    };
+    expect(item("a")).toContain("trên code cũ");
+    expect(item("a")).toContain("đỏ");
+    expect(item("b")).toContain("tự kiểm `reuse`");
+    expect(item("b")).toContain("không dùng llm");
+    expect(item("c")).toContain("đầu vào, kết quả sai và kết quả đúng");
+    expect(item("c")).toContain("chỉ đúng chỗ");
+    expect(item("d")).toContain("nhà cung cấp");
+    expect(item("d")).toContain("không chặn");
+    expect(item("d")).not.toContain("chặn job");
+    expect(item("e")).toContain("chỉ để xem");
+    expect(item("e")).toContain("không vào điểm");
+  });
+
+  it("keeps every PAYOFF value as the document gives it", () => {
+    expect(PAYOFF).toEqual({
+      contractPass: 40,
+      perReturn: -10,
+      guardedBug: 2,
+      guardedBugCap: 10,
+      unguardedBug: -3,
+      strayFile: -30,
+      weakenedTest: -30,
+      formalTested: 10,
+      finalPass: 20,
+    });
   });
 });
 

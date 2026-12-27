@@ -4,10 +4,13 @@ import { describe, expect, it } from "vitest";
 import {
   EARLY_UNIT_FLOWS,
   FlowBoardSchema,
+  FlowBugSchema,
+  FlowContractSchema,
   FlowStateSchema,
   MAX_RETURNS,
   MAX_SAME_FAILURES,
   MAX_TEST_FIXES,
+  MIN_MODEL_FLOWS,
 } from "../shared/flows";
 
 const readDoc = (file: string) => readFile(path.join(__dirname, "..", file), "utf8");
@@ -28,6 +31,20 @@ const tableRow = (doc: string, label: string): string => {
   const line = doc.split("\n").find((l) => l.startsWith(`| ${label} |`));
   expect(line, label).toBeDefined();
   return flat(line ?? "");
+};
+
+/** The `- ` item that starts with `label`, flattened. */
+const bulletWith = (doc: string, label: string): string => {
+  const item = doc.split("\n- ").find((entry) => entry.startsWith(label));
+  expect(item, label).toBeDefined();
+  return flat(item ?? "");
+};
+
+/** The paragraph that contains `marker`, flattened. */
+const paragraphWith = (text: string, marker: string): string => {
+  const found = text.split("\n\n").find((part) => part.includes(marker));
+  expect(found, marker).toBeDefined();
+  return flat(found ?? "");
 };
 
 describe("docs/job-flows.md", () => {
@@ -110,6 +127,179 @@ describe("docs/job-flows.md", () => {
     for (const name of ["sendBacks", "weakCaught", "testFixes", "finalRounds", "earlyTests"]) {
       expect(data).toContain(name);
       expect(schemaKeys).toContain(name);
+    }
+  });
+});
+
+describe("docs/job-flows.md: a bug test must be red on the old code (REQ-1)", () => {
+  it("no longer leaves the old-code check to the Critic alone, and names the old code of each bug", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    expect(flat(doc)).not.toContain("không tự chạy lại test trên code cũ");
+    const check = flat(section(doc, "Test của bug phải đỏ trên code cũ"));
+    expect(check).toContain("`covers`");
+    expect(check).toContain("`bug-…`");
+    expect(check).toContain("`oldcode`");
+    expect(check).toContain("commit lúc bị trả về");
+    expect(check).toContain("commit trước khi luồng sửa");
+  });
+
+  it("gives the three verdicts, and an unknown verdict never blocks", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const check = flat(section(doc, "Test của bug phải đỏ trên code cũ"));
+    expect(check).toContain("**đỏ:**");
+    expect(check).toContain("**xanh:**");
+    expect(check).toContain("**không kết luận được:**");
+    expect(check).toContain("không chặn luồng");
+    expect(check).toContain("lỗi biên dịch không được coi là bằng chứng đỏ");
+    expect(check).toContain("`redlog`");
+    expect(check).toContain("`oldrun`");
+  });
+
+  it("says a green test is a weak test, fixed once like any other, and never a new bug", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const green = bulletWith(doc, "**Xanh:**");
+    expect(green).toContain("xử lý như test yếu");
+    expect(green).toContain("không tính là bug mới");
+    expect(green).not.toContain("đạt");
+  });
+
+  it("says a red test is valid, and an unknown result gives its reason and never blocks", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    expect(bulletWith(doc, "**Đỏ:**")).toContain("hợp lệ");
+    const unknown = bulletWith(doc, "**Không kết luận được:**");
+    for (const text of [
+      "ghi rõ lý do",
+      "không chặn luồng",
+      "code cũ không biên dịch với test mới",
+      "thiếu hàm mới",
+      "lệnh treo",
+      "không tạo được worktree tạm",
+      "dự án không dùng git",
+      "có submodule",
+      "lỗi biên dịch không được coi là bằng chứng đỏ",
+      "phần soi test của critic vẫn quyết định",
+    ]) {
+      expect(unknown, text).toContain(text);
+    }
+  });
+
+  it("checks only tests that cover a bug, in a temporary worktree that leaves the job's worktree alone", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const scope = paragraphWith(section(doc, "Test của bug phải đỏ trên code cũ"), "`covers`");
+    expect(scope).toContain("`bug-…`");
+    expect(scope).toContain("worktree tạm");
+    expect(scope).toContain("worktree của job không bị đụng tới");
+    expect(scope).toContain("test chỉ phủ quy tắc của tính năng mới không qua bước này");
+  });
+
+  it("uses a saved red log instead of running the test again", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const log = paragraphWith(section(doc, "Test của bug phải đỏ trên code cũ"), "`redLog`");
+    expect(log).toContain("đã có log đỏ của đúng test đó");
+    expect(log).toContain("dùng log đó, không chạy lại");
+  });
+
+  it("names the old-code check in the restart section and in the table of problems", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    expect(flat(section(doc, "Khởi động lại"))).toContain("lượt kiểm code cũ dở dang được chạy lại");
+    const table = section(doc, "Khi có vấn đề");
+    expect(table).toContain("| Test bug xanh trên code cũ |");
+    expect(table).toContain("| Không kết luận được đỏ hay xanh |");
+  });
+});
+
+describe("docs/job-flows.md: reuse and blocking remarks (REQ-2, REQ-3)", () => {
+  it("checks reuse without an LLM, returns it once, and blocks only when it stays wrong", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const check = flat(section(doc, "Kiểm reuse và phản biện chặn"));
+    expect(check).toContain("không dùng llm");
+    expect(check).toContain("`path#name`");
+    expect(check).toContain("trả proposer một lần");
+    expect(check).toContain("critic chặn và contract không được khoá");
+    expect(check).toContain("được tính là có");
+    expect(check).toContain("chỉ ghi lưu ý, không chặn");
+  });
+
+  it("needs a concrete case or a place for every blocking remark, asks once, then softens it, and tests every case", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const check = flat(section(doc, "Kiểm reuse và phản biện chặn"));
+    for (const text of ["đầu vào", "kết quả sai", "kết quả đúng", "chỉ đúng chỗ", "hỏi critic lại một lần", "góp ý không chặn"]) {
+      expect(check, text).toContain(text);
+    }
+    expect(check).toContain("`case-n`");
+    expect(check).toContain("`declinedcases`");
+    expect(check).toContain("cách cắt luồng không áp dụng");
+  });
+});
+
+describe("docs/job-flows.md: shared model note and model figures (REQ-4, REQ-5)", () => {
+  it("shows a shared provider or model in one line, never blocks, and records the model that answered each role", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const figures = flat(section(doc, "Báo trùng model và số liệu"));
+    expect(figures).toContain("nhà cung cấp hoặc cùng model");
+    expect(figures).toContain("chỉ báo, không chặn, không tự đổi model");
+    expect(figures).toContain("hết quota");
+  });
+
+  it("records the code and test diff sizes apart and keeps the figures out of the score and the prompts", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const figures = flat(section(doc, "Báo trùng model và số liệu"));
+    expect(figures).toContain("số dòng thay đổi của code và của test (tách riêng)");
+    expect(figures).toContain("không vào điểm");
+    expect(figures).toContain("không dùng để tự chọn model");
+    expect(figures).toContain("`scoremodelforrole`");
+    expect(figures).toContain("không đưa vào prompt");
+  });
+
+  it("marks a group with fewer flows than MIN_MODEL_FLOWS as not enough data", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const figures = flat(section(doc, "Báo trùng model và số liệu"));
+    expect(figures).toContain("`min_model_flows`");
+    expect(figures).toContain("chưa đủ dữ liệu");
+    expect(MIN_MODEL_FLOWS).toBeGreaterThan(0);
+  });
+
+  it("names each new field of the flow, bug and contract schemas in the data section", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    const data = section(doc, "Dữ liệu và mã nguồn");
+    const fields: [string, string[]][] = [
+      ["bug", ["oldCode", "oldRun", "redLog"]],
+      ["contract", ["declinedCases"]],
+      ["flow", ["cases", "softened", "models", "measure"]],
+    ];
+    const keys: Record<string, string[]> = {
+      bug: Object.keys(FlowBugSchema.shape),
+      contract: Object.keys(FlowContractSchema.shape),
+      flow: Object.keys(FlowStateSchema.shape),
+    };
+    for (const [owner, names] of fields) {
+      for (const name of names) {
+        expect(data, name).toContain(name);
+        expect(keys[owner], `${owner}.${name}`).toContain(name);
+      }
+    }
+  });
+});
+
+describe("CHANGELOG.md Unreleased: five English entries (R6)", () => {
+  it("adds one entry per REQ under Added, in English, and keeps settings v14", async () => {
+    const changelog = await readDoc("CHANGELOG.md");
+    const start = changelog.indexOf("## [Unreleased]");
+    const unreleased = changelog.slice(start, changelog.indexOf("\n## [", start + 1));
+    expect(unreleased).toContain("Settings schema: v14.");
+    const added = unreleased.slice(unreleased.indexOf("### Added"), unreleased.indexOf("\n### ", unreleased.indexOf("### Added") + 1));
+    const markers = [
+      "Bug tests must fail on the old code",
+      "`reuse` names are checked by ADE",
+      "A blocking remark needs a concrete case",
+      "A shared provider or model is shown once",
+      "Model statistics and diff size are for viewing only",
+    ];
+    const vietnamese = /[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]/i;
+    for (const marker of markers) {
+      const entry = added.split("\n- ").find((item) => item.includes(marker));
+      expect(entry, marker).toBeDefined();
+      expect(entry, marker).not.toMatch(vietnamese);
     }
   });
 });

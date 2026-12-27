@@ -61,6 +61,15 @@ describe("section 3 scoring basis", () => {
   });
 });
 
+describe("section 3 what already exists", () => {
+  it("says the model figures exist to view, scoreModelForRole is unchanged, and no ball runs yet", () => {
+    const line = (fieldLine(SECTIONS[2].body, "**Đã có:**") ?? "").toLowerCase();
+    expect(line).toContain("số liệu theo model");
+    expect(line).toContain("`scoremodelforrole` không đổi");
+    expect(line).toContain("chưa chạy bóng");
+  });
+});
+
 describe("required content per section", () => {
   it.each([
     [1, ["H2", "H3", "H4", "H5", "H6", "recordChanges", "contract.files", "assertion độn"]],

@@ -10,6 +10,17 @@ Settings schema: v14.
 
 ### Added
 
+- **Bug tests must fail on the old code.** For each test that covers a `BUG-…`, ADE runs it on the code before the fix in a temporary
+  worktree. Red is valid; green marks a weak test; a result that cannot be told is recorded with its reason and never blocks.
+- **`reuse` names are checked by ADE, not by a model.** Every `path#name` must exist in the code. A wrong one goes back to the Proposer
+  once; if it is still wrong, the Critic blocks the contract.
+- **A blocking remark needs a concrete case.** It must give an input, the wrong result and the right result, or point to the exact place.
+  Without one it is asked once more, then becomes a non-blocking remark.
+- **A shared provider or model is shown once.** When the Proposer and the Critic use the same provider or model, the project settings and
+  the result say so in one line. Each flow records the model that answered each role.
+- **Model statistics and diff size are for viewing only.** The settings screen shows, per role, model and difficulty, the flows, returns,
+  weak tests, flags, score, and changed lines of code and tests. They never change the score or the model choice; a group with too few
+  flows is marked as not enough data.
 - **ADE opens when Paseo starts, and as a tab in every workspace.** The button "ADE" in the sidebar opens the page with every job; the
   desktop and web app start with it. The tab "ADE" of a workspace is now the full interface, starting with the jobs of its project.
   See [docs/ui.md](docs/ui.md).
