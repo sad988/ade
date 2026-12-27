@@ -13,15 +13,20 @@
  *  2. `antt-core`, the proved kernel, re-checks the headline theorems: each rests on no axiom.
  *  3. Differential test: random operation traces on the real RunScheduler and on the model
  *     (`antt nf`) give the same active set and the same waiting order after every step.
+ * The acceptance tests at the end of this file (FP-1, FP-2, BUG-1) need no AnTT.
  */
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { bentRules, isRunGreen } from "../server/debate-engine";
 import { resolveUserPath } from "../server/docs-reader";
 import { expectedProjectFile } from "../server/formal";
 import { RunScheduler } from "../server/scheduler";
+import type { AdeRun } from "../shared/contracts";
+import type { FlowPhase } from "../shared/flows";
+import { storedFlows } from "./support/fake-job";
 
 const PROOFS_SRC = path.join(__dirname, "..", "proofs", "src");
 const LIBRARY = "adeself";
@@ -46,6 +51,7 @@ const HEADLINE_THEOREMS = [
   "Breaker.B1-breaker-trips",
   "Gate.G1-green-never-asks",
   "Gate.G2-open-question-waits",
+  "Gate.G17-bent-rules-ask",
   "Gate.G3-auto-approve-only-if-green",
   "Gate.G7-green-sound",
   "Gate.G8-auto-approved-means-tested",
@@ -334,3 +340,73 @@ function parseNf(text: string): V {
   };
   return term();
 }
+
+// ---------------------------------------------------------------------------
+// Acceptance without the person (Gate.antt `finalStep`: FP-1, FP-2, BUG-1). The condition is the
+// one in debate-engine.ts's final step, built from the real isRunGreen and bentRules.
+// ---------------------------------------------------------------------------
+
+/** The lifecycle accepts a result by itself only when nothing is open, it is green, unconflicted and bent no rules. */
+function acceptedWithoutPerson(run: AdeRun, resumeGate: boolean, conflicts: number): boolean {
+  return !resumeGate && !run.decidedGate && isRunGreen(run) && conflicts === 0 && !bentRules(run);
+}
+
+const FLOW_TASK = { id: "t", title: "t", description: "", targetCwd: "/w/a", acceptanceCriteria: [], dependsOn: [] };
+const OPEN_PHASES: FlowPhase[] = ["drafting", "coding", "queued", "testing", "asking"];
+const FINAL_STATUSES = ["passed", "passed", "passed", "running", "fixing", "failed"] as const;
+
+/** A run with random flows, final tests, proofs, decided or resumed questions, and file conflicts. */
+function acceptanceCase(r: () => number): { run: AdeRun; resumeGate: boolean; conflicts: number } {
+  const int = (n: number) => Math.floor(r() * n);
+  const tasks = Array.from({ length: 1 + int(3) }, (_, i) => ({ ...FLOW_TASK, id: `t${i}`, title: `t${i}` }));
+  const finalStatus = r() < 0.1 ? undefined : FINAL_STATUSES[int(FINAL_STATUSES.length)];
+  const board = storedFlows(tasks, "passed", finalStatus ? ({ final: { status: finalStatus, round: 1, steps: [] } } as never) : {});
+  for (const flow of board.flows!.flows) {
+    flow.phase = r() < 0.75 ? "passed" : OPEN_PHASES[int(OPEN_PHASES.length)]!;
+    if (r() < 0.15) flow.weakenedTests = ["tests/old.test.ts"];
+    if (r() < 0.15) flow.strayFiles = ["src/other.ts"];
+  }
+  const run = {
+    ...board,
+    ...(r() < 0.2 ? { formal: { properties: [{ status: "pending" }] } } : {}),
+    ...(r() < 0.15 ? { decidedGate: { kind: "final", decision: "approve" } } : {}),
+  } as AdeRun;
+  return { run, resumeGate: r() < 0.15, conflicts: r() < 0.2 ? 1 + int(2) : 0 };
+}
+
+describe("acceptance without the person matches the model (FP-1, FP-2, BUG-1)", () => {
+  const cases = () => Array.from({ length: 2000 }, (_, i) => acceptanceCase(rng(20261227 + i)));
+
+  it("FP-1: a run whose flows bent the rules always asks the person, green or not, conflicted or not, open or not", () => {
+    const bent = cases().filter(({ run }) => bentRules(run));
+    expect([
+      bent.some(({ run }) => isRunGreen(run)),
+      bent.some(({ run }) => !isRunGreen(run)),
+      bent.some(({ conflicts }) => conflicts > 0),
+      bent.some(({ resumeGate, run }) => resumeGate || run.decidedGate != null),
+    ]).toEqual([true, true, true, true]);
+    for (const { run, resumeGate, conflicts } of bent) {
+      expect(acceptedWithoutPerson(run, resumeGate, conflicts)).toBe(false);
+    }
+  });
+
+  it("FP-2: a result accepted without the person is green, has no open question or decision, no conflict and bent no rules", () => {
+    const accepted = cases().filter(({ run, resumeGate, conflicts }) => acceptedWithoutPerson(run, resumeGate, conflicts));
+    expect(accepted.length).toBeGreaterThan(0);
+    for (const { run, resumeGate, conflicts } of accepted) {
+      expect(isRunGreen(run)).toBe(true);
+      expect(resumeGate).toBe(false);
+      expect(run.decidedGate ?? null).toBeNull();
+      expect(conflicts).toBe(0);
+      expect(bentRules(run)).toBe(false);
+    }
+  });
+
+  it("does not accept a green run whose flow weakened a test, without the person (BUG-1)", () => {
+    const board = storedFlows([FLOW_TASK], "passed", { final: { status: "passed", round: 1, steps: [] } } as never);
+    board.flows!.flows[0]!.weakenedTests = ["tests/old.test.ts"];
+    const run = board as AdeRun;
+    expect(isRunGreen(run)).toBe(true);
+    expect(acceptedWithoutPerson(run, false, 0)).toBe(false);
+  });
+});

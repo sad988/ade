@@ -13,12 +13,15 @@ pub data FinalOutcome : Type 0 where
   autoApproved : FinalOutcome
   asks : FinalOutcome
 
--- The end of the lifecycle.
---   rg       : it resumed at a question persisted before a restart (resumeGate ≠ null)
+-- The end of the lifecycle, in the order `finalStep rg green conflict bent`.
+--   rg       : a question is open: resumeGate ≠ null (persisted before a restart) or decidedGate ≠ null
 --   green    : isRunGreen(postExecRun)
 --   conflict : another unmerged job changed the same files (conflicts.length > 0)
-pub finalStep : Bool → Bool → Bool → FinalOutcome
-finalStep rg green conflict = cond (not rg && green && not conflict) autoApproved asks
+--   bent     : bentRules(postExecRun): a flow weakened a test or touched a file outside every contract
+-- `asks` means the person decides. That includes a decidedGate that waitForGate re-applies without
+-- asking again.
+pub finalStep : Bool → Bool → Bool → Bool → FinalOutcome
+finalStep rg green conflict bent = cond (not rg && green && not conflict && not bent) autoApproved asks
 
 pub isAuto : FinalOutcome → Bool
 isAuto autoApproved = true
@@ -29,26 +32,35 @@ unfolding isAuto
 isAuto-step true = refl
 isAuto-step false = refl
 
--- G3. A result is accepted without the person only if it is green, no other job changed the same
--- files, and no question about it is still open.
-pub G3-auto-approve-only-if-green :
-  (rg green conflict : Bool) → finalStep rg green conflict ≡ autoApproved →
-  (green ≡ true) × (rg ≡ false) × (conflict ≡ false)
-unfolding finalStep isAuto
-G3-auto-approve-only-if-green false true false h = (refl, refl, refl)
-G3-auto-approve-only-if-green false true true h = absurd (true≢false (sym (ap isAuto h)))
-G3-auto-approve-only-if-green false false c h = absurd (true≢false (sym (ap isAuto h)))
-G3-auto-approve-only-if-green true g c h = absurd (true≢false (sym (ap isAuto h)))
-
--- G1. And the person is not bothered with a green result nobody else touches.
-pub G1-green-never-asks : finalStep false true false ≡ autoApproved
+-- G1. A green result with no open question, no conflict and no bent rules is accepted by itself.
+pub G1-green-never-asks : finalStep false true false false ≡ autoApproved
 unfolding finalStep
 G1-green-never-asks = refl
 
 -- G2. An open question stays open across a restart, whatever the result looks like by then.
-pub G2-open-question-waits : (green conflict : Bool) → finalStep true green conflict ≡ asks
+pub G2-open-question-waits : (green conflict bent : Bool) → finalStep true green conflict bent ≡ asks
 unfolding finalStep
-G2-open-question-waits green conflict = refl
+G2-open-question-waits green conflict bent = refl
+
+-- G17. A flow that bent the rules is never accepted by itself: it always asks the person,
+-- whether the result is green, whether another job conflicts, whether a question is open.
+pub G17-bent-rules-ask : (rg green conflict : Bool) → finalStep rg green conflict true ≡ asks
+unfolding finalStep
+G17-bent-rules-ask rg green conflict =
+  ap (λ x. cond x autoApproved asks) (and-false (not rg && green && not conflict))
+
+-- G3. A result is accepted without the person only if it is green, no other job changed the same
+-- files, no question about it is still open, and no flow bent the rules.
+pub G3-auto-approve-only-if-green :
+  (rg green conflict bent : Bool) → finalStep rg green conflict bent ≡ autoApproved →
+  (green ≡ true) × (rg ≡ false) × (conflict ≡ false) × (bent ≡ false)
+unfolding finalStep isAuto
+G3-auto-approve-only-if-green false true false false h = (refl, refl, refl, refl)
+G3-auto-approve-only-if-green false true false true h = absurd (true≢false (sym (ap isAuto h)))
+G3-auto-approve-only-if-green false true true false h = absurd (true≢false (sym (ap isAuto h)))
+G3-auto-approve-only-if-green false true true true h = absurd (true≢false (sym (ap isAuto h)))
+G3-auto-approve-only-if-green false false c b h = absurd (true≢false (sym (ap isAuto h)))
+G3-auto-approve-only-if-green true g c b h = absurd (true≢false (sym (ap isAuto h)))
 
 -- ---------------------------------------------------------------------------
 -- isRunGreen (debate-engine.ts) over the phases of the flows (FlowPhaseSchema, shared/flows.ts).
@@ -122,10 +134,10 @@ G7-green-sound formalOk gates final (p ∷ ps) h =
 
 -- G8. So whatever ADE accepts by itself has passed all of its tests.
 pub G8-auto-approved-means-tested :
-  (rg conflict formalOk gates final : Bool) (ps : List Phase) →
-  finalStep rg (isRunGreen formalOk gates final ps) conflict ≡ autoApproved → AllPassed ps × (final ≡ true)
-G8-auto-approved-means-tested rg conflict formalOk gates final ps h =
-  let g = G7-green-sound formalOk gates final ps (G3-auto-approve-only-if-green rg (isRunGreen formalOk gates final ps) conflict h).0 in
+  (rg conflict bent formalOk gates final : Bool) (ps : List Phase) →
+  finalStep rg (isRunGreen formalOk gates final ps) conflict bent ≡ autoApproved → AllPassed ps × (final ≡ true)
+G8-auto-approved-means-tested rg conflict bent formalOk gates final ps h =
+  let g = G7-green-sound formalOk gates final ps (G3-auto-approve-only-if-green rg (isRunGreen formalOk gates final ps) conflict bent h).0 in
   (g.1, g.4)
 
 -- ---------------------------------------------------------------------------
