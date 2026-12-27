@@ -96,9 +96,9 @@ interface ClearedInput {
   exec: ExecFn;
 }
 
-const plansOf = (run: AdeRun): Map<string, WorkspaceTaskPlan> => new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
+const plansOf = (run: Pick<AdeRun, "tasksPlan">): Map<string, WorkspaceTaskPlan> => new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
 
-function flowOwners(run: AdeRun): FileOwner[] {
+function flowOwners(run: Pick<AdeRun, "tasksPlan" | "flows">): FileOwner[] {
   const plans = plansOf(run);
   return (run.flows?.flows ?? []).map((flow) => ownerOf(flow, plans));
 }
@@ -215,6 +215,7 @@ export class FlowJob {
     this.strays = new StrayTracker({
       exec: host.exec,
       mutate: (fn) => this.mutate(fn),
+      owners: flowOwners,
       modelDir: () => this.modelDir,
       log: this.log,
     });

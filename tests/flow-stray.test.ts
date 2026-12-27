@@ -1,11 +1,13 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { bentRules } from "../server/debate-engine";
 import type { ExecFn } from "../server/continuous-extras";
+import { ownerOf } from "../server/flows/schedule";
 import { placeStrays, recordStrays, type StrayRun, snapshotStrays, StrayTracker } from "../server/flows/workspace/stray";
+import type { FileOwner } from "../server/flows/workspace/files";
 import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
 import { FlowBoardSchema, type FlowBoard } from "../shared/flows";
 import { storedFlows } from "./support/fake-job";
@@ -42,13 +44,27 @@ async function writeUnder(root: string, file: string): Promise<void> {
 }
 
 function trackerFor(store: { run: StrayRun }, exec: ExecFn): StrayTracker {
-  return new StrayTracker({ exec, mutate: (fn) => fn(store.run), modelDir: () => "formal", log: () => undefined });
+  const owners = (run: StrayRun): FileOwner[] => {
+    const plans = new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
+    return (run.flows?.flows ?? []).map((flow) => ownerOf(flow, plans));
+  };
+  return new StrayTracker({ exec, mutate: (fn) => fn(store.run), owners, modelDir: () => "formal", log: () => undefined });
 }
 
 describe("stray files", () => {
   it("keeps the flows folder within the entry limit of the deslop gate", async () => {
     const entries = await readdir(fileURLToPath(new URL("../server/flows", import.meta.url)));
     expect(entries.length).toBeLessThanOrEqual(15);
+  });
+
+  it("keeps modules of the workspace folder from importing their parent folder", async () => {
+    const folder = fileURLToPath(new URL("../server/flows/workspace", import.meta.url));
+    const parentImport = /(from|import)\s*\(?\s*["']\.\.\/(?!\.\.\/)/;
+    const offenders: string[] = [];
+    for (const name of (await readdir(folder)).filter((entry) => entry.endsWith(".ts"))) {
+      if (parentImport.test(await readFile(path.join(folder, name), "utf8"))) offenders.push(name);
+    }
+    expect(offenders).toEqual([]);
   });
 
   it("only sets the baseline on the first look", () => {

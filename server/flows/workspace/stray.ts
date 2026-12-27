@@ -8,7 +8,6 @@ import type { AdeRun } from "../../../shared/contracts";
 import type { FlowBoard, StrayWatch } from "../../../shared/flows";
 import { isByProduct } from "../../by-products";
 import { changedPathsFromStatusZ, type ExecFn, isSecretPath } from "../../continuous-extras";
-import { ownerOf } from "../schedule";
 import { type FileOwner, unownedFiles } from "./files";
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -60,11 +59,6 @@ export function placeStrays(watch: StrayWatch | undefined, now: Record<string, s
   return { watch: { files: now, coders: [...coders] }, changed, suspects: watch.coders };
 }
 
-function ownersOf(run: StrayRun): FileOwner[] {
-  const plans = new Map(run.tasksPlan.map((plan) => [plan.id, plan]));
-  return (run.flows?.flows ?? []).map((flow) => ownerOf(flow, plans)).filter((owner) => owner.files?.length);
-}
-
 /**
  * Records the changed files no owner claims. Only a sole suspect gets them in `strayFiles`; with several
  * coders at work they go to `unplacedStrays`. Returns the files newly recorded.
@@ -97,6 +91,8 @@ export interface StrayHost {
   exec: ExecFn;
   /** Changes the stored run; a stopped engine writes nothing. */
   mutate: (fn: (run: StrayRun) => void) => void;
+  /** Who owns which files of the run's flows. */
+  owners: (run: StrayRun) => FileOwner[];
   /** Directory of the AnTT models, relative to the worktree. */
   modelDir: () => string;
   log: (level: "info" | "warn", message: string) => void;
@@ -146,7 +142,8 @@ export class StrayTracker {
       if (!board || (now === null && !board.strayWatch[cwd])) return;
       const { watch, changed, suspects } = placeStrays(board.strayWatch[cwd], now, coders);
       board.strayWatch[cwd] = watch;
-      const fresh = recordStrays(board, changed, suspects, ownersOf(run), this.host.modelDir());
+      const owners = this.host.owners(run).filter((owner) => owner.files?.length);
+      const fresh = recordStrays(board, changed, suspects, owners, this.host.modelDir());
       if (fresh.length === 0) return;
       const list = `${fresh.slice(0, 5).join(", ")}${fresh.length > 5 ? "…" : ""}`;
       this.host.log(
