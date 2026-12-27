@@ -26,7 +26,7 @@ import { parseTestReview, testReviewPrompt } from "./workspace/test-review";
 
 const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
 
-async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
+export async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
   const result = await ctx.deps.command(argv, {
     cwd: path.join(root, step.cwd),
     timeoutMs: step.timeoutMinutes * 60_000,

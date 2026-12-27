@@ -1,11 +1,13 @@
 /** Runs the flows of a job, until the final tests are through. */
-import type { Directive, FlowBoard, FlowDifficulty, FlowPhase, FlowState } from "../../shared/flows";
+import { type Directive, EARLY_UNIT_FLOWS, type FlowBoard, type FlowCheckStep, type FlowDifficulty, type FlowPhase, type FlowState } from "../../shared/flows";
 import { assign, checkTests, cutBatch, finalTests, joinGroup, runNamed, setUp, testBatch } from "./checks";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
 import { brokenStepQuestion } from "./questions";
 import { draft, prove, review } from "./debate";
 import { dependencies, flowsToCode, flowsToRelease, isCoded, mayCheck, mayReview, nextBatch, ownerOf } from "./schedule";
+import { earlyPlan, newlyPassed } from "./workspace/early-plan";
+import { abandonEarly, cutEarly, goStraight, openEarly, runEarlyTests } from "./workspace/early-tests";
 import { tasksConflict } from "./workspace/files";
 
 const ANSWER_POLL_MS = 2_000;
@@ -93,6 +95,10 @@ export const newFlow = (id: string, now: string, difficulty: FlowDifficulty = "n
 
 /** Steps cut off by a restart start over; finished ones stay. */
 function recover(ctx: FlowContext): void {
+  // An early run a restart cut short is forgotten: its unit tests run again.
+  ctx.deps.mutate((run) => {
+    if (run.flows) run.flows.earlyTests = run.flows.earlyTests.filter(({ status }) => status !== "running");
+  });
   for (const flow of boardOf(ctx).flows) {
     if (flow.phase === "coding") update(ctx, flow.id, (f) => (f.phase = "ready"), "ADE khởi động lại, code tiếp từ phần đang dở.");
     if (flow.phase === "testing") update(ctx, flow.id, (f) => (f.phase = "queued"), "ADE khởi động lại, test lại.");
@@ -314,7 +320,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     });
   }
 
-  /** Steps at work: one per flow and per direction, plus "setup", "batch" and "final". */
+  /** Steps at work: one per flow and per direction, plus "setup", "batch", "early" and "final". */
   const working = new Map<string, { done: Promise<void>; cut: () => void }>();
   let fatal: unknown;
   /** `onCut` leaves the board as if a step that was cut off had not begun. */
@@ -337,6 +343,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
   };
   const stop = (error: unknown) => {
     fatal ??= error;
+    cut("early");
   };
   /** A step that broke down stops its own flow only. */
   const beginFlow = (id: string, step: (ctx: FlowContext) => Promise<void>) =>
@@ -369,7 +376,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     runNow: async (own, names) => {
       commandsAsked += 1;
       const result = commands.then(async () => {
-        await Promise.all([halt("final"), halt("batch")]);
+        await Promise.all([halt("final"), halt("batch"), halt("early")]);
         return runNamed(own, names);
       });
       commands = result.catch(() => {});
@@ -407,13 +414,25 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       const batch = nextBatch(boardOf(ctx), plansOf(ctx)).filter(idle).map(({ id }) => id);
       if (batch.length > 0) startBatch(batch);
     }
-    if (working.size === 0 && !finished(boardOf(ctx)) && boardOf(ctx).flows.every(({ phase }) => phase === "passed")) {
+    const latest = boardOf(ctx);
+    const allPassed = latest.flows.every(({ phase }) => phase === "passed");
+    // Every flow passed: the early run is cut, and the final tests wait until it has cleaned up.
+    if (allPassed) cut("early");
+    const plan = working.has("early") || working.has("final") || commandsAsked > 0 ? null : earlyPlan(latest);
+    if (plan) startEarly(plan);
+    if (working.size === 0 && !finished(boardOf(ctx)) && allPassed) {
+      if (latest.checkpoints && latest.flows.length >= EARLY_UNIT_FLOWS && newlyPassed(latest).length > 0) goStraight(ctx, latest.flows.map(({ id }) => id));
       begin("final", finalTests, stop, () =>
         deps.mutate((run) => {
           for (const step of run.flows!.final?.steps ?? []) if (step.status === "running") step.status = "pending";
         }),
       );
     }
+  }
+
+  function startEarly(plan: { steps: FlowCheckStep[]; flowIds: string[] }): void {
+    const id = openEarly(ctx, plan);
+    begin("early", (own) => runEarlyTests(own, id, plan.steps), (error) => abandonEarly(ctx, id, error), () => cutEarly(ctx, id));
   }
 
   function startBatch(ids: string[]): void {
@@ -463,9 +482,16 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     schedule();
     if (finished(boardOf(ctx)) && working.size === 0 && newDirectives(ctx).length === 0) return;
     const asking = boardOf(ctx).flows.some(({ phase }) => phase === "asking");
-    if (working.size > 0) {
+    // The early run waits for nothing and holds no agent: it counts as work only once every flow passed.
+    const allPassedNow = boardOf(ctx).flows.every(({ phase }) => phase === "passed");
+    const atWork = [...working].filter(([key]) => key !== "early" || allPassedNow).map(([, step]) => step.done);
+    const early = working.get("early");
+    if (atWork.length > 0) {
       // Answers and directions of the person come in between.
-      await Promise.race([...[...working.values()].map(({ done }) => done), poll()]);
+      await Promise.race([...atWork, poll()]);
+    } else if (asking && early) {
+      // Only the early run is left beside a question: the run is awaited, and answers come in between.
+      await Promise.race([early.done, poll()]);
     } else if (asking) {
       deps.log("info", "Mọi việc còn lại đang đợi bạn trả lời.");
       await deps.whileIdle(async () => {
