@@ -25,7 +25,7 @@ import { promptInput } from "./debate";
 import { allDependents, isCoded, ownerOf } from "./schedule";
 import { parseTestReview, testReviewPrompt } from "./workspace/test-review";
 
-const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
+export const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
 
 export async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
   const result = await ctx.deps.command(argv, {
@@ -418,10 +418,12 @@ export async function blame(ctx: FlowContext, problems: string, options: { suspe
   );
 }
 
-/** Sends back every flow the final tests blamed, with its reason and evidence; the spared ones keep their state and say why. */
-async function returnBlamed(ctx: FlowContext, assignment: Assignment, options: { opening: string; why: string }): Promise<void> {
+/** Sends back every flow the blame named, with its reason and evidence; the spared ones keep their state and say why. */
+export async function returnBlamed(ctx: FlowContext, assignment: Assignment, options: { opening: string; why: string }): Promise<void> {
   const blamed = [...new Set(assignment.flows.map(({ id }) => id))];
   for (const id of blamed) {
+    // A run that was cut sends nothing more back.
+    if (ctx.signal.aborted) throw new Error("Run canceled.");
     const entries = assignment.flows.filter((entry) => entry.id === id);
     const evidence = entries.map(({ reason, evidence: line }) => `${reason}\nLog: ${line ?? ""}`).join("\n\n");
     await sendBack(ctx, id, `${options.opening}\n\n${evidence}`, {
@@ -430,7 +432,7 @@ async function returnBlamed(ctx: FlowContext, assignment: Assignment, options: {
     });
   }
   for (const { id, root } of assignment.spared ?? []) {
-    update(ctx, id, () => {}, `Test cuối lỗi do ${root}; luồng này giữ đạt và sẽ được kiểm lại ở lượt test cuối kế tiếp.`);
+    update(ctx, id, () => {}, `${options.why} do ${root}; luồng này giữ đạt và sẽ được kiểm lại ở lượt test cuối kế tiếp.`);
   }
 }
 

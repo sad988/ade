@@ -2,15 +2,11 @@
 import type { FlowBoard, FlowCheckStep } from "../../../shared/flows";
 import { run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
+import { type EarlyFailure, handleFailures } from "./early-blame";
 import type { CommandResult } from "./command";
 
 /** The note of a run that is not needed: the final tests go straight on. */
 const GO_STRAIGHT = "Đi thẳng tới test cuối";
-
-export interface EarlyFailure {
-  step: FlowCheckStep;
-  output: string;
-}
 
 type EarlyRun = FlowBoard["earlyTests"][number];
 
@@ -73,11 +69,6 @@ export function cutEarly(ctx: FlowContext, id: string): void {
   ctx.deps.log("info", allPassed ? `Test đơn vị sớm (${id}) bị dừng vì mọi luồng đã đạt; test cuối chạy ngay.` : `Test đơn vị sớm (${id}) bị dừng trước khi xong; lượt này sẽ chạy lại sau.`);
 }
 
-/** Until an early failure can be blamed on a flow, it is only reported. */
-export function handleFailures(ctx: FlowContext, id: string, failures: readonly EarlyFailure[]): void {
-  for (const { step } of failures) ctx.deps.log("warn", `Test đơn vị sớm (${id}): "${step.name}" lỗi. Chưa quy lỗi cho luồng nào.`);
-}
-
 /**
  * Runs the unit steps in a temporary worktree at the commit the passed flows are on. Every step runs, also after a failure,
  * a hang or a missing command. A failure makes the run failed; otherwise a hang or a missing command skips it.
@@ -104,14 +95,14 @@ export async function runEarlyTests(ctx: FlowContext, id: string, steps: readonl
         problems.push(`"${step.name}" treo, đã dừng.`);
         continue;
       }
-      if (!result.ok) failures.push({ step, output: result.output });
+      if (!result.ok) failures.push({ step, output: result.output, dir: early.dir });
     }
   } finally {
     await early.remove().catch((error: unknown) => ctx.deps.log("warn", `Không dọn được worktree tạm của ${id}: ${String(error)}`));
   }
   if (failures.length > 0) {
     endEarly(ctx, id, "failed", [`Lỗi ở ${failures.map(({ step }) => `"${step.name}"`).join(", ")}.`, ...problems].join(" "));
-    handleFailures(ctx, id, failures);
+    await handleFailures(ctx, id, failures);
   } else if (problems.length > 0) {
     endEarly(ctx, id, "skipped", problems.join(" "));
   } else {
