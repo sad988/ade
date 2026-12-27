@@ -46,7 +46,8 @@ const tested = (conformance: string): boolean => conformance === "property_teste
 export function flowPayoff(flow: FlowState, options: { finalGreen?: boolean } = {}): Payoff {
   const parts: PayoffPart[] = [];
   if (flow.phase === "passed" || flow.score) parts.push({ id: "contract-pass", text: "Test contract đạt", points: PAYOFF.contractPass });
-  if (flow.returns > 0) parts.push({ id: "returns", text: `Quay lại tranh luận ${flow.returns} lần`, points: PAYOFF.perReturn * flow.returns });
+  const returns = flow.pastReturns + flow.returns;
+  if (returns > 0) parts.push({ id: "returns", text: `Quay lại tranh luận ${returns} lần`, points: PAYOFF.perReturn * returns });
   const guarded = flow.bugs.filter((bug) => bug.fixedAt && bug.tests.length > 0).length;
   if (guarded > 0) parts.push({ id: "guarded-bugs", text: `${guarded} lỗi có test giữ lại`, points: Math.min(PAYOFF.guardedBugCap, guarded * PAYOFF.guardedBug) });
   const unguarded = flow.bugs.filter((bug) => bug.fixedAt && bug.tests.length === 0).length;

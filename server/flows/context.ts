@@ -151,6 +151,7 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
       delete flow.failure;
       flow.phase = "drafting";
       flow.round = 1;
+      flow.pastReturns += flow.returns;
       flow.returns = 0;
     },
     "Đã nhận câu trả lời, quay lại tranh luận.",

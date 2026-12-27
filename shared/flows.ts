@@ -171,6 +171,8 @@ export const FlowStateSchema = z.object({
   round: z.number().int().positive().default(1),
   /** Times tests sent it back since a person last answered. */
   returns: z.number().int().nonnegative().default(0),
+  /** Times sent back before the person's last answer; only the payoff counts them. */
+  pastReturns: z.number().int().nonnegative().default(0),
   /** The last failure and how many times in a row it came. */
   failure: z.object({ key: z.string(), times: z.number().int().positive() }).optional(),
   /** Agreed only once `version` counts it; before that it is the draft under discussion. */
