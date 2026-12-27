@@ -14,6 +14,7 @@ import {
   update,
   withoutCheckpoints,
 } from "./context";
+import { judgeOldCode, type OldCheck, redLogOf } from "./early/old-code";
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
@@ -119,8 +120,8 @@ async function firstFailure(
   root: string,
   group: FlowCheckGroup,
   flows: readonly FlowState[],
-): Promise<{ text: string; lines: string[]; stalled: boolean; compiled: boolean } | null> {
-  const report = (step: FlowCheckStep, output: string, lines: string[], more: { stalled: boolean; compiled: boolean }) => ({
+): Promise<{ text: string; lines: string[]; stalled: boolean; compiled: boolean; raw: string } | null> {
+  const report = (step: FlowCheckStep, output: string, lines: string[], more: { stalled: boolean; compiled: boolean; raw: string }) => ({
     text: `$ ${commandText(step)}\n${excerpt(output)}`,
     lines,
     ...more,
@@ -131,12 +132,22 @@ async function firstFailure(
     const baseline = boardOf(ctx).baseline[baselineKey(group, index)] ?? [];
     const lines = newErrors(result.output, baseline);
     // Without any error line the reason is unknown, unless the build failed like that before.
-    if (lines.length > 0 || baseline.length === 0) return report(step, lines.join("\n") || result.output, lines, { stalled: result.stalled === true, compiled: false });
+    if (lines.length > 0 || baseline.length === 0)
+      return report(step, lines.join("\n") || result.output, lines, { stalled: result.stalled === true, compiled: false, raw: result.output });
   }
   const argv = testArguments(group, flows.flatMap((flow) => flow.contract?.tests.map(({ selector }) => selector) ?? []));
   const result = await run(ctx, root, group.test, argv);
-  return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []), { stalled: result.stalled === true, compiled: true });
+  return result.ok
+    ? null
+    : report({ ...group.test, argv }, result.output, newErrors(result.output, []), { stalled: result.stalled === true, compiled: true, raw: result.output });
 }
+
+/** The checks as the runs on the old code need them. */
+const oldCheck = (ctx: FlowContext): OldCheck => ({
+  run: (root, step, argv) => run(ctx, root, step, argv),
+  argvFor: testArguments,
+  baseline: (group, index) => boardOf(ctx).baseline[baselineKey(group, index)] ?? [],
+});
 
 /** Commits the code of a flow whose tests the Critic has read, and passes it. */
 async function pass(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): Promise<void> {
@@ -269,10 +280,12 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
         });
         continue;
       }
+      const bug = bugIn(flowOf(ctx, id), failure);
       await sendBack(ctx, id, `The contract tests failed.\n\n${failure.text}`, {
         why: "Test contract lỗi",
         failure: failure.lines.length > 0 ? failure.lines : [failure.text],
-        bug: bugIn(flowOf(ctx, id), failure),
+        bug,
+        red: bug === undefined ? undefined : await redLogOf(ctx, root, flowOf(ctx, id), { output: failure.raw, stalled: failure.stalled }),
       });
     }
     const needed = allDependents(guilty, boardOf(ctx), plansOf(ctx));
@@ -292,6 +305,9 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
   const since = sendBackCounts(ctx);
   if (await leaveCheck(ctx, id, since)) return;
   const { run, flow, cwd } = await promptInput(ctx, id);
+  // Before the Critic reads anything: a test that stays green on the code before its fix is weak whatever the Critic says.
+  const greens = await judgeOldCode(ctx, id, boardOf(ctx).checks.groups.find((group) => group.flows.includes(id)), oldCheck(ctx));
+  if (await leaveCheck(ctx, id, since)) return;
   const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(run, id) };
   const review = await askAgent(
     ctx,
@@ -303,7 +319,18 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
     throw error;
   });
   if (!review || (await leaveCheck(ctx, id, since))) return;
-  const { weak } = review;
+  // One bug, one entry: the Critic and the run may both name it.
+  const named = new Set(review.weak.map(({ id: bugId }) => bugId.toUpperCase()));
+  const weak = [
+    ...review.weak,
+    ...greens
+      .filter((bugId) => !named.has(bugId.toUpperCase()))
+      .map((bugId) => ({
+        id: bugId,
+        gap: `${bugId}: the test stays green on the code before its fix, so it does not catch the bug.`,
+        fix: `Make the test fail on the code before the fix of ${bugId}, with a wrong comparison.`,
+      })),
+  ];
   if (weak.length > 0) {
     const ids = weak.map((entry) => entry.id).join(", ");
     const fix = flowOf(ctx, id).testFixes < MAX_TEST_FIXES;
@@ -420,16 +447,28 @@ export async function blame(ctx: FlowContext, problems: string, options: { suspe
 }
 
 /** Sends back every flow the blame named, with its reason and evidence; the spared ones keep their state and say why. */
-export async function returnBlamed(ctx: FlowContext, assignment: Assignment, options: { opening: string; why: string }): Promise<void> {
+export async function returnBlamed(
+  ctx: FlowContext,
+  assignment: Assignment,
+  options: {
+    opening: string;
+    why: string;
+    /** The run that failed: its output is the red log of the bugs, and `commit` is the code it ran on (HEAD when not given). */
+    old?: { output: string; commit?: string };
+  },
+): Promise<void> {
   const blamed = [...new Set(assignment.flows.map(({ id }) => id))];
   for (const id of blamed) {
     // A run that was cut sends nothing more back.
     if (ctx.signal.aborted) throw new Error("Run canceled.");
     const entries = assignment.flows.filter((entry) => entry.id === id);
     const evidence = entries.map(({ reason, evidence: line }) => `${reason}\nLog: ${line ?? ""}`).join("\n\n");
+    const bug = entries.map(({ reason }) => reason).join("\n");
     await sendBack(ctx, id, `${options.opening}\n\n${evidence}`, {
       why: options.why,
-      bug: entries.map(({ reason }) => reason).join("\n"),
+      bug,
+      commit: options.old?.commit,
+      red: options.old && bug ? await redLogOf(ctx, await ctx.deps.directory(id), flowOf(ctx, id), { output: options.old.output }) : undefined,
     });
   }
   for (const { id, root } of assignment.spared ?? []) {
@@ -474,13 +513,17 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     });
 
   const failures: string[] = [];
+  const broken: string[] = [];
   for (const [index, step] of checks.final.entries()) {
     if (passed.has(step.name)) continue;
     setStep(index, { status: "running" });
     // All of them, also after a failure: one round of fixing should see every problem.
     const result = await run(ctx, root, step);
     setStep(index, { status: result.ok ? "passed" : "failed", durationMs: result.durationMs });
-    if (!result.ok) failures.push(`### ${step.name}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
+    if (!result.ok) {
+      failures.push(`### ${step.name}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
+      broken.push(result.output);
+    }
   }
   failures.push(...(await ctx.deps.qualityGates(ctx.signal)));
   if (ctx.signal.aborted) throw new Error("Run canceled.");
@@ -505,7 +548,11 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     r.flows!.final!.open = assignment.open;
     r.flows!.finalRounds.push({ round: r.flows!.final!.round, at: ctx.deps.now(), returned });
   });
-  await returnBlamed(ctx, assignment, { opening: "The final tests of the whole job failed because of this flow:", why: "Test cuối lỗi" });
+  await returnBlamed(ctx, assignment, {
+    opening: "The final tests of the whole job failed because of this flow:",
+    why: "Test cuối lỗi",
+    old: { output: broken.join("\n") },
+  });
 }
 
 /** The group a flow added later is tested with: the one whose directory holds its files. */

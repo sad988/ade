@@ -124,6 +124,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
             codeKey: async () => "code",
           },
     earlyWorktree: async () => null,
+    oldTree: async () => ({ reason: "không có cây code cũ trong test" }),
     formalState: async () => {
       throw new Error("not used");
     },

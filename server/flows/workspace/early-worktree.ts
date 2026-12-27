@@ -13,10 +13,14 @@ const NAME_PREFIX = "wt-";
 export interface EarlyWorktree {
   /** Folder the steps run in: the tree at the same place under the repository as the job's folder. */
   dir: string;
+  /** Root of the tree: patches of the repository are applied here, never in `dir`. */
+  repoRoot: string;
   /** The commit the tree is at, fixed when the tree was made. */
   commit: string;
   remove: () => Promise<void>;
 }
+
+export type EarlyWorktreeResult = { tree: EarlyWorktree } | { reason: string };
 
 export interface EarlyWorktreeInput {
   /** The job's worktree; `commit` (HEAD by default) is what gets tested. */
@@ -66,10 +70,10 @@ export async function removeEarlyWorktree(wt: string, exec: ExecFn): Promise<voi
 }
 
 /**
- * Makes the temporary worktree at the commit. Null, with a warning, when it cannot be made: the code is then not tested early and
- * no flow is blamed. Throws "Run canceled." when the run is stopped, after its folder is removed.
+ * Makes the temporary worktree at the commit, or says why it cannot be made. Throws "Run canceled." when the run is stopped,
+ * after its folder is removed.
  */
-export async function earlyWorktree(input: EarlyWorktreeInput): Promise<EarlyWorktree | null> {
+export async function makeEarlyWorktree(input: EarlyWorktreeInput): Promise<EarlyWorktreeResult> {
   const { root, signal, exec, log } = input;
   const git = async (cwd: string, ...args: string[]): Promise<string> => (await exec("git", args, { cwd, timeoutMs: GIT_TIMEOUT })).stdout.trim();
   const wt = path.join(input.patchDir, EARLY_DIR, `${NAME_PREFIX}${randomBytes(6).toString("hex")}`);
@@ -117,14 +121,23 @@ export async function earlyWorktree(input: EarlyWorktreeInput): Promise<EarlyWor
       }
     }
     if (signal.aborted) throw new Error("Run canceled.");
-    return { dir, commit, remove: () => removeEarlyWorktree(wt, exec) };
+    return { tree: { dir, repoRoot: tree, commit, remove: () => removeEarlyWorktree(wt, exec) } };
   } catch (error) {
     await removeEarlyWorktree(wt, exec).catch((cleanError) => log("warn", `Không dọn được worktree tạm: ${String(cleanError)}`));
     if (signal.aborted) throw new Error("Run canceled.");
-    const reason = error instanceof Error ? error.message : String(error);
-    log("warn", `Không chạy được lượt test sớm, bỏ qua lượt này: ${reason}. Không luồng nào bị quy lỗi vì việc này.`);
-    return null;
+    return { reason: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * Makes the temporary worktree for the early unit tests. Null, with a warning, when it cannot be made: the code is then not tested
+ * early and no flow is blamed. Throws "Run canceled." when the run is stopped.
+ */
+export async function earlyWorktree(input: EarlyWorktreeInput): Promise<EarlyWorktree | null> {
+  const made = await makeEarlyWorktree(input);
+  if ("tree" in made) return made.tree;
+  input.log("warn", `Không chạy được lượt test sớm, bỏ qua lượt này: ${made.reason}. Không luồng nào bị quy lỗi vì việc này.`);
+  return null;
 }
 
 /**

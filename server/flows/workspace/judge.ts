@@ -100,7 +100,8 @@ const MAX_TEXT = 600;
 export const FIRST_BUG = "BUG-1";
 
 const same = (a: string, b: string): boolean => a.toUpperCase() === b.toUpperCase();
-const testsOf = (contract: FlowContract, id: string): string[] =>
+/** The selectors of the contract that cover a bug. */
+export const testsOf = (contract: FlowContract, id: string): string[] =>
   contract.tests.filter(({ covers }) => covers.some((name) => same(name, id))).map(({ selector }) => selector);
 const excuseOf = (contract: FlowContract, id: string): string | undefined => contract.untestedBugs.find((entry) => same(entry.id, id))?.reason;
 
