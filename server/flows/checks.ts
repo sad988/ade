@@ -18,7 +18,7 @@ import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./judge";
 import { codeKeyOf } from "./code";
-import { assignPrompt, setupPrompt } from "./prompts";
+import { assignPrompt, contractText, directionsFor, setupPrompt } from "./prompts";
 import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
 import { promptInput } from "./debate";
@@ -291,10 +291,11 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
 export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
   const since = sendBackCounts(ctx);
   if (await leaveCheck(ctx, id, since)) return;
-  const input = await promptInput(ctx, id);
+  const { run, flow, cwd } = await promptInput(ctx, id);
+  const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(run, id) };
   const review = await askAgent(
     ctx,
-    { role: "critic", flowId: id, label: `${id} · Soi test`, prompt: () => testReviewPrompt(input) },
+    { role: "critic", flowId: id, label: `${id} · Soi test`, prompt: () => testReviewPrompt(reviewInput) },
     (raw) => parseTestReview(raw, flowOf(ctx, id)),
   ).catch((error: unknown) => {
     // A flow that went back while the Critic worked: its breakdown no longer matters.

@@ -1,10 +1,10 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { AdeRun } from "../shared/contracts";
 import { type FlowBug, type FlowContract, FlowContractSchema, type FlowState } from "../shared/flows";
-import type { FlowPromptInput } from "../server/flows/prompts";
 import { newFlow } from "../server/flows/runner";
 import { parseTestReview, testReviewPrompt } from "../server/flows/workspace/test-review";
-import { block } from "./support/fake-job";
+import { block, testReviewReply } from "./support/fake-job";
+import { world } from "./support/flow-world";
 
 const NOW = "2026-01-01T00:00:00Z";
 
@@ -128,17 +128,13 @@ describe("the Critic's check of the tests", () => {
   });
 
   describe("the prompt", () => {
-    const run = { directives: [{ id: "d1", at: NOW, text: "keep the old API", flowId: "L1" }] } as unknown as AdeRun;
-    const input = (flow: FlowState): FlowPromptInput => ({ run, flow, cwd: "/work/app", board: {} as FlowPromptInput["board"], plans: new Map() });
+    const input = (flow: FlowState) => ({ flow, cwd: "/work/app", contract: "", directions: "" });
 
-    it("names the directory, the contract, the directions, the items and the test selectors", () => {
-      const flow = flowOf({}, [bug("BUG-1")]);
-      const prompt = testReviewPrompt(input(flow));
+    it("names the directory, the items and the test selectors", () => {
+      const prompt = testReviewPrompt(input(flowOf({}, [bug("BUG-1")])));
       expect(prompt).toContain("/work/app");
-      expect(prompt).toContain("the first rule");
       expect(prompt).toContain("- R2 (rule): the second rule");
       expect(prompt).toContain("- BUG-1 (bug): BUG-1 happens");
-      expect(prompt).toContain("keep the old API");
       expect(prompt).toContain("tests/a.test.ts");
     });
 
@@ -149,6 +145,31 @@ describe("the Critic's check of the tests", () => {
       expect(prompt).toMatch(/Change no file/);
       expect(prompt).toMatch(/run no test/);
       expect(prompt).toMatch(/do not comment on wording, names or style/);
+    });
+  });
+
+  describe("the Critic in a job", () => {
+    it("gets the contract under Contract and the directions of the person", async () => {
+      const w = world([{ id: "L1" }]);
+      w.run.directives = [{ id: "dir0", at: NOW, text: "keep the old API", flowId: "L1" }];
+      let prompt = "";
+      w.reply["test-review"] = (_turn, text) => {
+        if (!prompt) prompt = text;
+        return testReviewReply(text);
+      };
+      await w.start();
+      expect(prompt).toMatch(/## Contract\n\{/);
+      expect(prompt).toContain('"answer": "answer L1"');
+      expect(prompt).toContain("## Directions of the person");
+      expect(prompt).toContain("keep the old API");
+    });
+  });
+
+  describe("the module's imports", () => {
+    it("imports only the flow types and the text helper, so it closes no import cycle", () => {
+      const source = readFileSync(new URL("../server/flows/workspace/test-review.ts", import.meta.url), "utf8");
+      const imports = [...new Set([...source.matchAll(/\bfrom\s+"([^"]+)"/g)].map(([, path]) => path))].sort();
+      expect(imports).toEqual(["../../../shared/flows", "../text"]);
     });
   });
 

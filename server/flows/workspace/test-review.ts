@@ -1,7 +1,5 @@
 /** The Critic's check of the tests of a flow whose contract tests are green, before the flow passes. */
 import type { FlowState } from "../../../shared/flows";
-import { contractText, directionsFor, type FlowPromptInput } from "../prompts";
-import type { Parsed } from "../replies";
 import { extractTaggedOrJson } from "../text";
 
 const TAG = "ade_test_review";
@@ -29,16 +27,25 @@ function reviewItems(flow: FlowState): ReviewItem[] {
   return items.filter((item, index) => items.findIndex((other) => same(other.id, item.id)) === index);
 }
 
+interface TestReviewInput {
+  flow: FlowState;
+  cwd: string;
+  /** The contract as text, from `contractText`. */
+  contract: string;
+  /** The directions of the person for this flow, from `directionsFor`; empty when there are none. */
+  directions: string;
+}
+
 /** Sent once the contract tests are green: the Critic judges whether they would catch the wrong code. */
-export function testReviewPrompt({ run, flow, cwd }: FlowPromptInput): string {
+export function testReviewPrompt({ flow, cwd, contract, directions }: TestReviewInput): string {
   const items = reviewItems(flow);
   const tests = flow.contract?.tests ?? [];
   const example = { checks: [{ id: "R1", red: false, gap: "the wrong code that stays green", fix: "how the test must change" }] };
   return [
     `You are the Critic of flow ${flow.id}. Its contract tests are green. Check whether they would turn red if the code did what each item below says is wrong.`,
     `Working directory: ${cwd}`,
-    directionsFor(run, flow.id),
-    `## Contract\n${contractText(flow)}`,
+    directions,
+    `## Contract\n${contract}`,
     `## Items to check\n${
       items.length > 0 ? items.map((item) => `- ${item.id} (${item.kind}): ${item.text}`).join("\n") : "None: the contract has no rules and no bugs to check."
     }`,
@@ -68,7 +75,10 @@ const answerOk = (answer: Json): boolean =>
  * Reads the Critic's check. `weak` holds the items with `red: false`; the caller joins `gap` and `fix`
  * into the `advice` of `FlowState.weakTests`. Entries for other ids are not read.
  */
-export function parseTestReview(raw: string, flow: FlowState): Parsed<{ weak: WeakTest[] }> {
+export function parseTestReview(
+  raw: string,
+  flow: FlowState,
+): { ok: true; value: { weak: WeakTest[] } } | { ok: false; problem: string } {
   const value = /<ade_test_review>/i.test(raw) ? extractTaggedOrJson(raw, TAG) : null;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return { ok: false, problem: `The reply has no readable <${TAG}>{...}</${TAG}> block with one JSON object.` };
