@@ -428,8 +428,10 @@ export function assignPrompt(input: {
   problems: string;
   /** `note`: a person asks for changes to the result; `directive`: to the running job; `tests`: the final tests failed. */
   kind: "note" | "directive" | "tests";
+  /** Flows that passed since the last early unit run: the first ones to check. */
+  suspects?: readonly string[];
 }): string {
-  const { run, board, plans, cwd, problems, kind } = input;
+  const { run, board, plans, cwd, problems, kind, suspects } = input;
   const flows = board.flows.map((flow) => {
     const plan = plans.get(flow.id);
     const { answer, rules, files } = flow.contract ?? { answer: plan?.description ?? "", rules: [], files: plan?.files ?? [] };
@@ -440,11 +442,14 @@ export function assignPrompt(input: {
     ASSIGN_OPENING[kind],
     kind === "tests" ? directionsFor(run) : "",
     section(kind === "tests" ? "Failures" : "What the person wrote", problems),
+    kind === "tests" && suspects && suspects.length > 0 ? section("Main suspects", `Check these flows first: ${suspects.join(", ")}.`) : "",
     section("Flows", flows.join("\n")),
     kind === "directive" ? section("Final commands", list(board.checks.final.map(({ name, argv }) => `${name}: ${argv.join(" ")}`))) : "",
     [
       `The code is in ${cwd}. Read the failing tests and the code; compare with the state before the job (git log, git diff). ${READ_ONLY}`,
-      "- `flows`: each flow that must work again, with the cause and the exact evidence (test name, message). It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows.",
+      kind === "tests"
+        ? "- `flows`: each flow that must work again, with `reason` (the cause), `evidence` and `root`. `evidence` is one whole line of Failures, copied exactly as it is there, without colours. `root` is true when this flow is the cause of that line. It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows. Several flows may cite the same line, but only one of them is its root; a failure with several real causes cites a different line for each."
+        : "- `flows`: each flow that must work again, with the cause and the exact evidence (test name, message). It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows.",
       ...(kind === "tests"
         ? ["- `open`: failures no flow caused, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure."]
         : ["- `newFlow`: a change no flow covers, written as one question plus what is wanted. Otherwise empty.",
@@ -453,7 +458,7 @@ export function assignPrompt(input: {
               : "- `open`: what needs no change in the code, such as only running the final tests again."]),
     ].join("\n"),
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_assign", {
-      flows: [{ id: "L3", reason: "..." }],
+      flows: [kind === "tests" ? { id: "L3", reason: "...", evidence: "...", root: true } : { id: "L3", reason: "..." }],
       open: [],
       newFlow: "",
       ...(kind === "directive" ? { run: [] } : {}),

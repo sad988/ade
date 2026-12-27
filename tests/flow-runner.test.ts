@@ -245,13 +245,14 @@ describe("a job of flows", () => {
     };
     w.reply.reviewer = (_turn, prompt) => {
       expect(prompt).toContain("FAIL old.test.ts");
-      return block("ade_assign", { flows: [{ id: "L2", reason: "breaks old.test.ts" }], open: [] });
+      return block("ade_assign", { flows: [{ id: "L2", reason: "breaks old.test.ts", evidence: "FAIL old.test.ts", root: true }], open: [] });
     };
     await w.start();
     expect(w.count("proposer:L1")).toBe(1);
     expect(w.count("proposer:L2")).toBe(2);
     expect(w.count("e2e")).toBe(2);
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+    expect(w.board.finalRounds).toEqual([{ round: 1, at: expect.any(String), returned: ["L2"] }]);
   });
 
   it("keeps a test for every bug it fixed, from the contract tests, the final tests and the person", async () => {
@@ -275,7 +276,7 @@ describe("a job of flows", () => {
       }
       return OK;
     };
-    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "breaks old.test.ts" }], open: [] });
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "breaks old.test.ts", evidence: "FAIL old.test.ts", root: true }], open: [] });
     await w.start();
     w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "keeps the old permission" }], open: [] });
     await w.start({ revisionNote: "still wrong" });
@@ -342,9 +343,10 @@ describe("a job of flows", () => {
     w.command.run = (argv) => {
       if (argv[0] !== "unit" || !broken) return OK;
       broken = false;
-      return bad("FAIL");
+      return bad("FAIL unit suite: old rule broke");
     };
-    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "wrong rule" }], open: [] });
+    w.reply.reviewer = () =>
+      block("ade_assign", { flows: [{ id: "L1", reason: "wrong rule", evidence: "FAIL unit suite: old rule broke", root: true }], open: [] });
     const propose = w.reply.proposer!;
     w.reply.proposer = async (turn, prompt) => {
       const text = await propose(turn, prompt);

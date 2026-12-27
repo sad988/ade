@@ -14,7 +14,7 @@ import {
 import type { FormalProperty } from "../../shared/formal";
 import { normalizeFormalProperties } from "../formal";
 import { argvExe, DANGEROUS_ARGV } from "../process-runner";
-import { FIRST_BUG, openBugs } from "./judge";
+import { ANSI, FIRST_BUG, openBugs } from "./judge";
 import { normalizeTaskFiles } from "./workspace/files";
 import { readQuestion } from "./questions";
 import { dependencyCycle } from "./schedule";
@@ -334,25 +334,110 @@ export function parseCodeReport(raw: string, targetCwd: string, flowId: string):
 }
 
 export interface Assignment {
-  /** What goes back to which flow. */
-  flows: { id: string; reason: string }[];
+  /** What goes back to which flow; `evidence` is the line of the failures that shows it (final tests only). */
+  flows: { id: string; reason: string; evidence?: string }[];
   /** Not caused by any flow: there before the job, or the machine. */
   open: string[];
   /** Work no flow covers (only for a person's note). */
   newFlow: string;
   /** Final commands the person wants to see run now (only for a direction). */
   run: string[];
+  /** Flows that cite a line whose root is another flow: they keep their state and are tested again. */
+  spared?: { id: string; root: string }[];
 }
 
-export function parseAssignment(raw: string, ids: readonly string[], commands: readonly string[] = []): Parsed<Assignment> {
+/** The lines of the failures the final tests reported, and whether this is the last reply the agent gets. */
+export interface Proof {
+  lines: readonly string[];
+  last: boolean;
+}
+
+interface Cited {
+  id: string;
+  reason: string;
+  evidence: string;
+  root: boolean;
+}
+
+/** How a line is compared: colours gone, spaces folded, the ends cut. */
+const plain = (line: string): string => line.replace(ANSI, "").replace(/\s+/g, " ").trim();
+
+/** Lines that may serve as evidence: long enough to name something, and not the headings and commands ADE adds itself. */
+const proofLines = (lines: readonly string[]): Set<string> =>
+  new Set(lines.map(plain).filter((line) => line.length >= 8 && /\p{L}/u.test(line) && !line.startsWith("### ") && !line.startsWith("$ ")));
+
+export function parseAssignment(raw: string, ids: readonly string[], commands: readonly string[] = [], proof?: Proof): Parsed<Assignment> {
   const obj = tagged(raw, "ade_assign");
   if (!obj) return missing("ade_assign");
-  const flows = (Array.isArray(obj.flows) ? obj.flows : []).map((entry) => ({ id: text(record(entry).id), reason: text(record(entry).reason) }));
-  const unknown = flows.find(({ id, reason }) => !ids.includes(id) || !reason);
+  const entries = (Array.isArray(obj.flows) ? obj.flows : []).map((entry): Cited => {
+    const flow = record(entry);
+    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), root: flow.root === true };
+  });
+  const unknown = entries.find(({ id, reason }) => !ids.includes(id) || !reason);
   if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
-  const value = { flows, open: texts(obj.open), newFlow: text(obj.newFlow), run: commands.length > 0 ? texts(obj.run) : [] };
+  const value: Assignment = {
+    flows: entries.map(({ id, reason }) => ({ id, reason })),
+    open: texts(obj.open),
+    newFlow: text(obj.newFlow),
+    run: commands.length > 0 ? texts(obj.run) : [],
+  };
   const missingCommand = value.run.find((name) => !commands.includes(name));
   if (missingCommand) return fail(`\`run\` takes the names of final commands (${commands.join(", ")}); "${missingCommand}" is none.`);
-  if (flows.length === 0 && value.open.length === 0 && !value.newFlow && value.run.length === 0) return fail("Every problem needs a place: `flows` or `open`.");
-  return { ok: true, value };
+  const result = proof ? citations(entries, value, proof) : { ok: true as const, value };
+  if (!result.ok) return result;
+  const { flows, open, newFlow, run } = result.value;
+  if (flows.length === 0 && open.length === 0 && !newFlow && run.length === 0) return fail("Every problem needs a place: `flows` or `open`.");
+  return { ok: true, value: result.value };
+}
+
+/**
+ * Final tests: a flow goes back only with a line of the failures as evidence. Several flows that cite one line: only the root goes back,
+ * the others are spared. What still does not hold on the last reply goes to `open`, so that it is not lost.
+ */
+function citations(entries: readonly Cited[], value: Assignment, proof: Proof): Parsed<Assignment> {
+  const lines = proofLines(proof.lines);
+  const wrong: Cited[] = [];
+  const groups = new Map<string, Cited[]>();
+  for (const entry of entries) {
+    const evidence = plain(entry.evidence);
+    if (!lines.has(evidence)) wrong.push(entry);
+    else groups.set(evidence, [...(groups.get(evidence) ?? []), { ...entry, evidence }]);
+  }
+  const blamed: Assignment["flows"] = [];
+  const spared = new Map<string, string>();
+  const unresolved: Cited[] = [];
+  for (const [evidence, group] of groups) {
+    const cites = [...new Set(group.map(({ id }) => id))];
+    const roots = cites.filter((id) => group.some((entry) => entry.id === id && entry.root));
+    const root = cites.length === 1 ? cites[0] : roots.length === 1 ? roots[0] : undefined;
+    if (root === undefined) {
+      unresolved.push(...group);
+      continue;
+    }
+    blamed.push(...group.filter(({ id }) => id === root).map(({ id, reason }) => ({ id, reason, evidence })));
+    for (const id of cites) if (id !== root && !spared.has(id)) spared.set(id, root);
+  }
+  const rejected = [...wrong, ...unresolved];
+  if (rejected.length > 0 && !proof.last) {
+    const names = [...new Set(rejected.map(({ id }) => id))].join(", ");
+    const problems = [
+      wrong.length > 0 && `No line of the failures equals the \`evidence\` of ${[...new Set(wrong.map(({ id }) => id))].join(", ")}: copy one whole line exactly as it is there.`,
+      unresolved.length > 0 && `${[...new Set(unresolved.map(({ id }) => id))].join(", ")} cite the same line: name exactly one of them with \`root\`: true, or give each flow its own line.`,
+    ];
+    return fail(`${problems.filter(Boolean).join(" ")} (${names})`);
+  }
+  const blamedIds = new Set(blamed.map(({ id }) => id));
+  return {
+    ok: true,
+    value: {
+      ...value,
+      flows: blamed,
+      open: [
+        ...value.open,
+        ...wrong.map(({ id, reason }) => `${id}: ${reason} (không có dòng log nào khớp với bằng chứng, nên luồng này không bị trả về)`),
+        ...unresolved.map(({ id, reason }) => `${id}: ${reason} (cùng dòng log với luồng khác mà không có đúng một gốc, nên không trả luồng nào về)`),
+      ],
+      spared: [...spared].filter(([id]) => !blamedIds.has(id)).map(([id, root]) => ({ id, root })),
+    },
+  };
 }

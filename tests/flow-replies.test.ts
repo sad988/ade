@@ -125,6 +125,12 @@ describe("answers during the debate, the code and the final tests", () => {
     expect(read({ flows: [], open: ["x"], run: ["unit"] })).toMatchObject({ ok: true, value: { run: [] } });
   });
 
+  it("reads a note or a direction as before, whatever it says in `evidence`", () => {
+    const parsed = parseAssignment(block("ade_assign", { flows: [{ id: "L1", reason: "blue", evidence: "anything" }], open: [] }), ["L1"]);
+    expect(parsed).toEqual({ ok: true, value: { flows: [{ id: "L1", reason: "blue" }], open: [], newFlow: "", run: [] } });
+    expect(problemOf(parseAssignment(block("ade_assign", { flows: [], open: [] }), ["L1"]))).toContain("needs a place");
+  });
+
   it("shortens an answer to one line for the lists", () => {
     expect(replyGist(contractReply(["a.ts"]))).toEqual({ summary: "It works like this", agrees: false });
     expect(replyGist(block("ade_contract_review", { summary: "fine", concerns: [] }))).toEqual({ summary: "fine", agrees: true });

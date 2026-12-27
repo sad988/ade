@@ -277,7 +277,7 @@ export function cutBatch(ctx: FlowContext, batchId: string, ids: readonly string
 // Final tests
 // ---------------------------------------------------------------------------
 
-export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tests", problems: string, task?: string): Promise<Assignment> {
+export async function assign(ctx: FlowContext, kind: "note" | "directive", problems: string, task?: string): Promise<Assignment> {
   const { flows, checks } = boardOf(ctx);
   const cwd = await ctx.deps.directory(flows[0]!.id);
   return askAgent(
@@ -286,11 +286,45 @@ export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tes
       role: "reviewer",
       flowId: null,
       ...(task ? { task } : {}),
-      label: kind === "tests" ? "Tìm luồng gây lỗi" : "Chia góp ý theo luồng",
+      label: "Chia góp ý theo luồng",
       prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind }),
     },
     (raw) => parseAssignment(raw, flows.map(({ id }) => id), kind === "directive" ? checks.final.map(({ name }) => name) : []),
   );
+}
+
+/** Finds the flows that caused failed final tests; each one must cite a line of the failures as its evidence. */
+export async function blame(ctx: FlowContext, problems: string, options: { suspects?: readonly string[]; task?: string } = {}): Promise<Assignment> {
+  const { flows } = boardOf(ctx);
+  const cwd = await ctx.deps.directory(flows[0]!.id);
+  const lines = problems.split("\n");
+  return askAgent(
+    ctx,
+    {
+      role: "reviewer",
+      flowId: null,
+      ...(options.task ? { task: options.task } : {}),
+      label: "Tìm luồng gây lỗi",
+      prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind: "tests", suspects: options.suspects }),
+    },
+    (raw, last) => parseAssignment(raw, flows.map(({ id }) => id), [], { lines, last }),
+  );
+}
+
+/** Sends back every flow the final tests blamed, with its reason and evidence; the spared ones keep their state and say why. */
+async function returnBlamed(ctx: FlowContext, assignment: Assignment, options: { opening: string; why: string }): Promise<void> {
+  const blamed = [...new Set(assignment.flows.map(({ id }) => id))];
+  for (const id of blamed) {
+    const entries = assignment.flows.filter((entry) => entry.id === id);
+    const evidence = entries.map(({ reason, evidence: line }) => `${reason}\nLog: ${line ?? ""}`).join("\n\n");
+    await sendBack(ctx, id, `${options.opening}\n\n${evidence}`, {
+      why: options.why,
+      bug: entries.map(({ reason }) => reason).join("\n"),
+    });
+  }
+  for (const { id, root } of assignment.spared ?? []) {
+    update(ctx, id, () => {}, `Test cuối lỗi do ${root}; luồng này giữ đạt và sẽ được kiểm lại ở lượt test cuối kế tiếp.`);
+  }
 }
 
 /** Runs final commands the person asked for by name. `summary` is for the person, `report` for an agent. */
@@ -350,22 +384,18 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     return;
   }
 
-  const { flows: guilty, open } = await assign(ctx, "tests", failures.join("\n\n")).catch((error: unknown) => {
+  const assignment = await blame(ctx, failures.join("\n\n")).catch((error: unknown): Assignment => {
     if (ctx.signal.aborted) throw error;
     const reason = error instanceof Error ? error.message : String(error);
-    return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`] };
+    return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`], newFlow: "", run: [] };
   });
+  const returned = [...new Set(assignment.flows.map(({ id }) => id))];
   ctx.deps.mutate((r) => {
-    r.flows!.final!.status = guilty.length > 0 ? "fixing" : "failed";
-    r.flows!.final!.open = open;
+    r.flows!.final!.status = returned.length > 0 ? "fixing" : "failed";
+    r.flows!.final!.open = assignment.open;
+    r.flows!.finalRounds.push({ round: r.flows!.final!.round, at: ctx.deps.now(), returned });
   });
-  for (const id of new Set(guilty.map((entry) => entry.id))) {
-    const reasons = guilty.filter((entry) => entry.id === id).map(({ reason }) => reason);
-    await sendBack(ctx, id, `The final tests of the whole job failed because of this flow:\n${reasons.join("\n\n")}`, {
-      why: "Test cuối lỗi",
-      bug: reasons.join("\n"),
-    });
-  }
+  await returnBlamed(ctx, assignment, { opening: "The final tests of the whole job failed because of this flow:", why: "Test cuối lỗi" });
 }
 
 /** The group a flow added later is tested with: the one whose directory holds its files. */
