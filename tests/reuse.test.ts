@@ -139,7 +139,7 @@ it("checks a reuse against locked contracts only: a contract of a flow still bei
     if (flowId === "L2") {
       l2Reviews += 1;
       if (l2Reviews === 1) release();
-      else while (w.flow("L1").version === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+      else while (w.flow("L1").version === 0) await new Promise((resolve) => setImmediate(resolve));
     }
     return block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
   };
@@ -224,7 +224,6 @@ it("keeps drafting when a direction adds a flow while another flow's Proposer is
           title: "Question L4",
           description: "",
           targetCwd: "/repo",
-          useWorktree: false,
           acceptanceCriteria: [],
           dependsOn: [],
           files: ["src/L4.ts"],
@@ -237,6 +236,8 @@ it("keeps drafting when a direction adds a flow while another flow's Proposer is
           executionCwd: "/work",
           status: "pending",
           reviewCycles: 0,
+          isWorktree: false,
+          updatedAt: now,
         });
       });
     }
