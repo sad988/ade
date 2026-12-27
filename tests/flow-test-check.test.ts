@@ -13,9 +13,13 @@ type World = ReturnType<typeof world>;
 const contextOf = (w: World) =>
   createContext(w.deps, { signal: new AbortController().signal, formal: false, formalDir: "formal", maxAgents: 4 });
 
-/** Lets the other steps run, a few milliseconds at a time, until `done` holds. */
-async function until(done: () => boolean): Promise<void> {
-  for (let i = 0; i < 300 && !done(); i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+/** `started` resolves when the step that calls `start` begins: the others can wait for it without a clock. */
+function startGate(): { started: Promise<void>; start: () => void } {
+  let start = () => {};
+  const started = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  return { started, start };
 }
 
 const indexes = (events: readonly string[], pattern: (event: string) => boolean): number[] =>
@@ -114,8 +118,10 @@ function repo() {
 describe("the Critic checks the tests before a flow passes", () => {
   it("checks each flow beside the others, several at once", async () => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
+    const second = startGate();
     w.reply["test-review"] = async (turn, prompt) => {
-      if (turn.flowId === "L1") await until(() => w.count("test-review:L2") > 0);
+      if (turn.flowId === "L1") await second.started;
+      else second.start();
       return testReviewReply(prompt);
     };
     await w.start();
@@ -125,9 +131,12 @@ describe("the Critic checks the tests before a flow passes", () => {
   });
 
   it("waits to be checked until the flow it builds on has passed", async () => {
-    const w = world(JOBS);
+    const jobs = [{ id: "L1" }, { id: "L2", dependsOn: ["L1"] }, { id: "L3" }];
+    const w = await stored({ L1: "checking", L2: "checking", L3: "checking" }, ["L1", "L2", "L3"], jobs);
+    const other = startGate();
     w.reply["test-review"] = async (turn, prompt) => {
-      if (turn.flowId === "L1") await until(() => w.flow("L2").phase === "checking");
+      if (turn.flowId === "L1") await other.started;
+      else if (turn.flowId === "L3") other.start();
       return testReviewReply(prompt);
     };
     await w.start();
@@ -142,9 +151,10 @@ describe("the Critic checks the tests before a flow passes", () => {
       return testReviewReply(prompt);
     };
     const controller = new AbortController();
-    w.deps.ask = (id) => {
-      w.asked.push(id);
-      setTimeout(() => controller.abort(), 30);
+    // Nothing else runs now: the person is the only one who can move the job on, so the job stops there.
+    w.deps.whileIdle = (wait) => {
+      controller.abort();
+      return wait();
     };
     await expect(w.start({ signal: controller.signal })).rejects.toThrow("canceled");
     expect(w.asked).toEqual(["L1"]);
