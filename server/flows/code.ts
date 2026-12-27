@@ -1,8 +1,8 @@
-/** Codes one flow whose contract is locked. */
+/** Codes one flow whose contract is locked, or fixes the tests the Critic found weak. */
 import { boardOf, type FlowContext, flowOf, planOf, plansOf, putAside, sendBack, sendBackRecalled, update } from "./context";
 import { promptInput } from "./debate";
 import { tasksConflict } from "./workspace/files";
-import { codePrompt, type CodePromptInput } from "./prompts";
+import { codePrompt, type CodePromptInput, type FlowPromptInput, testFixPrompt } from "./prompts";
 import { parseCodeReport } from "./replies";
 import { ownerOf } from "./schedule";
 
@@ -19,19 +19,51 @@ export function takeFiles(ctx: FlowContext, id: string): { hadCode: boolean } {
   return { hadCode };
 }
 
+/** The digest of the code a flow holds, test files left out; nothing when the job has no worktree of its own to read. */
+export async function codeKeyOf(ctx: FlowContext, id: string): Promise<string | undefined> {
+  const flow = flowOf(ctx, id);
+  if (!flow.holdsFiles || !boardOf(ctx).checkpoints) return undefined;
+  const checkpoints = await ctx.deps.checkpoints(await ctx.deps.directory(id));
+  if (!checkpoints) {
+    ctx.deps.log("warn", `${id}: job không có worktree riêng, nên không so được code trước và sau khi sửa test; bỏ so codeKey.`);
+    return undefined;
+  }
+  try {
+    return await checkpoints.codeKey(ownerOf(flow, plansOf(ctx)));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    ctx.deps.log("warn", `${id}: không đọc được code để so trước và sau khi sửa test (${message}); bỏ so codeKey.`);
+    return undefined;
+  }
+}
+
 export async function code(ctx: FlowContext, id: string, start: { hadCode: boolean }): Promise<void> {
   const base = await promptInput(ctx, id);
-  const { patches } = base.flow;
+  const { patches, weakTests } = base.flow;
   let misfits: string[] = [];
   if (patches.length > 0) {
     const checkpoints = await ctx.deps.checkpoints(base.cwd);
     misfits = checkpoints ? await checkpoints.bringBack(patches) : [...patches];
-    update(ctx, id, (flow) => (flow.patches = []));
+    update(
+      ctx,
+      id,
+      (flow) => {
+        flow.patches = [];
+        // Not all code is back as the Critic read it: its advice becomes a remark and the flow is coded again as a whole.
+        if (misfits.length > 0 && flow.weakTests.length > 0) {
+          flow.remarks.push(...flow.weakTests.map((weak) => `${weak.id}: ${weak.advice}`));
+          flow.weakTests = [];
+          delete flow.codeKey;
+        }
+      },
+      misfits.length > 0 && weakTests.length > 0 ? "Code cất trước không khớp nữa: góp ý về test thành lời dặn, code làm lại." : undefined,
+    );
   }
+  if (weakTests.length > 0 && misfits.length === 0) return fixTests(ctx, id, base, start, patches.length > 0);
   let input: CodePromptInput = {
     ...base,
     properties: base.flow.formal?.properties.filter(({ status }) => status === "proved") ?? [],
-    minorConcerns: base.flow.remarks,
+    minorConcerns: flowOf(ctx, id).remarks,
     misfits,
     hasEarlierCode: start.hadCode || misfits.length < patches.length,
   };
@@ -81,4 +113,46 @@ export async function code(ctx: FlowContext, id: string, start: { hadCode: boole
     flow.phase = "queued";
     flow.blockedBy = [];
   }, "Code xong, chờ gom test.");
+}
+
+/**
+ * Fixes the tests the Critic found weak. The code must stay as the Critic read it, so the coder may only change test files:
+ * a change to the code, or a request for more files, goes back to the debate.
+ */
+async function fixTests(ctx: FlowContext, id: string, base: FlowPromptInput, start: { hadCode: boolean }, patched: boolean): Promise<void> {
+  if (!start.hadCode || patched || flowOf(ctx, id).codeKey === undefined) {
+    const codeKey = await codeKeyOf(ctx, id);
+    update(ctx, id, (flow) => {
+      if (codeKey === undefined) delete flow.codeKey;
+      else flow.codeKey = codeKey;
+    });
+  }
+  const { weakTests } = flowOf(ctx, id);
+  const raw = await ctx.slots(() =>
+    ctx.deps.turn({ role: "executor", flowId: id, label: `${id} · Sửa test`, prompt: () => testFixPrompt({ ...base, weakTests }) }, ctx.signal),
+  );
+  const { needFiles, contractProblem, modelRemark } = parseCodeReport(raw, planOf(ctx, id).targetCwd, id);
+  if (modelRemark) update(ctx, id, (flow) => flow.remarks.push(modelRemark), "Coder lưu ý về mô hình AnTT; test vẫn đi tiếp, test contract quyết định.");
+  if (contractProblem) {
+    return sendBack(ctx, id, `The coder says the contract cannot be met as written:\n${contractProblem}`, { why: "Contract không làm được như đã viết" });
+  }
+  const more = needFiles.filter((file) => !flowOf(ctx, id).contract!.files.includes(file));
+  if (more.length > 0) {
+    return sendBack(ctx, id, `Fixing the tests needs more files: ${more.join(", ")}. Only test files may change now.`, { why: "Sửa test cần thêm file" });
+  }
+  const before = flowOf(ctx, id).codeKey;
+  const after = before === undefined ? undefined : await codeKeyOf(ctx, id);
+  if (before !== undefined && after !== undefined && after !== before) {
+    return sendBack(ctx, id, "The coder changed code while it was only allowed to fix tests. The code goes back to the debate with the tests.", {
+      why: "Sửa test đã đổi code",
+    });
+  }
+  const { recall } = flowOf(ctx, id);
+  if (recall) return sendBackRecalled(ctx, id);
+  update(ctx, id, (flow) => {
+    flow.weakTests = [];
+    delete flow.codeKey;
+    flow.phase = "queued";
+    flow.blockedBy = [];
+  }, "Đã sửa test theo góp ý của Critic, chờ test lại.");
 }

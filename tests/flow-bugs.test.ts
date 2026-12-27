@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { closedBugs, isFirstDraft, linesNaming, noteBug, noteFirstBug } from "../server/flows/judge";
+import { closedBugs, isFirstDraft, linesNaming, noteBug, noteFirstBug } from "../server/flows/workspace/judge";
 import { parseContract } from "../server/flows/replies";
 import { newFlow } from "../server/flows/runner";
-import { bugLine, FlowContractSchema, FlowStateSchema } from "../shared/flows";
+import { bugLine, FlowBoardSchema, FlowContractSchema, FlowStateSchema } from "../shared/flows";
 
 const AT = "2026-01-01T00:00:00Z";
 const contract = (extra: Record<string, unknown> = {}) => ({
@@ -60,6 +60,13 @@ describe("the bugs of a flow", () => {
   it("reads flows stored before there were bugs", () => {
     const { bugs: _bugs, ...old } = newFlow("L1", AT);
     expect(FlowStateSchema.parse({ ...old, contract: contract() })).toMatchObject({ bugs: [], contract: { untestedBugs: [] } });
+  });
+
+  it("gives flows and boards stored before the check of the tests their defaults", () => {
+    const { testFixes: _fixes, weakTests: _weak, weakCaught: _caught, sendBacks: _sent, ...old } = newFlow("L1", AT);
+    expect(FlowStateSchema.parse(old)).toMatchObject({ testFixes: 0, weakTests: [], weakCaught: 0, sendBacks: [] });
+    expect(newFlow("L1", AT)).toMatchObject({ testFixes: 0, weakTests: [], weakCaught: 0, sendBacks: [] });
+    expect(FlowBoardSchema.parse({ checks: {}, setupDone: true, flows: [] })).toMatchObject({ finalRounds: [], earlyTests: [] });
   });
 
   it("finds the lines that name a test", () => {

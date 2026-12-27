@@ -5,10 +5,10 @@ import { type FileOwner, tasksConflict } from "./workspace/files";
 
 export type Plans = ReadonlyMap<string, WorkspaceTaskPlan>;
 
-const LOCKED: readonly FlowPhase[] = ["ready", "coding", "queued", "testing", "passed"];
-const CODED: readonly FlowPhase[] = ["queued", "testing", "passed"];
-/** Its files are being changed or tested. */
-const IN_CODE: readonly FlowPhase[] = ["coding", "queued", "testing"];
+const LOCKED: readonly FlowPhase[] = ["ready", "coding", "queued", "testing", "checking", "passed"];
+const CODED: readonly FlowPhase[] = ["queued", "testing", "checking", "passed"];
+/** Its files are being changed, tested or checked. */
+const IN_CODE: readonly FlowPhase[] = ["coding", "queued", "testing", "checking"];
 
 /** Others may build on its contract. */
 export const isLocked = (flow: FlowState): boolean => LOCKED.includes(flow.phase) && !flow.recall;
@@ -102,11 +102,26 @@ export function flowsToRelease(board: FlowBoard, plans: Plans): FlowState[] {
   });
 }
 
+/** A flow is checked once no flow it builds on is still being checked: that one may yet go back, and this flow would be judged on its code. */
+export function mayCheck(flow: FlowState, board: FlowBoard, plans: Plans): boolean {
+  return !board.flows.some((base) => base.id !== flow.id && base.phase === "checking" && allDependents([base.id], board, plans).has(flow.id));
+}
+
+/** A base that is being checked or has passed, and is recalled or has weak tests, may still go back: what builds on it waits. */
+function shakyBase(flow: FlowState, board: FlowBoard, plans: Plans): boolean {
+  return board.flows.some(
+    (base) =>
+      (base.phase === "checking" || base.phase === "passed") &&
+      (Boolean(base.recall) || base.weakTests.length > 0) &&
+      allDependents([base.id], board, plans).has(flow.id),
+  );
+}
+
 /** Flows for the next test run: 2 or 3 that are coded, or a single one when nobody is coding. */
 export function nextBatch(board: FlowBoard, plans: Plans): FlowState[] {
   if (board.flows.some((flow) => flow.phase === "testing")) return [];
   const mayTest = (flow: FlowState, asked: readonly FlowState[] = []): boolean => {
-    if (flow.phase !== "queued" || uncodedBase(flow, board, plans).length > 0) return false;
+    if (flow.phase !== "queued" || uncodedBase(flow, board, plans).length > 0 || shakyBase(flow, board, plans)) return false;
     const seen = [...asked, flow];
     // Code that broke an earlier run is out of the way once it was put aside, passed, or can be judged itself.
     return board.flows.every((other) => !flow.blockedBy.includes(other.id) || !other.holdsFiles || seen.includes(other) || mayTest(other, seen));

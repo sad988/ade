@@ -39,6 +39,7 @@ import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
 import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
+import { type EarlyWorktree, earlyWorktree } from "./workspace/early-worktree";
 import { isIntegrationStep } from "./workspace/test-kinds";
 import { createSharedWorktree, isRunWorktree } from "./workspace/worktree";
 import { StrayTracker } from "./workspace/stray";
@@ -468,6 +469,29 @@ export class FlowJob {
     });
   }
 
+  /** C2, C6: a temporary worktree at `commit` (HEAD) of the job's own worktree; null when the code is not in one. */
+  private async earlyWorktree(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string): Promise<EarlyWorktree | null> {
+    const board = this.run().flows;
+    const first = board?.flows[0];
+    if (!board || !first) return null;
+    const place = await this.place(first.id);
+    if (!place.own) {
+      this.log("warn", "Code nằm trong thư mục của bạn, không phải worktree của job, nên không chạy lượt test sớm.");
+      return null;
+    }
+    return earlyWorktree({
+      root: place.cwd,
+      patchDir: this.patchDir,
+      steps,
+      commit,
+      signal,
+      commitRepos: board.flows.flatMap(({ commits }) => commits.map(({ cwd }) => cwd)),
+      exec: this.host.exec,
+      programExists: this.host.programExists ?? programExists,
+      log: this.log,
+    });
+  }
+
   private async checkpointsFor(cwd: string): Promise<Checkpoints | null> {
     const places = await Promise.all(this.places.values());
     if (!places.some((place) => place.cwd === cwd && place.own)) return null;
@@ -509,6 +533,7 @@ export class FlowJob {
       command: (argv, options) => (host.command ?? runCommand)(argv, options),
       programExists: host.programExists ?? programExists,
       checkpoints: (cwd) => this.checkpointsFor(cwd),
+      earlyWorktree: (steps, signal, commit) => this.earlyWorktree(steps, signal, commit),
       formalState: (root, properties) => newFormalState(proofs, root, properties),
       prove: (flowId, signal) => prove(proofs, flowId, signal),
       prepareGates: async (signal) => host.prepareGates(await this.repositories(), signal),

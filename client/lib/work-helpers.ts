@@ -37,6 +37,7 @@ const STEP_OF: Record<Exclude<FlowPhase, "asking" | "passed">, number> = {
   coding: 2,
   queued: 3,
   testing: 3,
+  checking: 3,
 };
 
 /** The four steps of a flow; undefined for a step it has not reached. A question always belongs to the debate. `over`: the job has ended. */
@@ -49,7 +50,7 @@ export function stepMarks({ phase }: Pick<FlowState, "phase">, over = false): (M
   });
 }
 
-const ROW_ORDER: readonly FlowPhase[] = ["asking", "testing", "coding", "proving", "reviewing", "drafting", "queued", "ready", "passed"];
+const ROW_ORDER: readonly FlowPhase[] = ["asking", "checking", "testing", "coding", "proving", "reviewing", "drafting", "queued", "ready", "passed"];
 
 /** Flows that need the person first, then those nearest to the end, then those that wait. */
 export function sortFlows<T extends Pick<FlowState, "phase">>(flows: readonly T[]): T[] {

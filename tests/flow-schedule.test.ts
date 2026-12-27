@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ownsFile, patternDirectory } from "../server/flows/workspace/files";
-import { baselineOf, errorLines, judge, newErrors, type Suspect } from "../server/flows/judge";
+import { baselineOf, errorLines, judge, newErrors, type Suspect } from "../server/flows/workspace/judge";
 import { dependencyCycle, flowsToCode, flowsToRelease, mayReview, nextBatch } from "../server/flows/schedule";
 import type { WorkspaceTaskPlan } from "../shared/contracts";
 import { type FlowBoard, FlowBoardSchema, type FlowPhase } from "../shared/flows";
@@ -211,5 +211,49 @@ describe("reading a failed command", () => {
     const after = "src/old.ts(14,3): error TS2322: Type 'a'\nsrc/new.ts(1,1): error TS2304: x\nFound 2 errors";
     expect(newErrors(after.split("\n")[0]!, baselineOf(before))).toEqual([]);
     expect(newErrors(after, baselineOf(before))).toEqual(["src/new.ts(1,1): error TS2304: x", "Found 2 errors"]);
+  });
+});
+
+describe("a flow whose tests are checked", () => {
+  it("keeps its files from every other flow, wherever it sits on the board", () => {
+    for (const file of ["src/a.ts", "src/nested/b.ts", "src/c.ts"]) {
+      const checking: Spec = { id: "L1", phase: "checking", files: [file], holdsFiles: true };
+      const sharing: Spec = { id: "L2", phase: "ready", files: [file] };
+      const other: Spec = { id: "L3", phase: "ready", files: ["src/other.ts"] };
+      for (const specs of [
+        [checking, sharing, other],
+        [sharing, other, checking],
+        [other, sharing, checking],
+      ]) {
+        expect(ids(flowsToCode(...world(specs)))).toEqual(["L3"]);
+      }
+    }
+  });
+
+  it("counts its code as complete, so a flow that builds on it may start", () => {
+    const files = ["src/a.ts"];
+    const specs: Spec[] = [
+      { id: "L1", phase: "checking", files },
+      { id: "L2", phase: "ready", files, dependsOn: ["L1"] },
+    ];
+    expect(ids(flowsToCode(...world(specs)))).toEqual(["L2"]);
+  });
+
+  it("counts as a locked contract for the flows that build on it", () => {
+    const [checked, checkedPlans] = world([{ id: "L1", phase: "checking" }, { id: "L2", phase: "reviewing", dependsOn: ["L1"] }]);
+    expect(mayReview(checked.flows[1]!, checked, checkedPlans)).toBe(true);
+    const [asking, askingPlans] = world([{ id: "L1", phase: "asking" }, { id: "L2", phase: "reviewing", dependsOn: ["L1"] }]);
+    expect(mayReview(asking.flows[1]!, asking, askingPlans)).toBe(false);
+  });
+
+  it("does not hold back the test run of other flows", () => {
+    const batch = nextBatch(
+      ...world([
+        { id: "L1", phase: "checking", files: ["src/a.ts"], holdsFiles: true },
+        { id: "L2", phase: "queued", files: ["src/b.ts"], holdsFiles: true },
+        { id: "L3", phase: "queued", files: ["src/c.ts"], holdsFiles: true },
+      ]),
+    );
+    expect(ids(batch)).toEqual(["L2", "L3"]);
   });
 });

@@ -1,6 +1,6 @@
 /** Everything ADE runs itself: the setup, the shared test runs of flows and the final tests. */
 import path from "node:path";
-import type { FlowCheckGroup, FlowCheckStep, FlowState } from "../../shared/flows";
+import { type FlowCheckGroup, type FlowCheckStep, type FlowState, MAX_TEST_FIXES } from "../../shared/flows";
 import {
   askAgent,
   boardOf,
@@ -16,15 +16,18 @@ import {
 } from "./context";
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
-import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./judge";
-import { assignPrompt, setupPrompt } from "./prompts";
+import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
+import { codeKeyOf } from "./code";
+import { assignPrompt, contractText, directionsFor, setupPrompt } from "./prompts";
 import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
-import { allDependents, ownerOf } from "./schedule";
+import { promptInput } from "./debate";
+import { allDependents, isCoded, ownerOf } from "./schedule";
+import { parseTestReview, testReviewPrompt } from "./workspace/test-review";
 
-const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
+export const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
 
-async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
+export async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
   const result = await ctx.deps.command(argv, {
     cwd: path.join(root, step.cwd),
     timeoutMs: step.timeoutMinutes * 60_000,
@@ -135,13 +138,15 @@ async function firstFailure(
   return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []), { stalled: result.stalled === true, compiled: true });
 }
 
-async function pass(ctx: FlowContext, id: string): Promise<void> {
+/** Commits the code of a flow whose tests the Critic has read, and passes it. */
+async function pass(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): Promise<void> {
   const flow = flowOf(ctx, id);
-  if (flow.recall) return sendBackRecalled(ctx, id);
   let commits: FlowState["commits"] = [];
   if (flow.holdsFiles && boardOf(ctx).checkpoints) {
     try {
       const checkpoints = await ctx.deps.checkpoints(await ctx.deps.directory(id));
+      // Nothing is committed for a flow that went back while its checkpoint was made.
+      if (await leaveCheck(ctx, id, since)) return;
       if (checkpoints) commits = await checkpoints.commit(ownerOf(flow, plansOf(ctx)), ctx.deps.commitMessage(id));
     } catch (error) {
       stopCheckpoints(ctx, error);
@@ -186,16 +191,57 @@ const requeue = (ctx: FlowContext, id: string, blockedBy: readonly string[], why
     why,
   );
 
-/** Tests the flows of one group until each of them passed, went back or waits for another flow. */
+/** How many times each flow was sent back so far: a run that began before a send-back says nothing about the code after it. */
+const sendBackCounts = (ctx: FlowContext): Map<string, number> =>
+  new Map(boardOf(ctx).flows.map(({ id, sendBacks }): [string, number] => [id, sendBacks.length]));
+
+/** The flows `id` builds on that are not settled: uncoded, recalled, with weak tests, or sent back since `since`. */
+function unsettledBases(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): string[] {
+  const board = boardOf(ctx);
+  const plans = plansOf(ctx);
+  return board.flows
+    .filter((base) => base.id !== id && allDependents([base.id], board, plans).has(id))
+    .filter((base) => !isCoded(base) || Boolean(base.recall) || base.weakTests.length > 0 || base.sendBacks.length > (since.get(base.id) ?? 0))
+    .map((base) => base.id);
+}
+
+/** Its own code is not at fault: it waits in the queue until the code it builds on has settled. */
+const waitFor = (ctx: FlowContext, id: string, bases: readonly string[]): void =>
+  requeue(ctx, id, bases, `Đợi ${bases.join(", ")} ổn định rồi test lại.`);
+
+/** True when a flow in its check stops there: it went back, or the flows it builds on changed. Nothing is judged then. */
+async function leaveCheck(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): Promise<boolean> {
+  const flow = flowOf(ctx, id);
+  if (flow.phase !== "checking") return true;
+  if (flow.recall) {
+    await sendBackRecalled(ctx, id);
+    return true;
+  }
+  const bases = unsettledBases(ctx, id, since);
+  if (bases.length === 0) return false;
+  waitFor(ctx, id, bases);
+  return true;
+}
+
+/** Tests the flows of one group until each of them passed its run, went back or waits for another flow. */
 async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly string[]): Promise<string[]> {
   const root = await ctx.deps.directory(ids[0]!);
   const failed: string[] = [];
   let runs: string[][] = [[...ids]];
   for (let tested = runs.shift(); tested; tested = runs.shift()) {
+    const since = sendBackCounts(ctx);
     const flows = tested.map((id) => flowOf(ctx, id));
     const failure = await firstFailure(ctx, root, group, flows);
+    // A flow that builds on code which changed during the run waits for it: the run says nothing about its own code.
+    const waiting = tested.map((id) => ({ id, bases: unsettledBases(ctx, id, since) })).filter(({ bases }) => bases.length > 0);
+    for (const { id, bases } of waiting) waitFor(ctx, id, bases);
+    const rest = tested.filter((id) => !waiting.some((entry) => entry.id === id));
     if (!failure) {
-      for (const id of tested) await pass(ctx, id);
+      for (const id of rest) update(ctx, id, (flow) => (flow.phase = "checking"), "Test contract đạt, Critic đang soi test.");
+      continue;
+    }
+    if (waiting.length > 0) {
+      if (rest.length > 0) runs.unshift(rest);
       continue;
     }
     // Whoever else has code in the shared worktree may have broken it, also a flow of this batch that has to wait now.
@@ -241,6 +287,63 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
   return failed;
 }
 
+/** The Critic reads the tests of a flow whose contract tests are green: weak tests send it back, sound ones pass it. */
+export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
+  const since = sendBackCounts(ctx);
+  if (await leaveCheck(ctx, id, since)) return;
+  const { run, flow, cwd } = await promptInput(ctx, id);
+  const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(run, id) };
+  const review = await askAgent(
+    ctx,
+    { role: "critic", flowId: id, label: `${id} · Soi test`, prompt: () => testReviewPrompt(reviewInput) },
+    (raw) => parseTestReview(raw, flowOf(ctx, id)),
+  ).catch((error: unknown) => {
+    // A flow that went back while the Critic worked: its breakdown no longer matters.
+    if (flowOf(ctx, id).phase !== "checking") return null;
+    throw error;
+  });
+  if (!review || (await leaveCheck(ctx, id, since))) return;
+  const { weak } = review;
+  if (weak.length > 0) {
+    const ids = weak.map((entry) => entry.id).join(", ");
+    const fix = flowOf(ctx, id).testFixes < MAX_TEST_FIXES;
+    const codeKey = fix ? await codeKeyOf(ctx, id) : undefined;
+    if (await leaveCheck(ctx, id, since)) return;
+    update(
+      ctx,
+      id,
+      (flow) => {
+        flow.weakTests = weak.map((entry) => ({ id: entry.id, advice: `${entry.gap}\nFix: ${entry.fix}` }));
+        flow.weakCaught += weak.length;
+        if (fix) {
+          flow.testFixes += 1;
+          flow.phase = "ready";
+          if (codeKey === undefined) delete flow.codeKey;
+          else flow.codeKey = codeKey;
+        }
+      },
+      fix ? `Test yếu (${ids}): coder sửa test, lần ${flowOf(ctx, id).testFixes + 1}` : `Critic soi test: ${ids} chưa có test bắt.`,
+    );
+    if (fix) return;
+    await sendBack(
+      ctx,
+      id,
+      `The tests of ${id} stay green with wrong code:\n${weak.map((entry) => `- ${entry.id}: ${entry.gap}\n  Fix: ${entry.fix}`).join("\n")}`,
+      { why: "Test yếu", failure: weak.map((entry) => `${entry.id}: ${entry.gap}`) },
+    );
+    return;
+  }
+  update(
+    ctx,
+    id,
+    (flow) => {
+      flow.weakTests = [];
+    },
+    "Critic đã soi test, không có test yếu.",
+  );
+  await pass(ctx, id, since);
+}
+
 export async function testBatch(ctx: FlowContext, batchId: string, ids: readonly string[]): Promise<void> {
   const { checks } = boardOf(ctx);
   const groups = checks.groups
@@ -269,7 +372,12 @@ export function cutBatch(ctx: FlowContext, batchId: string, ids: readonly string
   ctx.deps.mutate((r) => {
     const batch = r.flows!.batches.find(({ id }) => id === batchId)!;
     if (tested.length === 0) r.flows!.batches = r.flows!.batches.filter((other) => other !== batch);
-    else Object.assign(batch, { flowIds: tested, finishedAt: ctx.deps.now(), failedIds: tested.filter((id) => flowOf(ctx, id).phase !== "passed") });
+    else
+      Object.assign(batch, {
+        flowIds: tested,
+        finishedAt: ctx.deps.now(),
+        failedIds: tested.filter((id) => !["passed", "checking"].includes(flowOf(ctx, id).phase)),
+      });
   });
 }
 
@@ -277,7 +385,7 @@ export function cutBatch(ctx: FlowContext, batchId: string, ids: readonly string
 // Final tests
 // ---------------------------------------------------------------------------
 
-export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tests", problems: string, task?: string): Promise<Assignment> {
+export async function assign(ctx: FlowContext, kind: "note" | "directive", problems: string, task?: string): Promise<Assignment> {
   const { flows, checks } = boardOf(ctx);
   const cwd = await ctx.deps.directory(flows[0]!.id);
   return askAgent(
@@ -286,11 +394,47 @@ export async function assign(ctx: FlowContext, kind: "note" | "directive" | "tes
       role: "reviewer",
       flowId: null,
       ...(task ? { task } : {}),
-      label: kind === "tests" ? "Tìm luồng gây lỗi" : "Chia góp ý theo luồng",
+      label: "Chia góp ý theo luồng",
       prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind }),
     },
     (raw) => parseAssignment(raw, flows.map(({ id }) => id), kind === "directive" ? checks.final.map(({ name }) => name) : []),
   );
+}
+
+/** Finds the flows that caused failed final tests; each one must cite a line of the failures as its evidence. */
+export async function blame(ctx: FlowContext, problems: string, options: { suspects?: readonly string[]; task?: string } = {}): Promise<Assignment> {
+  const { flows } = boardOf(ctx);
+  const cwd = await ctx.deps.directory(flows[0]!.id);
+  const lines = problems.split("\n");
+  return askAgent(
+    ctx,
+    {
+      role: "reviewer",
+      flowId: null,
+      ...(options.task ? { task: options.task } : {}),
+      label: "Tìm luồng gây lỗi",
+      prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind: "tests", suspects: options.suspects }),
+    },
+    (raw, last) => parseAssignment(raw, flows.map(({ id }) => id), [], { lines, last }),
+  );
+}
+
+/** Sends back every flow the blame named, with its reason and evidence; the spared ones keep their state and say why. */
+export async function returnBlamed(ctx: FlowContext, assignment: Assignment, options: { opening: string; why: string }): Promise<void> {
+  const blamed = [...new Set(assignment.flows.map(({ id }) => id))];
+  for (const id of blamed) {
+    // A run that was cut sends nothing more back.
+    if (ctx.signal.aborted) throw new Error("Run canceled.");
+    const entries = assignment.flows.filter((entry) => entry.id === id);
+    const evidence = entries.map(({ reason, evidence: line }) => `${reason}\nLog: ${line ?? ""}`).join("\n\n");
+    await sendBack(ctx, id, `${options.opening}\n\n${evidence}`, {
+      why: options.why,
+      bug: entries.map(({ reason }) => reason).join("\n"),
+    });
+  }
+  for (const { id, root } of assignment.spared ?? []) {
+    update(ctx, id, () => {}, `${options.why} do ${root}; luồng này giữ đạt và sẽ được kiểm lại ở lượt test cuối kế tiếp.`);
+  }
 }
 
 /** Runs final commands the person asked for by name. `summary` is for the person, `report` for an agent. */
@@ -350,22 +494,18 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     return;
   }
 
-  const { flows: guilty, open } = await assign(ctx, "tests", failures.join("\n\n")).catch((error: unknown) => {
+  const assignment = await blame(ctx, failures.join("\n\n")).catch((error: unknown): Assignment => {
     if (ctx.signal.aborted) throw error;
     const reason = error instanceof Error ? error.message : String(error);
-    return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`] };
+    return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`], newFlow: "", run: [] };
   });
+  const returned = [...new Set(assignment.flows.map(({ id }) => id))];
   ctx.deps.mutate((r) => {
-    r.flows!.final!.status = guilty.length > 0 ? "fixing" : "failed";
-    r.flows!.final!.open = open;
+    r.flows!.final!.status = returned.length > 0 ? "fixing" : "failed";
+    r.flows!.final!.open = assignment.open;
+    r.flows!.finalRounds.push({ round: r.flows!.final!.round, at: ctx.deps.now(), returned });
   });
-  for (const id of new Set(guilty.map((entry) => entry.id))) {
-    const reasons = guilty.filter((entry) => entry.id === id).map(({ reason }) => reason);
-    await sendBack(ctx, id, `The final tests of the whole job failed because of this flow:\n${reasons.join("\n\n")}`, {
-      why: "Test cuối lỗi",
-      bug: reasons.join("\n"),
-    });
-  }
+  await returnBlamed(ctx, assignment, { opening: "The final tests of the whole job failed because of this flow:", why: "Test cuối lỗi" });
 }
 
 /** The group a flow added later is tested with: the one whose directory holds its files. */

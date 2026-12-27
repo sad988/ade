@@ -159,10 +159,11 @@ describe("forum debate and human replies (REQ-2, REQ-7)", () => {
       expect(debate.find(({ authorRole }) => authorRole === "human")!.consumedAt).toBeTypeOf("string");
 
       const flow = run.forum.posts.filter(({ threadId }) => threadId === forumThreadIdForTask("L1"));
-      expect(flow.map(({ kind }) => kind)).toEqual(["proposal", "critique", "progress"]);
-      expect(flow.map(({ verdict }) => verdict)).toEqual(["PROPOSAL", "CONSENSUS", undefined]);
+      expect(flow.map(({ kind }) => kind)).toEqual(["proposal", "critique", "progress", "critique"]);
+      expect(flow.map(({ verdict }) => verdict)).toEqual(["PROPOSAL", "CONSENSUS", undefined, "CONCERNS"]);
       expect([...debate, ...flow].filter(({ kind }) => kind !== "reply").every(({ status }) => status === "completed")).toBe(true);
-      expect(run.debateMessages).toHaveLength(5);
+      // The Critic of the tests of L1 is one more debater turn.
+      expect(run.debateMessages).toHaveLength(6);
       expect(run.forum.threads.map(({ id, status }) => [id, status])).toEqual([
         [DEBATE_THREAD_ID, "resolved"],
         [GENERAL_THREAD_ID, "open"],

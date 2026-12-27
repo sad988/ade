@@ -1,14 +1,15 @@
 # Một job chạy như thế nào
 
 Mỗi job được cắt thành các **luồng nhỏ**. Mỗi luồng trả lời một câu hỏi, rồi tự đi hết đường của
-nó: tranh luận, chốt contract, code, test contract. Luồng nào lỗi thì chỉ luồng đó quay lại.
+nó: tranh luận, chốt contract, code, test contract, soi test. Luồng nào lỗi thì chỉ luồng đó quay lại.
 Đây là cách chạy duy nhất.
 
 ```
-yêu cầu → phân tích → cắt nhỏ ─────────────────────────┬─ L1: tranh luận → contract → AnTT → code ─┐
-                                                       ├─ L2: …                                    ├─ gom 2–3 luồng test contract
-                                                       └─ L3: …                                    ┘        │
-                                           báo cáo kết quả ← test cuối, một lần ← mọi luồng đã đạt ←───────┘
+yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contract → AnTT → code ─┐
+                               ├─ L2: …                                    ├─ gom 2–3 luồng → test contract → Critic soi test → commit
+                               └─ L3: …                                    ┘
+                               5 luồng đạt → unit sớm trên worktree tạm (ngoại lệ, không quyết định job xanh)
+                 báo cáo kết quả ← test cuối, một lần ← mọi luồng đã đạt
 ```
 
 ## Các bước
@@ -23,20 +24,50 @@ yêu cầu → phân tích → cắt nhỏ ────────────�
    chưa thống nhất thì luồng đó hỏi bạn.
 4. **Contract.** Gồm câu trả lời, đầu vào, đầu ra, lỗi, quy tắc, danh sách file, code có sẵn phải dùng lại (`reuse`) và test cho từng quy
    tắc. Khi AnTT bật, tính chất của quy tắc phải được chứng minh trước khi khoá contract.
-5. **Code.** Các luồng dùng chung một worktree. Luồng khoá file của mình cho tới khi test contract
-   đạt; luồng khác cần file đó thì chờ.
+5. **Code.** Các luồng dùng chung một worktree. Luồng giữ khoá file của mình cho tới khi Critic soi đạt và code được commit;
+   luồng khác cần file đó thì chờ.
 6. **Test contract.** ADE tự chạy, agent không chạy. Có 2 hoặc 3 luồng code xong thì chạy chung;
    chỉ còn 1 luồng và không ai đang code thì chạy riêng. **Luật bắt buộc:** luồng chỉ test contract, bằng AnTT
-   và unit test nhanh. ADE từ chối danh sách luồng hoặc contract có lệnh IT, E2E.
-7. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
-   rồi mới chia lỗi về từng luồng. Sửa xong thì chạy lại cả lượt.
-8. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy và báo tên nhánh cùng mã commit. Chưa đạt, hoặc sửa
+   và unit test nhanh. ADE từ chối danh sách luồng hoặc contract có lệnh IT, E2E. Luồng có test contract xanh
+   chuyển sang soi test, chưa commit.
+7. **Critic soi test.** Mọi luồng có test, mọi độ khó. Critic đọc diff các file test của luồng cùng contract, rồi trả lời
+   từng quy tắc và từng bug: test có đỏ nếu code làm sai điều đó không. Critic chỉ đọc, không sửa file, không chạy test.
+   Chỉ chặn khi test không chứng minh được quy tắc hoặc bug; góp ý văn phong, đặt tên không chặn.
+   Test yếu lần đầu thì coder chỉ sửa test theo góp ý, tối đa 1 lần (`MAX_TEST_FIXES`), rồi chạy lại test contract và soi lại.
+   Vẫn yếu, hoặc coder sửa ra ngoài file test, thì luồng về tranh luận, lý do ghi vào lịch sử, và không tính là BUG.
+   Critic lỗi hoặc hết quota mọi model thì luồng hỏi bạn. Soi đạt thì luồng được commit và sang đạt.
+8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
+   rồi mới chia lỗi về từng luồng; mỗi lỗi kèm một dòng log làm bằng chứng. Sửa xong thì chạy lại cả lượt.
+   Test cuối vẫn chạy đủ, không được thay bằng lượt unit sớm.
+9. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy và báo tên nhánh cùng mã commit. Chưa đạt, hoặc sửa
    trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy. ADE không push.
+
+## Unit test sớm là ngoại lệ
+
+Quy tắc chung là test đầy đủ một lần ở cuối. **Cứ thêm 5 luồng đạt** (`EARLY_UNIT_FLOWS`) thì ADE chạy sớm các bước unit
+của test cuối trên worktree tạm, chứa đúng các commit đã đạt. Đây là ngoại lệ được người dùng duyệt.
+
+- Chỉ chạy các bước chắc chắn là unit. IT, E2E và cổng chất lượng không chạy ở bước này; bước không xác định chắc là unit thì không chạy sớm.
+- Không chặn luồng nào đang tranh luận, code hay test contract. Mỗi lúc chỉ một lượt; đang chạy mà đủ thêm luồng thì gộp vào lượt sau.
+- Kết quả không làm job xanh. IT và E2E chỉ chạy ở test cuối, và test cuối vẫn chạy đủ.
+- Lỗi mới được quy theo bằng chứng; nghi phạm là các luồng đạt kể từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp.
+  Lỗi có từ trước job không quy cho luồng nào.
+- Bỏ qua khi job dưới 5 luồng, dự án không dùng Git, hoặc checkpoint đã tắt. Mọi luồng đã đạt thì đi thẳng tới test cuối.
+- Không tạo được worktree tạm (ví dụ submodule, thư viện phụ thuộc): ghi cảnh báo và bỏ qua, không trả luồng nào, job không hỏng.
+
+## Quy lỗi có bằng chứng
+
+Lỗi của test cuối hoặc unit sớm chỉ trả về luồng mà agent chỉ ra, và phải có bằng chứng là đúng một dòng nguyên văn trong log lỗi.
+ADE đối chiếu với log đã đưa cho agent (bỏ mã màu, gộp khoảng trắng). Không khớp thì hỏi agent lại một lần.
+Vẫn không khớp thì lỗi đó vào mục `open` của test cuối, và không trả luồng nào.
+
+Nhiều luồng cùng một bằng chứng thì chỉ luồng gốc do agent chỉ ra bị trả về. Các luồng còn lại giữ đạt và được kiểm lại
+ở lượt test cuối kế tiếp. Một lỗi có nhiều nguyên nhân thật thì mỗi luồng phải có bằng chứng riêng.
 
 ## Bug vừa sửa tự thành testcase
 
-Bạn không phải nhập gì. ADE ghi lại bug của từng luồng (`BUG-1`, `BUG-2`…) từ bốn nguồn: test contract lỗi, test cuối
-lỗi, bạn yêu cầu sửa kết quả, và bug mà luồng được tạo ra để sửa.
+Bạn không phải nhập gì. ADE ghi lại bug của từng luồng (`BUG-1`, `BUG-2`…) từ **năm nguồn**: test contract lỗi, test cuối
+lỗi, unit test sớm lỗi, bạn yêu cầu sửa kết quả, và bug mà luồng được tạo ra để sửa. Test yếu không tính là bug.
 
 1. Contract tiếp theo phải có unit test cho từng bug, nêu mã bug trong `covers`. Thiếu thì ADE trả lại một lần, sau đó Critic
    chặn.
@@ -48,7 +79,7 @@ lỗi, bạn yêu cầu sửa kết quả, và bug mà luồng được tạo ra
 Bug không viết được unit test, hoặc thật ra không phải bug, thì contract ghi lý do trong `untestedBugs` để Critic kiểm tra. Lỗi biên dịch, lượt test treo
 và lỗi AnTT không tính là bug. ADE không tự chạy lại test trên code cũ để xem nó có lỗi thật không; việc đó dựa vào Critic.
 
-Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết quả. Mã nguồn: `server/flows/judge.ts`.
+Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết quả. Mã nguồn: `server/flows/workspace/judge.ts`.
 
 ## Tránh code thừa
 
@@ -130,6 +161,12 @@ Cố định cho mọi job, không có ô cài đặt:
 | Đang code mới thấy cần thêm file | File rảnh thì cấp thêm. File bận thì cất code, nhả khoá, xếp hàng lại |
 | Agent hỏng hoặc hết quota mọi model | Luồng đó hỏi bạn |
 | Test cuối lỗi mà không do luồng nào | Hỏi bạn về kết quả |
+| Test yếu | Lần đầu: coder chỉ sửa test theo góp ý, rồi chạy test contract và soi lại. Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG |
+| Quy lỗi thiếu bằng chứng | Hỏi agent lại một lần. Vẫn thiếu thì lỗi đó vào `open`, không trả luồng nào |
+| Nhiều luồng cùng bằng chứng | Chỉ luồng gốc do agent chỉ ra bị trả. Luồng còn lại giữ đạt, được kiểm lại ở test cuối kế tiếp |
+| Unit sớm lỗi | Quy lỗi mới theo bằng chứng; nghi phạm là luồng đạt từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp. Test cuối vẫn chạy đủ |
+| Lỗi có từ trước job | Không quy cho luồng nào; chỉ lỗi mới mới bị quy |
+| Không tạo được worktree tạm | Ví dụ submodule, thư viện phụ thuộc: ghi cảnh báo rồi bỏ qua lượt sớm. Không trả luồng nào, job không hỏng |
 
 ## Chỉ đạo khi job đang chạy
 
@@ -157,6 +194,8 @@ còn lại đều đang chờ bạn, job nhả chỗ cho job khác.
 
 - Trong dự án Git, các luồng cùng thư mục đích dùng chung một worktree do ADE tạo. Luồng đạt được
   commit ở máy, chỉ gồm file của luồng đó; file bí mật bị bỏ qua.
+- Worktree tạm của unit sớm nằm trong thư mục bản vá của lượt chạy, và bị xoá khi xong, khi hủy và sau khi khởi động lại.
+  Worktree của job không bao giờ bị đụng tới.
 - Dự án không dùng Git thì ADE không commit và không cất code trong thư mục của bạn. Code lỗi nằm lại và
   file vẫn bị khoá cho tới khi luồng đó sửa xong.
 - Bản vá nằm trong `~/.paseo/ade-flow-cache/<run id>/` và bị xoá cùng lượt chạy.
@@ -168,18 +207,27 @@ Tắt hoặc nạp lại plugin đúng cách không tính vào giới hạn số
 Luồng đã đạt được giữ. Luồng đang dở làm lại bước hiện tại, và agent còn chạy từ trước được dừng trước. Lượt chạy dở dang
 từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nhỏ.
 
+- Luồng đang được soi thì soi lại từ đầu, không code lại và không chạy lại test.
+- Nếu code đã commit nhưng chưa kịp ghi là đạt, thì không commit lần hai.
+- Lượt unit sớm dở dang được chạy lại.
+- Worktree tạm còn sót lại được dọn khi khởi động.
+
 ## Cài đặt liên quan
 
 | Cài đặt | Ý nghĩa |
 |---|---|
 | `verificationMode: antt`, `maxProofAttempts` | Chứng minh contract, xem `docs/formal-verification.md` |
 
-Các con số cố định nằm trong `shared/flows.ts`: độ khó, số luồng chạy cùng lúc, gom 2 đến 3 luồng một lượt test.
+Các con số cố định nằm trong `shared/flows.ts`: độ khó, số luồng chạy cùng lúc, gom 2 đến 3 luồng một lượt test,
+số lần sửa test yếu (`MAX_TEST_FIXES`), số luồng đạt để chạy unit sớm (`EARLY_UNIT_FLOWS`).
 
 ## Dữ liệu và mã nguồn
 
 - `run.flows`: trạng thái từng luồng, contract, lượt test, test cuối. `run.tasksPlan` và `run.executions` giữ
   một mục cho mỗi luồng.
+- Để đếm được: mỗi lần trả về nằm trong `sendBacks` của luồng (lý do, `counts`); số test yếu bị bắt là `weakCaught`;
+  số lần sửa test là `testFixes`; mỗi lượt test cuối nằm trong `finalRounds` (luồng bị trả); mỗi lượt unit sớm nằm trong `earlyTests`
+  (kết quả, luồng bị trả, ghi chú).
 - `run.timings`: thời gian cắt luồng và thời điểm bắt đầu code.
 - `server/flows/schedule.ts` quyết định luồng nào được làm gì tiếp; `runner.ts` chạy các bước; `job.ts` nối với
   Paseo, git và AnTT.

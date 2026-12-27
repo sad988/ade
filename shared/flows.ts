@@ -19,6 +19,10 @@ export const DEBATE_ROUNDS: Record<FlowDifficulty, number> = { normal: 2, hard: 
 export const MAX_RETURNS = 8;
 /** The same failure so many times in a row is no progress: a person is asked. */
 export const MAX_SAME_FAILURES = 3;
+/** A contract test the Critic finds weak is fixed this many times before the flow goes back to its debate. */
+export const MAX_TEST_FIXES = 1;
+/** Passed flows after which the unit tests of the whole job run early. They never make the job green: the final tests do. */
+export const EARLY_UNIT_FLOWS = 5;
 export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
 
 /** Agents at work at the same time when the job does not say. */
@@ -97,6 +101,8 @@ export const FlowPhaseSchema = z.enum([
   /** Coded, waiting for a test run. */
   "queued",
   "testing",
+  /** Tests passed; the Critic reads the test code before the flow passes. */
+  "checking",
   /** Tests passed; waits for the final tests. */
   "passed",
   /** Waits for a person. */
@@ -231,6 +237,16 @@ export const FlowStateSchema = z.object({
   testEdits: z.array(z.string()).default([]),
   /** Of those, the ones whose diff lost assertions or test cases: the check itself was weakened. */
   weakenedTests: z.array(z.string()).default([]),
+  /** Fixes of weak tests since the last debate; at most MAX_TEST_FIXES. */
+  testFixes: z.number().int().nonnegative().default(0),
+  /** Weak tests the Critic found, with its advice; cleared by a send-back or an answer. */
+  weakTests: z.array(z.object({ id: z.string(), advice: z.string() })).default([]),
+  /** Digest of the code of the flow while its tests are fixed: only test files may change until the Critic reads them again. */
+  codeKey: z.string().optional(),
+  /** Weak tests caught in all. */
+  weakCaught: z.number().int().nonnegative().default(0),
+  /** Every send-back, oldest first; `counts` is false when the flow is not to blame. */
+  sendBacks: z.array(z.object({ at: z.string(), why: z.string(), counts: z.boolean() })).default([]),
   /** Reviews of this flow that raised blocking concerns. */
   blockingFindings: z.number().int().nonnegative().default(0),
   /** Of those, rounds whose next draft changed the contract (see findingKey). */
@@ -300,6 +316,22 @@ export const FlowBoardSchema = z.object({
   strayWatch: z.record(z.string(), StrayWatchSchema).default({}),
   /** Files no contract owns that changed while several coders were at work: no flow is blamed for them. */
   unplacedStrays: z.array(z.string()).default([]),
+  /** Final test runs so far, with the flows each one sent back. */
+  finalRounds: z.array(z.object({ round: z.number().int().positive(), at: z.string(), returned: z.array(z.string()) })).default([]),
+  /** Early unit test runs of passed flows, oldest first. */
+  earlyTests: z
+    .array(
+      z.object({
+        id: z.string(),
+        flowIds: z.array(z.string()),
+        startedAt: z.string(),
+        finishedAt: z.string().optional(),
+        status: z.enum(["running", "passed", "failed", "skipped"]),
+        note: z.string().optional(),
+        returned: z.array(z.string()),
+      }),
+    )
+    .default([]),
 });
 export type FlowBoard = z.infer<typeof FlowBoardSchema>;
 
@@ -311,6 +343,7 @@ export const FLOW_PHASE_LABELS: Record<FlowPhase, string> = {
   coding: "Đang code",
   queued: "Chờ gom test",
   testing: "Đang test contract",
+  checking: "Critic soi test",
   passed: "Đạt, đợi test cuối",
   asking: "Đang hỏi bạn",
 };

@@ -1,166 +1,10 @@
-import { describe, expect, it } from "vitest";
-import type { FlowDeps, FlowTurn } from "../server/flows/context";
-import { createContext, newFlow, runFlows } from "../server/flows/runner";
+import { describe, expect, it, vi } from "vitest";
+import { answer, sendBack, update } from "../server/flows/context";
+import { createContext, newFlow } from "../server/flows/runner";
 import type { CommandResult } from "../server/flows/workspace/command";
-import type { AdeRun } from "../shared/contracts";
-import { type FlowBoard, FlowBoardSchema, type FlowState } from "../shared/flows";
-
-const block = (tag: string, value: unknown) => `<${tag}>${JSON.stringify(value)}</${tag}>`;
-const OK: CommandResult = { ok: true, output: "", unavailable: false, durationMs: 1 };
-const bad = (output: string): CommandResult => ({ ...OK, ok: false, output });
-
-interface Job {
-  id: string;
-  files?: string[];
-  dependsOn?: string[];
-}
-
-/** A job whose agents always agree and whose commands always pass, until a test says otherwise. */
-function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkpoints?: boolean } = {}) {
-  const board = FlowBoardSchema.parse({
-    checks: {
-      groups: [
-        {
-          id: "unit",
-          flows: jobs.map(({ id }) => id),
-          build: [{ name: "compile", argv: ["tsc"] }],
-          test: { name: "contract", argv: ["vitest", "{tests}"] },
-        },
-      ],
-      final: [
-        { name: "unit", argv: ["unit"] },
-        { name: "e2e", argv: ["e2e"] },
-      ],
-    },
-    flows: jobs.map(({ id }) => newFlow(id, "2026-01-01T00:00:00Z")),
-    ...options.board,
-  });
-  const run = {
-    flows: board,
-    tasksPlan: jobs.map(({ id, files, dependsOn }) => ({
-      id,
-      title: `Question ${id}`,
-      description: "",
-      targetCwd: "/repo",
-      useWorktree: false,
-      acceptanceCriteria: [],
-      dependsOn: dependsOn ?? [],
-      files: files ?? [`src/${id}.ts`],
-    })),
-    executions: jobs.map(({ id }) => ({ taskId: id, title: id, description: "", targetCwd: "/repo", executionCwd: "/work", status: "pending", reviewCycles: 0 })),
-    targets: [{ cwd: "/repo" }],
-    goal: "goal",
-    config: {},
-  } as unknown as AdeRun;
-
-  const events: string[] = [];
-  const answers = new Map<string, string>();
-  const asked: string[] = [];
-  const reply: Record<string, (turn: FlowTurn, prompt: string) => string | Promise<string>> = {
-    proposer: ({ flowId }) =>
-      block("ade_contract", {
-        answer: `answer ${flowId}`,
-        rules: [{ id: "R1", text: "rule" }],
-        files: jobs.find(({ id }) => id === flowId)?.files ?? [`src/${flowId}.ts`],
-        tests: [{ selector: `tests/${flowId}.test.ts`, covers: ["R1", ...board.flows.find(({ id }) => id === flowId)!.bugs.map(({ id }) => id)] }],
-      }),
-    critic: () => block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] }),
-    executor: () => "done",
-    reviewer: () => block("ade_assign", { flows: [], open: ["nobody"] }),
-  };
-  const command = { run: (_argv: readonly string[]): CommandResult | Promise<CommandResult> => OK };
-  /** Like the real ones, agents and commands end when their step is stopped. */
-  const untilStopped = async <T>(work: T | Promise<T>, signal: AbortSignal, stopped: () => T): Promise<T> => {
-    let stop = () => {};
-    const end = new Promise<"stopped">((resolve) => (stop = () => resolve("stopped")));
-    signal.addEventListener("abort", stop, { once: true });
-    if (signal.aborted) stop();
-    const first = await Promise.race([Promise.resolve(work).then((value) => ({ value })), end]);
-    signal.removeEventListener("abort", stop);
-    return first === "stopped" ? stopped() : first.value;
-  };
-  let clock = 0;
-  const deps: FlowDeps = {
-    getRun: () => run,
-    mutate: (fn) => fn(run),
-    log: () => {},
-    now: () => new Date((clock += 1000)).toISOString(),
-    turn: async (turn, signal) => {
-      const name = `${turn.role}:${turn.flowId ?? "job"}`;
-      events.push(name);
-      await new Promise((resolve) => setTimeout(resolve, 1));
-      const text = await untilStopped(reply[turn.role]!(turn, turn.prompt(true)), signal, () => {
-        events.push(`${name} stopped`);
-        throw new Error("stopped");
-      });
-      events.push(`${name} end`);
-      return text;
-    },
-    directory: async () => "/work",
-    command: async (argv, { signal }) => {
-      events.push(argv.join(" "));
-      await new Promise((resolve) => setTimeout(resolve, 1));
-      return untilStopped(command.run(argv), signal, () => {
-        events.push(`${argv.join(" ")} stopped`);
-        return bad("killed");
-      });
-    },
-    programExists: async (program) => program !== "missing",
-    checkpoints: async () =>
-      options.checkpoints === false
-        ? null
-        : {
-            commit: async (_owner, message) => {
-              events.push(`commit ${message}`);
-              return [{ cwd: "/work", sha: "abcdef0123" }];
-            },
-            putAside: async (_owner, name) => {
-              events.push(`aside ${name.split("-")[0]}`);
-              return [`/patches/${name}`];
-            },
-            bringBack: async () => [],
-          },
-    formalState: async () => {
-      throw new Error("not used");
-    },
-    prove: async () => [],
-    prepareGates: async () => {
-      events.push("gates noted");
-    },
-    qualityGates: async () => [],
-    ask: (id) => {
-      asked.push(id);
-    },
-    takeAnswers: (id) => {
-      const text = answers.get(id) ?? "";
-      answers.delete(id);
-      return text;
-    },
-    whileIdle: (wait) => {
-      events.push("idle");
-      return wait();
-    },
-    commitMessage: (id) => id,
-  };
-  const start = (more: { revisionNote?: string; signal?: AbortSignal; maxAgents?: number } = {}) => {
-    const { signal = new AbortController().signal, revisionNote, maxAgents = 4 } = more;
-    const ctx = createContext(deps, { signal, formal: false, formalDir: "formal", maxAgents });
-    return runFlows(ctx, { revisionNote, answerPollMs: 1 });
-  };
-  const flow = (id: string): FlowState => board.flows.find((candidate) => candidate.id === id)!;
-  const count = (event: string) => events.filter((candidate) => candidate === event).length;
-  return { run, board, events, answers, asked, reply, command, deps, start, flow, count };
-}
-
-/** The contract tests of `id` fail the first `times` times. */
-function failing(w: ReturnType<typeof world>, id: string, times: number, output = `FAIL tests/${id}.test.ts > rule`) {
-  let left = times;
-  w.command.run = (argv) => {
-    if (argv[0] !== "vitest" || !argv.includes(`tests/${id}.test.ts`) || left === 0) return OK;
-    left -= 1;
-    return bad(output);
-  };
-}
+import type { FlowDifficulty, FlowState } from "../shared/flows";
+import { block, testReviewReply } from "./support/fake-job";
+import { bad, failing, OK, world } from "./support/flow-world";
 
 /** What the Critic weighs in a draft of L1; wording and the order of files, tests and covers weigh nothing. */
 type Surface = "base" | "files" | "tests" | "rules";
@@ -454,13 +298,14 @@ describe("a job of flows", () => {
     };
     w.reply.reviewer = (_turn, prompt) => {
       expect(prompt).toContain("FAIL old.test.ts");
-      return block("ade_assign", { flows: [{ id: "L2", reason: "breaks old.test.ts" }], open: [] });
+      return block("ade_assign", { flows: [{ id: "L2", reason: "breaks old.test.ts", evidence: "FAIL old.test.ts", root: true }], open: [] });
     };
     await w.start();
     expect(w.count("proposer:L1")).toBe(1);
     expect(w.count("proposer:L2")).toBe(2);
     expect(w.count("e2e")).toBe(2);
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+    expect(w.board.finalRounds).toEqual([{ round: 1, at: expect.any(String), returned: ["L2"] }]);
   });
 
   it("keeps a test for every bug it fixed, from the contract tests, the final tests and the person", async () => {
@@ -484,7 +329,7 @@ describe("a job of flows", () => {
       }
       return OK;
     };
-    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "breaks old.test.ts" }], open: [] });
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "breaks old.test.ts", evidence: "FAIL old.test.ts", root: true }], open: [] });
     await w.start();
     w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "keeps the old permission" }], open: [] });
     await w.start({ revisionNote: "still wrong" });
@@ -551,9 +396,10 @@ describe("a job of flows", () => {
     w.command.run = (argv) => {
       if (argv[0] !== "unit" || !broken) return OK;
       broken = false;
-      return bad("FAIL");
+      return bad("FAIL unit suite: old rule broke");
     };
-    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "wrong rule" }], open: [] });
+    w.reply.reviewer = () =>
+      block("ade_assign", { flows: [{ id: "L1", reason: "wrong rule", evidence: "FAIL unit suite: old rule broke", root: true }], open: [] });
     const propose = w.reply.proposer!;
     w.reply.proposer = async (turn, prompt) => {
       const text = await propose(turn, prompt);
@@ -596,14 +442,11 @@ describe("a job of flows", () => {
       },
     });
     await w.start();
-    expect(w.events.filter((event) => /^(aside|commit|executor:L\d+$)/.test(event))).toEqual([
-      "aside L10",
-      "executor:L3",
-      "commit L3",
-      "commit L1",
-      "executor:L10",
-      "commit L10",
-    ]);
+    // L1 and L3 are independent, so the order of their commits is not fixed.
+    const steps = w.events.filter((event) => /^(aside|commit|executor:L\d+$)/.test(event));
+    expect(steps.filter((event) => event !== "commit L1")).toEqual(["aside L10", "executor:L3", "commit L3", "executor:L10", "commit L10"]);
+    expect(steps.filter((event) => event === "commit L1")).toHaveLength(1);
+    expect(steps.indexOf("commit L1")).toBeGreaterThan(steps.indexOf("aside L10"));
   });
 
   it("finishes whatever flows build on each other, share files and break each other's build", async () => {
@@ -907,5 +750,104 @@ describe("directions of the person while the job runs", () => {
     await w.start();
     expect(w.count("e2e")).toBe(1);
     expect(w.run.directives![0]!.outcome).toBe("Đã đúng sẵn.");
+  });
+});
+
+describe("send-backs and the check of the tests", () => {
+  const contextOf = (w: ReturnType<typeof world>) =>
+    createContext(w.deps, { signal: new AbortController().signal, formal: false, formalDir: "formal", maxAgents: 4 });
+
+  it("records every send-back, also one that does not count and one that asks the person", async () => {
+    const w = world([{ id: "L1" }]);
+    const ctx = contextOf(w);
+    const flow = w.flow("L1");
+    flow.weakCaught = 2;
+    flow.weakTests = [{ id: "R1", advice: "checks the title only" }];
+    flow.testFixes = 1;
+    const sent: [why: string, counts: boolean][] = [
+      ["the tests failed", true],
+      ["the tests hung", false],
+      ["the tests failed", true],
+      ["the tests failed", true],
+      ["the tests failed", true],
+    ];
+    for (const [why, counts] of sent) {
+      const before = w.flow("L1").sendBacks.length;
+      await sendBack(ctx, "L1", `evidence: ${why}`, { why, counts, failure: [why] });
+      expect(w.flow("L1").sendBacks).toHaveLength(before + 1);
+      expect(w.flow("L1").sendBacks.at(-1)).toEqual({ at: expect.any(String), why, counts });
+      expect(w.flow("L1").weakCaught).toBe(2);
+      expect(w.flow("L1").weakTests).toEqual([]);
+      expect(w.flow("L1").testFixes).toBe(0);
+    }
+    expect(w.flow("L1").phase).toBe("asking");
+    expect(w.asked).toEqual(["L1"]);
+  });
+
+  it("clears the test fixes when a person answers and keeps the weak tests caught", () => {
+    const w = world([{ id: "L1" }]);
+    const flow = w.flow("L1");
+    flow.weakCaught = 3;
+    flow.testFixes = 1;
+    flow.weakTests = [{ id: "R1", advice: "checks the title only" }];
+    answer(contextOf(w), "L1", "Kiểm cả tiêu đề và nội dung.");
+    expect(flow).toMatchObject({ phase: "drafting", testFixes: 0, weakTests: [], weakCaught: 3 });
+  });
+
+  it("counts a flow whose tests are checked as reviewing", () => {
+    const w = world([{ id: "L1" }]);
+    update(contextOf(w), "L1", (flow) => {
+      flow.phase = "checking";
+    });
+    expect(w.flow("L1").phase).toBe("checking");
+    expect(w.run.executions.find(({ taskId }) => taskId === "L1")).toMatchObject({ status: "reviewing" });
+  });
+});
+
+describe("the check of the tests before a flow passes", () => {
+  it.each<FlowDifficulty>(["normal", "hard", "very_hard"])("reads the tests of a %s flow before it commits and passes it", async (difficulty) => {
+    const w = world([{ id: "L1" }]);
+    w.flow("L1").difficulty = difficulty;
+    const seen: FlowState["phase"][] = [];
+    w.reply["test-review"] = (_turn, prompt) => {
+      seen.push(w.flow("L1").phase);
+      return testReviewReply(prompt);
+    };
+    await w.start();
+    expect(seen).toEqual(["checking"]);
+    expect(w.events.indexOf("test-review:L1")).toBeLessThan(w.events.indexOf("commit L1"));
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", commits: [{ sha: "abcdef0123" }] });
+  });
+
+  it("goes on where a restart cut off a check: no coding, no tests again, one commit", async () => {
+    const first = world([{ id: "L1" }]);
+    await first.start();
+    const board = structuredClone(first.board);
+    delete board.final;
+    Object.assign(board.flows[0]!, { phase: "checking", holdsFiles: true, commits: [] });
+    const w = world([{ id: "L1" }], { board });
+    await w.start();
+    expect(w.events.filter((event) => /^(proposer|executor|critic|vitest|tsc)/.test(event))).toEqual([]);
+    expect(w.count("test-review:L1")).toBe(1);
+    expect(w.count("commit L1")).toBe(1);
+    expect(w.board.final?.status).toBe("passed");
+  });
+});
+
+describe("the fake job of the tests", () => {
+  it("lets an agent turn and a command finish without a timer of their own", async () => {
+    const w = world([{ id: "L1" }]);
+    const signal = new AbortController().signal;
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const turn = w.deps.turn({ role: "proposer", flowId: "L1", label: "L1 · Vòng 1", prompt: () => "draft" }, signal);
+      expect(vi.getTimerCount()).toBe(0);
+      const command = w.deps.command(["vitest", "tests/L1.test.ts"], { cwd: "/work", timeoutMs: 1000, signal });
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(turn).resolves.toContain("<ade_contract>");
+      await expect(command).resolves.toMatchObject({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,9 +1,11 @@
 /** Commits the code of a flow that passed and puts aside the code of one that failed. Never pushes. */
+import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { changedPathsFromStatusZ, type ExecFn, isSecretPath, stagedRemovalsFromStatusZ } from "../../continuous-extras";
 import { isByProduct, newFilesFromStatusZ } from "../../by-products";
 import { type FileOwner, ownsFile, patternDirectory } from "./files";
+import { isTestFile } from "./test-kinds";
 
 export interface Checkpoints {
   /** One commit per repository the flow changed. Secrets and by-products stay out. */
@@ -12,6 +14,8 @@ export interface Checkpoints {
   putAside: (owner: FileOwner, name: string) => Promise<string[]>;
   /** Applies saved patches; returns those that no longer fit. */
   bringBack: (patches: readonly string[]) => Promise<string[]>;
+  /** Digest of the changed code files of a flow, test files left out; a deleted file counts too. */
+  codeKey: (owner: FileOwner) => Promise<string>;
 }
 
 const GIT_TIMEOUT = 60_000;
@@ -123,10 +127,25 @@ export function gitCheckpoints(input: { cwd: string; patchDir: string; formalDir
       }
       return misfits;
     },
+
+    async codeKey(owner) {
+      const root = await realpath(cwd);
+      const digest = createHash("sha256");
+      for (const repo of await repositories(owner)) {
+        const { files } = await changes(repo, owner);
+        for (const file of files.filter((candidate) => !isTestFile(candidate)).sort()) {
+          const content = await readFile(path.join(repo, file)).catch(() => null);
+          digest.update(`${JSON.stringify(path.relative(root, path.join(repo, file)))}:${content === null ? "deleted" : content.length}\n`);
+          if (content !== null) digest.update(content);
+        }
+      }
+      return digest.digest("hex");
+    },
   };
   return {
     commit: (owner, message) => inTurn(() => work.commit(owner, message)),
     putAside: (owner, name) => inTurn(() => work.putAside(owner, name)),
     bringBack: (patches) => inTurn(() => work.bringBack(patches)),
+    codeKey: (owner) => inTurn(() => work.codeKey(owner)),
   };
 }

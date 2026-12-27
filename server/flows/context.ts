@@ -1,11 +1,12 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import { type FlowBoard, type FlowPhase, type FlowState, contractKey, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
+import { type FlowBoard, type FlowCheckStep, type FlowPhase, type FlowState, contractKey, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
+import type { EarlyWorktree } from "./workspace/early-worktree";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
-import { failureKey, noteBug } from "./judge";
+import { failureKey, noteBug } from "./workspace/judge";
 import { retryPrompt } from "./prompts";
 import { stuckQuestion } from "./questions";
 import { dependents, ownerOf, type Plans } from "./schedule";
@@ -38,6 +39,8 @@ export interface FlowDeps {
   programExists: (program: string, cwd: string) => Promise<boolean>;
   /** Null when the code is written in the person's own checkout: nothing is committed or undone there. */
   checkpoints: (cwd: string) => Promise<Checkpoints | null>;
+  /** A temporary worktree at `commit` (HEAD) for the early unit tests. Null when it cannot be made; the reason is logged. */
+  earlyWorktree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string) => Promise<EarlyWorktree | null>;
   /** A new proof state for the properties of a contract; the model lives in `root`. */
   formalState: (root: string, properties: readonly FormalProperty[]) => Promise<FormalState>;
   /** Proves the properties; resolves with what is still wrong. */
@@ -89,6 +92,7 @@ const EXECUTION_STATUS: Record<FlowPhase, AdeRun["executions"][number]["status"]
   coding: "executing",
   queued: "reviewing",
   testing: "reviewing",
+  checking: "reviewing",
   passed: "completed",
   asking: "pending",
 };
@@ -149,6 +153,8 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
       delete flow.recall;
       delete flow.directed;
       delete flow.failure;
+      flow.testFixes = 0;
+      flow.weakTests = [];
       flow.phase = "drafting";
       flow.round = 1;
       flow.pastReturns += flow.returns;
@@ -232,17 +238,21 @@ export async function sendBack(
   const returns = before.returns + (counts ? 1 : 0);
   const key = failure ? failureKey(why, failure) : undefined;
   const times = key !== undefined && before.failure?.key === key ? before.failure.times + 1 : 1;
+  const at = ctx.deps.now();
   const change = (flow: FlowState) => {
     flow.evidence = evidence;
     flow.concerns = [];
     flow.round = 1;
     flow.returns = returns;
     flow.blockedBy = [];
+    flow.testFixes = 0;
+    flow.weakTests = [];
+    flow.sendBacks = [...flow.sendBacks, { at, why, counts }];
     delete flow.recall;
     delete flow.directed;
     if (key === undefined) delete flow.failure;
     else flow.failure = { key, times };
-    if (bug) noteBug(flow, { text: bug, key: key ?? failureKey(why, [bug]), at: ctx.deps.now() });
+    if (bug) noteBug(flow, { text: bug, key: key ?? failureKey(why, [bug]), at });
   };
   const same = times >= MAX_SAME_FAILURES;
   if (same || returns > MAX_RETURNS) {
@@ -294,7 +304,7 @@ export function lockContract(ctx: FlowContext, id: string): void {
   });
   if (lockedKey === undefined || lockedKey === key) return;
   for (const other of dependents(id, boardOf(ctx), plansOf(ctx))) {
-    if (other.phase !== "passed") continue;
+    if (other.phase !== "passed" && other.phase !== "checking") continue;
     update(ctx, other.id, (flow) => (flow.phase = "queued"), `Contract của ${id} đã đổi nên phải test lại.`);
   }
 }

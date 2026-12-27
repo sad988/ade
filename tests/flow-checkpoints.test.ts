@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { defaultExec, type ExecFn } from "../server/continuous-extras";
 import { gitCheckpoints } from "../server/flows/workspace/checkpoints";
+import { isTestFile } from "../server/flows/workspace/test-kinds";
 
 const run = promisify(execFile);
 const IDENTITY = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
@@ -131,4 +132,36 @@ it("keeps models and new artifacts out of the commit, also a model an earlier jo
   await checkpoints().commit({ targetCwd: "/planned", files: ["a.ts", "formal/flows/L1/", ".artifacts/"] }, "feat: L1");
   expect((await git(repo, "show", "--name-only", "--format=", "HEAD")).split("\n")).toEqual([".artifacts/known.mjs", "a.ts"]);
   expect(await read("formal/flows/L1/Lib.antt")).toBe("new\n");
+});
+
+it("keys the code of a flow by its changed code files, a deleted one included, and never by its test files", async () => {
+  const owner = { targetCwd: repo, files: ["a.ts", "a.test.ts", "tests/"] };
+  const key = () => checkpoints().codeKey(owner);
+  const start = await key();
+  await write("a.test.ts", "t\n");
+  await mkdir(path.join(repo, "tests"));
+  await write("tests/x.ts", "x\n");
+  expect(await key()).toBe(start);
+  await write("a.ts", "a2\n");
+  const changed = await key();
+  expect(changed).not.toBe(start);
+  expect(await key()).toBe(changed);
+  await rm(path.join(repo, "a.ts"));
+  expect(await key()).not.toBe(changed);
+});
+
+it.each([
+  ["tests/order.ts", true],
+  ["src/__tests__/order.ts", true],
+  ["src/order.test.ts", true],
+  ["src/order.spec.tsx", true],
+  ["src/OrderTests.java", true],
+  ["pkg/test_order.py", true],
+  ["pkg/order_test.go", true],
+  ["src/order.ts", false],
+  ["src/testing/order.ts", false],
+  ["src/contest.ts", false],
+  ["src/OrderTestHelper.ts", false],
+])("tells the test file %s from code", (file, test) => {
+  expect(isTestFile(file)).toBe(test);
 });

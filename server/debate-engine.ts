@@ -20,7 +20,7 @@ import {
 import { DEBATE_THREAD_ID, type ForumPost, GENERAL_THREAD_ID } from "../shared/forum";
 import type { FormalState } from "../shared/formal";
 import type { adeSettingsSchema } from "../shared/settings";
-import { capSpecMarkdown, MAX_PROMPT_SPEC_CHARS } from "./flows/text";
+import { capSpecMarkdown, MAX_PROMPT_SPEC_CHARS } from "./flows/workspace/text";
 import { mergeUniqueStrings, scanDocumentation } from "./docs-reader";
 import { type AnttConfig, anttConfigFromSettings, defaultAnttCacheRoot } from "./formal";
 import {
@@ -74,6 +74,7 @@ import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
 import { runTurnWithPermissionWait, sleepWithAbort, withRetry } from "./engine/agent-turn";
 import { finalGateSummary, FlowJob, type JobHost, jobPatchDir, modelDirectory } from "./flows/job";
+import { removeEarlyWorktrees } from "./flows/workspace/early-worktree";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
 import { mergeRunConfig, readSettingsValues, type SettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
@@ -313,6 +314,12 @@ export class AdeDebateEngine {
     if (this.started || this.disposing) return;
     this.started = true;
     await this.applySettings();
+    // Temporary worktrees of a stopped process go before any run resumes (C7). A plugin stopping meanwhile is caught below.
+    for (const run of this.store.listRuns()) {
+      await this.removeEarlyWorktreesOf(run.id);
+      // A stop may have cut the lifecycle that removes the patches of a completed run.
+      if (run.status === "completed") await this.removePatches(run.id);
+    }
     // The plugin may have stopped while settings were read: a disposed engine must not resume
     // runs (the next plugin instance does), or two lifecycles would drive the same run.
     if (this.disposing) return;
@@ -1465,6 +1472,8 @@ export class AdeDebateEngine {
 
     const controller = this.activeAbortControllers.get(runId);
     controller?.abort();
+    // With no lifecycle running, nobody else removes the run's temporary worktrees (C7).
+    if (!controller) void this.removeEarlyWorktreesOf(runId);
     // The run loop's finally also cleans up; this covers runs canceled outside it (queued,
     // gate-waiting) and is idempotent (`force: true`).
     void removeGateCacheForRun(runId).catch((err) =>
@@ -1881,8 +1890,22 @@ export class AdeDebateEngine {
         );
       }
       // Of a run that failed or was canceled, this may be the only copy of some code.
-      if (finishedStatus === "completed") void this.removePatches(runId);
+      void this.cleanUpAfterLifecycle(runId, finishedStatus === "completed");
     }
+  }
+
+  /** C7: temporary worktrees go before the patches. A stopping plugin leaves both for the next instance's start(). */
+  private async cleanUpAfterLifecycle(runId: string, completed: boolean): Promise<void> {
+    if (this.disposing) return;
+    await this.removeEarlyWorktreesOf(runId);
+    if (completed) await this.removePatches(runId);
+  }
+
+  /** Failures are logged on the run, never thrown: one run's cleanup must not stop another's. */
+  private removeEarlyWorktreesOf(runId: string): Promise<void> {
+    return removeEarlyWorktrees(jobPatchDir(this.flowCacheRoot, runId), this.exec, (message) =>
+      this.store.appendLog(runId, "warn", message),
+    );
   }
 
   private removePatches(runId: string): Promise<void> {

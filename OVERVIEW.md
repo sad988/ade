@@ -7,9 +7,10 @@ ADE Autonomous Debate turns a requirement into tested code across Paseo workspac
 3. Nobody approves the list. A business question only you can answer waits at its flow; the other flows go on.
 4. Flows run side by side, as many as the split says (`1–16`):
    - **Debate** of the one question, 2 rounds, or 4 to 6 for a hard flow, ending in a **contract**: inputs, outputs, errors, rules, files, and a test per rule. With AnTT on, the rules are proved before the contract is locked.
-   - **Code** in one shared worktree. A flow locks its files until its contract tests passed; a flow that needs the same file waits.
-   - **Contract tests**, run by ADE for 2 or 3 coded flows together. A failed flow goes back to its own debate with its code put aside; the others go on. After 2 returns (3 or 4 for a hard flow) it asks you.
-5. Final tests, once every flow passed: unit, end-to-end and the enabled quality gates, plus integration tests when the job was created with them. Each failure goes back to the flow that caused it.
+   - **Code** in one shared worktree. A flow locks its files until its contract tests and the Critic's test review have passed; a flow that needs the same file waits.
+   - **Contract tests**, run by ADE for 2 or 3 coded flows together. A flow that passes goes through a **test review**: the Critic reads the real test code against its contract, and a weak test is fixed once, then the flow goes back to its debate if it stays weak. A failed flow goes back to its own debate with its code put aside; the others go on. After 3 identical failures in a row (`MAX_SAME_FAILURES`) or 8 returns (`MAX_RETURNS`) it asks you.
+5. Final tests, once every flow passed: unit, end-to-end and the enabled quality gates, plus integration tests when the job was created with them. Each failure, quoted with one line of its log as **evidence**, goes back to the flow that caused it; a failure without evidence goes to the open list.
+   - **Early unit tests** (an approved exception to "tests once at the end"): every 5 passed flows (`EARLY_UNIT_FLOWS`), the unit steps run early in a temporary worktree of the passed commits. They never make the job green; integration and end-to-end tests run only at the end, and the final tests still run in full.
 6. Result: ADE accepts it when everything passed, commits it on a local branch and reports the branch and commit. Otherwise it asks you: accept, change or cancel. Worktrees remain for inspection and are archived with **Archive ADE Worktrees**.
 
 What ADE decides per job, and what is fixed: `docs/job-flows.md`, "ADE tự quyết định gì".

@@ -1,7 +1,7 @@
 /** Reads failures: which flow caused them, and which bugs of a flow need a test that stays. */
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { FlowBug, FlowContract, FlowState } from "../../shared/flows";
+import type { FlowBug, FlowContract, FlowState } from "../../../shared/flows";
 
 export interface CommandOutput {
   name: string;
@@ -25,7 +25,7 @@ export interface Verdict {
   outside: string[];
 }
 
-const ANSI = /\u001b\[[0-9;]*m/g;
+export const ANSI = /\u001b\[[0-9;]*m/g;
 const ERROR_LINE = /\berrors?\b|\bfail(ed|ure|ures|s)?\b|\bexception\b|✗|✕|✘|×|❯|●|\bnot ok\b|panicked/i;
 /** Passing summaries mention failures too: "Tests run: 7, Failures: 0, Errors: 0". */
 const NO_ERROR = /\bfailures?: 0, errors: 0\b(?!.*<<<)|\b0 (errors|failed|failures)\b/i;

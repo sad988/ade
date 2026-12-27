@@ -443,13 +443,23 @@ describe("engine queue", () => {
   }, 10000);
 
   /** One flow whose first code makes a quality gate fail; the gate runs with the final tests. */
+  /** The first line of the failures, as the coder copies it for `evidence`. */
+  const failureLine = (prompt: string): string =>
+    prompt
+      .slice(prompt.indexOf("## Failures"))
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.length >= 8 && /\p{L}/u.test(line) && !/^(###|\$|#)/.test(line)) ?? "";
+
   async function runWithGate(settings: Partial<AdeSettings>, breakGate: (wsDir: string, broken: boolean) => Promise<void>) {
     let coded = 0;
     const paths = { ws: "" };
     const context = await setup({
       settings,
-      onStep: async (step) => {
-        if (step === "assign") return block("ade_assign", { flows: [{ id: "L1", reason: "the gate reports its file" }], open: [] });
+      onStep: async (step, prompt) => {
+        if (step === "assign") {
+          return block("ade_assign", { flows: [{ id: "L1", reason: "the gate reports its file", evidence: failureLine(prompt), root: true }], open: [] });
+        }
         if (step === "code") {
           coded += 1;
           await breakGate(paths.ws, coded === 1);

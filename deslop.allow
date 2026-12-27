@@ -10,7 +10,6 @@ long-file tests/continuous.test.ts
 time-in-test ade/tests/continuous-extras.test/waitFor
 time-in-test ade/tests/continuous.test/startFakeMcp
 time-in-test ade/tests/continuous.test/waitFor
-time-in-test ade/tests/flow-runner.test/world
 time-in-test ade/tests/formal/task-2.formal.test/waitFor
 time-in-test ade/tests/kanban.test/waitFor
 time-in-test ade/tests/memory-wiring.test/startFakeMcp
