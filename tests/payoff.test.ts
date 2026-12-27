@@ -166,6 +166,41 @@ describe("finalGateSummary payoff table", () => {
   });
 });
 
+describe("finalGateSummary shared models", () => {
+  it("names the flows whose proposer and critic share a model, else a provider, and says nothing without both models", async () => {
+    const { finalGateSummary } = await import("../server/flows/job");
+    const { newFlow: make } = await import("../server/flows/runner");
+    const flow = (id: string, models: [string, string][]) => ({
+      ...make(id, NOW),
+      models: models.map(([role, providerModel]) => ({ role, providerModel, at: NOW })),
+    });
+    const run = {
+      config: {},
+      flows: {
+        flows: [
+          flow("L1", [["proposer", "claude/opus"], ["critic", "claude/opus"]]),
+          flow("L2", [["proposer", "claude/opus"], ["critic", "claude/sonnet"]]),
+          flow("L3", [
+            ["proposer", "claude/haiku"],
+            ["proposer", "claude/opus"],
+            ["proposer", "openai/gpt"],
+            ["critic", "claude/opus"],
+            ["critic", "google/gemini"],
+          ]),
+          flow("L4", [["proposer", "google/gemini"], ["critic", "openai/gpt"]]),
+          flow("L5", []),
+        ],
+        checks: { groups: [], final: [] },
+        final: { status: "passed", round: 1, steps: [{ name: "unit", status: "passed" }], open: [] },
+      },
+    } as never;
+    const lines = finalGateSummary(run)
+      .split("\n")
+      .filter((line) => line.startsWith("⚠ Đề xuất và Phản biện"));
+    expect(lines).toEqual(["⚠ Đề xuất và Phản biện: L1, L3 cùng model claude/opus; L2 cùng nhà cung cấp claude."]);
+  });
+});
+
 /** A board with one flow and its execution, and a context that has only what answer() reads. */
 function workspace(state: FlowState) {
   const run = {

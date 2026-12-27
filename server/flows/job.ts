@@ -20,6 +20,7 @@ import {
   type PersonQuestion,
 } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
+import { providerOfModelId, sharedPair } from "../../shared/project-config";
 import { commitTypeForRun, type ExecFn, isSecretPath } from "../continuous-extras";
 import { isByProduct, submodulesOf } from "../by-products";
 import type { AnttConfig } from "../formal";
@@ -698,6 +699,25 @@ function payoffLine(flow: FlowState): string {
   return `- ${flow.id}: ${score.value}/100${flags.length > 0 ? ` (${flags.join(", ")})` : ""}`;
 }
 
+/**
+ * One line naming the flows whose proposer and critic share a model (or only a provider), grouped by
+ * what they share. Flows that recorded no model of both roles are left out; no data means no line.
+ */
+function sharedPairLine(run: AdeRun): string {
+  const groups = new Map<string, string[]>();
+  for (const flow of run.flows?.flows ?? []) {
+    const proposed = flow.models.filter(({ role }) => role === "proposer").map(({ providerModel }) => providerModel);
+    const critiqued = flow.models.filter(({ role }) => role === "critic").map(({ providerModel }) => providerModel);
+    const pairs = proposed.flatMap((p) => critiqued.map((c) => ({ p, kind: sharedPair(p, c) }))).filter(({ kind }) => kind !== null);
+    const best = pairs.find(({ kind }) => kind === "same-model") ?? pairs[0];
+    if (!best) continue;
+    const label = best.kind === "same-model" ? `cùng model ${best.p}` : `cùng nhà cung cấp ${providerOfModelId(best.p)}`;
+    groups.set(label, [...(groups.get(label) ?? []), flow.id]);
+  }
+  const parts = [...groups].map(([label, ids]) => `${ids.join(", ")} ${label}`);
+  return parts.length > 0 ? `⚠ Đề xuất và Phản biện: ${parts.join("; ")}.` : "";
+}
+
 /** The text of the final gate about the flows. */
 export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
@@ -712,6 +732,7 @@ export function finalGateSummary(run: AdeRun): string {
       ? `## Điểm luồng\n${scored.map(payoffLine).join("\n")}`
       : "",
     integrationNote(run),
+    sharedPairLine(run),
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
     bugs.length > 0 ? `## Bug đã sửa\n${bugs.join("\n")}` : "",
   ]

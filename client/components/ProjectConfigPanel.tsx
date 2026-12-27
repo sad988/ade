@@ -1,5 +1,5 @@
 import type { PluginHostProps, ProjectRef } from "@getpaseo/plugin/client";
-import { useProject, useProjects, useRpc } from "@getpaseo/plugin/client";
+import { useProject, useProjects, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useState } from "react";
@@ -14,11 +14,13 @@ import {
   projectMemoryStatusRpc,
   saveProjectPrefsRpc,
 } from "../../shared/contracts";
+import { adeSettings } from "../../shared/settings";
 import {
   pickerValueToRoleSelection,
   projectConfigFormFromPrefs,
   projectConfigFormToSaveInput,
   roleSelectionPickerValue,
+  sharedPairNote,
   type ProjectConfigFormState,
 } from "../lib/project-config-form";
 import { summarizeMemoryStatus } from "../lib/memory-status";
@@ -126,6 +128,8 @@ function ProjectConfigEditor({
 
   const providers = providersQuery.data?.providers ?? [];
   const suggestions = providersQuery.data?.suggestions ?? [];
+  const settingsState = useSettings(adeSettings);
+  const pairNote = sharedPairNote(form, settingsState.status === "ready" ? settingsState.values : null, suggestions);
   const modelOptions = [
     { value: "auto", label: "Tự động" },
     ...providers.map(({ id, label }) => ({ value: id, label })),
@@ -235,6 +239,7 @@ function ProjectConfigEditor({
                   </View>
                 );
               })}
+              {pairNote ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>{pairNote}</Text> : null}
               {suggestions.length > 0 ? (
                 <View style={{ flexDirection: "row" }}>
                   <ActionButton label="Dùng mô hình ADE gợi ý" compact touch={compact} theme={theme} onPress={applySuggestions} />

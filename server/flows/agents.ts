@@ -211,6 +211,26 @@ export class JobAgents {
     });
   }
 
+  /**
+   * The model that answered a turn, once it has answered. A reviewer turn with no flow counts for every
+   * flow of the board; any other turn with no flow is not recorded.
+   */
+  private record(turn: AgentTurn, providerModel: string): void {
+    const { role, flowId } = turn;
+    if (!flowId && role !== "reviewer") return;
+    if (this.host.stopping()) return;
+    const at = new Date().toISOString();
+    this.host.store.mutate(this.runId, (run) => {
+      for (const flow of run.flows?.flows ?? []) {
+        if (flowId && flow.id !== flowId) continue;
+        flow.models = [
+          ...flow.models.filter((entry) => entry.role !== role || entry.providerModel !== providerModel),
+          { role, providerModel, at },
+        ];
+      }
+    });
+  }
+
   /** Shows the turn on the forum, and in the debate when it belongs there. */
   private async post(
     turn: AgentTurn,
@@ -269,6 +289,7 @@ export class JobAgents {
           message.provider = providerModel;
         });
       });
+      this.record(turn, slot.providerModel);
       const { summary, agrees } = replyGist(text);
       const verdict = role === "critic" ? (agrees ? "CONSENSUS" : "CONCERNS") : role === "proposer" ? "PROPOSAL" : undefined;
       if (post) {
