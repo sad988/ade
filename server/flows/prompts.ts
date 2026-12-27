@@ -186,8 +186,42 @@ const planOf = ({ plans, flow }: FlowPromptInput): WorkspaceTaskPlan => plans.ge
 export function contractText(flow: FlowState): string {
   const { contract, formal } = flow;
   if (!contract) return "";
+  const { declinedCases, ...agreed } = contract;
+  const declined = new Set((declinedCases ?? []).map(({ id }) => id.toUpperCase()));
+  const cases = flow.cases.filter(({ id }) => !declined.has(id.toUpperCase())).map(({ id, input, wrong, right }) => ({ id, input, wrong, right }));
   const properties = formal?.properties.map(({ id, statement, theorem }) => ({ id, statement, theorem }));
-  return JSON.stringify({ ...contract, ...(properties?.length ? { formalProperties: properties } : {}) }, null, 2);
+  return JSON.stringify(
+    { ...agreed, ...(cases.length ? { cases } : {}), ...(properties?.length ? { formalProperties: properties } : {}) },
+    null,
+    2,
+  );
+}
+
+const CONCERN_RULE =
+  "A blocking concern needs a checkable place. For a wrong behaviour give `case`: {input, wrong, right}, the input or situation, the result the contract gives wrongly and the right one. For any other error (a missing file, code that exists already, a clash with a direction or another contract) give `where`: the path, the name or the code (R1, REQ-1, CASE-1, BUG-1) it is about. A concern with neither is asked once more; if it still has neither, it becomes a remark that does not block.";
+
+/** The cases the Critic raised, each with its answer: covered by a test, or declined with a reason. */
+function casesSection(flow: FlowState): string {
+  return section(
+    "Cases the Critic raised",
+    [
+      ...flow.cases.map(({ id, input, wrong, right }) => `- ${id}: input: ${input}; wrong: ${wrong}; right: ${right}`),
+      flow.cases.length > 0
+        ? "Each case needs an answer: name its id in the `covers` of a test that fails while the result is wrong and passes when it is right, or refuse it with `declinedCases: [{id, reason}]` and the reason. A declined case is still read by the Critic."
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+}
+
+/** The cases a Proposer declined, with its reasons, so that the Critic can judge them. */
+function declinedSection(flow: FlowState): string {
+  const declined = (flow.contract?.declinedCases ?? []).flatMap(({ id, reason }) => {
+    const found = flow.cases.find((candidate) => candidate.id.toUpperCase() === id.toUpperCase());
+    return found ? [`- ${found.id}: input: ${found.input}; wrong: ${found.wrong}; right: ${found.right}; declined because: ${reason}`] : [];
+  });
+  return section("Cases the Proposer declined, with its reasons", declined.join("\n"));
 }
 
 function otherContracts({ board, plans, flow }: FlowPromptInput): string {
@@ -298,6 +332,7 @@ export function draftPrompt(input: FlowPromptInput & { formal: boolean }): strin
     scoreSection("proposer", formal),
     evidenceSection(flow),
     bugsSection(flow),
+    casesSection(flow),
     flow.contract && (flow.evidence || flow.concerns.length > 0) ? section("The contract so far", contractText(flow)) : "",
     section("The Critic objects to it", list(flow.concerns)),
     section("Rules", list(contractRules(formal))),
@@ -328,6 +363,7 @@ export function redraftPrompt(input: FlowPromptInput): string {
     section("Contracts already locked", otherContracts(input)),
     section("Answers of the person", list(input.flow.answers)),
     bugsSection(input.flow),
+    casesSection(input.flow),
     "Correct the contract. When an objection is wrong, keep your point and say why in `answer`. Reply with the complete `<ade_contract>` block again.",
   );
 }
@@ -341,9 +377,11 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
     fresh ? section("Why this flow is back in the debate", flow.evidence?.slice(0, MAX_EVIDENCE)) : "",
     bugsSection(flow),
     section("Contract to check", contractText(flow)),
+    declinedSection(flow),
     fresh && section("Rules the contract must follow", list(contractRules(formal))),
     [
       "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a bug without a test that would have caught it or with an untrue reason in `untestedBugs`, a property that says nothing. Also `blocking`: surplus work, which means writing again what the code has already (name the place), work no requirement asks for, or several tests that show the same thing. Give the exact correction.",
+      CONCERN_RULE,
       "Everything else is `minor`: it goes to the coder and does not hold the flow up. Look only at this flow.",
       "`reopen`: only when a LOCKED contract of another flow contradicts this one and the other one is wrong.",
       `\`businessQuestion\`: only when you both would have to guess a business decision, otherwise \`null\`. Its form: ${JSON.stringify(QUESTION_EXAMPLE)}. ${QUESTION_RULE}`,
@@ -351,7 +389,7 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
     fresh && READ_ONLY,
     `Reply with exactly one block, an empty \`concerns\` list when you agree:\n${json("ade_contract_review", {
       summary: "...",
-      concerns: [{ severity: "blocking", text: "..." }],
+      concerns: [{ severity: "blocking", text: "...", case: { input: "...", wrong: "...", right: "..." } }],
       reopen: [{ id: "L2", reason: "..." }],
       businessQuestion: null,
     })}`,
@@ -364,12 +402,24 @@ export function reviewEvidencePrompt(flow: FlowState): string {
     `You are the Critic of flow ${flow.id}. Your last review agreed with the contract but named nothing you actually checked. An agreement without anchors is not a review.`,
     section("Contract to check", contractText(flow)),
     "Check it against the documents and the real code, then reply with the same `<ade_contract_review>` block: either raise `blocking` concerns, or name in `summary` or `minor` the concrete things you verified — rule ids (R1…), test selectors, file paths.",
+    CONCERN_RULE,
     `Reply with exactly one block:\n${json("ade_contract_review", {
       summary: "What you checked, naming rule ids, test selectors or files",
-      concerns: [{ severity: "blocking", text: "..." }],
+      concerns: [{ severity: "blocking", text: "...", case: { input: "...", wrong: "...", right: "..." } }],
       reopen: [],
       businessQuestion: null,
     })}`,
+  );
+}
+
+/** Asks once for the case or the place of blocking concerns that have neither. `open` holds their numbers in the review. */
+export function concernFixPrompt(flow: FlowState, open: readonly { n: number; text: string }[]): string {
+  return join(
+    `You are the Critic of flow ${flow.id}. These blocking concerns of your last review name neither a case nor a place, so the Proposer cannot check them:`,
+    section("Concerns without a case or a place", open.map(({ n, text }) => `${n}. ${text}`).join("\n")),
+    section("Contract to check", contractText(flow)),
+    `${CONCERN_RULE}\nAnswer each number with the \`case\` or the \`where\` that makes it checkable. Leave out a concern that does not hold.`,
+    `Reply with exactly one block:\n${json("ade_concern_fix", { concerns: [{ n: 1, case: { input: "...", wrong: "...", right: "..." } }, { n: 2, where: "src/a.ts#mayReject" }] })}`,
   );
 }
 

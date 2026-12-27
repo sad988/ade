@@ -6,6 +6,7 @@ import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
 import {
+  concernFixPrompt,
   draftPrompt,
   type FlowPromptInput,
   redraftPrompt,
@@ -19,7 +20,19 @@ import {
 import { isFirstDraft, noteFirstBug } from "./workspace/judge";
 import { type ReuseCheck, type ReuseOwner, checkReuse } from "./workspace/reuse";
 import { disagreementQuestion } from "./questions";
-import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan, vacuousAgreement } from "./replies";
+import {
+  type CaseInput,
+  concernFixes,
+  type ContractDraft,
+  type FlowPlan,
+  isComplete,
+  type Objection,
+  parseContract,
+  parseContractReview,
+  parseFlowPlan,
+  repairObjection,
+  vacuousAgreement,
+} from "./replies";
 import { allDependents, isLocked, ownerOf } from "./schedule";
 
 // ---------------------------------------------------------------------------
@@ -94,15 +107,18 @@ async function reuseCheck(
   reuse: readonly string[],
   include: (flow: FlowState) => boolean,
 ): Promise<ReuseCheck> {
-  const roots = [input.cwd, ...(input.board.setupDone ? [] : [planOf(ctx, id).targetCwd, input.sourceCwd])].filter(
+  // Board and plans are read together, before the first await: a flow that a direction adds meanwhile has its plan here too.
+  const board = boardOf(ctx);
+  const plans = plansOf(ctx);
+  const roots = [input.cwd, ...(board.setupDone ? [] : [planOf(ctx, id).targetCwd, input.sourceCwd])].filter(
     (root): root is string => Boolean(root),
   );
-  const owners = input.board.flows.filter(include);
+  const owners = board.flows.filter(include);
   const others: ReuseOwner[] = await Promise.all(
     owners.map(async (flow) => ({
       id: flow.id,
       cwd: await ctx.deps.directory(flow.id),
-      files: ownerOf(flow, input.plans).files ?? [],
+      files: ownerOf(flow, plans).files ?? [],
     })),
   );
   return checkReuse(reuse, { roots, others });
@@ -136,6 +152,7 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
       formal: ctx.formal,
       formalFiles: formalDirectory(ctx, id),
       bugs: isFirstDraft(flow) ? "first" : flow.bugs.map((bug) => bug.id),
+      cases: flow.cases.map(({ id }) => id),
       last,
     });
   const first = await askAgent(
@@ -187,6 +204,35 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
   if (reply.question) askPerson(ctx, id, reply.question);
 }
 
+const caseKey = ({ input, wrong, right }: CaseInput): string =>
+  [input, wrong, right].map((value) => value.replace(/\s+/g, " ").trim().toLowerCase()).join("\n");
+
+/** A case the Critic raised is kept once; a repeat of a known one keeps its id. */
+function recordCase(flow: FlowState, found: CaseInput, at: string): void {
+  if (flow.cases.some((known) => caseKey(known) === caseKey(found))) return;
+  const last = Math.max(0, ...flow.cases.map(({ id }) => Number(id.replace(/^CASE-/, "")) || 0));
+  flow.cases.push({ id: `CASE-${last + 1}`, at, ...found });
+}
+
+/**
+ * A blocking concern names a case or a place. The Critic is asked once for the ones that name neither;
+ * what still names neither is softened into a remark and does not block.
+ */
+async function checkObjections(ctx: FlowContext, flow: FlowState, objections: readonly Objection[]): Promise<{ blocking: Objection[]; softened: string[] }> {
+  const open = objections.flatMap((objection, index) => (isComplete(objection) ? [] : [{ n: index + 1, text: objection.text }]));
+  if (open.length === 0) return { blocking: [...objections], softened: [] };
+  const fixes = await askAgent(
+    ctx,
+    { role: "critic", flowId: flow.id, label: `${roundLabel(flow)} · Ca cụ thể`, prompt: () => concernFixPrompt(flow, open) },
+    concernFixes,
+  );
+  const repaired = objections.map((objection, index) => repairObjection(objection, fixes.get(index + 1)));
+  return {
+    blocking: repaired.filter(isComplete),
+    softened: repaired.filter((objection) => !isComplete(objection)).map(({ text }) => text),
+  };
+}
+
 export async function review(ctx: FlowContext, id: string): Promise<void> {
   const input = await promptInput(ctx, id);
   const { flow } = input;
@@ -220,9 +266,15 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
     }
     reply = again;
   }
+  // Every blocking concern lands in exactly one place: the blocking ones here, the others in `softened`. Recorded before any exit below.
+  const { blocking: objections, softened } = await checkObjections(ctx, flow, reply.objections);
+  update(ctx, id, (f) => {
+    f.softened.push(...softened);
+    for (const { case: found } of objections) if (found) recordCase(f, found, ctx.deps.now());
+  });
   if (reply.question) return askPerson(ctx, id, reply.question);
 
-  const blocking = [...reply.blocking];
+  const blocking = objections.map(({ text }) => text);
   const recalled: string[] = [];
   if (blocking.length > 0) {
     update(ctx, id, (f) => {
@@ -276,7 +328,8 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
     id,
     (f) => {
       f.concerns = [];
-      f.remarks = [...reply.minor, ...reuse.notes];
+      // The softened ones of this flow are remarks too, not only the Critic's last words.
+      f.remarks = [...new Set([...reply.minor, ...reuse.notes, ...f.softened])];
       f.phase = "proving";
     },
     reuse.notes.length > 0 ? `Chưa kiểm được reuse: ${reuse.notes.join("; ")}` : undefined,

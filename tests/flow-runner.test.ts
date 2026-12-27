@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { answer, sendBack, update } from "../server/flows/context";
+import { concernFixPrompt, contractText, draftPrompt, redraftPrompt, reviewEvidencePrompt, reviewPrompt } from "../server/flows/prompts";
 import { createContext, newFlow } from "../server/flows/runner";
 import type { CommandResult } from "../server/flows/workspace/command";
 import type { FlowDifficulty, FlowState } from "../shared/flows";
-import { block, testReviewReply } from "./support/fake-job";
+import { block, QUESTION, testReviewReply } from "./support/fake-job";
 import { bad, failing, OK, world } from "./support/flow-world";
 
 /** What the Critic weighs in a draft of L1; wording and the order of files, tests and covers weigh nothing. */
@@ -45,7 +46,7 @@ function contractOf({ surface, wording = false, reordered = false }: Draft) {
   };
 }
 
-const blocking = block("ade_contract_review", { summary: "R1 is not covered", concerns: [{ text: "rule unchecked" }] });
+const blocking = block("ade_contract_review", { summary: "R1 is not covered", concerns: [{ text: "rule unchecked", where: "R1" }] });
 const agreeing = block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
 
 describe("a job of flows", () => {
@@ -849,5 +850,182 @@ describe("the fake job of the tests", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("the case or the place of a blocking concern", () => {
+  const NOW = "2026-01-01T00:00:00Z";
+  const OBJECTIONS = [
+    { text: "objection alpha", case: { input: "empty list", wrong: "returns 0", right: "returns []" } },
+    { text: "objection beta", where: "src/L1.ts" },
+    { text: "objection gamma", where: "contract" },
+    { text: "objection delta", case: { input: "empty list", wrong: "", right: "returns []" } },
+    { text: "objection epsilon" },
+    { text: "objection zeta" },
+  ];
+  /** Only epsilon gets a place when the Critic is asked once. */
+  const FIXES = new Map<string, Record<string, string>>([["objection epsilon", { where: "R1" }]]);
+  const BLOCKING = new Set(["objection alpha", "objection beta", "objection epsilon"]);
+  const INCOMPLETE = new Set(["objection gamma", "objection delta", "objection epsilon", "objection zeta"]);
+
+  it("asks once for the missing case or place, and puts each blocking concern in exactly one place, for every mix", async () => {
+    for (let mask = 0; mask < 1 << OBJECTIONS.length; mask++) {
+      const chosen = OBJECTIONS.filter((_, index) => (mask >> index) & 1);
+      const w = world([{ id: "L1" }]);
+      const prompts: string[] = [];
+      let reviews = 0;
+      let asks = 0;
+      w.reply.proposer = (_turn, prompt) => {
+        prompts.push(prompt);
+        const cases = [...new Set(prompt.match(/CASE-\d+/g) ?? [])];
+        return block("ade_contract", {
+          answer: "answer L1",
+          rules: [{ id: "R1", text: "rule" }],
+          files: ["src/L1.ts"],
+          tests: [{ selector: "tests/L1.test.ts", covers: ["R1", ...cases] }],
+        });
+      };
+      w.reply.critic = (turn, prompt) => {
+        if (turn.label.endsWith("· Ca cụ thể")) {
+          asks += 1;
+          const fixes = [...prompt.matchAll(/^(\d+)\. (.+)$/gm)].flatMap(([, n, text]) => (FIXES.has(text!) ? [{ n: Number(n), ...FIXES.get(text!) }] : []));
+          return block("ade_concern_fix", { concerns: fixes });
+        }
+        reviews += 1;
+        return reviews === 1
+          ? block("ade_contract_review", { summary: "R1 is not covered", concerns: chosen })
+          : block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] });
+      };
+      await w.start();
+      const flow = w.flow("L1");
+      expect({ chosen: chosen.map(({ text }) => text), asks, phase: flow.phase }).toEqual({
+        chosen: chosen.map(({ text }) => text),
+        asks: chosen.some(({ text }) => INCOMPLETE.has(text)) ? 1 : 0,
+        phase: "passed",
+      });
+      expect(flow.cases).toHaveLength(chosen.some(({ text }) => text === "objection alpha") ? 1 : 0);
+      expect(flow.blockingFindings).toBe(chosen.some(({ text }) => BLOCKING.has(text)) ? 1 : 0);
+      expect(flow.remarks).toEqual(expect.arrayContaining(flow.softened));
+      for (const { text } of chosen) {
+        const blocked = prompts.some((prompt) => prompt.includes(text));
+        const softened = flow.softened.includes(text);
+        expect({ text, blocked, softened }).toEqual({ text, blocked: BLOCKING.has(text), softened: !BLOCKING.has(text) });
+      }
+    }
+  });
+
+  it("asks the Critic once for a missing case or place, and softens the concern when the answer has no block", async () => {
+    const w = world([{ id: "L1" }]);
+    let asks = 0;
+    let reviews = 0;
+    w.reply.critic = (turn) => {
+      if (turn.label.endsWith("· Ca cụ thể")) {
+        asks += 1;
+        return "Tôi không chắc, xin lỗi.";
+      }
+      return reviews++ === 0
+        ? block("ade_contract_review", {
+            summary: "R1 is not covered",
+            concerns: [{ text: "objection plain" }, { text: "objection placed", where: "src/L1.ts" }],
+          })
+        : agreeing;
+    };
+    await w.start();
+    expect(asks).toBe(1);
+    expect(w.asked).toEqual([]);
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", softened: ["objection plain"] });
+  });
+
+  it("keeps a concern without a case or a place as a remark when the Critic also asks the person", async () => {
+    const w = world([{ id: "L1" }]);
+    let reviews = 0;
+    w.reply.critic = (turn) => {
+      if (turn.label.endsWith("· Ca cụ thể")) return block("ade_concern_fix", { concerns: [] });
+      return reviews++ === 0
+        ? block("ade_contract_review", { summary: "unclear", concerns: [{ text: "objection question" }], businessQuestion: QUESTION })
+        : agreeing;
+    };
+    const stop = new AbortController();
+    w.deps.ask = (id) => {
+      w.asked.push(id);
+      stop.abort();
+    };
+    await expect(w.start({ signal: stop.signal })).rejects.toThrow("canceled");
+    expect(w.asked).toEqual(["L1"]);
+    expect(w.flow("L1")).toMatchObject({ phase: "asking", softened: ["objection question"], blockingFindings: 0 });
+  });
+
+  it("asks the Proposer again when a case the Critic raised has no test in covers, and passes the case once it has one", async () => {
+    const w = world([{ id: "L1" }]);
+    const prompts: string[] = [];
+    let reviews = 0;
+    w.reply.proposer = (_turn, prompt) => {
+      prompts.push(prompt);
+      const answered = prompt.includes("No test covers CASE-1");
+      return block("ade_contract", {
+        answer: "answer L1",
+        rules: [{ id: "R1", text: "rule" }],
+        files: ["src/L1.ts"],
+        tests: [{ selector: "tests/L1.test.ts", covers: answered ? ["R1", "CASE-1"] : ["R1"] }],
+      });
+    };
+    w.reply.critic = () =>
+      reviews++ === 0
+        ? block("ade_contract_review", {
+            summary: "R1 is not covered",
+            concerns: [{ text: "objection alpha", case: { input: "empty list", wrong: "returns 0", right: "returns []" } }],
+          })
+        : agreeing;
+    await w.start();
+    expect(prompts.filter((prompt) => prompt.includes("No test covers CASE-1"))).toHaveLength(1);
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", cases: [{ id: "CASE-1" }] });
+    expect(w.flow("L1").contract!.tests[0]!.covers).toContain("CASE-1");
+  });
+
+  it("tells the Critic that a blocking concern needs a case or a place, in every prompt that asks for one", () => {
+    const w = world([{ id: "L1" }]);
+    const flow = w.flow("L1");
+    const plans = new Map(w.run.tasksPlan.map((plan) => [plan.id, plan] as const));
+    const input = { run: w.run, board: w.board, plans, flow, cwd: "/work" };
+    for (const prompt of [
+      reviewPrompt({ ...input, formal: false, fresh: true }),
+      reviewPrompt({ ...input, formal: false, fresh: false }),
+      reviewEvidencePrompt(flow),
+      concernFixPrompt(flow, [{ n: 1, text: "objection" }]),
+    ]) {
+      expect(prompt).toContain("For a wrong behaviour give `case`: {input, wrong, right}");
+      expect(prompt).toContain("For any other error (a missing file, code that exists already, a clash with a direction or another contract) give `where`");
+    }
+  });
+
+  it("gives the Proposer every case with its id and results, and leaves the declined ones out of the contract text", () => {
+    const w = world([{ id: "L1" }]);
+    const flow = w.flow("L1");
+    flow.cases.push(
+      { id: "CASE-1", at: NOW, input: "empty list", wrong: "returns 0", right: "returns []" },
+      { id: "CASE-2", at: NOW, input: "null id", wrong: "throws", right: "409" },
+    );
+    flow.contract = {
+      answer: "answer L1",
+      inputs: [],
+      outputs: [],
+      errors: [],
+      rules: [{ id: "R1", text: "rule" }],
+      files: ["src/L1.ts"],
+      reuse: [],
+      tests: [{ selector: "tests/L1.test.ts", covers: ["R1", "CASE-1"] }],
+      untestedBugs: [],
+      declinedCases: [{ id: "CASE-2", reason: "out of scope" }],
+    };
+    const input = { run: w.run, board: w.board, plans: new Map(w.run.tasksPlan.map((plan) => [plan.id, plan] as const)), flow, cwd: "/work" };
+    for (const prompt of [draftPrompt({ ...input, formal: false }), redraftPrompt(input)]) {
+      for (const text of ["CASE-1", "empty list", "returns 0", "returns []", "CASE-2", "null id", "throws", "409", "declinedCases"]) {
+        expect(prompt).toContain(text);
+      }
+    }
+    expect(reviewPrompt({ ...input, formal: false, fresh: false })).toContain("declined because: out of scope");
+    expect(JSON.parse(contractText(flow)).cases).toEqual([{ id: "CASE-1", input: "empty list", wrong: "returns 0", right: "returns []" }]);
+    expect(contractText(flow)).not.toContain("CASE-2");
+    expect(contractText(flow)).not.toContain("out of scope");
   });
 });

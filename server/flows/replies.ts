@@ -196,6 +196,8 @@ export interface ContractOptions {
   formalFiles: string;
   /** Bugs that need a test; "first" when only the contract itself can say that it fixes one. */
   bugs?: readonly string[] | "first";
+  /** Ids of the cases the Critic raised: each needs a test in `covers` or a reason in `declinedCases`. */
+  cases?: readonly string[];
   last?: boolean;
 }
 
@@ -220,6 +222,12 @@ export function parseContract(raw: string, targetCwd: string, options: ContractO
   const covered = new Set(tests.flatMap((test) => test.covers.map((id) => id.toUpperCase())));
   const uncovered = [...rules, ...properties].map(({ id }) => id).filter((id) => !covered.has(id.toUpperCase()));
   if (uncovered.length > 0) return fail(`No test covers ${uncovered.join(", ")}: name each id in the \`covers\` of a test.`);
+  // Not even the last reply may leave a case open: an accepted contract answers every case.
+  const answered = new Set([...covered, ...(contract.data.declinedCases ?? []).map(({ id }) => id.toUpperCase())]);
+  const open = (options.cases ?? []).filter((id) => !answered.has(id.toUpperCase()));
+  if (open.length > 0) {
+    return fail(`No test covers ${open.join(", ")}: name each case id in the \`covers\` of a test, or refuse it in \`declinedCases\` with the reason.`);
+  }
   const bugs = options.bugs === "first" ? (contract.data.cause ? [FIRST_BUG] : []) : (options.bugs ?? []);
   const unguarded = openBugs(contract.data, bugs);
   // Not worth stopping the flow for: the Critic sees the gap too.
@@ -273,9 +281,80 @@ export function vacuousAgreement(review: ContractReview, contract: FlowContract 
   );
 }
 
+export interface CaseInput {
+  input: string;
+  wrong: string;
+  right: string;
+}
+
+/** A blocking concern of the Critic, with what makes it checkable: a case of behaviour, or the place of any other error. */
+export interface Objection {
+  text: string;
+  case?: CaseInput;
+  where?: string;
+}
+
+/** Where a concern points: a path, a code name (camelCase, snake_case or a call) or a code such as R1, REQ-1, CASE-1, BUG-1. */
+const LOCATORS: readonly RegExp[] = [
+  /[\w.-]+\/[\w./-]+/,
+  /\b\w+\.\w{1,6}\b/,
+  /\b[a-z]+[A-Z]\w*\b/,
+  /\b\w+_\w+\b/,
+  /\w\(/,
+  /\b(?:REQ|CASE|FP|BUG)-\d+\b/,
+  /\b[RLH]\d+\b/,
+];
+export const locates = (where: string): boolean => LOCATORS.some((locator) => locator.test(where));
+
+/** Complete when it has a case of three filled fields, or a place that names something. */
+export const isComplete = ({ case: found, where }: Objection): boolean => found !== undefined || (where !== undefined && locates(where));
+
+const caseOf = (value: unknown): CaseInput | undefined => {
+  const entry = record(value);
+  const input = text(entry.input);
+  const wrong = text(entry.wrong);
+  const right = text(entry.right);
+  return input && wrong && right ? { input, wrong, right } : undefined;
+};
+
+const objectionOf = (concern: Json): Objection => {
+  const found = caseOf(concern.case);
+  const where = text(concern.where);
+  return { text: text(concern.text), ...(found ? { case: found } : {}), ...(where ? { where } : {}) };
+};
+
+export interface ConcernFix {
+  case?: CaseInput;
+  where?: string;
+}
+
+/** The answers of the Critic to the question about its incomplete concerns, by their number. Never a problem: a bad answer fixes nothing. */
+export function concernFixes(raw: string): Parsed<Map<number, ConcernFix>> {
+  const obj = tagged(raw, "ade_concern_fix");
+  const list = obj?.concerns;
+  const entries: unknown[] = Array.isArray(list) ? list : [];
+  const fixes = entries.flatMap((entry): [number, ConcernFix][] => {
+    const fix = record(entry);
+    const where = text(fix.where);
+    const found = caseOf(fix.case);
+    return Number.isInteger(fix.n) ? [[fix.n as number, { ...(found ? { case: found } : {}), ...(where ? { where } : {}) }]] : [];
+  });
+  return { ok: true, value: new Map(fixes) };
+}
+
+/** The objection with the fix applied when the fix completes it; otherwise it stays as it was. */
+export function repairObjection(objection: Objection, fix: ConcernFix | undefined): Objection {
+  if (isComplete(objection) || !fix) return objection;
+  if (fix.case) return { ...objection, case: fix.case };
+  return fix.where && locates(fix.where) ? { ...objection, where: fix.where } : objection;
+}
+
 export interface ContractReview {
   summary: string;
+  /** The texts of `objections`. */
   blocking: string[];
+  /** The blocking concerns with what makes them checkable. */
+  objections: Objection[];
   minor: string[];
   /** Locked contracts of other flows that contradict this one and are the wrong side. */
   reopen: { id: string; reason: string }[];
@@ -289,14 +368,15 @@ export function parseContractReview(raw: string, options: { last?: boolean } = {
   const { question, problem } = readQuestion(obj.businessQuestion);
   if (problem && !options.last) return fail(`\`businessQuestion\`: ${problem}`);
   const concerns = obj.concerns.map((entry) => (typeof entry === "string" ? { text: entry } : record(entry)));
-  const of = (minor: boolean) =>
-    concerns.filter((concern) => (text(concern.severity).toLowerCase() === "minor") === minor).map((c) => text(c.text)).filter(Boolean);
+  const isMinor = (concern: Json) => text(concern.severity).toLowerCase() === "minor";
+  const objections = concerns.filter((concern) => !isMinor(concern)).map(objectionOf).filter(({ text }) => text);
   return {
     ok: true,
     value: {
       summary: text(obj.summary),
-      blocking: of(false),
-      minor: of(true),
+      blocking: objections.map(({ text }) => text),
+      objections,
+      minor: concerns.filter(isMinor).map((c) => text(c.text)).filter(Boolean),
       reopen: (Array.isArray(obj.reopen) ? obj.reopen : [])
         .map((entry) => ({ id: text(record(entry).id), reason: text(record(entry).reason) }))
         .filter(({ id, reason }) => id && reason),

@@ -275,7 +275,7 @@ describe("quota fallback — engine", () => {
       onTurn: async (call) => {
         if (call.provider === "claude/opus") return { text: QUOTA_TEXT };
         if (stepOf(call.prompt, call.title) === "review" && (reviews += 1) === 1) {
-          return { text: block("ade_contract_review", { summary: "Needs work", concerns: [{ text: "Say what happens on empty input" }] }) };
+          return { text: block("ade_contract_review", { summary: "Needs work", concerns: [{ text: "Say what happens on empty input", where: "R1" }] }) };
         }
         return defaultTurn(call);
       },
