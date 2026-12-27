@@ -308,7 +308,7 @@ export function lockContract(ctx: FlowContext, id: string): void {
   });
   if (lockedKey === undefined || lockedKey === key) return;
   for (const other of dependents(id, boardOf(ctx), plansOf(ctx))) {
-    if (other.phase !== "passed") continue;
+    if (other.phase !== "passed" && other.phase !== "checking") continue;
     update(ctx, other.id, (flow) => (flow.phase = "queued"), `Contract của ${id} đã đổi nên phải test lại.`);
   }
 }

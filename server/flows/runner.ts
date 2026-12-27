@@ -1,11 +1,11 @@
 /** Runs the flows of a job, until the final tests are through. */
 import type { Directive, FlowBoard, FlowDifficulty, FlowPhase, FlowState } from "../../shared/flows";
-import { assign, cutBatch, finalTests, joinGroup, runNamed, setUp, testBatch } from "./checks";
+import { assign, checkTests, cutBatch, finalTests, joinGroup, runNamed, setUp, testBatch } from "./checks";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
 import { brokenStepQuestion } from "./questions";
 import { draft, prove, review } from "./debate";
-import { dependencies, flowsToCode, flowsToRelease, isCoded, mayReview, nextBatch, ownerOf } from "./schedule";
+import { dependencies, flowsToCode, flowsToRelease, isCoded, mayCheck, mayReview, nextBatch, ownerOf } from "./schedule";
 import { tasksConflict } from "./workspace/files";
 
 const ANSWER_POLL_MS = 2_000;
@@ -293,7 +293,7 @@ async function unblock(ctx: FlowContext): Promise<{ code?: string; review?: stri
 }
 
 /** Phases in which nothing runs that would send a recalled flow back itself. */
-const RECALLABLE: readonly FlowPhase[] = ["reviewing", "proving", "ready", "queued", "passed"];
+const RECALLABLE: readonly FlowPhase[] = ["reviewing", "proving", "ready", "queued", "checking", "passed"];
 
 const finished = (board: FlowBoard): boolean =>
   (board.final?.status === "passed" || board.final?.status === "failed") && board.flows.every((flow) => flow.phase === "passed");
@@ -393,6 +393,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       else if (phase === "drafting") beginFlow(id, (own) => draft(own, id));
       else if (phase === "reviewing" && mayReview(flow, board, plansOf(ctx))) beginFlow(id, (own) => review(own, id));
       else if (phase === "proving") beginFlow(id, (own) => prove(own, id));
+      else if (phase === "checking" && mayCheck(flow, board, plansOf(ctx))) beginFlow(id, (own) => checkTests(own, id));
     }
     const idle = (flow: FlowState) => !working.has(flow.id);
     for (const { id } of flowsToCode(boardOf(ctx), plansOf(ctx)).filter(idle)) {

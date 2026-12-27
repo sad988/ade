@@ -20,7 +20,9 @@ import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Su
 import { assignPrompt, setupPrompt } from "./prompts";
 import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
-import { allDependents, ownerOf } from "./schedule";
+import { promptInput } from "./debate";
+import { allDependents, isCoded, ownerOf } from "./schedule";
+import { parseTestReview, testReviewPrompt } from "./workspace/test-review";
 
 const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
 
@@ -135,13 +137,15 @@ async function firstFailure(
   return result.ok ? null : report({ ...group.test, argv }, result.output, newErrors(result.output, []), { stalled: result.stalled === true, compiled: true });
 }
 
-async function pass(ctx: FlowContext, id: string): Promise<void> {
+/** Commits the code of a flow whose tests the Critic has read, and passes it. */
+async function pass(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): Promise<void> {
   const flow = flowOf(ctx, id);
-  if (flow.recall) return sendBackRecalled(ctx, id);
   let commits: FlowState["commits"] = [];
   if (flow.holdsFiles && boardOf(ctx).checkpoints) {
     try {
       const checkpoints = await ctx.deps.checkpoints(await ctx.deps.directory(id));
+      // Nothing is committed for a flow that went back while its checkpoint was made.
+      if (await leaveCheck(ctx, id, since)) return;
       if (checkpoints) commits = await checkpoints.commit(ownerOf(flow, plansOf(ctx)), ctx.deps.commitMessage(id));
     } catch (error) {
       stopCheckpoints(ctx, error);
@@ -186,16 +190,57 @@ const requeue = (ctx: FlowContext, id: string, blockedBy: readonly string[], why
     why,
   );
 
-/** Tests the flows of one group until each of them passed, went back or waits for another flow. */
+/** How many times each flow was sent back so far: a run that began before a send-back says nothing about the code after it. */
+const sendBackCounts = (ctx: FlowContext): Map<string, number> =>
+  new Map(boardOf(ctx).flows.map(({ id, sendBacks }): [string, number] => [id, sendBacks.length]));
+
+/** The flows `id` builds on that are not settled: uncoded, recalled, with weak tests, or sent back since `since`. */
+function unsettledBases(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): string[] {
+  const board = boardOf(ctx);
+  const plans = plansOf(ctx);
+  return board.flows
+    .filter((base) => base.id !== id && allDependents([base.id], board, plans).has(id))
+    .filter((base) => !isCoded(base) || Boolean(base.recall) || base.weakTests.length > 0 || base.sendBacks.length > (since.get(base.id) ?? 0))
+    .map((base) => base.id);
+}
+
+/** Its own code is not at fault: it waits in the queue until the code it builds on has settled. */
+const waitFor = (ctx: FlowContext, id: string, bases: readonly string[]): void =>
+  requeue(ctx, id, bases, `Đợi ${bases.join(", ")} ổn định rồi test lại.`);
+
+/** True when a flow in its check stops there: it went back, or the flows it builds on changed. Nothing is judged then. */
+async function leaveCheck(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): Promise<boolean> {
+  const flow = flowOf(ctx, id);
+  if (flow.phase !== "checking") return true;
+  if (flow.recall) {
+    await sendBackRecalled(ctx, id);
+    return true;
+  }
+  const bases = unsettledBases(ctx, id, since);
+  if (bases.length === 0) return false;
+  waitFor(ctx, id, bases);
+  return true;
+}
+
+/** Tests the flows of one group until each of them passed its run, went back or waits for another flow. */
 async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly string[]): Promise<string[]> {
   const root = await ctx.deps.directory(ids[0]!);
   const failed: string[] = [];
   let runs: string[][] = [[...ids]];
   for (let tested = runs.shift(); tested; tested = runs.shift()) {
+    const since = sendBackCounts(ctx);
     const flows = tested.map((id) => flowOf(ctx, id));
     const failure = await firstFailure(ctx, root, group, flows);
+    // A flow that builds on code which changed during the run waits for it: the run says nothing about its own code.
+    const waiting = tested.map((id) => ({ id, bases: unsettledBases(ctx, id, since) })).filter(({ bases }) => bases.length > 0);
+    for (const { id, bases } of waiting) waitFor(ctx, id, bases);
+    const rest = tested.filter((id) => !waiting.some((entry) => entry.id === id));
     if (!failure) {
-      for (const id of tested) await pass(ctx, id);
+      for (const id of rest) update(ctx, id, (flow) => (flow.phase = "checking"), "Test contract đạt, Critic đang soi test.");
+      continue;
+    }
+    if (waiting.length > 0) {
+      if (rest.length > 0) runs.unshift(rest);
       continue;
     }
     // Whoever else has code in the shared worktree may have broken it, also a flow of this batch that has to wait now.
@@ -241,6 +286,50 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
   return failed;
 }
 
+/** The Critic reads the tests of a flow whose contract tests are green: weak tests send it back, sound ones pass it. */
+export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
+  const since = sendBackCounts(ctx);
+  if (await leaveCheck(ctx, id, since)) return;
+  const input = await promptInput(ctx, id);
+  const review = await askAgent(
+    ctx,
+    { role: "critic", flowId: id, label: `${id} · Soi test`, prompt: () => testReviewPrompt(input) },
+    (raw) => parseTestReview(raw, flowOf(ctx, id)),
+  ).catch((error: unknown) => {
+    // A flow that went back while the Critic worked: its breakdown no longer matters.
+    if (flowOf(ctx, id).phase !== "checking") return null;
+    throw error;
+  });
+  if (!review || (await leaveCheck(ctx, id, since))) return;
+  const { weak } = review;
+  if (weak.length > 0) {
+    update(
+      ctx,
+      id,
+      (flow) => {
+        flow.weakTests = weak.map((entry) => ({ id: entry.id, advice: `${entry.gap}\nFix: ${entry.fix}` }));
+      },
+      `Critic soi test: ${weak.map((entry) => entry.id).join(", ")} chưa có test bắt.`,
+    );
+    await sendBack(
+      ctx,
+      id,
+      `The tests of ${id} stay green with wrong code:\n${weak.map((entry) => `- ${entry.id}: ${entry.gap}\n  Fix: ${entry.fix}`).join("\n")}`,
+      { why: "Test yếu", failure: weak.map((entry) => `${entry.id}: ${entry.gap}`) },
+    );
+    return;
+  }
+  update(
+    ctx,
+    id,
+    (flow) => {
+      flow.weakTests = [];
+    },
+    "Critic đã soi test, không có test yếu.",
+  );
+  await pass(ctx, id, since);
+}
+
 export async function testBatch(ctx: FlowContext, batchId: string, ids: readonly string[]): Promise<void> {
   const { checks } = boardOf(ctx);
   const groups = checks.groups
@@ -269,7 +358,12 @@ export function cutBatch(ctx: FlowContext, batchId: string, ids: readonly string
   ctx.deps.mutate((r) => {
     const batch = r.flows!.batches.find(({ id }) => id === batchId)!;
     if (tested.length === 0) r.flows!.batches = r.flows!.batches.filter((other) => other !== batch);
-    else Object.assign(batch, { flowIds: tested, finishedAt: ctx.deps.now(), failedIds: tested.filter((id) => flowOf(ctx, id).phase !== "passed") });
+    else
+      Object.assign(batch, {
+        flowIds: tested,
+        finishedAt: ctx.deps.now(),
+        failedIds: tested.filter((id) => !["passed", "checking"].includes(flowOf(ctx, id).phase)),
+      });
   });
 }
 

@@ -3,7 +3,7 @@ import type { JobHost } from "../../server/flows/job";
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
 import { type FlowBoard, FlowBoardSchema, type FlowPhase } from "../../shared/flows";
 
-export type JobStep = "split" | "split-review" | "setup" | "contract" | "review" | "code" | "assign" | "prove";
+export type JobStep = "split" | "split-review" | "setup" | "contract" | "review" | "test-review" | "code" | "assign" | "prove";
 
 export interface FakeFlow {
   id: string;
@@ -28,6 +28,7 @@ const OPENINGS: readonly [string, JobStep][] = [
   ["You answer one small question", "contract"],
   ["Correct the contract.", "contract"],
   ["You are the Critic of one small flow", "review"],
+  ["Its contract tests are green", "test-review"],
   ["The Proposer sends a new version", "review"],
   ["You code one small flow", "code"],
   ["You may now also change", "code"],
@@ -44,6 +45,14 @@ export function stepOf(prompt: string, title: string): JobStep {
 }
 
 export const block = (tag: string, value: unknown): string => `<${tag}>${JSON.stringify(value)}</${tag}>`;
+
+/** The Critic's check of the tests: every rule and bug of the prompt is red, except the ids in `wrong`, which stay green. */
+export function testReviewReply(prompt: string, wrong: readonly string[] = []): string {
+  const ids = [...prompt.matchAll(/^- (\S+) \((?:rule|bug)\):/gm)].map(([, id]) => id!);
+  return block("ade_test_review", {
+    checks: ids.map((id) => (wrong.includes(id) ? { id, red: false, gap: "the wrong code stays green", fix: "assert the rule" } : { id, red: true })),
+  });
+}
 
 const DEFAULT_FLOWS: readonly FakeFlow[] = [{ id: "L1", title: "Run step" }];
 
@@ -120,6 +129,7 @@ export function fakeJobReply(options: FakeJobOptions): (title: string, prompt: s
       const bugs = [...new Set(prompt.match(/^- BUG-\d+/gm)?.map((line) => line.slice(2)))];
       return contractReply(files, bugs.length > 0 ? { tests: [{ selector: `${files[0]}.test`, covers: ["R1", ...bugs] }] } : {});
     }
+    if (step === "test-review") return testReviewReply(prompt);
     if (step === "assign") return block("ade_assign", { flows: [], open: ["not ours"] });
     return "Executed cleanly.";
   };

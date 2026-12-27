@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { answer, sendBack, update } from "../server/flows/context";
 import { createContext, newFlow } from "../server/flows/runner";
 import type { CommandResult } from "../server/flows/workspace/command";
-import type { FlowState } from "../shared/flows";
-import { block } from "./support/fake-job";
+import type { FlowDifficulty, FlowState } from "../shared/flows";
+import { block, testReviewReply } from "./support/fake-job";
 import { bad, failing, OK, world } from "./support/flow-world";
 
 describe("a job of flows", () => {
@@ -389,14 +389,11 @@ describe("a job of flows", () => {
       },
     });
     await w.start();
-    expect(w.events.filter((event) => /^(aside|commit|executor:L\d+$)/.test(event))).toEqual([
-      "aside L10",
-      "executor:L3",
-      "commit L3",
-      "commit L1",
-      "executor:L10",
-      "commit L10",
-    ]);
+    // L1 and L3 are independent, so the order of their commits is not fixed.
+    const steps = w.events.filter((event) => /^(aside|commit|executor:L\d+$)/.test(event));
+    expect(steps.filter((event) => event !== "commit L1")).toEqual(["aside L10", "executor:L3", "commit L3", "executor:L10", "commit L10"]);
+    expect(steps.filter((event) => event === "commit L1")).toHaveLength(1);
+    expect(steps.indexOf("commit L1")).toBeGreaterThan(steps.indexOf("aside L10"));
   });
 
   it("finishes whatever flows build on each other, share files and break each other's build", async () => {
@@ -751,5 +748,35 @@ describe("send-backs and the check of the tests", () => {
     });
     expect(w.flow("L1").phase).toBe("checking");
     expect(w.run.executions.find(({ taskId }) => taskId === "L1")).toMatchObject({ status: "reviewing" });
+  });
+});
+
+describe("the check of the tests before a flow passes", () => {
+  it.each<FlowDifficulty>(["normal", "hard", "very_hard"])("reads the tests of a %s flow before it commits and passes it", async (difficulty) => {
+    const w = world([{ id: "L1" }]);
+    w.flow("L1").difficulty = difficulty;
+    const seen: FlowState["phase"][] = [];
+    w.reply["test-review"] = (_turn, prompt) => {
+      seen.push(w.flow("L1").phase);
+      return testReviewReply(prompt);
+    };
+    await w.start();
+    expect(seen).toEqual(["checking"]);
+    expect(w.events.indexOf("test-review:L1")).toBeLessThan(w.events.indexOf("commit L1"));
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", commits: [{ sha: "abcdef0123" }] });
+  });
+
+  it("goes on where a restart cut off a check: no coding, no tests again, one commit", async () => {
+    const first = world([{ id: "L1" }]);
+    await first.start();
+    const board = structuredClone(first.board);
+    delete board.final;
+    Object.assign(board.flows[0]!, { phase: "checking", holdsFiles: true, commits: [] });
+    const w = world([{ id: "L1" }], { board });
+    await w.start();
+    expect(w.events.filter((event) => /^(proposer|executor|critic|vitest|tsc)/.test(event))).toEqual([]);
+    expect(w.count("test-review:L1")).toBe(1);
+    expect(w.count("commit L1")).toBe(1);
+    expect(w.board.final?.status).toBe("passed");
   });
 });

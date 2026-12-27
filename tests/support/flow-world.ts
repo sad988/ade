@@ -4,7 +4,7 @@ import { type FlowBoard, FlowBoardSchema, type FlowState } from "../../shared/fl
 import type { FlowDeps, FlowTurn } from "../../server/flows/context";
 import { createContext, newFlow, runFlows } from "../../server/flows/runner";
 import type { CommandResult } from "../../server/flows/workspace/command";
-import { block } from "./fake-job";
+import { block, testReviewReply } from "./fake-job";
 
 export const OK: CommandResult = { ok: true, output: "", unavailable: false, durationMs: 1 };
 export const bad = (output: string): CommandResult => ({ ...OK, ok: false, output });
@@ -65,6 +65,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
         tests: [{ selector: `tests/${flowId}.test.ts`, covers: ["R1", ...board.flows.find(({ id }) => id === flowId)!.bugs.map(({ id }) => id)] }],
       }),
     critic: () => block("ade_contract_review", { summary: "R1 is covered by its test", concerns: [] }),
+    "test-review": (_turn, prompt) => testReviewReply(prompt),
     executor: () => "done",
     reviewer: () => block("ade_assign", { flows: [], open: ["nobody"] }),
   };
@@ -86,10 +87,11 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
     log: () => {},
     now: () => new Date((clock += 1000)).toISOString(),
     turn: async (turn, signal) => {
-      const name = `${turn.role}:${turn.flowId ?? "job"}`;
+      const role = turn.label.endsWith("· Soi test") ? "test-review" : turn.role;
+      const name = `${role}:${turn.flowId ?? "job"}`;
       events.push(name);
       await new Promise((resolve) => setTimeout(resolve, 1));
-      const text = await untilStopped(reply[turn.role]!(turn, turn.prompt(true)), signal, () => {
+      const text = await untilStopped(reply[role]!(turn, turn.prompt(true)), signal, () => {
         events.push(`${name} stopped`);
         throw new Error("stopped");
       });
