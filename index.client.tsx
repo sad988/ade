@@ -8,9 +8,8 @@ import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Text, View } from "react-native";
 import { AdePanel } from "./client/AdePanel";
-import { AdeScreen } from "./client/AdeScreen";
 import { AdeSettingsScreen } from "./client/AdeSettingsScreen";
-import { homeParams, PANEL_ID } from "./client/lib/home";
+import { AdeView } from "./client/AdeView";
 import { takeAppStart } from "./client/web";
 import { adeEventsSub, type AdeRunSummary, listRunsRpc } from "./shared/contracts";
 
@@ -36,7 +35,7 @@ function AdeSidebarItem({ currentScreen, openScreen, host, theme }: PluginSideba
     <SidebarRow
       icon="MessagesSquare"
       active={currentScreen?.screenId === "ade-main"}
-      onPress={() => openScreen({ screenId: "ade-main", params: homeParams() })}
+      onPress={() => openScreen({ screenId: "ade-main" })}
       trailing={
         pendingGates > 0 ? (
           <View
@@ -98,18 +97,18 @@ function AdeWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemPro
 export default function contribute(client: PluginClientContext) {
   const stopScreen = client.addScreen({
     id: "ade-main",
-    title: "ADE Tranh luận",
-    Component: AdeScreen,
+    title: "ADE",
+    Component: AdeView,
   });
 
   const stopSidebar = client.addSidebarHeaderItem({
     id: "ade-nav",
-    title: "ADE Tranh luận",
+    title: "ADE",
     Component: AdeSidebarItem,
   });
 
   const stopPanel = client.addWorkspacePanel({
-    id: PANEL_ID,
+    id: "ade-workspace",
     title: "ADE",
     icon: "MessagesSquare",
     locations: ["workspace", "explorer"],
@@ -132,18 +131,18 @@ export default function contribute(client: PluginClientContext) {
 
   const stopGlobalCmd = client.addCommandCenterItem({
     id: "ade-open-dashboard",
-    title: "Mở ADE Tranh luận tự động",
+    title: "Mở ADE",
     icon: "MessagesSquare",
     keywords: ["ade", "debate", "autonomous", "agents", "docs", "tranh luận", "tự động"],
     context: "global",
     onSelect({ openScreen }) {
-      openScreen({ screenId: "ade-main", params: homeParams() });
+      openScreen({ screenId: "ade-main" });
     },
   });
 
   const stopWsCmd = client.addCommandCenterItem({
     id: "ade-new-workspace-debate",
-    title: "Bắt đầu ADE Tranh luận cho workspace",
+    title: "Giao việc cho ADE ở workspace này",
     icon: "MessagesSquare",
     keywords: ["ade", "debate", "workspace", "tranh luận"],
     context: "workspace",
@@ -157,7 +156,7 @@ export default function contribute(client: PluginClientContext) {
 
   // The screen is registered only after this function has returned.
   const start = setTimeout(() => {
-    if (takeAppStart()) client.openScreen({ screenId: "ade-main", params: homeParams() });
+    if (takeAppStart()) client.openScreen({ screenId: "ade-main" });
   }, 0);
 
   return () => {

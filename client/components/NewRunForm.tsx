@@ -33,7 +33,6 @@ import {
   reconcileProjectTargetsAndPrimary,
   reconcileTargetsAndPrimary,
 } from "../lib/ade-helpers";
-import { takesJobs } from "../lib/home";
 import { AutomaticRules } from "./AutomaticRules";
 import { IntegrationTestsOption } from "./IntegrationTestsOption";
 import { ProjectPicker } from "./ProjectPicker";
@@ -290,7 +289,7 @@ export function NewRunForm({
   const toast = useToast();
   const queryClient = useQueryClient();
   const settingsState = useSettings(adeSettings);
-  const projectRefs = useProjects({ hosts: [host.id], where: takesJobs });
+  const projectRefs = useProjects({ hosts: [host.id] });
   const defaultWorkspaceProjectId = useWorkspace(defaultWorkspaceId ?? "", (w) => w.projectId);
 
   const fetchProviders = useRpc(listProvidersRpc);

@@ -5,15 +5,10 @@ One layout for every width, Vietnamese copy. The approved prototype is `.artifac
 
 ## Where it is shown
 
-- **The Paseo project "ADE"** (`client/lib/home.ts`) is the home of ADE, next to the projects it works on: the tab "ADE"
-  (`client/AdePanel.tsx`) of its workspace shows the jobs of every project. It is known by its exact name, has an empty folder of its own,
-  and is not offered as a project for jobs. Make it with
-  `mkdir ~/.paseo/ADE && paseo workspace create --path ~/.paseo/ADE --isolation local --title "Việc"`.
-- **The same tab in every other workspace** starts with the jobs of its project, and "Việc mới" has that project chosen.
+- **The page** is what the button "ADE" at the top of the sidebar opens, and the Command Center. It shows the jobs of every project.
+- **The tab "ADE" of a workspace** (`client/AdePanel.tsx`) starts with the jobs of its project, and "Việc mới" has that project chosen.
   A tab remembers its open job. One narrower than 640 px is laid out like a phone.
-- **The screen** (`client/AdeScreen.tsx`) is what the sidebar and the Command Center open. With `home` in its params it goes on to the ADE
-  workspace; without one it shows ADE itself. Each `home` value works once, so "back" does not lead there again.
-- **At the start of Paseo** ADE opens by itself (`takeAppStart` in `client/web.ts`), on desktop and web only, once, and only when the
+- **At the start of Paseo** the page opens by itself (`takeAppStart` in `client/web.ts`), on desktop and web only, once, and only when the
   app was not started at a place of its own (a link, a page that is loaded again). Phone apps are left out: a pressed notification starts
   them too, and ADE would cover what it leads to.
 
@@ -53,7 +48,7 @@ a flow on two lines, and "Việc mới" as a button in the corner. `compact` on 
 
 ## Links into the screen
 
-Params: `runId` opens a job, `compose=1` (with `workspaceId`) the long form, `view=config` the project config, `home` goes to the ADE workspace. The old views
+Params: `runId` opens a job, `compose=1` (with `workspaceId`) the long form, `view=config` the project config. The old views
 `kanban`, `runs` and `queue` open the list.
 
 ## Tests

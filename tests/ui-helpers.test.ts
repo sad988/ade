@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { withAlpha } from "../client/lib/ui-tokens";
-import { isHome, takesJobs } from "../client/lib/home";
 import { filterRuns } from "../client/lib/run-board-helpers";
 
 describe("withAlpha", () => {
@@ -39,12 +38,5 @@ describe("filterRuns", () => {
     expect(ids("tài liệu")).toEqual(["r2"]);
     expect(ids("R3")).toEqual(["r3"]);
     expect(ids("")).toHaveLength(3);
-  });
-});
-
-describe("the project of ADE itself", () => {
-  it("is known by its exact name, so a project called ade is one like any other", () => {
-    expect(["ADE", "ade"].map((projectDisplayName) => isHome({ projectDisplayName }))).toEqual([true, false]);
-    expect(["ADE", "ade"].map((displayName) => takesJobs({ displayName }))).toEqual([false, true]);
   });
 });

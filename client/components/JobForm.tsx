@@ -17,7 +17,6 @@ import {
   submitJobRpc,
   updateRunRpc,
 } from "../../shared/contracts";
-import { takesJobs } from "../lib/home";
 import { buildSubmitJobInput, buildUpdateRunInput, canSubmitJobForm, eligibleDependencies, type JobFormState, PRIORITY_PRESETS, priorityLevel } from "../lib/job-form";
 import { COMMIT_TYPE_OPTIONS, importRequestFromText } from "../lib/queue-helpers";
 import { spacing } from "../lib/ui-tokens";
@@ -102,7 +101,7 @@ interface FormProps {
 function FormBody({ run, theme, host, touch, runs, queue, projectId, onClose, onFullForm }: FormProps & { run: AdeRun | null }) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const projectRefs = useProjects({ hosts: [host.id], where: takesJobs });
+  const projectRefs = useProjects({ hosts: [host.id] });
   const [form, setForm] = useState(() => initialForm(run, projectId ?? (projectRefs.length === 1 ? projectRefs[0]!.id : null)));
   const [more, setMore] = useState(false);
   const [isList, setIsList] = useState(false);
