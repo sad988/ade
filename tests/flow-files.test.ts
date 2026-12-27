@@ -205,4 +205,82 @@ describe("weakeningLoss", () => {
     const diff = ["--- a/x", "+++ b/x", " expect(stays).toBe(1);", "-removed line without check", "+added line without check"].join("\n");
     expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 0 });
   });
+
+  it("counts a test turned into a skip as lost even when a new case is added", () => {
+    const diff = ['-it("a")', '+it.skip("a")', '+it("b")'].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 1 });
+  });
+
+  it.each([
+    "it.skip(\"a\", () => {});",
+    "test.skipIf(ci)(\"a\", () => {});",
+    "describe.only(\"suite\", () => {});",
+    "it.concurrent.skip(\"a\", () => {});",
+    "t.todo(\"a\");",
+    "ctx.skip();",
+    "this.skip();",
+    "xit(\"a\", () => {});",
+    "xtest(\"a\", () => {});",
+    "xdescribe(\"suite\", () => {});",
+    "it(\"a\", { skip: true }, () => {});",
+    "@pytest.mark.skip(reason=\"later\")",
+    "@unittest.skip(\"later\")",
+    "@Disabled",
+    "@Ignore(\"later\")",
+    "self.skipTest(\"later\")",
+  ])("counts a skip written as %s", (line) => {
+    expect(weakeningLoss(`+  ${line}`)).toEqual({ assertions: 0, cases: 1 });
+  });
+
+  it.each<[string, string[]]>([
+    ["un-skipping a test", ['-it.skip("a", () => {});', '+it("a", () => {});']],
+    ["editing a skipped test", ['-it.skip("a", () => {});', '+it.skip("a", () => { done(); });']],
+    ["removing a skip line", ['-it.skip("a", () => {});']],
+    ["removing a skip option", ['-it("a", { skip: true }, () => {});', '+it("a", () => {});']],
+    ["a skip word in a string", ['+const hint = "use it.skip for slow tests";']],
+    ["a commented-out skip", ['+// it.skip("a", () => {});']],
+    ["a skip call on another object", ['+const first = stream.skip(1);']],
+    ["a new case named with skip: true", ['+it("skip: true is ignored", () => {});']],
+    ["a new case named in Vietnamese with skip: true", ['+it("từ chối skip: true", () => {});']],
+  ])("does not count %s", (_label, diff) => {
+    expect(weakeningLoss(diff.join("\n"))).toEqual({ assertions: 0, cases: 0 });
+  });
+
+  it("loses when more skips are added than removed, whatever the number of added cases", () => {
+    for (let added = 0; added <= 4; added++) {
+      for (let removedSkips = 0; removedSkips <= 3; removedSkips++) {
+        for (let addedSkips = removedSkips + 1; addedSkips <= removedSkips + 3; addedSkips++) {
+          const diff = [
+            ...Array.from({ length: removedSkips }, (_, i) => `-it.skip("old ${i}", () => {});`),
+            ...Array.from({ length: addedSkips }, (_, i) => `+it.skip("new ${i}", () => {});`),
+            ...Array.from({ length: added }, (_, i) => `+it("case ${i}", () => {});`),
+          ].join("\n");
+          expect(weakeningLoss(diff).cases).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it("keeps cases at zero when net removed cases and net added skips are not positive", () => {
+    for (let removedCases = 0; removedCases <= 3; removedCases++) {
+      for (let extraCases = 0; extraCases <= 3; extraCases++) {
+        for (let removedSkips = 0; removedSkips <= 3; removedSkips++) {
+          for (let addedSkips = 0; addedSkips <= removedSkips; addedSkips++) {
+            const diff = [
+              ...Array.from({ length: removedCases }, (_, i) => `-it("old ${i}", () => {});`),
+              ...Array.from({ length: removedCases + extraCases }, (_, i) => `+it("new ${i}", () => {});`),
+              ...Array.from({ length: removedSkips }, (_, i) => `-it.skip("old skip ${i}", () => {});`),
+              ...Array.from({ length: addedSkips }, (_, i) => `+it.skip("new skip ${i}", () => {});`),
+            ].join("\n");
+            expect(weakeningLoss(diff).cases).toBe(0);
+          }
+        }
+      }
+    }
+  });
+
+  it("does not let an added assertion pay for an added skip", () => {
+    const diff = ['+it.skip("a", () => {', "+  expect(x).toBe(1);", "+});"].join("\n");
+    expect(weakeningLoss(diff)).toEqual({ assertions: 0, cases: 1 });
+  });
 });
