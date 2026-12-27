@@ -41,7 +41,7 @@ import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
 import { isIntegrationStep } from "./workspace/test-kinds";
 import { createSharedWorktree, isRunWorktree } from "./workspace/worktree";
-import { StrayTracker } from "./stray";
+import { StrayTracker } from "./workspace/stray";
 
 export interface JobHost extends AgentHost {
   exec: ExecFn;

@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { bentRules } from "../server/debate-engine";
 import type { ExecFn } from "../server/continuous-extras";
-import { placeStrays, recordStrays, type StrayRun, snapshotStrays, StrayTracker } from "../server/flows/stray";
+import { placeStrays, recordStrays, type StrayRun, snapshotStrays, StrayTracker } from "../server/flows/workspace/stray";
 import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
 import { FlowBoardSchema, type FlowBoard } from "../shared/flows";
 import { storedFlows } from "./support/fake-job";
@@ -45,6 +46,11 @@ function trackerFor(store: { run: StrayRun }, exec: ExecFn): StrayTracker {
 }
 
 describe("stray files", () => {
+  it("keeps the flows folder within the entry limit of the deslop gate", async () => {
+    const entries = await readdir(fileURLToPath(new URL("../server/flows", import.meta.url)));
+    expect(entries.length).toBeLessThanOrEqual(15);
+  });
+
   it("only sets the baseline on the first look", () => {
     const look = placeStrays(undefined, { "a.ts": "1:1" }, ["A"]);
     expect(look).toEqual({ watch: { files: { "a.ts": "1:1" }, coders: ["A"] }, changed: [], suspects: [] });

@@ -4,12 +4,12 @@
  */
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import type { AdeRun } from "../../shared/contracts";
-import type { FlowBoard, StrayWatch } from "../../shared/flows";
-import { isByProduct } from "../by-products";
-import { changedPathsFromStatusZ, type ExecFn, isSecretPath } from "../continuous-extras";
-import { ownerOf } from "./schedule";
-import { type FileOwner, unownedFiles } from "./workspace/files";
+import type { AdeRun } from "../../../shared/contracts";
+import type { FlowBoard, StrayWatch } from "../../../shared/flows";
+import { isByProduct } from "../../by-products";
+import { changedPathsFromStatusZ, type ExecFn, isSecretPath } from "../../continuous-extras";
+import { ownerOf } from "../schedule";
+import { type FileOwner, unownedFiles } from "./files";
 
 const GIT_TIMEOUT_MS = 60_000;
 const GONE = "gone";
