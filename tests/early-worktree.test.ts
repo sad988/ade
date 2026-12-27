@@ -254,6 +254,20 @@ describe("early worktree", () => {
     expect(reports).toEqual([]);
   });
 
+  // R4: the folder is gone but git still has the worktree registered
+  it("drops a registered worktree from git even when its folder is already gone", async () => {
+    const root = await repo({ "a.txt": "a" });
+    const patchDir = await tempDir();
+    const tree = await earlyWorktree(make(root, patchDir).options);
+    expect(tree).not.toBeNull();
+    await rm(tree!.dir, { recursive: true, force: true });
+
+    await tree!.remove();
+
+    expect(await git(root, "worktree", "list", "--porcelain")).not.toContain(await realpath(patchDir));
+    expect(await entries(path.join(patchDir, "early"))).toEqual([]);
+  });
+
   // R4: calling again
   it("can be called again without a failure, and drops a made worktree from git", async () => {
     const root = await repo({ "a.txt": "a" });
@@ -324,7 +338,7 @@ describe("temporary worktrees of a job in the engine (C7)", () => {
       onCommand: ([program]) => {
         if (program !== "final-tests") return undefined;
         // The run fails here: its patches stay, so only the early cleanup can remove the planted folder.
-        if (when === "finish") mkdirSync(planted(job.store.listRuns()[0]!.id), { recursive: true });
+        mkdirSync(planted(job.store.listRuns()[0]!.id), { recursive: true });
         throw new Error("no such program");
       },
     });
@@ -332,13 +346,10 @@ describe("temporary worktrees of a job in the engine (C7)", () => {
       const id = await job.start();
       expect((await job.settled(id)).status).toBe("failed");
       const folder = planted(id);
+      // The lifecycle's own cleanup removes the folder; once it has, the lifecycle is over.
+      await waitUntil(() => (existsSync(folder) ? null : true), "the lifecycle to remove the worktree");
+      if (when === "finish") return;
 
-      if (when === "finish") {
-        await waitUntil(() => (existsSync(folder) ? null : true), "the lifecycle to remove the worktree");
-        return;
-      }
-      // After the lifecycle has ended, so that only the cancel or the start can remove the folder.
-      await new Promise((resolve) => setTimeout(resolve, 100));
       mkdirSync(folder, { recursive: true });
       if (when === "cancel") {
         job.engine.cancelRun(id);

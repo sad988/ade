@@ -51,14 +51,17 @@ async function linkedPackages(modules: string): Promise<string[]> {
   return links;
 }
 
-/** Removes one temporary worktree: git forgets it first, then its folder goes. Symlinks are removed, never followed. */
+/**
+ * Removes one temporary worktree: its folder goes, then git forgets it, even when the folder is already gone.
+ * Symlinks are removed, never followed.
+ */
 export async function removeEarlyWorktree(wt: string, exec: ExecFn): Promise<void> {
   const tree = path.join(wt, "tree");
   const common = await readFile(path.join(wt, "repo"), "utf8").then((text) => text.trim(), () => "");
+  await rm(tree, { recursive: true, force: true });
   if (common) {
     await exec("git", ["--git-dir", common, "worktree", "remove", "-f", "-f", tree], { cwd: wt, timeoutMs: GIT_TIMEOUT }).catch(() => {});
   }
-  await rm(tree, { recursive: true, force: true });
   await rm(wt, { recursive: true, force: true });
 }
 
