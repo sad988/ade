@@ -3,6 +3,16 @@ import type { FlowCheckStep } from "../../../shared/flows";
 
 export type SlowTest = "integration" | "e2e";
 
+const TEST_DIRECTORIES = new Set(["test", "tests", "__tests__"]);
+const TEST_NAMES = [/\.(test|spec)\./i, /Tests?\.java$/, /^test_.*\.py$/, /_test\.[^.]+$/];
+
+/** A test file by its folder or its name; every other changed file is code. */
+export function isTestFile(file: string): boolean {
+  const parts = file.split("/");
+  const name = parts.pop() ?? "";
+  return parts.some((part) => TEST_DIRECTORIES.has(part)) || TEST_NAMES.some((pattern) => pattern.test(name));
+}
+
 const E2E = [
   /^(.*\/)?(playwright|cypress)$/i,
   /(^|:)e2e([-_]?tests?)?(:|$)/i,

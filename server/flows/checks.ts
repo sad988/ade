@@ -1,6 +1,6 @@
 /** Everything ADE runs itself: the setup, the shared test runs of flows and the final tests. */
 import path from "node:path";
-import type { FlowCheckGroup, FlowCheckStep, FlowState } from "../../shared/flows";
+import { type FlowCheckGroup, type FlowCheckStep, type FlowState, MAX_TEST_FIXES } from "../../shared/flows";
 import {
   askAgent,
   boardOf,
@@ -17,6 +17,7 @@ import {
 import type { CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./judge";
+import { codeKeyOf } from "./code";
 import { assignPrompt, setupPrompt } from "./prompts";
 import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
@@ -303,14 +304,26 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
   if (!review || (await leaveCheck(ctx, id, since))) return;
   const { weak } = review;
   if (weak.length > 0) {
+    const ids = weak.map((entry) => entry.id).join(", ");
+    const fix = flowOf(ctx, id).testFixes < MAX_TEST_FIXES;
+    const codeKey = fix ? await codeKeyOf(ctx, id) : undefined;
+    if (await leaveCheck(ctx, id, since)) return;
     update(
       ctx,
       id,
       (flow) => {
         flow.weakTests = weak.map((entry) => ({ id: entry.id, advice: `${entry.gap}\nFix: ${entry.fix}` }));
+        flow.weakCaught += weak.length;
+        if (fix) {
+          flow.testFixes += 1;
+          flow.phase = "ready";
+          if (codeKey === undefined) delete flow.codeKey;
+          else flow.codeKey = codeKey;
+        }
       },
-      `Critic soi test: ${weak.map((entry) => entry.id).join(", ")} chưa có test bắt.`,
+      fix ? `Test yếu (${ids}): coder sửa test, lần ${flowOf(ctx, id).testFixes + 1}` : `Critic soi test: ${ids} chưa có test bắt.`,
     );
+    if (fix) return;
     await sendBack(
       ctx,
       id,

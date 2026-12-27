@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { FlowPhase } from "../shared/flows";
+import type { FlowPhase, FlowState } from "../shared/flows";
 import { checkTests, cutBatch, testBatch } from "../server/flows/checks";
 import { lockContract, plansOf, sendBack, update } from "../server/flows/context";
 import { createContext } from "../server/flows/runner";
 import { nextBatch } from "../server/flows/schedule";
+import { isTestFile } from "../server/flows/workspace/test-kinds";
 import { testReviewReply } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
 
@@ -21,6 +22,25 @@ const indexes = (events: readonly string[], pattern: (event: string) => boolean)
   events.flatMap((event, index) => (pattern(event) ? [index] : []));
 
 const JOBS = [{ id: "L1" }, { id: "L2", dependsOn: ["L1"] }];
+
+/** Every list of up to `longest` items from `items`, the shorter ones first. */
+function sequencesUpTo<T>(items: readonly T[], longest: number): T[][] {
+  let level: T[][] = [[]];
+  const all: T[][] = [...level];
+  for (let length = 0; length < longest; length += 1) {
+    level = level.flatMap((sequence) => items.map((item) => [...sequence, item]));
+    all.push(...level);
+  }
+  return all;
+}
+
+/** Checkpoints whose code has the key given and whose patches come back as `misfit` says. */
+const restoring = (key: string, misfit: (patches: readonly string[]) => string[]) => async () => ({
+  commit: async () => [],
+  putAside: async () => [],
+  bringBack: async (patches: readonly string[]) => misfit(patches),
+  codeKey: async () => key,
+});
 
 /** A job as a first run left it, with the phases given; `holding` are the flows that keep their files. */
 async function stored(phases: Record<string, FlowPhase>, holding: string[] = [], jobs = JOBS): Promise<World> {
@@ -86,6 +106,7 @@ function repo() {
       return [`/patches/${name}`];
     },
     bringBack: async () => [],
+    codeKey: async () => [...pending].filter((file) => !isTestFile(file)).sort().join("\n"),
   });
   return { pending, committed, asides, checkpoints };
 }
@@ -320,7 +341,7 @@ describe("the Critic checks the tests before a flow passes", () => {
       return testReviewReply(prompt, wrong);
     };
     await w.start();
-    expect(code.asides).toEqual([["src/L1.ts"]]);
+    expect(code.asides).toEqual([]);
     expect(code.committed).toEqual([["src/L1.ts"]]);
     expect(w.flow("L1")).toMatchObject({ phase: "passed", holdsFiles: false });
 
@@ -334,4 +355,173 @@ describe("the Critic checks the tests before a flow passes", () => {
     expect(code.committed).toEqual([["src/L1.ts"]]);
     expect(again.flow("L1")).toMatchObject({ phase: "passed" });
   });
+
+  describe("a weak test is fixed once, then checked again", () => {
+    it("sends the coder to the tests once, and checks them again without a send-back", async () => {
+      const w = world([{ id: "L1" }]);
+      const fixes: string[] = [];
+      let weak = true;
+      w.reply.executor = (turn, prompt) => {
+        if (turn.label.endsWith("· Sửa test")) fixes.push(prompt);
+        return "done";
+      };
+      w.reply["test-review"] = (_turn, prompt) => {
+        const wrong = weak ? ["R1"] : [];
+        weak = false;
+        return testReviewReply(prompt, wrong);
+      };
+      await w.start();
+      expect(fixes).toHaveLength(1);
+      expect(fixes[0]).toContain("## Weak items\n- R1: the wrong code stays green\nFix: assert the rule");
+      expect(w.count("test-review:L1")).toBe(2);
+      expect(w.flow("L1")).toMatchObject({ phase: "passed", sendBacks: [], weakCaught: 1, weakTests: [] });
+      expect(w.flow("L1").history.some(({ text }) => text === "Test yếu (R1): coder sửa test, lần 1")).toBe(true);
+    });
+
+    it("keeps the code key while the coder fixes the tests, and drops it before the tests run again", async () => {
+      const w = world([{ id: "L1" }]);
+      const during: { weak: number; key?: string }[] = [];
+      const runs: { phase: FlowPhase; weak: number; key?: string }[] = [];
+      let weak = true;
+      w.reply.executor = (turn) => {
+        if (turn.label.endsWith("· Sửa test")) during.push({ weak: w.flow("L1").weakTests.length, key: w.flow("L1").codeKey });
+        return "done";
+      };
+      w.reply["test-review"] = (_turn, prompt) => {
+        const wrong = weak ? ["R1"] : [];
+        weak = false;
+        return testReviewReply(prompt, wrong);
+      };
+      w.command.run = (argv) => {
+        if (argv.includes("tests/L1.test.ts")) runs.push({ phase: w.flow("L1").phase, weak: w.flow("L1").weakTests.length, key: w.flow("L1").codeKey });
+        return OK;
+      };
+      await w.start();
+      expect(during).toEqual([{ weak: 1, key: "code" }]);
+      expect(runs).toHaveLength(2);
+      expect(runs[1]).toEqual({ phase: "testing", weak: 0, key: undefined });
+      expect(w.flow("L1").codeKey).toBeUndefined();
+    });
+
+    it("sends the flow back to the debate when the coder changes code during the fix, without a bug", async () => {
+      const w = world([{ id: "L1" }]);
+      const code = repo();
+      w.deps.checkpoints = code.checkpoints;
+      let weak = true;
+      w.reply.executor = (turn) => {
+        code.pending.add(turn.label.endsWith("· Sửa test") ? "src/extra.ts" : "src/L1.ts");
+        return "done";
+      };
+      w.reply["test-review"] = (_turn, prompt) => {
+        const wrong = weak ? ["R1"] : [];
+        weak = false;
+        return testReviewReply(prompt, wrong);
+      };
+      await w.start();
+      expect(w.flow("L1").sendBacks).toEqual([{ at: expect.any(String), why: "Sửa test đã đổi code", counts: true }]);
+      expect(w.flow("L1").bugs).toEqual([]);
+      expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1 });
+      expect(code.committed).toEqual([["src/L1.ts"]]);
+    });
+
+    it("sends the flow back to the debate when its tests are still weak after one fix, without a bug", async () => {
+      const w = world([{ id: "L1" }]);
+      const answers = ["weak", "weak", "ok"];
+      let fixes = 0;
+      w.reply.executor = (turn) => {
+        if (turn.label.endsWith("· Sửa test")) fixes += 1;
+        return "done";
+      };
+      w.reply["test-review"] = (_turn, prompt) => {
+        const next = answers.shift() ?? "ok";
+        return testReviewReply(prompt, next === "weak" ? ["R1"] : []);
+      };
+      await w.start();
+      expect(fixes).toBe(1);
+      expect(w.flow("L1").sendBacks).toEqual([{ at: expect.any(String), why: "Test yếu", counts: true }]);
+      expect(w.flow("L1").bugs).toEqual([]);
+      expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, weakCaught: 2 });
+    });
+  });
+
+  describe("a flow whose code was put aside comes back to its test fix", () => {
+    async function weakAfterRestart(setup: Partial<FlowState>, holding: string[], misfit: (patches: readonly string[]) => string[]) {
+      const w = await stored({ L1: "ready" }, holding, [{ id: "L1" }]);
+      Object.assign(w.flow("L1"), {
+        weakTests: [{ id: "R1", advice: "checks the title only" }],
+        testFixes: 1,
+        weakCaught: 1,
+        ...setup,
+      });
+      w.deps.checkpoints = restoring("restored", misfit);
+      const turns: { label: string; prompt: string; key?: string; weak: number }[] = [];
+      w.reply.executor = (turn, prompt) => {
+        turns.push({ label: turn.label, prompt, key: w.flow("L1").codeKey, weak: w.flow("L1").weakTests.length });
+        return "done";
+      };
+      await w.start();
+      return { w, first: turns[0]! };
+    }
+
+    it("codes the flow again with its advice as a remark when the code does not come back as it was", async () => {
+      const { w, first } = await weakAfterRestart({ patches: ["/patches/L1-1.patch"], codeKey: "old" }, [], (patches) => [...patches]);
+      expect(first).toMatchObject({ label: "L1 · Code", key: undefined, weak: 0 });
+      expect(first.prompt).toContain("- R1: checks the title only");
+      expect(w.flow("L1")).toMatchObject({ phase: "passed", patches: [] });
+    });
+
+    it("fixes the tests on the code it restored, and takes the code key again from it", async () => {
+      const { first } = await weakAfterRestart({ patches: ["/patches/L1-1.patch"], codeKey: "old" }, [], () => []);
+      expect(first).toMatchObject({ label: "L1 · Sửa test", key: "restored", weak: 1 });
+    });
+
+    it("takes the code key again when the flow lost it while it held its files", async () => {
+      const { first } = await weakAfterRestart({}, ["L1"], () => []);
+      expect(first).toMatchObject({ label: "L1 · Sửa test", key: "restored", weak: 1 });
+    });
+  });
+
+  // Property: over every answer of the Critic and every coder turn, a flow gets at most one test fix between two send-backs, and it is
+  // committed only after a clean answer.
+  it("allows one test fix between two send-backs, and commits only after a clean answer", async () => {
+    for (const critic of sequencesUpTo(["ok", "weak"], 3)) {
+      for (const coder of sequencesUpTo(["tests", "code"], 2)) {
+        const w = world([{ id: "L1" }]);
+        const code = repo();
+        const committed: string[] = [];
+        const fixesPerSendBack: number[] = [];
+        let answer = "none";
+        w.deps.checkpoints = async () => {
+          const real = await code.checkpoints();
+          return {
+            ...real,
+            commit: async () => {
+              committed.push(answer);
+              return real.commit();
+            },
+          };
+        };
+        const answers = [...critic];
+        const coders = [...coder];
+        w.reply["test-review"] = (_turn, prompt) => {
+          answer = answers.shift() ?? "ok";
+          return testReviewReply(prompt, answer === "weak" ? ["R1"] : []);
+        };
+        w.reply.executor = (turn) => {
+          if (!turn.label.endsWith("· Sửa test")) {
+            code.pending.add("src/L1.ts");
+            return "done";
+          }
+          const sendBacks = w.flow("L1").sendBacks.length;
+          fixesPerSendBack[sendBacks] = (fixesPerSendBack[sendBacks] ?? 0) + 1;
+          code.pending.add((coders.shift() ?? "tests") === "code" ? "src/extra.ts" : "tests/L1.test.ts");
+          return "done";
+        };
+        await w.start();
+        expect({ critic, coder, fixes: fixesPerSendBack.every((count) => count <= 1) }).toEqual({ critic, coder, fixes: true });
+        expect({ critic, coder, committed }).toEqual({ critic, coder, committed: ["ok"] });
+        expect({ critic, coder, phase: w.flow("L1").phase }).toEqual({ critic, coder, phase: "passed" });
+      }
+    }
+  }, 120_000);
 });

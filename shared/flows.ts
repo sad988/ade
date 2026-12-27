@@ -220,6 +220,8 @@ export const FlowStateSchema = z.object({
   testFixes: z.number().int().nonnegative().default(0),
   /** Weak tests the Critic found, with its advice; cleared by a send-back or an answer. */
   weakTests: z.array(z.object({ id: z.string(), advice: z.string() })).default([]),
+  /** Digest of the code of the flow while its tests are fixed: only test files may change until the Critic reads them again. */
+  codeKey: z.string().optional(),
   /** Weak tests caught in all. */
   weakCaught: z.number().int().nonnegative().default(0),
   /** Every send-back, oldest first; `counts` is false when the flow is not to blame. */

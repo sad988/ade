@@ -121,6 +121,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
               return [`/patches/${name}`];
             },
             bringBack: async () => [],
+            codeKey: async () => "code",
           },
     earlyWorktree: async () => null,
     formalState: async () => {
