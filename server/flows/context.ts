@@ -1,8 +1,9 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import { type FlowBoard, type FlowPhase, type FlowState, contractKey, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
+import { type FlowBoard, type FlowCheckStep, type FlowPhase, type FlowState, contractKey, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
+import type { EarlyWorktree } from "./workspace/early-worktree";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
 import { failureKey, noteBug } from "./judge";
@@ -38,6 +39,8 @@ export interface FlowDeps {
   programExists: (program: string, cwd: string) => Promise<boolean>;
   /** Null when the code is written in the person's own checkout: nothing is committed or undone there. */
   checkpoints: (cwd: string) => Promise<Checkpoints | null>;
+  /** A temporary worktree at `commit` (HEAD) for the early unit tests. Null when it cannot be made; the reason is logged. */
+  earlyWorktree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string) => Promise<EarlyWorktree | null>;
   /** A new proof state for the properties of a contract; the model lives in `root`. */
   formalState: (root: string, properties: readonly FormalProperty[]) => Promise<FormalState>;
   /** Proves the properties; resolves with what is still wrong. */

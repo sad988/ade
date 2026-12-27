@@ -120,6 +120,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
             },
             bringBack: async () => [],
           },
+    earlyWorktree: async () => null,
     formalState: async () => {
       throw new Error("not used");
     },
