@@ -729,6 +729,9 @@ export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
   if (!final) return "";
   const bugs = run.flows!.flows.flatMap((flow) => flow.bugs.map((bug) => `- ${flow.id} ${bugLine(bug)}`));
+  const softened = run.flows!.flows
+    .filter((flow) => flow.softened.length > 0)
+    .map((flow) => `- ${flow.id}: ${flow.softened.length} mục đã hạ thành góp ý`);
   const scored = run.flows!.flows.filter((flow) => flow.score);
   const icon = { passed: "✓", failed: "✗", running: "…", pending: "–" } as const;
   return [
@@ -740,6 +743,7 @@ export function finalGateSummary(run: AdeRun): string {
     integrationNote(run),
     sharedPairLine(run),
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
+    softened.length > 0 ? `## Phản biện thiếu ca\n${softened.join("\n")}` : "",
     bugs.length > 0 ? `## Bug đã sửa\n${bugs.join("\n")}` : "",
   ]
     .filter(Boolean)

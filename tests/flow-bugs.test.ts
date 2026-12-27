@@ -165,4 +165,33 @@ describe("the old-code runs, cases and model records of a flow", () => {
     expect(contractKey(declined)).toBe(contractKey(plain));
     expect(findingKey(declined)).toBe(findingKey(plain));
   });
+
+  it.each<[string, unknown, string]>([
+    ["a red run", { result: "red", from: "run", key: "k", at: AT }, "· code cũ: đỏ"],
+    ["a red log", { result: "red", from: "log", key: "k", at: AT }, "· code cũ: đỏ, theo log đã có"],
+    ["a green run", { result: "green", from: "run", key: "k", at: AT }, "· code cũ: vẫn xanh, test chưa bắt được lỗi"],
+    ["an unknown run", { result: "unknown", reason: "no compiler\nsecond line", key: "k", at: AT }, "· code cũ: không kết luận được: no compiler"],
+    ["an unknown run with a long reason", { result: "unknown", reason: "x".repeat(200), key: "k", at: AT }, `· code cũ: không kết luận được: ${"x".repeat(159)}…`],
+  ])("writes the old code next to the bug for %s", (_name, oldRun, suffix) => {
+    expect(bugLine(FlowBugSchema.parse({ ...bug, oldRun }))).toBe(`BUG-1: wrong unit (đang sửa) ${suffix}`);
+  });
+
+  it("keeps the bug line unchanged when there is no old run", () => {
+    expect(bugLine(FlowBugSchema.parse(bug))).toBe("BUG-1: wrong unit (đang sửa)");
+  });
+
+  // FP-1: the bug line says red exactly when the old run is red.
+  it("shows red on a bug line exactly when its old run is red", () => {
+    const oldRuns = [
+      undefined,
+      ...(["red", "green"] as const).flatMap((result) => (["run", "log"] as const).map((from) => ({ result, from, key: "k", at: AT }))),
+      { result: "unknown", reason: "no compiler", key: "k", at: AT },
+    ];
+    for (const oldRun of oldRuns) {
+      for (const fixedAt of [undefined, AT]) {
+        const line = bugLine(FlowBugSchema.parse({ ...bug, fixedAt, oldRun }));
+        expect(line.includes("đỏ"), line).toBe(oldRun?.result === "red");
+      }
+    }
+  });
 });

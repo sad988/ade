@@ -111,3 +111,22 @@ export function formatMinutes(milliseconds: number): string {
   const seconds = Math.round(milliseconds / 1000);
   return seconds < 60 ? `${seconds} giây` : `${Math.floor(seconds / 60)} phút ${seconds % 60} giây`;
 }
+
+/** The wrong cases the Critic named and the objections it lowered to remarks; empty lists are left out. */
+export function flowFindings(flow: FlowState): { title: string; items: string[] }[] {
+  const tests = flow.contract?.tests ?? [];
+  const declined = flow.contract?.declinedCases ?? [];
+  const cases = flow.cases.map(({ id, input, wrong, right }) => {
+    const code = id.toLowerCase();
+    const named = tests.filter(({ covers }) => covers.some((item) => item.toLowerCase() === code)).map(({ selector }) => selector);
+    const refused = declined.find((item) => item.id.toLowerCase() === code);
+    const guard = named.length > 0 ? `test: ${named.join(", ")}` : refused ? `không nhận: ${refused.reason}` : "chưa có test";
+    return `${id}: ${input} → sai: ${wrong}; đúng: ${right} (${guard})`;
+  });
+  return [
+    ...(cases.length > 0 ? [{ title: "Ca lỗi Critic nêu", items: cases }] : []),
+    ...(flow.softened.length > 0
+      ? [{ title: `Phản biện thiếu ca, đã hạ thành góp ý (${flow.softened.length})`, items: flow.softened }]
+      : []),
+  ];
+}

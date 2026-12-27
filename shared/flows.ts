@@ -184,12 +184,24 @@ export const FlowBugSchema = z.object({
 });
 export type FlowBug = z.infer<typeof FlowBugSchema>;
 
-/** One line for people: the bug and what guards against it. */
-export function bugLine({ id, text, fixedAt, tests, noTestReason }: FlowBug): string {
+/** The first line of a text, cut to 160 characters. */
+const firstLine = (text: string): string => {
   const line = text.split("\n")[0]!;
-  const short = line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+  return line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+};
+
+/** What the old code showed: only a red run reads as red. */
+const oldRunText = (oldRun: NonNullable<FlowBug["oldRun"]>): string => {
+  if (oldRun.result === "unknown") return `không kết luận được: ${firstLine(oldRun.reason)}`;
+  if (oldRun.result === "green") return "vẫn xanh, test chưa bắt được lỗi";
+  return oldRun.from === "log" ? "đỏ, theo log đã có" : "đỏ";
+};
+
+/** One line for people: the bug, what guards against it, and what the old code did. */
+export function bugLine({ id, text, fixedAt, tests, noTestReason, oldRun }: FlowBug): string {
   const guard = tests.length > 0 ? `test giữ lại: ${tests.join(", ")}` : `chưa có test riêng${noTestReason ? `: ${noTestReason}` : ""}`;
-  return `${id}: ${short} (${fixedAt ? guard : "đang sửa"})`;
+  const old = oldRun ? ` · code cũ: ${oldRunText(oldRun)}` : "";
+  return `${id}: ${firstLine(text)} (${fixedAt ? guard : "đang sửa"})${old}`;
 }
 
 /** The changed files of one worktree at the last look, and the coders that worked there since. */

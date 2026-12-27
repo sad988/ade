@@ -201,6 +201,29 @@ describe("finalGateSummary shared models", () => {
   });
 });
 
+describe("finalGateSummary softened objections", () => {
+  const finalOf = (flows: FlowState[]) =>
+    ({
+      config: {},
+      flows: {
+        flows,
+        checks: { groups: [], final: [] },
+        final: { status: "passed", round: 1, steps: [{ name: "unit", status: "passed" }], open: [] },
+      },
+    }) as never;
+
+  it("lists the flows whose objections were lowered, with their number, and leaves the section out when there are none", async () => {
+    const { finalGateSummary } = await import("../server/flows/job");
+    const summary = finalGateSummary(
+      finalOf([{ ...newFlow("L1", NOW), softened: ["a", "b"] }, { ...newFlow("L2", NOW), softened: [] }, newFlow("L3", NOW)]),
+    );
+    expect(summary).toContain("## Phản biện thiếu ca\n- L1: 2 mục đã hạ thành góp ý");
+    expect(summary).not.toContain("- L2:");
+    expect(summary).not.toContain("- L3:");
+    expect(finalGateSummary(finalOf([newFlow("L1", NOW)]))).not.toContain("## Phản biện thiếu ca");
+  });
+});
+
 /** A board with one flow and its execution, and a context that has only what answer() reads. */
 function workspace(state: FlowState) {
   const run = {
