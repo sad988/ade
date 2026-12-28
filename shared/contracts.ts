@@ -575,6 +575,7 @@ export const listProvidersRpc = defineRpc({
   output: z.object({
     providers: z.array(ProviderOptionSchema),
     suggestions: z.array(RoleSuggestionSchema).default([]),
+    exhausted: z.array(z.string()).default([]),
   }),
 });
 

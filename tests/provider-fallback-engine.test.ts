@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdeDebateEngine } from "../server/debate-engine";
 import { AdeRunStore } from "../server/store";
-import type { AdeRun, WorkspaceTargetInput } from "../shared/contracts";
+import contribute from "../index.server";
+import { getQueueRpc, listProvidersRpc, type AdeRun, type WorkspaceTargetInput } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";
 import { block, fakeCommands, fakeJobReply, flowsReply, stepOf } from "./support/fake-job";
 
@@ -620,6 +621,95 @@ describe("quota fallback — engine", () => {
     expect(run.roleOverrides?.executor).toBe("c/m1");
     expect(run.logs.some((l) => l.level === "warn" && l.message.includes("fallback to b/m1 failed"))).toBe(true);
   }, 20000);
+});
+
+describe("quota cooldown lookup — engine", () => {
+  it("lists only the given models that are on quota cooldown now", async () => {
+    const { engine } = await setup();
+    const ids = ["claude/opus", "google/gemini-3-pro", "openai/gpt-5.2"];
+    expect(engine.exhaustedOf(ids)).toEqual([]);
+
+    const exhaustedModels = (engine as unknown as { exhaustedModels: { mark(id: string, untilMs: number): void } })
+      .exhaustedModels;
+    exhaustedModels.mark("claude/opus", Date.now() + 60_000);
+    exhaustedModels.mark("not-given/model", Date.now() + 60_000);
+    expect(engine.exhaustedOf(ids)).toEqual(["claude/opus"]);
+  });
+
+  it("drops a model from the list once its cooldown has passed", async () => {
+    const { engine } = await setup();
+    const start = Date.now();
+    vi.useFakeTimers();
+    vi.setSystemTime(start);
+    const exhaustedModels = (engine as unknown as { exhaustedModels: { mark(id: string, untilMs: number): void } })
+      .exhaustedModels;
+    exhaustedModels.mark("google/gemini-3-pro", start + 1_000);
+
+    expect(engine.exhaustedOf(["google/gemini-3-pro"])).toEqual(["google/gemini-3-pro"]);
+    vi.setSystemTime(start + 2_000);
+    expect(engine.exhaustedOf(["google/gemini-3-pro"])).toEqual([]);
+  });
+
+  it("the providers list reply carries the exhausted models, empty when none", () => {
+    expect(listProvidersRpc.output.parse({ providers: [], suggestions: [] })).toEqual({
+      providers: [],
+      suggestions: [],
+      exhausted: [],
+    });
+    expect(
+      listProvidersRpc.output.parse({ providers: [], suggestions: [], exhausted: ["claude/opus"] }).exhausted,
+    ).toEqual(["claude/opus"]);
+  });
+
+  it("the providers list handler reports the engine's exhausted models, none before the engine exists", async () => {
+    const dir = await makeTmpDir();
+    const wsDir = path.join(dir, "ws");
+    await mkdir(wsDir, { recursive: true });
+    const { paseo } = makeFakePaseo({ wsDir, providers: THREE_PROVIDERS, onTurn: defaultTurn });
+
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const fakeServer = {
+      registerSettings() {
+        return settingsWith();
+      },
+      addHook() {
+        return () => {};
+      },
+      handle(rpc: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) {
+        handlers.set(rpc.name, handler);
+      },
+      notifications,
+    };
+    const ids = ["claude/opus", "openai/gpt-5.2", "google/gemini-3-pro"];
+    const ctx = { paseo };
+    const prevPaseoHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    const stop = contribute(fakeServer as never);
+    const listProviders = handlers.get(listProvidersRpc.name)!;
+    const getQueue = handlers.get(getQueueRpc.name)!;
+
+    try {
+      const before = (await listProviders({}, ctx)) as { providers: { id: string }[]; exhausted: string[] };
+      expect(before.providers.map(({ id }) => id).sort()).toEqual([...ids].sort());
+      expect(before.exhausted).toEqual([]);
+
+      await getQueue({}, ctx);
+      const spy = vi.spyOn(AdeDebateEngine.prototype, "exhaustedOf").mockReturnValue(["claude/opus"]);
+      try {
+        const after = (await listProviders({}, ctx)) as { providers: { id: string }[]; exhausted: string[] };
+        expect(after.exhausted).toEqual(["claude/opus"]);
+        expect(after.providers.map(({ id }) => id).sort()).toEqual([...ids].sort());
+        const asked = spy.mock.calls.at(-1)?.[0] as string[];
+        expect([...asked].sort()).toEqual([...ids].sort());
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      await stop();
+      if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseoHome;
+    }
+  }, 30000);
 });
 
 describe("models recorded on the flows of a job", () => {

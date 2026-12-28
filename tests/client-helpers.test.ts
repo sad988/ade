@@ -9,7 +9,8 @@ import {
   type WorkspaceCardSnapshot,
 } from "../client/lib/ade-helpers";
 import { projectBankSlugForPath, providerOfModelId, sharedPair } from "../shared/project-config";
-import type { SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
+import type { ProviderOption, SpecDocument, WorkspaceTargetInput } from "../shared/contracts";
+import { resolveDebatePair } from "../shared/role-models";
 
 describe("ADE client helpers", () => {
   it("auto-reassigns primaryWorkspaceId when primary is deselected or demoted to docs_only", () => {
@@ -363,54 +364,106 @@ describe("shared models of proposer and critic", () => {
     expect(sharedPair("prov/m1", "other/m1")).toBeNull();
   });
 
-  it("notes the shared model or provider of the form, following the general setting where the form is unset", () => {
-    const formWith = (models: Partial<ProjectConfigFormState["models"]>): ProjectConfigFormState => ({
-      knowledgeText: "",
-      models: { proposer: undefined, critic: undefined, executor: undefined, reviewer: undefined, ...models },
-    });
-    const general = { proposerProvider: "auto", criticProvider: "auto" };
-    const suggested = [
-      { role: "proposer", providerId: "prov/m1" },
-      { role: "critic", providerId: "prov/m1" },
-    ];
+  const option = (id: string, isDefault = false): ProviderOption => {
+    const slash = id.indexOf("/");
+    return { id, provider: id.slice(0, slash), model: id.slice(slash + 1), label: id, isDefault };
+  };
+  const formWith = (models: Partial<ProjectConfigFormState["models"]>): ProjectConfigFormState => ({
+    knowledgeText: "",
+    models: { proposer: undefined, critic: undefined, executor: undefined, reviewer: undefined, ...models },
+  });
+  const auto = { proposerProvider: "auto", criticProvider: "auto" };
+  const O = "claude/opus-5";
+  const G = "opencode/glm-5.4";
+  const X = "codex/gpt-6";
+  const options = [O, G, X].map((id) => option(id));
+  const sameModel = (id: string) => `Đề xuất và Phản biện cùng model ${id}.`;
 
-    expect(sharedPairNote(formWith({ proposer: "prov/m1", critic: "prov/m1" }), general, [])).toBe(
+  it("notes the shared model or provider of the form, following the general setting where the form is unset", () => {
+    const prov = [option("prov/m1"), option("other/x")];
+    expect(sharedPairNote(formWith({ proposer: "prov/m1", critic: "prov/m1" }), auto, prov, [])).toBe(
       "Đề xuất và Phản biện cùng model prov/m1.",
     );
-    expect(sharedPairNote(formWith({ proposer: { providerId: "prov/m1", provider: "prov", model: "m1" }, critic: "auto" }), general, suggested)).toBe(
+    // A critic on auto takes the only model left, which is the proposer's own.
+    expect(
+      sharedPairNote(formWith({ proposer: { providerId: "prov/m1", provider: "prov", model: "m1" }, critic: "auto" }), auto, [option("prov/m1")], []),
+    ).toBe("Đề xuất và Phản biện cùng model prov/m1.");
+    expect(sharedPairNote(formWith({}), { proposerProvider: "prov/m1", criticProvider: "prov/m1" }, prov, [])).toBe(
       "Đề xuất và Phản biện cùng model prov/m1.",
     );
-    expect(sharedPairNote(formWith({}), general, suggested)).toBe("Đề xuất và Phản biện cùng model prov/m1.");
-    expect(sharedPairNote(formWith({ proposer: "claude", critic: "claude/opus" }), general, [])).toBe(
+    // A provider name stands for its default model, so the two roles share only the provider.
+    const claude = [option("claude/sonnet", true), option("claude/opus")];
+    expect(sharedPairNote(formWith({ proposer: "claude", critic: "claude/opus" }), auto, claude, [])).toBe(
       "Đề xuất và Phản biện cùng nhà cung cấp claude.",
     );
-    // An `auto` in the form is the ADE suggestion for that role, not the general setting, and each role has its own suggestion.
-    expect(
-      sharedPairNote(
-        formWith({ proposer: "prov/m2", critic: "auto" }),
-        { proposerProvider: "auto", criticProvider: "other/x" },
-        [
-          { role: "proposer", providerId: "other/y" },
-          { role: "critic", providerId: "prov/m2" },
-        ],
-      ),
-    ).toBe("Đề xuất và Phản biện cùng model prov/m2.");
     // The form wins over the general setting; the setting is used where the form is unset.
-    expect(sharedPairNote(formWith({ critic: "other/y" }), { proposerProvider: "other/x", criticProvider: "prov/m1" }, [])).toBe(
+    const others = [option("other/x"), option("other/y"), option("prov/m1")];
+    expect(sharedPairNote(formWith({ critic: "other/y" }), { proposerProvider: "other/x", criticProvider: "prov/m1" }, others, [])).toBe(
       "Đề xuất và Phản biện cùng nhà cung cấp other.",
     );
-    expect(sharedPairNote(formWith({}), { proposerProvider: "other/x", criticProvider: "prov/m1" }, [])).toBeNull();
+    expect(sharedPairNote(formWith({}), { proposerProvider: "other/x", criticProvider: "prov/m1" }, others, [])).toBeNull();
+    // An auto critic avoids the provider of the manual proposer, so no note.
+    expect(sharedPairNote(formWith({ proposer: "prov/m1", critic: "auto" }), auto, prov, [])).toBeNull();
   });
 
-  it("says nothing when nothing is shared, when a model is unknown, or when the settings are not loaded yet", () => {
-    const general = { proposerProvider: "auto", criticProvider: "auto" };
-    const form: ProjectConfigFormState = {
-      knowledgeText: "",
-      models: { proposer: "google/gemini", critic: "openai/gpt", executor: undefined, reviewer: undefined },
-    };
-    expect(sharedPairNote(form, general, [])).toBeNull();
-    expect(sharedPairNote({ ...form, models: { ...form.models, critic: "auto" } }, general, [])).toBeNull();
-    expect(sharedPairNote(form, null, [{ role: "proposer", providerId: "google/gemini" }])).toBeNull();
+  it("notes the pair a job would run: an auto role avoids the other's provider and skips models on quota", () => {
+    expect(sharedPairNote(formWith({ proposer: G, critic: "auto" }), auto, options, [])).toBeNull();
+    expect(sharedPairNote(formWith({ proposer: "auto", critic: O }), auto, options, [])).toBeNull();
+    expect(sharedPairNote(formWith({ proposer: O, critic: O }), auto, options, [])).toBe(sameModel(O));
+    expect(sharedPairNote(formWith({ proposer: "claude", critic: O }), auto, options, [])).toBe(sameModel(O));
+    // Only O is left, so the auto critic runs on the same model as the proposer.
+    expect(sharedPairNote(formWith({ proposer: O, critic: "auto" }), auto, options, [G, X])).toBe(sameModel(O));
+    expect(sharedPairNote(formWith({ proposer: O, critic: O }), auto, options, [O])).toBeNull();
+    // Every model on quota: the job uses all of them again.
+    expect(sharedPairNote(formWith({ proposer: O, critic: O }), auto, options, [O, G, X])).toBe(sameModel(O));
+  });
+
+  it("does not keep a manual model on quota as shared, and an auto role never takes the other's provider", () => {
+    // The suggestions this note used to read ignored quota; a manual G on both roles is shared only while G has quota.
+    expect(sharedPairNote(formWith({ proposer: G, critic: G }), auto, options, [])).toBe(sameModel(G));
+    expect(sharedPairNote(formWith({ proposer: G, critic: G }), auto, options, [G])).toBeNull();
+    expect(sharedPairNote(formWith({ proposer: G, critic: "auto" }), auto, options, [])).toBeNull();
+  });
+
+  it("gives one provider's model to both roles, and says nothing without models or settings", () => {
+    expect(sharedPairNote(formWith({}), auto, [option(O)], [])).toBe(sameModel(O));
+    expect(sharedPairNote(formWith({}), auto, [option(O)], [O])).toBe(sameModel(O));
+    expect(sharedPairNote(formWith({}), auto, [], [])).toBeNull();
+    expect(sharedPairNote(formWith({}), null, options, [])).toBeNull();
+  });
+
+  it("notes a pair exactly when the pair a job would run shares a provider, for every choice and quota state", () => {
+    const choices = [undefined, "auto", "claude", O, G, "unknown/x"];
+    const generals = ["auto", "codex", G];
+    const quotaStates: string[][] = [[], [O], [G], [X], [O, G], [O, X], [G, X], [O, G, X]];
+    for (const proposer of choices) {
+      for (const critic of choices) {
+        for (const proposerProvider of generals) {
+          for (const criticProvider of generals) {
+            for (const exhausted of quotaStates) {
+              const live = options.filter((o) => !exhausted.includes(o.id));
+              const pair = resolveDebatePair(live.length > 0 ? live : options, {
+                proposer: proposer ?? proposerProvider,
+                critic: critic ?? criticProvider,
+              });
+              const shares = pair !== null && pair.proposer.provider === pair.critic.provider;
+              const note = sharedPairNote(formWith({ proposer, critic }), { proposerProvider, criticProvider }, options, exhausted);
+              expect(note !== null).toBe(shares);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it("says nothing when nothing is shared, when there are no models, or when the settings are not loaded yet", () => {
+    const providers = [option("google/gemini"), option("openai/gpt")];
+    const form = formWith({ proposer: "google/gemini", critic: "openai/gpt" });
+    expect(sharedPairNote(form, auto, providers, [])).toBeNull();
+    // The auto critic takes the other provider, so still nothing is shared.
+    expect(sharedPairNote({ ...form, models: { ...form.models, critic: "auto" } }, auto, providers, [])).toBeNull();
+    expect(sharedPairNote(form, null, providers, [])).toBeNull();
+    expect(sharedPairNote(form, auto, [], [])).toBeNull();
   });
 });
 

@@ -404,6 +404,11 @@ export class AdeDebateEngine {
   // Continuous Mode: queue state, recovery, intake
   // ---------------------------------------------------------------------------
 
+  /** The given model ids whose quota is on cooldown now (in memory, from earlier quota hits). */
+  exhaustedOf(ids: string[]): string[] {
+    return ids.filter((id) => this.exhaustedModels.isExhausted(id));
+  }
+
   getQueueState(): QueueState {
     const snap = this.scheduler.snapshot();
     const meta = this.store.getQueueMeta();

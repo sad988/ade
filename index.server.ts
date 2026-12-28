@@ -128,7 +128,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listProvidersRpc, async (_input, { paseo }) => {
     const providers = await discoverAvailableProviders(paseo);
     const suggestions = suggestRoleModels(providers);
-    return { providers, suggestions };
+    const exhausted = engine?.exhaustedOf(providers.map((provider) => provider.id)) ?? [];
+    return { providers, suggestions, exhausted };
   });
 
   server.handle(modelStatsRpc, async () => {

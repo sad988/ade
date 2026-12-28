@@ -7,7 +7,8 @@ import type {
 } from "../../shared/contracts";
 import { ADE_ROLE_NAMES } from "../../shared/contracts";
 import type { AdeSettings } from "../../shared/settings";
-import { providerOfModelId, sharedPair } from "../../shared/project-config";
+import { sharedPair } from "../../shared/project-config";
+import { resolveDebatePair } from "../../shared/role-models";
 
 /**
  * Pure form state for `ProjectConfigPanel`: the documents and a model per role, loaded from the
@@ -72,36 +73,32 @@ export function pickerValueToRoleSelection(
   return id;
 }
 
-/**
- * The model a proposer or critic will run on: its own choice in the form, else the general setting.
- * `auto` means the model ADE suggests for that role.
- */
-function runningModelId(
-  role: AdeRoleName,
-  sel: RoleProviderSelection | undefined,
-  setting: string,
-  suggestions: readonly { role: string; providerId: string }[],
-): string | undefined {
-  const chosen = sel === undefined ? setting : roleSelectionPickerValue(sel);
-  if (chosen !== "auto") return chosen;
-  return suggestions.find((suggestion) => suggestion.role === role)?.providerId;
+/** A role's request as a job reads it: its own choice in the form, else the general setting. */
+function requestedModel(sel: RoleProviderSelection | undefined, setting: string): string {
+  return sel === undefined ? setting : roleSelectionPickerValue(sel);
 }
 
 /**
  * A line for the settings when the proposer and the critic share a model or only a provider.
- * It only informs: saving is still allowed. Null when a model is unknown (no data yet) or nothing is shared.
+ * The pair is the one a job would run: `resolveDebatePair` over the models not on quota (all of
+ * them when every model is). It only informs: saving is still allowed. Null when the settings
+ * are not loaded, there are no models, or nothing is shared.
  */
 export function sharedPairNote(
   form: ProjectConfigFormState,
   general: Pick<AdeSettings, "proposerProvider" | "criticProvider"> | null,
-  suggestions: readonly { role: string; providerId: string }[],
+  providers: readonly ProviderOption[],
+  exhausted: readonly string[],
 ): string | null {
   if (!general) return null;
-  const proposer = runningModelId("proposer", form.models.proposer, general.proposerProvider, suggestions);
-  const critic = runningModelId("critic", form.models.critic, general.criticProvider, suggestions);
-  if (!proposer || !critic) return null;
-  const shared = sharedPair(proposer, critic);
-  if (shared === "same-model") return `Đề xuất và Phản biện cùng model ${proposer}.`;
-  if (shared === "same-provider") return `Đề xuất và Phản biện cùng nhà cung cấp ${providerOfModelId(proposer)}.`;
+  const live = providers.filter((provider) => !exhausted.includes(provider.id));
+  const pair = resolveDebatePair(live.length > 0 ? live : providers, {
+    proposer: requestedModel(form.models.proposer, general.proposerProvider),
+    critic: requestedModel(form.models.critic, general.criticProvider),
+  });
+  if (!pair) return null;
+  const shared = sharedPair(pair.proposer.id, pair.critic.id);
+  if (shared === "same-model") return `Đề xuất và Phản biện cùng model ${pair.proposer.id}.`;
+  if (shared === "same-provider") return `Đề xuất và Phản biện cùng nhà cung cấp ${pair.proposer.provider}.`;
   return null;
 }

@@ -128,8 +128,9 @@ function ProjectConfigEditor({
 
   const providers = providersQuery.data?.providers ?? [];
   const suggestions = providersQuery.data?.suggestions ?? [];
+  const exhausted = providersQuery.data?.exhausted ?? [];
   const settingsState = useSettings(adeSettings);
-  const pairNote = sharedPairNote(form, settingsState.status === "ready" ? settingsState.values : null, suggestions);
+  const pairNote = sharedPairNote(form, settingsState.status === "ready" ? settingsState.values : null, providers, exhausted);
   const modelOptions = [
     { value: "auto", label: "Tự động" },
     ...providers.map(({ id, label }) => ({ value: id, label })),
