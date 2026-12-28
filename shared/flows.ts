@@ -47,6 +47,8 @@ export const FlowCheckStepSchema = z.object({
   stallMinutes: z.number().min(1).max(MAX_STEP_MINUTES).optional(),
   /** Final tests only. */
   kind: FlowTestKindSchema.optional().catch(undefined),
+  /** Final tests only: arguments that limit the command to what is still red, tried first after it failed in the round before. */
+  retryArgs: z.array(z.string().min(1)).min(1).optional().catch(undefined),
 });
 export type FlowCheckStep = z.infer<typeof FlowCheckStepSchema>;
 

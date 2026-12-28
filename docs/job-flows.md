@@ -42,6 +42,8 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
 8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng; mỗi lỗi kèm một dòng log làm bằng chứng. Sửa xong thì chạy lại cả lượt.
    Test cuối vẫn chạy đủ, không được thay bằng lượt unit sớm.
+   E2E dài có lượt mẫu đứng trước (cùng lệnh, thêm tham số chọn vài case). Có bước nào đỏ thì ADE vẫn chạy các mẫu nhưng chưa chạy bộ đủ.
+   Bước có `retryArgs` mà vòng trước đỏ thì chạy lại phần chưa đạt trước; phần đó xanh mới chạy đủ một lần.
 9. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy trên nhánh `{dự án}/{loại}/{tên việc}` rồi báo tên nhánh, mã commit
    và lệnh push để bạn chép. Chưa đạt, hoặc sửa trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy.
    ADE không tự push. Xem [continuous-mode.md](continuous-mode.md#delivery-conflicts-digest).

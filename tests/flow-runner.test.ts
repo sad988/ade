@@ -310,6 +310,48 @@ describe("a job of flows", () => {
     expect(w.board.finalRounds).toEqual([{ round: 1, at: expect.any(String), returned: ["L2"] }]);
   });
 
+  it("does not start the full end-to-end tests while something is red, and repeats only the red part first", async () => {
+    const w = world([{ id: "L1" }]);
+    const step = (name: string, argv: string[], more = {}) => ({ name, argv, cwd: "", timeoutMinutes: 15, kind: "e2e" as const, ...more });
+    w.board.checks.final = [
+      { ...step("unit", ["unit"]), kind: "unit" },
+      step("sample A", ["e2e", "A", "--only", "1"]),
+      step("sample B", ["e2e", "B", "--only", "1"]),
+      step("full A", ["e2e", "A"], { retryArgs: ["--red"] }),
+      step("full B", ["e2e", "B"]),
+    ];
+    const red = ["e2e A --only 1", "e2e A"];
+    const rounds: string[][] = [];
+    w.command.run = (argv) => {
+      const command = argv.join(" ");
+      if (command === "unit") rounds.push([]);
+      if (/^(unit|e2e)/.test(command)) rounds.at(-1)?.push(command);
+      if (red[0] !== command) return OK;
+      red.shift();
+      return bad(`FAIL ${command}`);
+    };
+    w.reply.reviewer = (_turn, prompt) =>
+      block("ade_assign", { flows: [{ id: "L1", reason: "broken", evidence: /FAIL e2e A.*/.exec(prompt)![0], root: true }], open: [] });
+    await w.start();
+    const samples = ["unit", "e2e A --only 1", "e2e B --only 1"];
+    // Red sample: no full run. Red full A: full B waits. Then the red part of A, all of A, all of B.
+    expect(rounds).toEqual([samples, [...samples, "e2e A"], [...samples, "e2e A --red", "e2e A", "e2e B"]]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 3 });
+  });
+
+  it("runs every end-to-end command after a failure when the job has no sample", async () => {
+    const w = world([{ id: "L1" }]);
+    let broken = true;
+    w.command.run = (argv) => {
+      if (argv[0] !== "unit" || !broken) return OK;
+      broken = false;
+      return bad("FAIL unit");
+    };
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "broken", evidence: "FAIL unit", root: true }], open: [] });
+    await w.start();
+    expect(w.count("e2e")).toBe(2);
+  });
+
   it("keeps a test for every bug it fixed, from the contract tests, the final tests and the person", async () => {
     const w = world([{ id: "L1" }, { id: "L2" }]);
     const prompts: string[] = [];

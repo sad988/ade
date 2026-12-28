@@ -522,7 +522,26 @@ export async function runNamed(ctx: FlowContext, names: readonly string[]): Prom
   return { summary: summary.join(" "), report: report.join("\n\n") };
 }
 
-/** Runs every final command, then sends each failure to the flow that caused it. */
+/** The end-to-end commands that try a few cases of a longer one: the longer command plus arguments that select them. */
+export function sampleSteps(steps: readonly FlowCheckStep[]): Set<FlowCheckStep> {
+  const e2e = steps.filter(({ kind }) => kind === "e2e");
+  const longer = (sample: FlowCheckStep, full: FlowCheckStep) =>
+    full.cwd === sample.cwd && full.argv.length < sample.argv.length && full.argv.every((arg, index) => arg === sample.argv[index]);
+  return new Set(e2e.filter((step) => e2e.some((full) => longer(step, full))));
+}
+
+/** After a red round, what was red comes first; only when that is green is the whole command worth its time. */
+async function runFinalStep(ctx: FlowContext, root: string, step: FlowCheckStep, wasRed: boolean): Promise<CommandResult> {
+  if (!wasRed || !step.retryArgs) return run(ctx, root, step);
+  ctx.deps.log("info", `${step.name}: chạy lại phần chưa đạt trước.`);
+  const retry = await run(ctx, root, { ...step, argv: [...step.argv, ...step.retryArgs] });
+  if (!retry.ok || ctx.signal.aborted) return retry;
+  ctx.deps.log("info", `${step.name}: phần chưa đạt đã xanh, chạy đủ một lần.`);
+  const full = await run(ctx, root, step);
+  return { ...full, durationMs: retry.durationMs + full.durationMs };
+}
+
+/** Runs the final commands, then sends each failure to the flow that caused it. */
 export async function finalTests(ctx: FlowContext): Promise<void> {
   const { checks, final: earlier, flows } = boardOf(ctx);
   const root = await ctx.deps.directory(flows[0]!.id);
@@ -546,17 +565,26 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
 
   const failures: string[] = [];
   const broken: string[] = [];
+  const held: string[] = [];
+  const samples = sampleSteps(checks.final);
+  const wasRed = new Set(earlier?.steps.filter(({ status }) => status === "failed").map(({ name }) => name));
   for (const [index, step] of checks.final.entries()) {
     if (passed.has(step.name)) continue;
+    // The code changes after a failure and everything runs again, so hours of end-to-end tests would be thrown away.
+    // The samples still run: one round of fixing should see as many problems as it can get cheaply.
+    if (failures.length > 0 && samples.size > 0 && step.kind === "e2e" && !samples.has(step)) {
+      held.push(step.name);
+      continue;
+    }
     setStep(index, { status: "running" });
-    // All of them, also after a failure: one round of fixing should see every problem.
-    const result = await run(ctx, root, step);
+    const result = await runFinalStep(ctx, root, step, wasRed.has(step.name));
     setStep(index, { status: result.ok ? "passed" : "failed", durationMs: result.durationMs });
     if (!result.ok) {
       failures.push(`### ${step.name}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
       broken.push(result.output);
     }
   }
+  if (held.length > 0) ctx.deps.log("info", `Có bước đỏ nên chưa chạy bộ E2E đủ: ${held.join(", ")}.`);
   failures.push(...(await ctx.deps.qualityGates(ctx.signal)));
   if (ctx.signal.aborted) throw new Error("Run canceled.");
   if (failures.length === 0) {

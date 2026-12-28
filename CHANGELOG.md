@@ -10,6 +10,9 @@ Settings schema: v14.
 
 ### Added
 
+- **Long end-to-end tests no longer run for nothing.** When a job has a sample (the full command plus arguments that select a few cases)
+  and any final test is red, ADE runs the samples but not the full commands. A command with `retryArgs` that was red in the round
+  before first repeats only what failed, then runs in full once.
 - **The Critic can no longer send a flow back over a file that is there.** Each test review runs in a new session and gets the current
   test files in the prompt. When the Critic says that a file or a test does not exist and ADE has just read it, it is asked once more;
   if it insists, the item is dropped: no test fix, no return, no lost points. The statistics count these false claims per Critic model.
