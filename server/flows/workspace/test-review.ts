@@ -101,7 +101,7 @@ export function testReviewPrompt({ flow, cwd, contract, directions, seen }: Test
       : "",
     [
       "Read every test file of the flow, the files of the test selectors including untracked ones, and the git diff of the working directory. A file shown above in full need not be opened again. For each item, decide whether one of these tests fails when the code breaks that item.",
-      "`red: true` when a test would fail. `red: false` when the wrong code stays green: name it in `gap` and say how the test must change in `fix`.",
+      "`red: true` when a test would fail. `red: false` when the wrong code stays green: name it in `gap` and say how the test must change in `fix`. When the tests already cover the item, `red` is true and both stay empty.",
       "Change no file, run no test, and do not comment on wording, names or style. Answer in text: do not call tools like ExitPlanMode or AskUserQuestion.",
     ].join("\n"),
     `Reply with exactly one block, one entry per item in the same order (an empty \`checks\` list when there are no items):\n<${TAG}>\n${JSON.stringify(example, null, 2)}\n</${TAG}>`,
@@ -153,11 +153,17 @@ export function wrongAbsences(weak: readonly WeakTest[], flow: FlowState, seen: 
 const answerOk = (answer: Json): boolean =>
   typeof answer.red === "boolean" && (answer.red || (text(answer.gap) !== "" && text(answer.fix) !== ""));
 
+const NO_CHANGE = /\bno (?:fix|change|action)(?:es|s)?(?: (?:is|are))? (?:needed|required|necessary)\b|không cần (?:sửa|đổi|thay đổi)/i;
+
+/** `red: false` next to "no fix needed": the Critic took `red` for something else, the tests do cover the item. */
+const deniesItself = (answer: Json): boolean => answer.red === false && NO_CHANGE.test(text(answer.fix));
+
 /** An objection that names neither the wrong code nor a change: nobody could act on it. */
 const saysNothing = (answer: Json): boolean => answer.red === false && text(answer.gap) === "" && text(answer.fix) === "";
 
 /**
- * Reads the Critic's check. On the `last` reply an objection without content counts as none, since the Critic was asked for it once more.
+ * Reads the Critic's check. On the `last` reply an objection without content, or one that says no change is needed, counts as none:
+ * the Critic was asked about it once more.
  * `weak` holds the items with `red: false`; the caller joins `gap` and `fix`
  * into the `advice` of `FlowState.weakTests`. Entries for other ids are not read.
  */
@@ -181,7 +187,11 @@ export function parseTestReview(
       unclear.push(`${item.id} (missing)`);
       continue;
     }
-    if (last && mine.every(saysNothing)) continue;
+    if (last && mine.every((answer) => saysNothing(answer) || deniesItself(answer))) continue;
+    if (mine.some(deniesItself)) {
+      unclear.push(`${item.id} (\`red\` is false, but \`fix\` says that nothing has to change; \`red\` is true when the tests already catch it)`);
+      continue;
+    }
     if (!mine.every(answerOk)) {
       unclear.push(`${item.id} (invalid)`);
       continue;

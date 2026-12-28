@@ -18,7 +18,7 @@ Settings schema: v14.
 - **Every red case gets a place.** The agent that places failed final tests names red cases by id instead of copying log lines, and is
   asked again when one has no place, so no cause gets lost until the next round. The model of the proposer does it when there are red cases.
 - **A corrected test is reviewed for the correction only.** The Critic no longer reopens the whole flow then. An objection that names
-  neither the wrong code nor a change is dropped after it was asked for once more, instead of stopping the job with a question.
+  neither the wrong code nor a change, or says that no change is needed, is dropped after it was asked for once more, instead of stopping the job with a question.
 - **Finished jobs can be swiped.** To the left deletes the job after a second press, to the right archives it. Archived jobs are behind
   "Đã lưu trữ" and come back with the same swipe. The menu of a job has both too. See [docs/ui.md](docs/ui.md).
 - **Long end-to-end tests no longer run for nothing.** When a job has a sample (the full command plus arguments that select a few cases)

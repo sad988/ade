@@ -108,6 +108,12 @@ describe("the Critic's check of the tests", () => {
       expect(parseTestReview(block("ade_test_review", { checks: [{ id: "R1", red: false, gap: "half" }, checks[1]] }), flowOf(), true).ok).toBe(false);
     });
 
+    it.each(["No fix needed - the test is there at line 636", "The contract is wrong. No change is required.", "Không cần sửa, test đã có"])("takes %s for no objection once it was asked again", (fix) => {
+      const raw = block("ade_test_review", { checks: [{ id: "R1", red: false, gap: "line 12 tests it", fix }, { id: "R2", red: true }] });
+      expect(parseTestReview(raw, flowOf())).toMatchObject({ ok: false, problem: expect.stringContaining("nothing has to change") });
+      expect(parseTestReview(raw, flowOf(), true)).toEqual({ ok: true, value: { weak: [] } });
+    });
+
     it("asks only about the correction when the final tests returned the tests alone", () => {
       const ask = (testFaults: number) =>
         testReviewPrompt({ flow: { ...flowOf(), testFaults }, cwd: "/w", contract: "", directions: "", seen: { tests: [], present: [], missing: [] } });
