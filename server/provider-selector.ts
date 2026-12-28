@@ -1,10 +1,14 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type {
+  AdeRoleName,
   ProviderOption,
   RoleSuggestion,
 } from "../shared/contracts";
+import { findRequestedOption, pickBestOption } from "../shared/role-models";
 
-export type AgentRoleKind = "proposer" | "critic" | "executor" | "reviewer";
+export { scoreModelForRole } from "../shared/role-models";
+
+export type AgentRoleKind = AdeRoleName;
 
 export interface ResolvedRoleLaunch {
   providerModel: string;
@@ -75,81 +79,6 @@ export function pickModeForRole(
     if (ids.has(preferred)) return preferred;
   }
   return undefined;
-}
-
-export function scoreModelForRole(opt: ProviderOption, role: AgentRoleKind): number {
-  const hay = `${opt.provider} ${opt.model} ${opt.label}`.toLowerCase();
-  let score = opt.isDefault ? 4 : 0;
-
-  // Prefer higher-tier / non-free models for reasoning-heavy roles
-  const isFree = /\bfree\b|-free\b/.test(hay);
-  const isContributor = /contributor/.test(hay);
-  const isFlashOrFast = /\bflash\b|\bfast\b|\blightning\b|\blite\b|\bmini\b|\bhaiku\b/.test(hay);
-  const isStrongReasoning =
-    /\bopus\b|\bsonnet\b|\bpro\b|\bmax\b|\bhelium\b|\bhydrogen\b|\bgpt-6\b|\bgpt-5\b|\bglm-5\.4\b|\bkimi-k3\.1-pro\b|\bminimax-m4\b|\bgrok-4\.7\b|\bargon\b|\bswe-1-6-slow\b/.test(
-      hay,
-    );
-  const isCodingSpecialist = /\bdevin\b|\bswe-2\b|\bcodex\b|\bclaude\b|\bcopilot\b|\bantigravity\b/.test(
-    hay,
-  );
-  const isDeepAnalytical =
-    /\bopus\b|\bpro\b|\bmax\b|\bhelium\b|\bdeepseek-v4-pro\b|\bglm-5\.4\b|\bqwen4-max\b|\bswe-1-6-slow\b|\bgrok-4\.7\b/.test(
-      hay,
-    );
-
-  if (isContributor) score -= 6;
-  if (isFree) score -= 4;
-
-  switch (role) {
-    case "proposer":
-      if (isStrongReasoning) score += 12;
-      if (/\bhelium\b|\bopus\b|\bqwen4-max\b|\bdeepseek-v4-pro\b|\bglm-5\.4\b/.test(hay)) score += 6;
-      if (/\bhydrogen\b|\bsonnet\b|\bgpt-6\b|\bkimi-k3\.1-pro\b/.test(hay)) score += 4;
-      if (isFlashOrFast) score -= 4;
-      break;
-    case "critic":
-      if (isDeepAnalytical) score += 12;
-      if (isStrongReasoning) score += 6;
-      if (isFlashOrFast) score -= 5;
-      break;
-    case "executor":
-      if (isCodingSpecialist) score += 10;
-      if (/\bswe-2\b|\bcodex\b|\bsonnet\b/.test(hay)) score += 6;
-      if (/\bflash-medium\b|\bhydrogen\b|\bdeepseek-v4\.1-flash\b|\bhaiku\b|\bminimax-m4\b/.test(hay)) {
-        score += 4;
-      }
-      if (/\bslow\b/.test(hay)) score -= 5;
-      break;
-    case "reviewer":
-      if (isDeepAnalytical) score += 10;
-      if (isCodingSpecialist) score += 5;
-      if (/\bslow\b|\bpro\b|\bmax\b|\bopus\b|\bhelium\b/.test(hay)) score += 4;
-      if (isFlashOrFast) score -= 3;
-      break;
-  }
-
-  return score;
-}
-
-function pickBestOption(
-  options: readonly ProviderOption[],
-  role: AgentRoleKind,
-  avoidProviders: readonly string[],
-): { option: ProviderOption; distinctFromAvoided: boolean } {
-  const avoidSet = new Set(avoidProviders);
-  const scored = options
-    .map((opt) => ({
-      opt,
-      score: scoreModelForRole(opt, role),
-      isDistinct: !avoidSet.has(opt.provider),
-    }))
-    .sort((a, b) => {
-      if (a.isDistinct !== b.isDistinct) return a.isDistinct ? -1 : 1;
-      if (b.score !== a.score) return b.score - a.score;
-      return a.opt.id.localeCompare(b.opt.id);
-    });
-  const best = scored[0]!;
-  return { option: best.opt, distinctFromAvoided: best.isDistinct && avoidSet.size > 0 };
 }
 
 /**
@@ -236,14 +165,8 @@ export async function resolveRoleLaunches(
 
   const resolveOne = (role: AgentRoleKind): ResolvedRoleLaunch => {
     const req = requested[role]?.trim();
-    let chosen: ProviderOption | undefined;
-    if (req && req !== "auto") {
-      chosen =
-        availableOptions.find((o) => o.id === req) ??
-        availableOptions.find((o) => o.provider === req && o.isDefault) ??
-        availableOptions.find((o) => o.provider === req);
-      if (!chosen) options?.onFallback?.(role, req);
-    }
+    let chosen: ProviderOption | undefined = findRequestedOption(availableOptions, req ?? "");
+    if (!chosen && req && req !== "auto") options?.onFallback?.(role, req);
     if (!chosen) {
       const suggestedId = suggestionMap.get(role);
       chosen =
