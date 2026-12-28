@@ -423,7 +423,7 @@ export const AdeRunSchema = z.object({
     .optional(),
   /** A revision pass in progress (plan debate or execution); re-applied if a restart interrupts it. */
   activeRevision: z.object({ kind: z.enum(["plan", "final"]), note: z.string() }).optional(),
-  /** Local commit of the result of the finished job, one entry per ADE worktree. ADE never pushes. */
+  /** Local branch and commit of the result of the finished job, one entry per ADE worktree. ADE never pushes. */
   delivery: z
     .array(
       z.object({
@@ -440,6 +440,10 @@ export const AdeRunSchema = z.object({
         excluded: z.array(z.string()).optional(),
         /** Full commit sha of the delivered worktree (HEAD after delivery, ADE commit or agent's own). */
         commitSha: z.string().optional(),
+        /** Submodules that hold a part of the result, on a branch of their own. */
+        submodules: z.array(z.object({ path: z.string(), branch: z.string().optional(), commit: z.string().optional(), error: z.string().optional() })).optional(),
+        /** Commands for the person to push the result, in this order: submodules first. Empty when no repository has a remote. */
+        push: z.array(z.string()).optional(),
       }),
     )
     .optional(),

@@ -2,7 +2,7 @@ import type { PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
 import { type AdeRun, isExecutionTarget, type ProjectTargetInput, type WorkspaceTargetInput } from "../../shared/contracts";
 import type { AdeRunStore } from "../store";
 import { validateRunInputs } from "./run-config";
-import { makeId, runShortId, sanitizeBranchSlug } from "./run-ids";
+import { jobBranchPrefix, makeId, runShortId, sanitizeBranchSlug } from "./run-ids";
 
 /** Creates the Paseo workspaces a run works in, and archives them afterwards. */
 export class RunWorkspaces {
@@ -41,7 +41,7 @@ export class RunWorkspaces {
       }
 
       const wsTitle = `[ADE] ${derivedTitle.slice(0, 42)}`;
-      const branchName = `ade/${runShortId(runId)}-${sanitizeBranchSlug(pt.projectName)}`;
+      const branchName = `${jobBranchPrefix(runId)}${sanitizeBranchSlug(pt.projectName)}`;
       let ws: PaseoWorkspaceHandle | null = null;
       if (pt.isGit) {
         try {

@@ -16,7 +16,7 @@ const AUTOMATIC_RULES: readonly { label: string; value: string }[] = [
   { label: "Worktree và quyền", value: "luôn dùng worktree riêng; agent tự chủ, tự duyệt quyền trong phạm vi job" },
   { label: "Lệnh phá hủy", value: "luôn chặn; chỉ cho xóa cache, tài liệu thừa và worktree của job đã xong" },
   { label: "Code thừa", value: "contract phải dùng lại code có sẵn và gộp test trùng; mô hình AnTT và file mới trong .artifacts không vào commit" },
-  { label: "Giao kết quả", value: "commit trên nhánh local, tên nhánh ghi trong báo cáo kết quả, không push" },
+  { label: "Giao kết quả", value: "luôn commit ở máy trên nhánh {dự án}/{loại}/{tên việc} và đưa bạn lệnh push; ADE không tự push" },
 ];
 
 export function AutomaticRules({ theme }: { theme: PluginHostProps["theme"] }) {

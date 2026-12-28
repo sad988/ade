@@ -10,6 +10,10 @@ Settings schema: v14.
 
 ### Added
 
+- **A finished job always leaves a branch, a local commit and the push command.** The branch gets the name `{project}/{type}/{task-name}`
+  instead of `ade/<id>-…`, also when an agent left the worktree on no branch. The result, `ade_job_status`, the job view (with a copy
+  button) and the notification give the command; ADE still never pushes. Submodules are covered: code left uncommitted there is
+  committed, commits on no branch get one, and their push command comes first.
 - **ADE no longer freezes the machine.** While memory is short, agent turns and checks wait, and test runners get only the workers
   that fit. A check hit by a kernel out-of-memory kill runs once more. `scripts/install-memory-limit.sh` caps Paseo itself. See [docs/machine-guard.md](docs/machine-guard.md).
 - **ADE opens when Paseo starts, and as a tab in every workspace.** The button "ADE" in the sidebar opens the page with every job; the

@@ -99,6 +99,7 @@ describe("whose worktrees they are", () => {
         run("completed", {}),
         run("completed", { commit: "abc", error: "hook failed" }),
         run("completed", { commit: "abc", excluded: ["secret.env"] }),
+        run("completed", { commit: "abc", submodules: [{ path: "src/api", error: "hook failed" }] }),
       ]),
     ).toEqual([]);
   });

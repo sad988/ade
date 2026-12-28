@@ -99,6 +99,6 @@ export function ownTreesOf(run: Pick<AdeRun, "targets" | "executions" | "created
 /** Worktrees nothing is lost with: the job is completed and all of its work is committed. */
 export function finishedTreesOf(runs: readonly Pick<AdeRun, "status" | "delivery">[]): string[] {
   return runs.flatMap(({ status, delivery }) =>
-    status === "completed" ? (delivery ?? []).filter(({ commit, error, excluded }) => commit && !error && !excluded?.length).map(({ cwd }) => cwd) : [],
+    status === "completed" ? (delivery ?? []).filter(({ commit, error, excluded, submodules }) => commit && !error && !excluded?.length && !submodules?.some((part) => part.error)).map(({ cwd }) => cwd) : [],
   );
 }

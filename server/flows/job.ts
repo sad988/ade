@@ -25,7 +25,7 @@ import { isByProduct, submodulesOf } from "../by-products";
 import type { AnttConfig } from "../formal";
 import type { GatePlace } from "../gates/quality-gates";
 import { markDebate } from "../engine/run-timings";
-import { makeId, runShortId } from "../engine/run-ids";
+import { jobBranchPrefix, makeId } from "../engine/run-ids";
 import { flowPayoffNow } from "../payoff";
 import type { AdeRunStore } from "../store";
 import { type AgentHost, JobAgents } from "./agents";
@@ -431,7 +431,7 @@ export class FlowJob {
 
   private async openPlace(run: AdeRun, target: WorkspaceTargetInput): Promise<Place> {
     const { paseo } = this.host;
-    const branchPrefix = `ade/${runShortId(run.id)}-`;
+    const branchPrefix = jobBranchPrefix(run.id);
     const known = run.executions.find((execution) => execution.targetCwd === target.cwd && execution.isWorktree && execution.executionWorkspaceId);
     if (known?.executionCwd) return { cwd: known.executionCwd, workspace: paseo.workspaces.ref(known.executionWorkspaceId!), own: true };
 

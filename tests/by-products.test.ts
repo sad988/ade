@@ -5,7 +5,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { submodulesOf } from "../server/by-products";
-import { defaultExec, deliverRun, type ExecFn } from "../server/continuous-extras";
+import { defaultExec, type ExecFn } from "../server/continuous-extras";
+import { deliverRun } from "../server/engine/deliver-run";
 import type { AdeRun } from "../shared/contracts";
 
 const run = promisify(execFile);
@@ -27,7 +28,7 @@ beforeEach(async () => {
   api = path.join(repo, "src/api");
   for (const name of ["api", "work"]) {
     await mkdir(path.join(dir, name));
-    await git(path.join(dir, name), "init", "-q", "-b", "ade/job");
+    await git(path.join(dir, name), "init", "-q", "-b", "ade/run_a-job");
     await writeFile(path.join(dir, name, "code.ts"), "1\n");
     await git(path.join(dir, name), "add", "-A");
     await git(path.join(dir, name), "commit", "-qm", "init");
@@ -65,10 +66,14 @@ it("commits the result and moves models and artifacts away, in submodules too", 
   expect(await git(repo, "status", "--porcelain")).toBe("");
 });
 
-it("reports uncommitted code in a submodule and makes no empty commit for it", async () => {
+it("commits code left in a submodule there, then the worktree that points at it", async () => {
   await write("src/api/code.ts", "2\n");
   const entry = await deliver();
-  expect(entry).toMatchObject({ excluded: ["src/api/code.ts"] });
   expect(entry.error).toBeUndefined();
-  expect(await git(repo, "log", "-1", "--format=%s")).toBe("submodule");
+  expect(entry.excluded).toBeUndefined();
+  const commit = await git(api, "rev-parse", "HEAD");
+  expect(entry.submodules).toEqual([{ path: "src/api", branch: "ade/run_a-job", commit: commit.slice(0, 7) }]);
+  expect(await git(api, "show", "--name-only", "--format=", "HEAD")).toBe("code.ts");
+  expect(await git(repo, "rev-parse", "HEAD:src/api")).toBe(commit);
+  expect(await git(repo, "status", "--porcelain")).toBe("");
 });

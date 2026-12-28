@@ -39,8 +39,9 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
 8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng; mỗi lỗi kèm một dòng log làm bằng chứng. Sửa xong thì chạy lại cả lượt.
    Test cuối vẫn chạy đủ, không được thay bằng lượt unit sớm.
-9. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy và báo tên nhánh cùng mã commit. Chưa đạt, hoặc sửa
-   trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy. ADE không push.
+9. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy trên nhánh `{dự án}/{loại}/{tên việc}` rồi báo tên nhánh, mã commit
+   và lệnh push để bạn chép. Chưa đạt, hoặc sửa trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy.
+   ADE không tự push. Xem [continuous-mode.md](continuous-mode.md#delivery-conflicts-digest).
 
 ## Unit test sớm là ngoại lệ
 
@@ -89,7 +90,8 @@ Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết qu�
 - **File phụ không vào commit:** mô hình AnTT (`<formalDir>/flows/`, kể cả mô hình job trước đã commit) và file mới trong `.artifacts/`.
   Khi giao kết quả, ADE chuyển chúng sang `$PASEO_HOME/ade-job-files/<job>/` và ghi đường dẫn trong báo cáo. File `.artifacts` đã
   có trong git vẫn commit như thường. AnTT vẫn chạy và vẫn chặn như trước.
-- **Code còn dở trong submodule** không vào commit được thì báo cáo nêu tên, và worktree đó không được coi là đã xong.
+- **Code còn dở trong submodule** được commit trong chính submodule đó, trên nhánh của nó. Commit bị từ chối (ví dụ do hook) thì
+  báo cáo nêu lý do, và worktree đó không được coi là đã xong.
 - **Cổng deslop** (nếu bật) kiểm từng repo, xem [quality-gates.md](quality-gates.md).
 
 Mã nguồn: `server/by-products.ts`.

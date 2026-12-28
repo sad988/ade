@@ -9,8 +9,6 @@ import {
   changedPathsFromStatusZ,
   commitMessage,
   commitSubject,
-  deliverRun,
-  deliveryCwds,
   type ExecFn,
   findFileConflicts,
   formatConflicts,
@@ -21,6 +19,8 @@ import {
   splitCommitPrefix,
   stagedRemovalsFromStatusZ,
 } from "../server/continuous-extras";
+import { deliverRun, deliveryCwds } from "../server/engine/deliver-run";
+import { jobBranchPrefix } from "../server/engine/run-ids";
 import { AdeDebateEngine, bentRules, isRunGreen } from "../server/debate-engine";
 import { inboxJobFromText } from "../server/jobs/inbox";
 import { BUILT_IN_TEMPLATES, JobTemplateStore } from "../server/jobs/job-templates";
@@ -153,21 +153,21 @@ describe("delivery", () => {
 
   it("commits locally on ade/* branches with a Conventional Commits message, never pushes", async () => {
     const r = run({ createdWorkspaceIds: ["wks_1"], executions: [exec("Add thing", [])] });
-    const commit = fakeExec("ade/abc-repo", true);
+    const commit = fakeExec("ade/run_a-repo", true);
     const [c] = await deliverRun(r, commit.fn);
-    expect(c).toMatchObject({ cwd: "/w/a", branch: "ade/abc-repo", commit: "abc1234", message: "feat: Run A" });
+    expect(c).toMatchObject({ cwd: "/w/a", branch: "repo/feat/run-a", commit: "abc1234", message: "feat: Run A" });
     expect(commit.calls).toContain("git add -A -- a.ts");
     expect(commit.calls.some((x) => x.startsWith("git commit -m feat: Run A"))).toBe(true);
     expect(commit.calls.some((x) => x.includes("push") || x.startsWith("gh "))).toBe(false);
 
     // Clean worktree whose branch has no commits of its own: nothing to commit.
-    const clean = fakeExec("ade/abc-repo", false, 0);
+    const clean = fakeExec("ade/run_a-repo", false, 0);
     const [n] = await deliverRun(r, clean.fn);
     expect(n).toMatchObject({ skipped: "nothing to commit" });
     expect(clean.calls.some((x) => x.startsWith("git commit"))).toBe(false);
 
     // Clean, but an agent already committed on the branch: report that commit, add none.
-    const own = fakeExec("ade/abc-repo", false, 2);
+    const own = fakeExec("ade/run_a-repo", false, 2);
     const [o] = await deliverRun(r, own.fn);
     expect(o).toMatchObject({ commit: "abc1234" });
     expect(o!.skipped).toBeUndefined();
@@ -247,7 +247,7 @@ describe("delivery safety", () => {
       const calls: string[] = [];
       const fn: ExecFn = async (cmd, args) => {
         calls.push(`${cmd} ${args.join(" ")}`);
-        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/x-repo\n", stderr: "" };
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run_a-repo\n", stderr: "" };
         if (args[0] === "status") return { stdout: statusOut, stderr: "" };
         if (args[0] === "rev-parse") return { stdout: "abc1234\n", stderr: "" };
         return { stdout: "", stderr: "" };
@@ -275,7 +275,7 @@ describe("delivery safety", () => {
   it("commits a staged rename and a git rm with real git", async () => {
     const cwd = await tmp();
     const git = (...args: string[]) => execFileP("git", args, { cwd });
-    await git("init", "-q", "-b", "ade/x-repo");
+    await git("init", "-q", "-b", "ade/run_a-repo");
     await git("config", "user.email", "ade-test@example.invalid");
     await git("config", "user.name", "ADE test");
     await mkdir(path.join(cwd, "server"), { recursive: true });
@@ -309,7 +309,7 @@ describe("delivery safety", () => {
     const calls: string[] = [];
     const fn: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run_a-repo\n", stderr: "" };
       if (args[0] === "status") return { stdout: " M src/a.ts\0?? .env\0?? big.bin\0?? .env.example\0", stderr: "" };
       if (args[0] === "rev-parse") return { stdout: "abc1234\n", stderr: "" };
       return { stdout: "", stderr: "" };
@@ -321,7 +321,7 @@ describe("delivery safety", () => {
     expect(calls.some((c) => c === "git add -A")).toBe(false);
 
     const onlySecrets: ExecFn = async (cmd, args) => {
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run_a-repo\n", stderr: "" };
       if (args[0] === "status") return { stdout: "?? .env\0", stderr: "" };
       if (args[0] === "rev-list") return { stdout: "0\n", stderr: "" };
       if (cmd === "git" && args[0] === "commit") throw new Error("must not commit");
@@ -560,29 +560,35 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
 
   it("commits a completed run locally and reports its branch", async () => {
     const calls: string[] = [];
+    let runId = "";
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/xyz-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix(runId)}repo\n`, stderr: "" };
+      if (args[0] === "remote") return { stdout: "origin\n", stderr: "" };
       if (args[0] === "status") return { stdout: " M a\0", stderr: "" };
       if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
       return { stdout: "", stderr: "" };
     };
     const { engine, store, sent, projectRoot } = await setup({}, execFake);
     const { run: r } = await engine.submitJob({ goal: "Ship", projectPath: projectRoot, knowledgePaths: [], source: "ui" });
+    runId = r.id;
     const done = await waitFor(() => {
       const x = store.get(r.id);
       return x?.deliverySettledAt ? x : null;
     }, 6000);
     expect(done.status).toBe("completed");
+    const branch = done.delivery![0]!.branch!;
+    expect(branch).toMatch(/\/feat\/ship$/);
+    const push = `git -C ${done.delivery![0]!.cwd} push -u origin ${branch}`;
     expect(done.delivery).toEqual([
-      expect.objectContaining({ branch: "ade/xyz-repo", commit: "def5678", commitSha: "def5678", message: "feat: Ship" }),
+      expect.objectContaining({ branch, push: [push], commit: "def5678", commitSha: "def5678", message: "feat: Ship" }),
     ]);
     expect(calls.some((c) => c.startsWith("git commit -m feat: Ship"))).toBe(true);
     expect(calls.some((c) => c.includes("push"))).toBe(false);
     expect(done.logs.some((l) => l.message.includes('Local commit "feat: Ship"') && l.message.includes("Not pushed."))).toBe(true);
     const report = done.forum.posts.find((post) => post.summary.startsWith("Kết quả: "));
-    expect(report?.body).toContain("ade/xyz-repo");
-    expect(sent.at(-1)?.body).toContain("ade/xyz-repo");
+    expect(report?.body).toContain(`\`\`\`sh\n${push}\n`);
+    expect(sent.at(-1)?.body).toContain(push);
   });
 
   it("settleDelivery is single-flight and idempotent; non-completed runs never settle", async () => {
@@ -592,7 +598,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
       if (args[0] === "commit") await gate;
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/xyz-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix("run_old")}repo\n`, stderr: "" };
       if (args[0] === "status") return { stdout: " M a\0", stderr: "" };
       if (args[0] === "rev-parse") return { stdout: "def5678\n", stderr: "" };
       return { stdout: "", stderr: "" };
@@ -630,7 +636,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const calls: string[] = [];
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix("run_legacy")}repo\n`, stderr: "" };
       if (args[0] === "status") return { stdout: " M a.ts\0", stderr: "" };
       if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", stderr: "" };
       if (args[0] === "rev-parse") return { stdout: "abc1234ffffffffffffffffffffffffffffffffff\n", stderr: "" };
@@ -665,7 +671,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
 
     const legacy = store.get("run_legacy")!;
     expect(legacy.delivery).toEqual([
-      expect.objectContaining({ cwd: "/w/a", branch: "ade/x-repo", commit: "abc1234", commitSha: "abc1234ffffffffffffffffffffffffffffffffff" }),
+      expect.objectContaining({ cwd: "/w/a", branch: "repo/feat/run-a", commit: "abc1234", commitSha: "abc1234ffffffffffffffffffffffffffffffffff" }),
     ]);
     expect(calls.filter((c) => c.startsWith("git commit"))).toHaveLength(1);
     // The already-delivered run kept its entries and was not committed again.
@@ -679,7 +685,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const calls: string[] = [];
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix("run_dep")}repo\n`, stderr: "" };
       return { stdout: "", stderr: "" };
     };
     const { engine, store } = await setup({}, execFake);
@@ -709,7 +715,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const calls: string[] = [];
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix("run_dep")}repo\n`, stderr: "" };
       if (args[0] === "merge" && args[1] !== "--abort") throw new Error("merge conflict in src/a.ts");
       return { stdout: "", stderr: "" };
     };
@@ -751,7 +757,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const calls: string[] = [];
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix("run_dep")}repo\n`, stderr: "" };
       return { stdout: "", stderr: "" };
     };
     const { engine, store } = await setup({}, execFake);
@@ -822,7 +828,7 @@ describe("engine: templates, conflicts, delivery, digest, external", () => {
     const calls: string[] = [];
     const execFake: ExecFn = async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ade/run-x-repo\n", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${jobBranchPrefix("run_dep")}repo\n`, stderr: "" };
       return { stdout: "", stderr: "" };
     };
     const { engine, store } = await setup({}, execFake);

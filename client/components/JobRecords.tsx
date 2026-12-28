@@ -1,5 +1,5 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { AgentChat, Icon, Markdown } from "@getpaseo/plugin/client/ui";
+import { AgentChat, copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
@@ -567,10 +567,13 @@ export function JobLog({ run, theme, hostId, compact, navigation }: { run: AdeRu
 /** Where the result of a finished job is, and what was left out of it. */
 export function JobResult({ run, theme }: { run: AdeRun; theme: Theme }) {
   const { sm, base } = fontSizes(theme);
+  const toast = useToast();
   if (!run.delivery?.length) return null;
+  const push = run.delivery.flatMap((entry) => entry.push ?? []).join(" && ");
+  const copyPush = () => void copyText(push).then(() => toast.show("Đã sao chép lệnh push"), () => toast.show("Không sao chép được, hãy chọn và chép tay"));
   return (
     <View style={{ gap: spacing.md, paddingHorizontal: spacing.md }}>
-      {run.delivery.map(({ cwd, branch, commit, message, error, skipped, excluded, kept }) => (
+      {run.delivery.map(({ cwd, branch, commit, message, error, skipped, excluded, kept, submodules }) => (
         <View key={cwd} style={{ gap: 3 }}>
           {commit ? (
             <>
@@ -586,6 +589,11 @@ export function JobResult({ run, theme }: { run: AdeRun; theme: Theme }) {
               {error ? `Không commit được vào ${branch ?? cwd}: ${error}` : `Không commit: ${skipped ?? "không có thay đổi"}`}
             </Text>
           )}
+          {submodules?.map((part) => (
+            <Text key={part.path} selectable style={{ color: part.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: base }}>
+              {part.path}: {part.error ? `không commit được: ${part.error}` : `${part.branch} · ${part.commit}`}
+            </Text>
+          ))}
           {excluded?.length ? (
             <Text style={{ color: theme.colors.statusWarning, fontSize: sm }}>
               Không commit {excluded.length} file nhạy cảm, quá lớn hoặc còn dở: {excluded.slice(0, 5).join(", ")}
@@ -594,6 +602,14 @@ export function JobResult({ run, theme }: { run: AdeRun; theme: Theme }) {
           {kept ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>{keptText(kept)}</Text> : null}
         </View>
       ))}
+      {push ? (
+        <View style={{ gap: spacing.sm, alignItems: "flex-start" }}>
+          <Text selectable style={{ color: theme.colors.foreground, fontSize: sm, fontFamily: "monospace" }}>
+            {push}
+          </Text>
+          <ActionButton label="Sao chép lệnh push" icon="Copy" onPress={copyPush} theme={theme} compact />
+        </View>
+      ) : null}
     </View>
   );
 }

@@ -3,6 +3,7 @@ import { GENERAL_THREAD_ID } from "../../shared/forum";
 import type { ExecFn } from "../continuous-extras";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "../store";
 import type { RunDelivery } from "./run-delivery";
+import { jobBranchPrefix } from "./run-ids";
 
 /** How often a dependency-parked run re-checks its predecessors (also drives settle retries). */
 const DEPENDENCY_RECHECK_MS = 30_000;
@@ -265,7 +266,7 @@ export class RunDependencies {
   /**
    * Ordered linked jobs: this run's workspaces branched off the project root, so merge every
    * settled predecessor's delivered commit (delivery[].commitSha, per project) into each git
-   * target — but only into ADE-created worktrees (ade/* branches). A directory fallback or a
+   * target — but only into the worktrees ADE made for this run. A directory fallback or a
    * user-picked workspace sits on the user's own branch: merging there would rewrite their
    * checkout, so it is skipped with a warning instead. Every skipped merge (failed merge,
    * missing commitSha, unmapped project, non-ADE target) is logged and posted to the forum;
@@ -334,7 +335,7 @@ export class RunDependencies {
       if (!isExecutionTarget(t) || !t.isGit) continue;
       if (signal.aborted) return;
       const branch = await this.currentGitBranch(t.cwd);
-      if (branch?.startsWith("ade/")) {
+      if (branch?.startsWith(jobBranchPrefix(runId))) {
         const list = cwdsByProject.get(t.projectName) ?? [];
         list.push(t.cwd);
         cwdsByProject.set(t.projectName, list);
