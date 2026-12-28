@@ -237,7 +237,7 @@ describe("docs/job-flows.md: shared model note and model figures (REQ-4, REQ-5)"
     const doc = await readDoc("docs/job-flows.md");
     const figures = flat(section(doc, "Báo trùng model và số liệu"));
     expect(figures).toContain("nhà cung cấp hoặc cùng model");
-    expect(figures).toContain("chỉ báo, không chặn, không tự đổi model");
+    expect(figures).toContain("không đổi model chọn tay");
     expect(figures).toContain("hết quota");
   });
 
@@ -322,5 +322,151 @@ describe("OVERVIEW.md and CHANGELOG.md", () => {
     expect(changelog).toContain("evidence");
     expect(changelog).toContain("early unit tests");
     expect(changelog).toContain("approved exception");
+  });
+});
+
+describe("docs/job-flows.md: an automatic role avoids the other role's real provider (REQ-1)", () => {
+  it("lets an automatic role avoid the provider the other role really runs, in both directions, and keeps hand-picked models", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    for (const text of [
+      "tự động tránh nhà cung cấp của vai kia",
+      "nhà cung cấp thật của model vai kia",
+      "tránh nhà cung cấp của proposer như trước",
+      "chọn tay được giữ nguyên",
+      "giữ đúng hai lựa chọn",
+      "kể cả khi trùng nhà cung cấp hoặc model",
+      "không đổi model chọn tay",
+    ]) {
+      expect(figures, text).toContain(text);
+    }
+  });
+
+  it("keeps a single usable provider running without blocking, and reports a fallback once", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    for (const text of ["chỉ còn một nhà cung cấp", "vẫn nhận model tốt nhất của nhà đó", "không chặn job", "báo một lần", "hết quota"]) {
+      expect(figures, text).toContain(text);
+    }
+  });
+
+  it("derives Tự động on the settings screen by the same rule as the run, and leaves Executor and Reviewer alone", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    expect(figures).toContain("màn cài đặt tính cùng quy tắc");
+    expect(figures).toContain("cùng quy tắc với lúc chạy");
+    expect(figures).toContain("không đổi cách chọn");
+    expect(figures).toContain("`payoff`");
+  });
+
+  it("no longer says the settings only report a shared pair", async () => {
+    expect(flat(await readDoc("docs/job-flows.md"))).not.toContain("chỉ báo, không chặn, không tự đổi model");
+  });
+});
+
+describe("docs/job-flows.md: one button moves the Critic in the form (REQ-2)", () => {
+  it("offers one button that only changes the form, must be saved, and is hidden with no other provider", async () => {
+    const button = bulletWith(await readDoc("docs/job-flows.md"), "**Nút đổi Phản biện:**");
+    for (const text of [
+      "`đổi phản biện sang <id>`",
+      "chỉ đổi lựa chọn trong form",
+      "bạn vẫn phải bấm lưu",
+      "không có nhà cung cấp khác thì không hiện nút",
+      "điện thoại",
+      "không có hộp thoại hay cài đặt mới",
+    ]) {
+      expect(button, text).toContain(text);
+    }
+  });
+
+  it("shows no note and no button once the two roles already differ", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    expect(figures).toContain("hai vai đã khác nhau thì không có dòng báo");
+  });
+});
+
+describe("docs/job-flows.md: same and different providers are compared (REQ-3)", () => {
+  it("compares the two groups by difficulty with the four figures", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    for (const text of [
+      "cùng hay khác nhà cung cấp",
+      "\"cùng nhà cung cấp\"",
+      "\"khác nhà cung cấp\"",
+      "tách theo độ khó",
+      "số luồng đã đo",
+      "số lần trả về trung bình mỗi luồng",
+      "số test yếu trung bình mỗi luồng",
+      "điểm trung bình",
+    ]) {
+      expect(figures, text).toContain(text);
+    }
+  });
+
+  it("leaves out a flow with a missing model and puts a flow with any shared pair in the same group", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    for (const text of [
+      "thiếu model của một trong hai vai không vào nhóm nào",
+      "bất kỳ cặp proposer/critic đã trả lời nào trùng nhà cung cấp",
+      "chỉ khi mọi cặp đều khác",
+      "ade không lưu ai ghép với ai",
+      "mọi model đã ghi của vai đó đều được xét",
+    ]) {
+      expect(figures, text).toContain(text);
+    }
+  });
+
+  it("is for viewing only and marks a group below MIN_MODEL_FLOWS as not enough data", async () => {
+    const figures = flat(section(await readDoc("docs/job-flows.md"), "Báo trùng model và số liệu"));
+    for (const text of ["cũng chỉ để xem", "không vào điểm", "không dùng để tự chọn model", "không đưa vào prompt", "`min_model_flows`", "chưa đủ dữ liệu"]) {
+      expect(figures, text).toContain(text);
+    }
+    expect(MIN_MODEL_FLOWS).toBeGreaterThan(0);
+  });
+});
+
+describe("docs/game-theory.md: (d) and (e) follow the provider rules (REQ-4)", () => {
+  it("keeps the title, the opening sentence, (a) to (c), H1 to H6 and the PAYOFF claim", async () => {
+    const doc = await readDoc("docs/game-theory.md");
+    expect(doc).toContain("# Đánh giá cơ chế điểm và phạt bẻ luật bằng lý thuyết trò chơi");
+    expect(doc).toContain("Tài liệu này đánh giá một câu hỏi: cơ chế điểm hiện tại có khuyến khích đúng hành vi không?");
+    for (const item of ["**(a) ADE chạy test của bug trên code cũ.**", "**(b) ADE tự kiểm `reuse`.**", "**(c) Phản biện chặn phải có ca cụ thể.**"]) {
+      expect(doc, item).toContain(item);
+    }
+    for (const hypothesis of ["H1", "H2", "H3", "H4", "H5", "H6"]) {
+      expect(doc, hypothesis).toMatch(new RegExp(`^### ${hypothesis}:`, "m"));
+    }
+    expect(flat(doc)).toContain(flat("cả năm không đổi `PAYOFF`"));
+  });
+
+  it("states (d) as the provider rule: automatic roles avoid the real provider, hand-picked ones stay, and the button only changes the form", async () => {
+    const item = bulletWith(await readDoc("docs/game-theory.md"), "**(d) Hai bên khác nhà cung cấp.**");
+    for (const text of ["nhà cung cấp thật", "giữ nguyên", "đổi phản biện sang model khác nhà cung cấp", "chỉ đổi trong form", "không chặn việc chạy"]) {
+      expect(item, text).toContain(text);
+    }
+  });
+
+  it("states (e) as viewing only and adds the same-versus-different comparison", async () => {
+    const item = bulletWith(await readDoc("docs/game-theory.md"), "**(e) Số liệu model và số dòng chỉ để xem.**");
+    for (const text of ["chỉ để xem", "cùng và khác nhà cung cấp", "không vào điểm", "chưa đủ dữ liệu"]) {
+      expect(item, text).toContain(text);
+    }
+  });
+});
+
+describe("CHANGELOG.md Unreleased: three English entries for the provider rules (REQ-5)", () => {
+  it("adds one entry per REQ under Added, in English, and keeps the older entries", async () => {
+    const changelog = await readDoc("CHANGELOG.md");
+    const start = changelog.indexOf("## [Unreleased]");
+    const unreleased = changelog.slice(start, changelog.indexOf("\n## [", start + 1));
+    const added = unreleased.slice(unreleased.indexOf("### Added"), unreleased.indexOf("\n### ", unreleased.indexOf("### Added") + 1));
+    expect(added).toContain("A shared provider or model is shown once");
+    const markers = [
+      "Automatic roles avoid the other role's provider",
+      "One click moves the Critic to another provider",
+      "Model statistics compare same and different providers",
+    ];
+    const vietnamese = /[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]/i;
+    for (const marker of markers) {
+      const entry = added.split("\n- ").find((item) => item.includes(marker));
+      expect(entry, marker).toBeDefined();
+      expect(entry, marker).not.toMatch(vietnamese);
+    }
   });
 });

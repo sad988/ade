@@ -118,15 +118,35 @@ Trước khi khoá contract, ADE kiểm hai việc. Kiểm `reuse` không dùng 
 
 ## Báo trùng model và số liệu
 
+- **Tự động tránh nhà cung cấp của vai kia:** Proposer và Critic mỗi vai chọn tay hoặc để tự động. Khi chỉ một vai chọn tay,
+  vai tự động nhận model điểm cao nhất thuộc nhà cung cấp khác với nhà cung cấp thật của model vai kia. Khi cả hai tự động,
+  Proposer chọn trước, Critic tránh nhà cung cấp của Proposer như trước.
+- **Chọn tay được giữ nguyên:** khi cả hai chọn tay và dùng được, ADE giữ đúng hai lựa chọn, kể cả khi trùng nhà cung cấp hoặc model.
+  ADE không đổi model chọn tay.
+- **Model chọn tay không dùng được:** không có trên máy, hoặc hết quota, thì ADE báo một lần và coi vai đó là tự động.
+  Model hết quota bị bỏ khỏi danh sách trước khi chọn.
+- **Chỉ còn một nhà cung cấp:** khi chỉ một nhà cung cấp dùng được, hoặc các nhà khác đều hết quota, vai tự động vẫn nhận model
+  tốt nhất của nhà đó, kể cả khi trùng với vai kia. Không chặn job.
+- **Executor và Reviewer** không đổi cách chọn. `scoreModelForRole` và `PAYOFF` không đổi.
+- **Màn cài đặt tính cùng quy tắc:** dòng báo trùng suy ra "Tự động" theo cùng quy tắc với lúc chạy, nên luôn nói đúng model job sẽ dùng.
 - **Báo trùng:** khi Proposer và Critic dùng chung nhà cung cấp hoặc cùng model, màn cài đặt của dự án và báo cáo kết quả có một dòng báo.
-  Chỉ báo, không chặn, không tự đổi model. Việc chọn dự án nào dùng hai nhà cung cấp là của bạn.
+  Hai vai đã khác nhau thì không có dòng báo. Việc chọn dự án nào dùng hai nhà cung cấp là của bạn.
+- **Nút đổi Phản biện:** khi có dòng báo và còn model điểm cao nhất thuộc nhà cung cấp khác với Proposer thật, cạnh dòng báo có nút
+  `Đổi Phản biện sang <id>`, ví dụ "Đổi Phản biện sang opencode/glm-5.4". Nút chỉ đổi lựa chọn trong form; bạn vẫn phải bấm lưu.
+  Không có nhà cung cấp khác thì không hiện nút. Nút dùng được trên điện thoại như các nút khác, không có hộp thoại hay cài đặt mới.
 - **Model thật đã dùng:** mỗi luồng lưu cặp nhà cung cấp/model đã trả lời cho từng vai, kể cả khi bị đổi vì hết quota.
 - **Số liệu khi job kết thúc:** ADE ghi theo từng luồng: model của từng vai, độ khó, điểm, số lần trả về, số test yếu,
   số cờ bẻ luật, số dòng thay đổi của code và của test (tách riêng). Job cũ không có số liệu vẫn đọc được như thường.
 - **Xem ở đâu:** màn cài đặt ADE có mục chỉ xem "Số liệu theo model", gộp theo vai, model và độ khó, luôn ghi số luồng đã đo.
   Nhóm có ít hơn `MIN_MODEL_FLOWS` luồng thì ghi thêm "chưa đủ dữ liệu".
+- **Cùng hay khác nhà cung cấp:** mục "Số liệu theo model" có phần "Đề xuất và Phản biện: cùng hay khác nhà cung cấp", gồm hai nhóm
+  "Cùng nhà cung cấp" và "Khác nhà cung cấp", tách theo độ khó. Mỗi nhóm ghi số luồng đã đo, số lần trả về trung bình mỗi luồng,
+  số test yếu trung bình mỗi luồng và điểm trung bình. Luồng thiếu model của một trong hai vai không vào nhóm nào.
+  Luồng có bất kỳ cặp Proposer/Critic đã trả lời nào trùng nhà cung cấp thì vào "Cùng nhà cung cấp"; chỉ khi mọi cặp đều khác
+  thì vào "Khác nhà cung cấp". Lý do: ADE không lưu ai ghép với ai, nên chỉ nhóm "khác" mới chắc chắn. Vai đổi nhà cung cấp
+  giữa chừng vì hết quota thì mọi model đã ghi của vai đó đều được xét.
 - **Không dùng để chấm:** độ gọn của diff không vào điểm, không dùng để tự chọn model, không sửa `scoreModelForRole`,
-  không đưa vào prompt của agent.
+  không đưa vào prompt của agent. Phần "cùng hay khác nhà cung cấp" cũng chỉ để xem.
 
 ## Tránh code thừa
 

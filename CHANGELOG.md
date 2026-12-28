@@ -80,6 +80,14 @@ Settings schema: v14.
   other flow relocks, by its rules and surface only: a changed contract proves the Critic right, an unchanged one proves
   it wrong (`reopenHits`/`reopenMisses`). Both show up next to the flow's facts and in the gate summary, so praise
   without effect and claims without substance are visible instead of free.
+- **Automatic roles avoid the other role's provider.** When one of the Proposer and the Critic is hand-picked, the automatic one takes
+  the best model from another provider than the model that really runs for the other role. Two hand-picked models are kept even when
+  they share a provider; with one usable provider, the flow still runs and is not blocked.
+- **One click moves the Critic to another provider.** When the two roles share a provider or model, the project settings offer a button
+  that switches the Critic to the best model of another provider. It only changes the form; save as usual. No button when no other provider exists.
+- **Model statistics compare same and different providers.** The viewing-only "Model statistics" section groups the Proposer/Critic pairs
+  by difficulty into same-provider and different-provider flows: measured flows, returns, weak tests and average score. A group with
+  too few flows is marked as not enough data.
 
 ### Changed
 
