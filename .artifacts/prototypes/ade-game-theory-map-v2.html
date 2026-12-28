@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lý thuyết trò chơi trong ADE (v2)</title>
+<style>
+  :root{
+    --bg:#f4f6f9; --card:#fff; --fg:#172033; --mut:#5a6478; --line:#d8dee8; --core:#1b2f4e;
+    --c1:#0b6fb0; --c2:#0c8371; --c3:#c94f00; --c4:#6a2b9c; --c5:#a3245c;
+    --ok:#1f7a45; --wait:#8a5a00; --todo:#b3261e;
+    font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg)}
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+  :focus-visible{outline:3px solid #2f7de1;outline-offset:2px}
+  h1,h2,h3,p,ul,ol{margin:0;padding:0}
+  .bar{display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;justify-content:space-between;padding:14px 24px;background:var(--card);border-bottom:1px solid var(--line)}
+  .set{display:flex;flex-wrap:wrap;gap:6px}
+  .set button{padding:7px 13px;border-radius:8px;border:1px solid var(--line);background:var(--card)}
+  .set button[aria-pressed=true]{background:var(--core);border-color:var(--core);color:#fff}
+  [hidden]{display:none!important}
+
+  .map{position:relative;max-width:1400px;margin:0 auto;padding:28px 24px;display:grid;grid-template-columns:minmax(0,1fr) 250px minmax(0,1fr);column-gap:56px;align-items:center}
+  .map svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  .side{display:grid;gap:34px}
+  .branch{display:grid;grid-template-columns:minmax(0,1fr) 158px;column-gap:44px;align-items:center}
+  .right .branch{grid-template-columns:158px minmax(0,1fr)}
+  .right .hub{order:-1}
+  .hub{background:var(--c);color:#fff;border-radius:12px;padding:14px;font-weight:700;position:relative;text-align:center}
+  .leaves{display:grid;gap:9px}
+  .leaf{position:relative;width:100%;background:var(--card);border:1.5px solid var(--c);border-radius:10px;padding:8px 12px;transition:opacity .15s}
+  .leaf:hover{background:#fbfcfe}
+  .leaf[aria-pressed=true]{box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 28%,transparent)}
+  .leaf.dim{opacity:.22}
+  .leaf b{display:block;font-weight:600}
+  .st{font-size:13px;font-weight:600}
+  .st.ok{color:var(--ok)} .st.wait{color:var(--wait)} .st.todo{color:var(--todo)}
+  .core{background:var(--core);color:#fff;border-radius:16px;padding:26px 18px;text-align:center;position:relative}
+  .core h1{font-size:21px;line-height:1.3}
+  .core p{margin-top:10px;font-size:14px;color:#cfdaea}
+
+  .detail{position:sticky;bottom:0;background:var(--card);border-top:3px solid var(--c,var(--core));box-shadow:0 -6px 20px rgba(23,32,51,.09)}
+  .detail>div{max-width:1400px;margin:0 auto;padding:14px 24px 18px;display:grid;grid-template-columns:240px 1fr 1fr;gap:8px 32px;min-height:124px}
+  .detail h2{font-size:17px}
+  .detail h3{font-size:13px;color:var(--mut);font-weight:600;margin-bottom:2px}
+  code{font:13px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+
+  .road{max-width:860px;margin:0 auto;padding:28px 24px 60px}
+  .road>h1{font-size:24px} .road>p{color:var(--mut);margin:6px 0 22px;max-width:68ch}
+  .road ol{list-style:none;display:grid;gap:12px}
+  .step{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;display:grid;grid-template-columns:30px 1fr;gap:4px 12px}
+  .step .n{font-size:20px;font-weight:700;color:var(--mut)}
+  .step h2{font-size:17px}
+  .step p{max-width:68ch} .step .why{color:var(--mut);margin-top:6px}
+
+  @media (max-width:1080px){
+    .map{grid-template-columns:minmax(0,1fr);gap:24px;padding:20px 16px} .map svg{display:none}
+    .core{order:-1} .side{display:contents} .branch{order:var(--n)}
+    .branch,.right .branch{grid-template-columns:minmax(0,1fr);gap:9px} .hub{order:-1;text-align:left}
+    .detail>div{grid-template-columns:minmax(0,1fr);max-height:46vh;overflow:auto;padding:12px 16px} .bar{padding:12px 16px}
+  }
+  @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header class="bar">
+  <nav class="set" aria-label="Màn hình">
+    <button data-go="map" aria-pressed="true" data-part="Mở sơ đồ">Sơ đồ</button>
+    <button data-go="road" aria-pressed="false" data-part="Mở lộ trình">Làm gì tiếp</button>
+  </nav>
+  <div class="set" id="filters" aria-label="Lọc theo trạng thái"></div>
+</header>
+
+<main id="map" data-screen="Sơ đồ">
+  <div class="map" id="canvas">
+    <svg aria-hidden="true"></svg>
+    <div class="side" id="left"></div>
+    <div class="core" data-part="Chủ đề trung tâm"><h1>Lý thuyết trò chơi trong ADE</h1><p>Agent là người chơi, test là trọng tài, bạn đặt luật.</p></div>
+    <div class="side right" id="right"></div>
+  </div>
+  <section class="detail" id="detail" data-part="Chi tiết ý" aria-live="polite"></section>
+</main>
+
+<main id="road" class="road" data-screen="Lộ trình" hidden>
+  <h1>Làm gì tiếp</h1>
+  <p>Xếp theo thứ tự nên làm. Luật phải khó lách trước, rồi điểm mới đáng tin để dùng vào việc khác.</p>
+  <ol id="steps"></ol>
+</main>
+
+<script>
+const ST={ok:["✓","Đã có"],wait:["◷","Xong, chờ gộp"],todo:["+","Chưa có"]};
+// n: tên, s: trạng thái, now: ADE đang làm gì, gap: còn thiếu, code: nơi xem
+const B=[
+ {side:"left",c:"--c1",t:"1. Người chơi & Luật chơi",l:[
+  {n:"Agent Kiến trúc chốt API",s:"ok",now:"Proposer viết contract cho từng luồng: đầu vào, đầu ra, lỗi, quy tắc, file. Khoá xong mới được code.",gap:"Không thiếu gì ở mức này.",code:"server/flows/debate.ts"},
+  {n:"Agent Viết code đúng phạm vi",s:"ok",now:"Mỗi luồng khoá file của mình. File nằm ngoài mọi contract bị ghi lại và trừ 30 điểm.",gap:"Khi nhiều coder cùng làm, file lạ có thể bị quy nhầm luồng. Nhánh rif0q đã sửa, chờ gộp.",code:"server/flows/job.ts#recordChanges"},
+  {n:"Agent Phản biện soi cả test",s:"wait",now:"Trên main, Critic mới chỉ soi contract.",gap:"Nhánh 4j19t thêm bước Critic đọc test sau khi xanh: test có đỏ không nếu code sai? Yếu thì phải sửa trước khi commit.",code:"4j19t: server/flows/workspace/test-review.ts"},
+  {n:"Trọng tài cứng",s:"ok",now:"ADE tự chạy build, test và cổng chất lượng. Agent không được tự chạy rồi tự báo đạt.",gap:"Không thiếu gì ở mức này.",code:"server/flows/checks.ts"},
+  {n:"Bạn: người đặt luật",s:"ok",now:"Chỉ bị hỏi khi có câu nghiệp vụ, khi luồng bế tắc, hoặc khi test xanh nhưng có luồng bẻ luật.",gap:"Không thiếu gì ở mức này.",code:"server/debate-engine.ts#bentRules"}]},
+ {side:"left",c:"--c3",t:"3. Cân bằng Nash",l:[
+  {n:"Tránh bẫy code ẩu & duyệt dễ",s:"ok",now:"Critic đồng ý mà không nêu quy tắc, test hay file nào thì bị hỏi lại. Lần hai vẫn vậy thì bị ghi lại.",gap:"Chỉ kiểm tra có nêu tên hay không, chưa kiểm tra điều nêu ra là đúng.",code:"server/flows/replies.ts#vacuousAgreement"},
+  {n:"Test phải đỏ trên code cũ",s:"todo",now:"ADE chưa chạy test của bug trên code trước khi sửa. Việc này đang dựa vào lời Critic.",gap:"ADE tự chạy test mới trên code cũ. Test vẫn xanh nghĩa là nó không bắt được lỗi, luồng chưa được đạt.",code:"docs/job-flows.md, mục Bug vừa sửa tự thành testcase"},
+  {n:"Tách quyền sửa code và sửa test",s:"wait",now:"Một coder viết cả code lẫn test. Test cũ mất assertion thì bị trừ 30 điểm.",gap:"Nhánh 4j19t: lượt sửa test yếu chỉ được đụng file test. Nhánh rif0q: bắt thêm kiểu bỏ qua test (skip). Coder vẫn tự viết test của mình.",code:"server/flows/workspace/files.ts#weakeningLoss"},
+  {n:"Bắt buộc log chạy thật",s:"wait",now:"Log test do ADE ghi, không lấy lời agent.",gap:"Nhánh 4j19t: muốn trả lỗi về một luồng thì phải chép đúng một dòng trong log.",code:"4j19t: server/flows/checks.ts"},
+  {n:"Giới hạn vòng tranh luận",s:"ok",now:"2 vòng cho luồng thường, 4 cho khó, 6 cho rất khó. Hết vòng thì hỏi bạn.",gap:"Sơ đồ gốc ghi 2–3 vòng. ADE cho luồng khó nhiều hơn.",code:"shared/flows.ts#DEBATE_ROUNDS"},
+  {n:"Hai bên khác nhà cung cấp",s:"todo",now:"Mỗi dự án tự chọn model. TCI_CLM, ade và ai-infra đang dùng cùng một model cho Proposer và Critic.",gap:"Cùng model dễ có chung điểm mù. TCI_PE và TCI_Rattle đã dùng hai nhà cung cấp khác nhau.",code:"Cài đặt model theo dự án"}]},
+ {side:"right",c:"--c2",t:"2. Chiến lược & Payoff",l:[
+  {n:"Thưởng: pass test, có test giữ bug",s:"ok",now:"Test contract đạt +40, test cuối đạt +20, mỗi bug có test giữ lại +2. ADE tự tính, không nhờ LLM chấm.",gap:"Chưa job nào trong 7 job đã lưu có điểm, vì bản ADE đang chạy được nạp trước khi có tính năng này.",code:"server/payoff.ts"},
+  {n:"Thưởng diff gọn",s:"todo",now:"Contract yêu cầu thay đổi nhỏ nhất, nhưng không có điểm cho việc này.",gap:"Ghi số dòng thay đổi trước, chưa tính điểm. Thưởng sớm dễ khiến agent cắt bớt cả test.",code:"server/payoff.ts#PAYOFF"},
+  {n:"Phạt: sửa test ép xanh",s:"ok",now:"Trừ 30 điểm mỗi test bị làm yếu, và job không được tự duyệt dù mọi test xanh.",gap:"Đổi assertion chặt thành lỏng trên cùng số dòng vẫn chưa bị bắt.",code:"server/flows/workspace/files.ts#weakeningLoss"},
+  {n:"Phạt: bịa API",s:"todo",now:"Contract nêu code có sẵn dạng file#tên trong reuse, nhưng ADE không kiểm tra tên đó có thật.",gap:"ADE tìm file và tên trong code trước khi khoá contract. Không có thì trả lại ngay, chưa tốn lượt code nào.",code:"shared/flows.ts#FlowContractSchema"},
+  {n:"Phản biện bằng lỗi tái hiện thật",s:"todo",now:"ADE đếm phản biện nào thật sự làm contract đổi, nhưng không đòi ví dụ lỗi.",gap:"Mỗi phản biện chặn phải kèm một ca cụ thể: đầu vào, kết quả sai. Ca đó thành test của contract.",code:"server/flows/prompts.ts#reviewPrompt"},
+  {n:"Báo luật điểm cho từng vai",s:"wait",now:"Trên main, agent không biết mình được chấm thế nào.",gap:"Nhánh rif0q ghi luật điểm vào prompt của Proposer, Critic và Coder.",code:"rif0q: server/flows/prompts.ts#scoreSection"}]},
+ {side:"right",c:"--c4",t:"4. Phân loại trò chơi",l:[
+  {n:"Tổng khác không (cùng thắng)",s:"ok",now:"Điểm gắn với luồng, không gắn với một agent. Luồng đạt thì mọi vai cùng được lợi.",gap:"Không thiếu gì ở mức này.",code:"server/payoff.ts#boardPayoff"},
+  {n:"Cạnh tranh có kiểm soát",s:"ok",now:"Proposer và Critic đối đầu trong số vòng giới hạn, trên cùng một contract.",gap:"Chưa cho hai coder thi nhau. Tốn gấp đôi lượt code nên chưa đề xuất.",code:"server/flows/debate.ts"},
+  {n:"Thông tin gần hoàn hảo",s:"ok",now:"Mọi luồng đọc chung spec, contract đã khoá và chỉ đạo của bạn.",gap:"Không thiếu gì ở mức này.",code:"server/flows/prompts.ts#flowContext"}]},
+ {side:"right",c:"--c5",t:"5. Trò chơi lặp lại",l:[
+  {n:"Uy tín model theo từng vai",s:"todo",now:"ADE xếp hạng model theo tên, không theo kết quả đã làm.",gap:"Lưu điểm theo model, vai và độ khó, chỉ để xem. Đủ dữ liệu rồi mới dùng để gợi ý model.",code:"server/provider-selector.ts#scoreModelForRole"},
+  {n:"Bug cũ thành test vĩnh viễn",s:"ok",now:"Bug đã sửa có test giữ lại. Các job sau chạy test đó ở lượt cuối.",gap:"Không thiếu gì ở mức này.",code:"server/flows/judge.ts"}]}
+];
+const STEPS=[
+ ["wait","Gộp ba nhánh đã xong","rif0q (vá lỗ hổng điểm), 4j19t (soi test, quy lỗi có bằng chứng, unit sớm) và dhvia (tài liệu đánh giá), rồi nạp lại ADE.","Đã gộp thử: một xung đột đơn giản, và hai test hỏng cần chỉnh nhỏ. Chưa gộp thì mọi bước sau đều sửa chồng lên code cũ."],
+ ["todo","Test phải đỏ trên code cũ","ADE chạy test của bug trên code trước khi sửa. Vẫn xanh thì luồng chưa đạt.","Đây là luật khó lách nhất còn thiếu, và do máy kiểm nên không cần tin lời agent nào."],
+ ["todo","Chặn API bịa trước khi khoá contract","ADE kiểm tra từng mục file#tên trong reuse có thật trong code.","Rẻ, không cần thêm lượt agent, và chặn lỗi trước khi viết code."],
+ ["todo","Phản biện kèm ca lỗi cụ thể","Phản biện chặn phải nêu đầu vào và kết quả sai; ca đó thành test.","Giảm tranh cãi chung chung. Nên làm sau bước 2 vì dùng lại cách kiểm test đỏ."],
+ ["todo","Proposer và Critic khác nhà cung cấp","Đổi cài đặt ở một dự án trước, so số lần trả về với các dự án khác.","Chỉ là cấu hình, không phải viết code. Bạn cần chọn dự án thử."],
+ ["todo","Uy tín model và diff gọn","Chỉ ghi số liệu để xem, chưa thưởng phạt và chưa tự chọn model.","Hiện chưa có job nào có điểm, nên chưa đủ dữ liệu để quyết định."]
+];
+const $=s=>document.querySelector(s),el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
+const badge=s=>`<span class="st ${s}">${ST[s][0]} ${ST[s][1]}</span>`;
+let filter="all";const leaves=[];
+for(const b of B){
+  const box=el("div","branch");box.style.setProperty("--c",`var(${b.c})`);
+  const ls=el("div","leaves"),hub=el("div","hub",b.t);hub.dataset.part=b.t;
+  for(const x of b.l){const n=el("button","leaf",`<b>${x.n}</b>${badge(x.s)}`);n.dataset.part=x.n;n.onclick=()=>pick(x,b,n);ls.append(n);leaves.push({x,n,b,hub})}
+  box.style.setProperty("--n",parseInt(b.t));box.append(ls,hub);$("#"+b.side).append(box);
+}
+function pick(x,b,n){
+  leaves.forEach(l=>l.n.setAttribute("aria-pressed",l.n===n));
+  const d=$("#detail");d.style.setProperty("--c",`var(${b.c})`);
+  d.innerHTML=`<div><div><h2>${x.n}</h2>${badge(x.s)}</div><div><h3>ADE trên main</h3><p>${x.now}</p></div><div><h3>Còn thiếu hoặc sắp có</h3><p>${x.gap}</p><p><code>${x.code}</code></p></div></div>`;
+}
+const count=s=>leaves.filter(l=>l.x.s===s).length;
+for(const [k,t] of [["all",`Tất cả ${leaves.length}`],...Object.keys(ST).map(s=>[s,`${ST[s][0]} ${ST[s][1]} ${count(s)}`])]){
+  const f=el("button","",t);f.dataset.part="Lọc: "+t;f.setAttribute("aria-pressed",k==="all");
+  f.onclick=()=>{filter=k;[...$("#filters").children].forEach(c=>c.setAttribute("aria-pressed",c===f));leaves.forEach(l=>l.n.classList.toggle("dim",k!=="all"&&l.x.s!==k))};
+  $("#filters").append(f);
+}
+STEPS.forEach(([s,t,p,w],i)=>{const li=el("li","step",`<span class="n">${i+1}</span><div><h2>${t}</h2>${badge(s)}<p>${p}</p><p class="why">${w}</p></div>`);li.dataset.part="Bước "+(i+1);$("#steps").append(li)});
+document.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("[data-go]").forEach(o=>o.setAttribute("aria-pressed",o===b));
+  $("#map").hidden=b.dataset.go!=="map";$("#road").hidden=b.dataset.go!=="road";$("#filters").hidden=b.dataset.go!=="map";scrollTo(0,0);draw()});
+function draw(){
+  const svg=$("#canvas svg"),o=$("#canvas").getBoundingClientRect();if(!o.width)return;svg.innerHTML="";
+  const line=(a,b,c,w)=>{const p=document.createElementNS("http://www.w3.org/2000/svg","path"),m=(a.x+b.x)/2;
+    p.setAttribute("d",`M${a.x} ${a.y}C${m} ${a.y} ${m} ${b.y} ${b.x} ${b.y}`);p.setAttribute("fill","none");p.setAttribute("stroke",`var(${c})`);p.setAttribute("stroke-width",w);svg.append(p)};
+  const at=(e,right)=>{const r=e.getBoundingClientRect();return{x:(right?r.right:r.left)-o.left,y:r.top+r.height/2-o.top}};
+  const core=$(".core"),seen=new Set();
+  for(const {n,b,hub} of leaves){const L=b.side==="left";line(at(n,L),at(hub,!L),b.c,2);if(!seen.has(hub)){seen.add(hub);line(at(hub,L),at(core,!L),b.c,4)}}
+}
+const first=leaves.find(l=>l.x.n.startsWith("Test phải đỏ"));pick(first.x,first.b,first.n);
+addEventListener("resize",draw);new ResizeObserver(draw).observe($("#canvas"));draw();
+if(location.hash==="#road")document.querySelector("[data-go=road]").click();
+</script>
+</body>
+</html>
