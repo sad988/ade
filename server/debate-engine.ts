@@ -69,6 +69,7 @@ import {
   localDateKey,
 } from "./continuous-extras";
 import { type JobTemplateStore } from "./jobs/job-templates";
+import { MachineGuard, type MachineGuardOptions } from "./machine-guard";
 import { RunScheduler } from "./scheduler";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "./store";
 import { detectWorkspaceSignals, type WorkspaceProfileStore } from "./workspace-profiles";
@@ -229,6 +230,7 @@ export class AdeDebateEngine {
   private readonly exec: ExecFn;
   private readonly flowCacheRoot: string;
   private readonly jobOverrides: JobOverrides;
+  private readonly guard: MachineGuard | undefined;
   private readonly workspaces: RunWorkspaces;
   private readonly delivery: RunDelivery;
   private readonly dependencies: RunDependencies;
@@ -254,7 +256,10 @@ export class AdeDebateEngine {
     flowCacheRoot?: string;
     /** Check commands and program lookups (tests inject fakes). */
     job?: JobOverrides;
+    /** Holds heavy work back while the machine is short of memory. Without it nothing is held back. */
+    machine?: MachineGuardOptions;
   }) {
+    this.guard = deps.machine && new MachineGuard({ ...deps.machine, onChange: () => this.publishQueue() });
     this.paseo = deps.paseo;
     this.store = deps.store;
     this.settings = deps.settings;
@@ -394,6 +399,7 @@ export class AdeDebateEngine {
   getQueueState(): QueueState {
     const snap = this.scheduler.snapshot();
     const meta = this.store.getQueueMeta();
+    const machineHold = this.guard?.heldBecause();
     return {
       paused: snap.paused,
       ...(meta.pausedReason ? { pausedReason: meta.pausedReason } : {}),
@@ -404,6 +410,7 @@ export class AdeDebateEngine {
       waitingRunIds: snap.waitingRunIds,
       gateRunIds: Array.from(this.gateRunIds),
       waitingOnDependencyRunIds: this.dependencies.dependencyWaits(),
+      ...(machineHold ? { machineHold } : {}),
       engineReady: this.ready,
     };
   }
@@ -2250,6 +2257,7 @@ export class AdeDebateEngine {
         for (const { plan, cwd } of places) {
           const gateContext = gateContexts.get(cwd);
           if (!gateContext) continue;
+          await this.guard?.enter(signal, (reason) => this.store.appendLog(runId, "warn", `Kiểm tra chất lượng: ${reason}, đang chờ máy rảnh.`));
           issues.push(...(await runTaskQualityGates(this.store, { runId, task: plan, executionCwd: cwd, gateContext, signal })).issues);
         }
         return issues;
@@ -2257,6 +2265,7 @@ export class AdeDebateEngine {
       releaseSlot: () => this.scheduler.release(runId),
       acquireSlot: (signal) => this.reacquireSlot(runId, signal),
       collectDiff: collectGitDiff,
+      ...(this.guard ? { guard: this.guard } : {}),
       ...this.jobOverrides,
     };
   }

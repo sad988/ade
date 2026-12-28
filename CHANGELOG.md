@@ -10,6 +10,8 @@ Settings schema: v14.
 
 ### Added
 
+- **ADE no longer freezes the machine.** While memory is short, agent turns and checks wait, and test runners get only the workers
+  that fit. A check hit by a kernel out-of-memory kill runs once more. `scripts/install-memory-limit.sh` caps Paseo itself. See [docs/machine-guard.md](docs/machine-guard.md).
 - **ADE opens when Paseo starts, and as a tab in every workspace.** The button "ADE" in the sidebar opens the page with every job; the
   desktop and web app start with it. The tab "ADE" of a workspace is now the full interface, starting with the jobs of its project.
   See [docs/ui.md](docs/ui.md).

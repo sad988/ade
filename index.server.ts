@@ -93,6 +93,7 @@ export default function contribute(server: PluginServerContext) {
         projectPrefs,
         jobTemplates,
         memoryStatus: projectMemoryStatus,
+        machine: {},
       });
       const created = engine;
       void initPromise

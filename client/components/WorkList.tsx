@@ -9,7 +9,7 @@ import { askingFlows } from "../lib/flow-helpers";
 import { relativeTime } from "../lib/queue-helpers";
 import { filterRuns } from "../lib/run-board-helpers";
 import { spacing } from "../lib/ui-tokens";
-import { elapsedText, flowStrip, groupWork, outcomeText, pauseText, progressText } from "../lib/work-helpers";
+import { elapsedText, flowStrip, groupWork, outcomeText, pauseText, progressText, runningText } from "../lib/work-helpers";
 import { ResultQuestion } from "./AskCard";
 import { FlowStrip } from "./FlowMarks";
 import { FlowQuestion } from "./FlowQuestion";
@@ -212,7 +212,7 @@ export function WorkList({
           ) : null}
 
           {running.length > 0 ? (
-            <Group title="Đang chạy" note={queue ? `${queue.activeRunIds.length} trên tối đa ${queue.maxActiveRuns}` : null} theme={theme}>
+            <Group title="Đang chạy" note={queue ? runningText(queue) : null} theme={theme}>
               {running.map((run) => (
                 <JobRow
                   key={run.id}

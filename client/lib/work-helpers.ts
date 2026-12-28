@@ -109,6 +109,12 @@ export function pauseText({ paused, pausedReason, consecutiveFailures }: QueueSt
   return byItself ? `ADE tự tạm dừng sau ${consecutiveFailures} việc lỗi liên tiếp` : "hàng đợi đang tạm dừng";
 }
 
+/** Beside "Đang chạy": how many jobs work, and that the machine is holding them back. */
+export function runningText({ activeRunIds, maxActiveRuns, machineHold }: QueueState): string {
+  const count = `${activeRunIds.length} trên tối đa ${maxActiveRuns}`;
+  return machineHold ? `${count} · ${machineHold}, bước mới đang chờ` : count;
+}
+
 /** "2 phút", "1 giờ 4 phút", "3 ngày". */
 export function elapsedText(fromIso: string, toMs: number): string {
   const minutes = Math.max(0, Math.floor((toMs - Date.parse(fromIso)) / 60_000));

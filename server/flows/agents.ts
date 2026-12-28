@@ -5,6 +5,7 @@ import { DEBATE_THREAD_ID, forumThreadIdForTask, type ForumPost, GENERAL_THREAD_
 import { stopLeftoverTurn } from "../engine/agent-turn";
 import { makeId } from "../engine/run-ids";
 import { addDebateTurn, markFirstCode } from "../engine/run-timings";
+import type { MachineGuard } from "../machine-guard";
 import type { AdeMcpServers } from "../memory";
 import type { ResolvedRoleLaunch } from "../provider-selector";
 import type { AdeRunStore } from "../store";
@@ -43,6 +44,8 @@ export interface AgentHost {
   launch: (role: FlowRole, overrideKey: string) => ResolvedRoleLaunch;
   /** One turn; switches to another model when the quota is used up. */
   runTurn: (slot: AgentSlot, turn: FallbackTurn) => Promise<{ text: string }>;
+  /** Holds turns and check commands back while the machine is short of memory; tests go without. */
+  guard?: MachineGuard;
   /** MCP servers and labels of an agent. */
   extras: (role: FlowRole, labels: Record<string, string>) => { mcpServers?: AdeMcpServers; labels: Record<string, string> };
 }
@@ -104,6 +107,7 @@ export class JobAgents {
     const launchRole: FlowRole = role === "prover" ? "executor" : role;
     const title = flowId ? (run.tasksPlan.find(({ id }) => id === flowId)?.title ?? flowId) : run.title;
     const threadId = this.thread(run, flowId, role, title);
+    await host.guard?.enter(signal, (reason) => host.store.appendLog(runId, "warn", `${label}: ${reason}, đang chờ máy rảnh.`));
 
     const live = new Set<PaseoAgentHandle>();
     const creating = new Set<Promise<PaseoAgentHandle>>();
@@ -113,6 +117,8 @@ export class JobAgents {
         ...(flowId ? { "ade/task": flowId } : {}),
         ...(role === "prover" ? { "ade/role": "prover", "ade/formal": "true" } : {}),
       });
+      const env = await host.guard?.env();
+      if (signal.aborted) throw new Error("Run canceled.");
       const pending = workspace.agents.create({
         config: {
           provider: providerModel,
@@ -121,6 +127,7 @@ export class JobAgents {
         },
         title: `[ADE ${NAMES[role]}] ${flowId ? `${flowId} · ` : ""}${title.slice(0, 36)}`,
         labels: extras.labels,
+        ...(env ? { env } : {}),
       });
       creating.add(pending);
       try {

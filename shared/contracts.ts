@@ -897,6 +897,8 @@ export const QueueStateSchema = z.object({
     .default([]),
   /** Runs paused at an approval gate (they hold no slot). */
   gateRunIds: z.array(z.string()),
+  /** Why agents and checks wait for the machine now (memory is short); absent while they do not. */
+  machineHold: z.string().optional(),
   /** False until the engine has a Paseo connection and has recovered interrupted runs. */
   engineReady: z.boolean(),
 });

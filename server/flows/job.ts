@@ -30,6 +30,7 @@ import { flowPayoffNow } from "../payoff";
 import type { AdeRunStore } from "../store";
 import { type AgentHost, JobAgents } from "./agents";
 import { type Checkpoints, gitCheckpoints } from "./workspace/checkpoints";
+import { guardedCommand } from "./guarded-command";
 import { programExists, runCommand } from "./workspace/command";
 import type { FlowContext, FlowDeps, FlowTurn } from "./context";
 import { splitJob } from "./debate";
@@ -530,7 +531,7 @@ export class FlowJob {
       now: () => new Date().toISOString(),
       turn: (turn, signal) => this.turn(turn, signal),
       directory: async (flowId) => (await this.place(flowId)).cwd,
-      command: (argv, options) => (host.command ?? runCommand)(argv, options),
+      command: guardedCommand(host.command ?? runCommand, host.guard, this.log),
       programExists: host.programExists ?? programExists,
       checkpoints: (cwd) => this.checkpointsFor(cwd),
       earlyWorktree: (steps, signal, commit) => this.earlyWorktree(steps, signal, commit),

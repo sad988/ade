@@ -17,6 +17,8 @@ export interface CommandOptions {
   cwd: string;
   timeoutMs: number;
   signal: AbortSignal;
+  /** Added to the environment of the command. */
+  env?: Record<string, string>;
   /** Stop after so long without output and without CPU use. */
   stallMs?: number;
   /** Called once each time the command has been quiet for `quietMs`. */
@@ -99,7 +101,7 @@ export function runCommand(
     const child = spawn(argv[0]!, argv.slice(1), {
       cwd,
       detached: process.platform !== "win32",
-      env: { ...process.env, CI: "1", NO_COLOR: "1", FORCE_COLOR: "0" },
+      env: { ...process.env, ...options.env, CI: "1", NO_COLOR: "1", FORCE_COLOR: "0" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let head = "";
