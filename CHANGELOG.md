@@ -153,6 +153,7 @@ Settings schema: v14.
 
 ### Fixed
 
+- A job file with an invalid field made the job vanish and stand still without a word. ADE now logs the job and the wrong field.
 - The agent that assigns failures of the final tests often writes its `open` entries as objects. ADE dropped them without a word and then
   asked for the place of every problem; now their text is kept.
 - Flows no longer wait for each other in a circle: a coded flow whose base has no code yet puts its code aside when it holds a

@@ -211,7 +211,12 @@ export class AdeRunStore {
     const now = new Date().toISOString();
     for (const item of loaded) {
       const res = AdeRunSchema.safeParse(withoutPlanGate(item));
-      if (!res.success) continue;
+      if (!res.success) {
+        // Such a job is gone from the list and never resumes, so say which field is wrong.
+        const issues = res.error.issues.slice(0, 3).map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+        console.error(`[ADE] Skipping invalid run ${String((item as { id?: unknown } | null)?.id)}: ${issues.join("; ")}`);
+        continue;
+      }
       const run = res.data;
       if (!run.forum) run.forum = { threads: [], posts: [] };
       // A queued run that never started was not interrupted: it simply waits again.

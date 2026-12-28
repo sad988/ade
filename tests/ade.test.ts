@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AdeDebateEngine } from "../server/debate-engine";
 import { readDocSafe, scanDocumentation } from "../server/docs-reader";
 import { AdeRunStore } from "../server/store";
@@ -149,6 +149,22 @@ describe("ADE server core", () => {
       expect(summaryOf("run_done")).not.toHaveProperty("archivedAt");
       await store3.flush();
     } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("AdeRunStore names the wrong field of a run it cannot load", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "ade-store-invalid-"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await mkdir(path.join(tmpDir, "ade-runs"));
+      await writeFile(path.join(tmpDir, "ade-runs", "ade-bad.json"), JSON.stringify({ id: "ade-bad", status: "nowhere" }), "utf8");
+      const store = new AdeRunStore(path.join(tmpDir, "ade-runs.json"));
+      await store.init();
+      expect(store.get("ade-bad")).toBeNull();
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/invalid run ade-bad: .*status/));
+    } finally {
+      error.mockRestore();
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
