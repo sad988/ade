@@ -1,6 +1,6 @@
-/** Everything ADE runs itself: the setup, the shared test runs of flows and the final tests. */
+/** What ADE runs itself: the setup and the shared test runs of flows; and who has to fix what failed. */
 import path from "node:path";
-import { type FlowCheckGroup, type FlowCheckStep, type FlowState, MAX_TEST_FIXES } from "../../shared/flows";
+import { type FlowCheckGroup, type FlowCheckStep, type FlowState, MAX_TEST_FAULTS, MAX_TEST_FIXES } from "../../shared/flows";
 import {
   askAgent,
   boardOf,
@@ -20,21 +20,28 @@ import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
 import { codeKeyOf } from "./code";
 import { assignPrompt, contractText, directionsFor, setupPrompt } from "./prompts";
-import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
 import { promptInput } from "./debate";
+import { flowPayoffNow } from "../payoff";
 import { allDependents, isCoded, ownerOf } from "./schedule";
 import { readFlowFiles } from "./workspace/old-tree";
 import { parseTestReview, testReviewPrompt, type WeakTest, wrongAbsences } from "./workspace/test-review";
 
 export const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
 
-export async function run(ctx: FlowContext, root: string, step: FlowCheckStep, argv: readonly string[] = step.argv): Promise<CommandResult> {
+export async function run(
+  ctx: FlowContext,
+  root: string,
+  step: FlowCheckStep,
+  argv: readonly string[] = step.argv,
+  onLine?: (line: string) => string | undefined,
+): Promise<CommandResult> {
   const result = await ctx.deps.command(argv, {
     cwd: path.join(root, step.cwd),
     timeoutMs: step.timeoutMinutes * 60_000,
     signal: ctx.signal,
     ...(step.stallMinutes ? { stallMs: step.stallMinutes * 60_000 } : {}),
+    ...(onLine ? { onLine } : {}),
     onQuiet: (quietMs) => ctx.deps.log("warn", `"${step.name}" đã ${Math.round(quietMs / 60_000)} phút không có đầu ra và gần như không dùng CPU, có thể đang treo.`),
   });
   if (ctx.signal.aborted) throw new Error("Run canceled.");
@@ -372,6 +379,7 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
       ctx,
       id,
       (flow) => {
+        delete flow.testFault;
         flow.weakTests = weak.map((entry) => ({ id: entry.id, advice: `${entry.gap}\nFix: ${entry.fix}` }));
         flow.weakCaught += weak.length;
         if (fix) {
@@ -478,6 +486,23 @@ export async function blame(ctx: FlowContext, problems: string, options: { suspe
   );
 }
 
+/** The code is right and the test is wrong: the flow only corrects the test. No debate, no bug, no lost points. */
+function correctTests(ctx: FlowContext, id: string, entries: Assignment["flows"], why: string): void {
+  update(
+    ctx,
+    id,
+    (flow) => {
+      flow.testFaults += 1;
+      flow.testFixes = 0;
+      flow.testFault = true;
+      flow.weakTests = entries.map(({ reason, evidence }, index) => ({ id: `TEST-${index + 1}`, advice: `${reason}\nLog: ${evidence ?? ""}` }));
+      flow.phase = "ready";
+      delete flow.codeKey;
+    },
+    `${why} do bộ test sai, không phải do code: chỉ sửa test, lần ${flowOf(ctx, id).testFaults + 1}.`,
+  );
+}
+
 /** Sends back every flow the blame named, with its reason and evidence; the spared ones keep their state and say why. */
 export async function returnBlamed(
   ctx: FlowContext,
@@ -494,6 +519,10 @@ export async function returnBlamed(
     // A run that was cut sends nothing more back.
     if (ctx.signal.aborted) throw new Error("Run canceled.");
     const entries = assignment.flows.filter((entry) => entry.id === id);
+    if (entries.every(({ fault }) => fault === "test") && flowOf(ctx, id).testFaults < MAX_TEST_FAULTS) {
+      correctTests(ctx, id, entries, options.why);
+      continue;
+    }
     const evidence = entries.map(({ reason, evidence: line }) => `${reason}\nLog: ${line ?? ""}`).join("\n\n");
     const bug = entries.map(({ reason }) => reason).join("\n");
     await sendBack(ctx, id, `${options.opening}\n\n${evidence}`, {
@@ -520,99 +549,6 @@ export async function runNamed(ctx: FlowContext, names: readonly string[]): Prom
     report.push(`### ${step.name}: ${result.ok ? "passed" : "failed"}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
   }
   return { summary: summary.join(" "), report: report.join("\n\n") };
-}
-
-/** The end-to-end commands that try a few cases of a longer one: the longer command plus arguments that select them. */
-export function sampleSteps(steps: readonly FlowCheckStep[]): Set<FlowCheckStep> {
-  const e2e = steps.filter(({ kind }) => kind === "e2e");
-  const longer = (sample: FlowCheckStep, full: FlowCheckStep) =>
-    full.cwd === sample.cwd && full.argv.length < sample.argv.length && full.argv.every((arg, index) => arg === sample.argv[index]);
-  return new Set(e2e.filter((step) => e2e.some((full) => longer(step, full))));
-}
-
-/** After a red round, what was red comes first; only when that is green is the whole command worth its time. */
-async function runFinalStep(ctx: FlowContext, root: string, step: FlowCheckStep, wasRed: boolean): Promise<CommandResult> {
-  if (!wasRed || !step.retryArgs) return run(ctx, root, step);
-  ctx.deps.log("info", `${step.name}: chạy lại phần chưa đạt trước.`);
-  const retry = await run(ctx, root, { ...step, argv: [...step.argv, ...step.retryArgs] });
-  if (!retry.ok || ctx.signal.aborted) return retry;
-  ctx.deps.log("info", `${step.name}: phần chưa đạt đã xanh, chạy đủ một lần.`);
-  const full = await run(ctx, root, step);
-  return { ...full, durationMs: retry.durationMs + full.durationMs };
-}
-
-/** Runs the final commands, then sends each failure to the flow that caused it. */
-export async function finalTests(ctx: FlowContext): Promise<void> {
-  const { checks, final: earlier, flows } = boardOf(ctx);
-  const root = await ctx.deps.directory(flows[0]!.id);
-  // Cut off without any change to the code: what passed stays, only the rest runs again.
-  const goesOn = earlier?.status === "running";
-  const passed = new Set(goesOn ? earlier.steps.filter(({ status }) => status === "passed").map(({ name }) => name) : []);
-  ctx.deps.mutate((r) => {
-    r.flows!.final = {
-      status: "running",
-      round: (earlier?.round ?? 0) + (goesOn ? 0 : 1),
-      steps: checks.final.map(({ name }) => earlier?.steps.find((step) => passed.has(name) && step.name === name) ?? { name, status: "pending" }),
-      open: [],
-    };
-  });
-  const names = checks.final.map(({ name }) => name).filter((name) => !passed.has(name));
-  ctx.deps.log("info", `${goesOn ? "Chạy tiếp" : "Mọi luồng đã đạt. Bắt đầu"} test cuối: ${names.join(", ")}.`);
-  const setStep = (index: number, change: { status: "running" | "passed" | "failed"; durationMs?: number }) =>
-    ctx.deps.mutate((r) => {
-      Object.assign(r.flows!.final!.steps[index]!, change);
-    });
-
-  const failures: string[] = [];
-  const broken: string[] = [];
-  const held: string[] = [];
-  const samples = sampleSteps(checks.final);
-  const wasRed = new Set(earlier?.steps.filter(({ status }) => status === "failed").map(({ name }) => name));
-  for (const [index, step] of checks.final.entries()) {
-    if (passed.has(step.name)) continue;
-    // The code changes after a failure and everything runs again, so hours of end-to-end tests would be thrown away.
-    // The samples still run: one round of fixing should see as many problems as it can get cheaply.
-    if (failures.length > 0 && samples.size > 0 && step.kind === "e2e" && !samples.has(step)) {
-      held.push(step.name);
-      continue;
-    }
-    setStep(index, { status: "running" });
-    const result = await runFinalStep(ctx, root, step, wasRed.has(step.name));
-    setStep(index, { status: result.ok ? "passed" : "failed", durationMs: result.durationMs });
-    if (!result.ok) {
-      failures.push(`### ${step.name}\n$ ${commandText(step)}\n${excerpt(result.output, 12_000)}`);
-      broken.push(result.output);
-    }
-  }
-  if (held.length > 0) ctx.deps.log("info", `Có bước đỏ nên chưa chạy bộ E2E đủ: ${held.join(", ")}.`);
-  failures.push(...(await ctx.deps.qualityGates(ctx.signal)));
-  if (ctx.signal.aborted) throw new Error("Run canceled.");
-  if (failures.length === 0) {
-    ctx.deps.mutate((r) => {
-      r.flows!.final!.status = "passed";
-      const at = ctx.deps.now();
-      for (const flow of r.flows!.flows) flow.score = flowPayoffNow(flow, r.flows, at);
-    });
-    ctx.deps.log("info", "Test cuối đạt hết.");
-    return;
-  }
-
-  const assignment = await blame(ctx, failures.join("\n\n")).catch((error: unknown): Assignment => {
-    if (ctx.signal.aborted) throw error;
-    const reason = error instanceof Error ? error.message : String(error);
-    return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`], newFlow: "", run: [] };
-  });
-  const returned = [...new Set(assignment.flows.map(({ id }) => id))];
-  ctx.deps.mutate((r) => {
-    r.flows!.final!.status = returned.length > 0 ? "fixing" : "failed";
-    r.flows!.final!.open = assignment.open;
-    r.flows!.finalRounds.push({ round: r.flows!.final!.round, at: ctx.deps.now(), returned });
-  });
-  await returnBlamed(ctx, assignment, {
-    opening: "The final tests of the whole job failed because of this flow:",
-    why: "Test cuối lỗi",
-    old: { output: broken.join("\n") },
-  });
 }
 
 /** The group a flow added later is tested with: the one whose directory holds its files. */

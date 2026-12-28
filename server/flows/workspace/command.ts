@@ -26,11 +26,16 @@ export interface CommandOptions {
   quietMs?: number;
   /** How often to look. */
   watchMs?: number;
+  /** Called for every whole line of output. What it returns is the reason to end the command: first gently, so that it can clean up. */
+  onLine?: (line: string) => string | undefined;
+  /** How long a command that ends gently may take. */
+  graceMs?: number;
 }
 
 const DEFAULT_STALL_MS = 15 * 60_000;
 const DEFAULT_QUIET_MS = 5 * 60_000;
 const DEFAULT_WATCH_MS = 15_000;
+const DEFAULT_GRACE_MS = 60_000;
 /** An idle Java or Node process still uses a little; real work uses far more. */
 const IDLE_CPU_SHARE = 0.03;
 /** Linux counts processor time in hundredths of a second. */
@@ -109,24 +114,43 @@ export function runCommand(
     let stopped = "";
     let stalled = false;
     let lastOutput = started;
-    const keep = (chunk: Buffer) => {
-      lastOutput = Date.now();
-      const text = chunk.toString("utf8");
-      if (head.length < KEEP_CHARS) head += text;
-      else tail = (tail + text).slice(-KEEP_CHARS);
-    };
-    child.stdout.on("data", keep);
-    child.stderr.on("data", keep);
-
-    const kill = (reason: string) => {
-      stopped ||= reason;
+    let grace: NodeJS.Timeout | undefined;
+    const signalAll = (name: NodeJS.Signals) => {
       try {
-        if (child.pid && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
+        if (child.pid && process.platform !== "win32") process.kill(-child.pid, name);
+        else child.kill(name);
       } catch {
         // It ended by itself in the meantime.
       }
     };
+    const kill = (reason: string) => {
+      stopped ||= reason;
+      signalAll("SIGKILL");
+    };
+    const endGently = (reason: string) => {
+      if (stopped) return;
+      stopped = reason;
+      signalAll("SIGTERM");
+      grace = setTimeout(() => signalAll("SIGKILL"), options.graceMs ?? DEFAULT_GRACE_MS);
+    };
+    const tell = (line: string) => {
+      const reason = options.onLine?.(line);
+      if (reason) endGently(reason);
+    };
+    for (const stream of [child.stdout, child.stderr]) {
+      let rest = "";
+      stream.setEncoding("utf8").on("data", (chunk: string) => {
+        lastOutput = Date.now();
+        if (head.length < KEEP_CHARS) head += chunk;
+        else tail = (tail + chunk).slice(-KEEP_CHARS);
+        if (!options.onLine) return;
+        const lines = (rest + chunk).split(/\r?\n/);
+        rest = lines.pop()!.slice(-KEEP_CHARS);
+        lines.forEach(tell);
+      });
+      stream.on("end", () => rest && tell(rest));
+    }
+
     const timer = setTimeout(() => kill(`stopped after ${Math.round(timeoutMs / 60_000)} minutes`), timeoutMs);
     const onAbort = () => kill("canceled");
     const endWatch = child.pid
@@ -140,13 +164,18 @@ export function runCommand(
 
     const finish = (result: Pick<CommandResult, "ok" | "unavailable">, note = "") => {
       clearTimeout(timer);
+      clearTimeout(grace);
       endWatch();
       signal.removeEventListener("abort", onAbort);
       const output = [head, tail && "\n…\n", tail, note && `\nerror: ${argv[0]} ${note}`].join("");
       resolve({ ...result, output, ...(stalled ? { stalled } : {}), durationMs: Date.now() - started });
     };
     child.on("error", (error: NodeJS.ErrnoException) => finish({ ok: false, unavailable: error.code === "ENOENT" || error.code === "EACCES" }, error.message));
-    child.on("close", (code) => finish({ ok: code === 0 && !stopped, unavailable: false }, stopped));
+    child.on("close", (code) => {
+      // What ignored the gentle end must not outlive the command.
+      if (grace) signalAll("SIGKILL");
+      finish({ ok: code === 0 && !stopped, unavailable: false }, stopped);
+    });
   });
 }
 

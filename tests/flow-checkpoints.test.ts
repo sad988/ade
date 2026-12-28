@@ -158,6 +158,8 @@ it.each([
   ["src/OrderTests.java", true],
   ["pkg/test_order.py", true],
   ["pkg/order_test.go", true],
+  ["tools/e2e-orders/data/order.mjs", true],
+  ["src/e2e-orders.ts", false],
   ["src/order.ts", false],
   ["src/testing/order.ts", false],
   ["src/contest.ts", false],

@@ -21,6 +21,10 @@ export const MAX_RETURNS = 8;
 export const MAX_SAME_FAILURES = 3;
 /** A contract test the Critic finds weak is fixed this many times before the flow goes back to its debate. */
 export const MAX_TEST_FIXES = 1;
+/** Times per debate a flow only corrects its end-to-end tests because they, not the code, made the final tests red. */
+export const MAX_TEST_FAULTS = 3;
+/** Red cases after which a full run stops: the code changes anyway, so the rest would be thrown away. */
+export const MAX_RED_CASES = 10;
 /** Passed flows after which the unit tests of the whole job run early. They never make the job green: the final tests do. */
 export const EARLY_UNIT_FLOWS = 5;
 export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
@@ -49,6 +53,10 @@ export const FlowCheckStepSchema = z.object({
   kind: FlowTestKindSchema.optional().catch(undefined),
   /** Final tests only: arguments that limit the command to what is still red, tried first after it failed in the round before. */
   retryArgs: z.array(z.string().min(1)).min(1).optional().catch(undefined),
+  /** Final tests only: arguments that limit the command to some cases; `{cases}` becomes their ids. The command must print `ADE-CASE` lines. */
+  caseArgs: z.array(z.string().min(1)).min(1).optional(),
+  /** Joins the ids for `{cases}`; a comma when absent. */
+  caseJoin: z.string().optional(),
 });
 export type FlowCheckStep = z.infer<typeof FlowCheckStepSchema>;
 
@@ -273,6 +281,10 @@ export const FlowStateSchema = z.object({
   testFixes: z.number().int().nonnegative().default(0),
   /** Weak tests the Critic found, with its advice; cleared by a send-back or an answer. */
   weakTests: z.array(z.object({ id: z.string(), advice: z.string() })).default([]),
+  /** `weakTests` comes from the final tests: the tests themselves are wrong, not too weak. */
+  testFault: z.boolean().optional(),
+  /** Such corrections since the last debate; at most MAX_TEST_FAULTS. */
+  testFaults: z.number().int().nonnegative().default(0),
   /** Digest of the code of the flow while its tests are fixed: only test files may change until the Critic reads them again. */
   codeKey: z.string().optional(),
   /** Weak tests caught in all. */
@@ -327,14 +339,33 @@ export const FlowBatchSchema = z.object({
 });
 export type FlowBatch = z.infer<typeof FlowBatchSchema>;
 
+/** One case of a final test command, from the `ADE-CASE` lines it prints. */
+export const FlowCaseSchema = z.object({
+  id: z.string().min(1),
+  /** `planned`: listed, no result yet. `undecided`: the expected result needs a decision of the person; it does not make the command red. */
+  status: z.enum(["planned", "passed", "failed", "undecided"]),
+  why: z.string().optional(),
+});
+export type FlowCase = z.infer<typeof FlowCaseSchema>;
+
+export const FlowFinalStepSchema = z.object({
+  name: z.string(),
+  status: z.enum(["pending", "running", "passed", "failed"]),
+  durationMs: z.number().optional(),
+  cases: z.array(FlowCaseSchema).optional(),
+  /** `cases` holds only what was red before: the whole command has not run on this code yet. */
+  redOnly: z.boolean().optional(),
+  /** Estimate for the cases without a result, from the pace of this run. */
+  leftMs: z.number().optional(),
+});
+export type FlowFinalStep = z.infer<typeof FlowFinalStepSchema>;
+
 export const FlowFinalSchema = z.object({
   /** `fixing`: flows went back, so the tests run again once these pass. `failed`: a person decides. */
   status: z.enum(["running", "passed", "fixing", "failed"]),
   /** Final test runs so far. */
   round: z.number().int().positive(),
-  steps: z.array(
-    z.object({ name: z.string(), status: z.enum(["pending", "running", "passed", "failed"]), durationMs: z.number().optional() }),
-  ),
+  steps: z.array(FlowFinalStepSchema),
   /** Failures no flow caused or that nobody could place; a person decides about them. */
   open: z.array(z.string()).default([]),
 });
@@ -393,3 +424,28 @@ export const FLOW_PHASE_LABELS: Record<FlowPhase, string> = {
   passed: "Đạt, đợi test cuối",
   asking: "Đang hỏi bạn",
 };
+
+/** The cases of the final tests with this status, each with its command. A case of a sample is not named again for the full command. */
+export function finalCases(final: FlowFinal | undefined, status: FlowCase["status"]): (FlowCase & { step: string })[] {
+  const found = new Map<string, FlowCase & { step: string }>();
+  for (const { name, cases = [] } of final?.steps ?? []) {
+    for (const entry of cases) if (entry.status === status) found.set(`${entry.id} ${entry.why ?? ""}`, { ...entry, step: name });
+  }
+  return [...found.values()];
+}
+
+/** One line for people: how far the cases of a command are; empty when it reports none. */
+export function caseProgress({ cases = [], leftMs }: Pick<FlowFinalStep, "cases" | "leftMs">): string {
+  if (cases.length === 0) return "";
+  const count = (status: FlowCase["status"]) => cases.filter((entry) => entry.status === status).length;
+  const minutes = leftMs === undefined ? 0 : Math.max(1, Math.round(leftMs / 60_000));
+  const left = [minutes >= 60 && `${Math.floor(minutes / 60)} giờ`, minutes % 60 > 0 && `${minutes % 60} phút`].filter(Boolean).join(" ");
+  return [
+    `${cases.length - count("planned")}/${cases.length} case`,
+    count("failed") > 0 && `${count("failed")} đỏ`,
+    count("undecided") > 0 && `${count("undecided")} chờ chốt`,
+    left && `còn khoảng ${left}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}

@@ -42,8 +42,9 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
 8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng; mỗi lỗi kèm một dòng log làm bằng chứng. Sửa xong thì chạy lại cả lượt.
    Test cuối vẫn chạy đủ, không được thay bằng lượt unit sớm.
-   E2E dài có lượt mẫu đứng trước (cùng lệnh, thêm tham số chọn vài case). Có bước nào đỏ thì ADE vẫn chạy các mẫu nhưng chưa chạy bộ đủ.
-   Bước có `retryArgs` mà vòng trước đỏ thì chạy lại phần chưa đạt trước; phần đó xanh mới chạy đủ một lần.
+   E2E dài có lượt mẫu; mọi mẫu chạy trước mọi bộ đủ. Có bước nào đỏ thì ADE vẫn chạy các mẫu nhưng chưa chạy bộ đủ.
+   ADE theo dõi được từng case: case đỏ chạy lại trước rồi mới chạy đủ, bị ngắt thì chạy tiếp phần còn lại, bộ test sai thì chỉ sửa test.
+   Xem [final-tests.md](final-tests.md).
 9. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy trên nhánh `{dự án}/{loại}/{tên việc}` rồi báo tên nhánh, mã commit
    và lệnh push để bạn chép. Chưa đạt, hoặc sửa trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy.
    ADE không tự push. Xem [continuous-mode.md](continuous-mode.md#delivery-conflicts-digest).
@@ -236,6 +237,10 @@ Cố định cho mọi job, không có ô cài đặt:
 | Đang code mới thấy cần thêm file | File rảnh thì cấp thêm. File bận thì cất code, nhả khoá, xếp hàng lại |
 | Agent hỏng hoặc hết quota mọi model | Luồng đó hỏi bạn |
 | Test cuối lỗi mà không do luồng nào | Hỏi bạn về kết quả |
+| Test cuối lỗi vì bộ test sai, code đúng | Luồng giữ test đó chỉ sửa test, tối đa 3 lần (`MAX_TEST_FAULTS`), rồi chạy test contract và Critic soi lại. Không tranh luận, không tính là BUG, không trừ điểm |
+| Bộ E2E đủ có 10 case đỏ (`MAX_RED_CASES`) | Dừng nhẹ để lệnh tự dọn, rồi chia lỗi. Phần chưa chạy sẽ chạy ở lượt đủ sau |
+| Case có kết quả mong đợi trái luật đã chốt | Ghi "chờ chốt", không làm đỏ. Job xanh vẫn hỏi bạn trước khi nhận |
+| Test cuối bị ngắt (nạp lại plugin, chỉ đạo) mà code không đổi | Giữ case đã đạt, chạy tiếp phần còn lại |
 | Test yếu | Lần đầu: coder chỉ sửa test theo góp ý, rồi chạy test contract và soi lại. Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG |
 | Critic nói file hoặc test không tồn tại, nhưng có | Hỏi lại một lần rồi bỏ mục đó. Không trả luồng, không trừ điểm; ghi vào `falseClaims` theo model |
 | Quy lỗi thiếu bằng chứng | Hỏi agent lại một lần. Vẫn thiếu thì lỗi đó vào `open`, không trả luồng nào |
@@ -289,6 +294,7 @@ từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nh�
 - Luồng đang được soi thì soi lại từ đầu, không code lại và không chạy lại test.
 - Nếu code đã commit nhưng chưa kịp ghi là đạt, thì không commit lần hai.
 - Lượt unit sớm dở dang được chạy lại.
+- Test cuối dở dang chạy tiếp từ chỗ dừng khi mọi luồng vẫn đạt; có luồng phải làm lại thì chạy lại từ đầu.
 - Worktree tạm còn sót lại được dọn khi khởi động.
 - Lượt kiểm code cũ dở dang được chạy lại.
 

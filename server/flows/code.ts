@@ -53,6 +53,7 @@ export async function code(ctx: FlowContext, id: string, start: { hadCode: boole
         if (misfits.length > 0 && flow.weakTests.length > 0) {
           flow.remarks.push(...flow.weakTests.map((weak) => `${weak.id}: ${weak.advice}`));
           flow.weakTests = [];
+          delete flow.testFault;
           delete flow.codeKey;
         }
       },
@@ -127,9 +128,9 @@ async function fixTests(ctx: FlowContext, id: string, base: FlowPromptInput, sta
       else flow.codeKey = codeKey;
     });
   }
-  const { weakTests } = flowOf(ctx, id);
+  const { weakTests, testFault = false } = flowOf(ctx, id);
   const raw = await ctx.slots(() =>
-    ctx.deps.turn({ role: "executor", flowId: id, label: `${id} · Sửa test`, prompt: () => testFixPrompt({ ...base, weakTests }) }, ctx.signal),
+    ctx.deps.turn({ role: "executor", flowId: id, label: `${id} · Sửa test`, prompt: () => testFixPrompt({ ...base, weakTests, testFault }) }, ctx.signal),
   );
   const { needFiles, contractProblem, modelRemark } = parseCodeReport(raw, planOf(ctx, id).targetCwd, id);
   if (modelRemark) update(ctx, id, (flow) => flow.remarks.push(modelRemark), "Coder lưu ý về mô hình AnTT; test vẫn đi tiếp, test contract quyết định.");
@@ -151,8 +152,9 @@ async function fixTests(ctx: FlowContext, id: string, base: FlowPromptInput, sta
   if (recall) return sendBackRecalled(ctx, id);
   update(ctx, id, (flow) => {
     flow.weakTests = [];
+    delete flow.testFault;
     delete flow.codeKey;
     flow.phase = "queued";
     flow.blockedBy = [];
-  }, "Đã sửa test theo góp ý của Critic, chờ test lại.");
+  }, testFault ? "Đã sửa bộ test, chờ test lại." : "Đã sửa test theo góp ý của Critic, chờ test lại.");
 }

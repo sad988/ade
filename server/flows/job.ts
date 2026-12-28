@@ -11,8 +11,10 @@ import {
 } from "../../shared/contracts";
 import {
   bugLine,
+  caseProgress,
   DEFAULT_PARALLEL,
   type Directive,
+  finalCases,
   FlowBoardSchema,
   type FlowBoard,
   type FlowCheckStep,
@@ -725,6 +727,8 @@ function sharedPairLine(run: AdeRun): string {
   return parts.length > 0 ? `⚠ Đề xuất và Phản biện: ${parts.join("; ")}.` : "";
 }
 
+const MAX_GATE_CASES = 30;
+
 /** The text of the final gate about the flows. */
 export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
@@ -734,10 +738,17 @@ export function finalGateSummary(run: AdeRun): string {
     .filter((flow) => flow.softened.length > 0)
     .map((flow) => `- ${flow.id}: ${flow.softened.length} mục đã hạ thành góp ý`);
   const scored = run.flows!.flows.filter((flow) => flow.score);
+  const cases = (title: string, status: "failed" | "undecided") => {
+    const found = finalCases(final, status);
+    const more = found.length > MAX_GATE_CASES ? [`- và ${found.length - MAX_GATE_CASES} case nữa`] : [];
+    return found.length > 0 ? `## ${title}\n${[...found.slice(0, MAX_GATE_CASES).map((entry) => `- ${entry.id}${entry.why ? `: ${entry.why}` : ""}`), ...more].join("\n")}` : "";
+  };
   const icon = { passed: "✓", failed: "✗", running: "…", pending: "–" } as const;
   return [
     "## Test cuối",
-    final.steps.map(({ name, status }) => `- ${icon[status]} ${name}`).join("\n"),
+    final.steps.map((step) => `- ${[`${icon[step.status]} ${step.name}`, caseProgress(step)].filter(Boolean).join(": ")}`).join("\n"),
+    cases("Case đỏ", "failed"),
+    cases("Case chờ bạn chốt", "undecided"),
     scored.length > 0
       ? `## Điểm luồng\n${scored.map(payoffLine).join("\n")}`
       : "",

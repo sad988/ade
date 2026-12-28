@@ -78,3 +78,26 @@ it.skipIf(process.platform !== "linux")("leaves a silent command alone while a p
   expect(result.ok).toBe(true);
   expect(result.stalled).toBeUndefined();
 });
+
+it.skipIf(process.platform === "win32")("hands on whole lines, and lets a command clean up when a line ends it", async () => {
+  const lines: string[] = [];
+  const code = "process.on('SIGTERM', () => { console.log('cleaned'); process.exit(0); }); process.stdout.write('on'); setTimeout(() => console.log('e\\nstop'), 50); setInterval(() => {}, 1000)";
+  const result = await runCommand(node(code), {
+    cwd, timeoutMs: 20_000, signal: new AbortController().signal,
+    onLine: (line) => {
+      lines.push(line);
+      return line === "stop" ? "stopped after 10 red cases" : undefined;
+    },
+  });
+  expect(lines).toEqual(["one", "stop", "cleaned"]);
+  expect(result.ok).toBe(false);
+  expect(result.output).toContain("stopped after 10 red cases");
+});
+
+it.skipIf(process.platform === "win32")("ends a command that ignores the gentle end", async () => {
+  const result = await runCommand(node("process.on('SIGTERM', () => {}); console.log('stop'); setInterval(() => {}, 1000)"), {
+    cwd, timeoutMs: 20_000, signal: new AbortController().signal, graceMs: 200, onLine: () => "enough",
+  });
+  expect(result.ok).toBe(false);
+  expect(result.durationMs).toBeLessThan(10_000);
+});

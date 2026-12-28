@@ -1,0 +1,72 @@
+# Test cuối chạy như thế nào
+
+Test cuối chạy khi mọi luồng đã đạt. Cách chạy này lấy từ một đợt test thật: 569 case phân quyền, mỗi lượt đủ mất nhiều giờ.
+Hầu hết case đỏ ở lượt đầu do bộ test dựng dữ liệu sai, không do code.
+
+```
+unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
+            │ đỏ          │ đỏ, hoặc đủ 10 case đỏ
+            └──────┬──────┘
+          chia lỗi theo bằng chứng
+          ├─ code sai      → luồng về tranh luận
+          ├─ bộ test sai   → chỉ sửa test
+          └─ không do luồng nào → hỏi bạn
+                   ↓
+     lượt sau: mẫu → case đỏ lần trước → chạy đủ một lần
+```
+
+## Các quy tắc
+
+1. **Mẫu trước.** Mẫu là lệnh đủ cộng tham số chọn vài case: mỗi tiêu chí một case được phép, một case bị chặn, và mọi case có cách
+   dựng dữ liệu riêng. Mọi mẫu chạy trước mọi bộ đủ. Mẫu đỏ thì không chạy bộ đủ.
+2. **Dừng sớm.** Bộ đủ có 10 case đỏ (`MAX_RED_CASES`) thì dừng, vì code sắp đổi và phần còn lại sẽ phải chạy lại. ADE gửi SIGTERM và
+   chờ tối đa 60 giây để lệnh trả lại dữ liệu, rồi mới tắt hẳn.
+3. **Case đỏ trước, rồi đủ một lần.** Code đã đổi thì kết quả cũ không còn giá trị, kể cả case đã đạt. ADE chạy lại các case đỏ;
+   chúng xanh thì chạy đủ một lần. Vì vậy job xanh luôn có một lượt đủ trên đúng bản code cuối.
+4. **Bị ngắt thì chạy tiếp.** Nạp lại plugin hoặc có chỉ đạo mà code không đổi thì case đã đạt được giữ, chỉ chạy phần còn lại.
+   Lệnh không liệt kê case từ đầu thì phải chạy lại cả lệnh, vì không biết còn thiếu gì.
+5. **Tách lỗi bộ test khỏi lỗi code.** Khi chia lỗi, agent ghi `fault: "test"` nếu code đúng contract còn test sai. Luồng giữ test đó
+   chỉ được sửa file test, bộ chạy và dữ liệu test; đổi code thì bị trả về tranh luận. Sau đó test contract chạy lại và Critic soi lại,
+   nên không thể làm yếu test để lấy màu xanh. Quá 3 lần (`MAX_TEST_FAULTS`) thì luồng về tranh luận. Không chắc thì coi là lỗi code.
+6. **Chờ chốt.** Case có kết quả mong đợi trái với luật đã chốt thì ghi `undecided` kèm hai phía mâu thuẫn. Nó không làm đỏ và không
+   chặn các case khác. ADE không tự nhận job còn case chờ chốt, mà liệt kê để bạn quyết định.
+
+## Dòng kết quả của từng case
+
+Lệnh in ra mỗi case một dòng, ở stdout hoặc stderr:
+
+```
+ADE-CASE planned 90
+ADE-CASE passed 90
+ADE-CASE failed 157 phát hành HĐBH: HTTP 400 997, người tạo chưa có cấp
+ADE-CASE undecided 19 case cho Kế toán tạo bản chào, vai trò không có quyền tạo
+```
+
+- `planned` in cho mọi case được chọn, trước khi chạy case đầu tiên. Mã case không có khoảng trắng.
+- Có dòng `failed`, hoặc case `planned` không có kết quả, thì bước đỏ dù mã thoát là 0.
+- Lệnh không in dòng nào thì vẫn chạy như trước, chỉ có đạt hoặc lỗi cho cả lệnh.
+- ADE giữ tối đa 3000 case mỗi lệnh. Lý do bị cắt ở 300 ký tự và không được chứa dữ liệu cá nhân.
+
+| Trường của bước trong `checks.final` | Ý nghĩa |
+|---|---|
+| `caseArgs` | Tham số chọn case, có `{cases}`. Ví dụ `["--dong", "{cases}"]` hoặc `["-g", "{cases}"]` |
+| `caseJoin` | Ký tự nối các mã, mặc định là dấu phẩy |
+| `retryArgs` | Dùng khi lệnh tự nhớ được case đỏ nhưng không chọn được từng case |
+
+## Bộ chạy case
+
+Một luồng nền viết hoặc mở rộng bộ chạy, đặt trong thư mục `e2e` hoặc `e2e-<tên>`; mọi file trong đó được coi là test. Luồng này nhận
+thêm các quy tắc sau trong prompt (`caseRunnerRules` trong `server/flows/prompts.ts`):
+
+- Chọn được từng case. Case không dựng được là đỏ, kèm lỗi thật của hệ thống, không ghi là "lý do nghiệp vụ".
+- Mỗi case tự dựng dữ liệu, kiểm lại giá trị hệ thống đo được trước khi chấm, và trả lại những gì đã đổi, kể cả khi lỗi hoặc bị SIGTERM.
+- Bằng chứng ở mọi tầng case nêu (API, DB, giao diện), kèm một đối chứng chỉ khác đúng một điều kiện.
+- Giữ phiên đăng nhập tới khi hết hạn, dùng lại trình duyệt, chờ theo điều kiện chứ không chờ cố định.
+- Case đổi cấu hình dùng chung thì chạy lần lượt.
+
+## Xem ở đâu
+
+Chi tiết job hiện số case đã chạy, số đỏ, số chờ chốt và thời gian còn lại, tính theo tốc độ của chính lượt đó. Case đỏ và chờ chốt hiện
+kèm lý do. `ade_job_status` và báo cáo kết quả có cùng số liệu.
+
+Mã nguồn: `server/flows/whole-job/final-tests.ts`, `server/flows/whole-job/cases.ts`.

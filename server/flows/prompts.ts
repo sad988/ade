@@ -5,6 +5,7 @@ import type { FormalPropertyState } from "../../shared/formal";
 import { PAYOFF } from "../payoff";
 import { capSpecMarkdown } from "./workspace/text";
 import { dependencies, isLocked, type Plans } from "./schedule";
+import { isEndToEndFile, slowTest } from "./workspace/test-kinds";
 
 const MAX_CONTEXT = 24_000;
 const MAX_SPEC = 16_000;
@@ -94,6 +95,8 @@ const planRules = (integrationTests: boolean): string[] => [
   "Mandatory: a flow is tested only against its contract, with AnTT and fast unit tests. No command in `checks.groups` may run integration or end-to-end tests or need a database, browser, container or network, and no flow has running them among its `acceptanceCriteria`. ADE refuses such a list.",
   `\`checks.final\`: the project's full ${integrationTests ? "unit, integration and end-to-end" : "unit and end-to-end"} test commands, each with its \`kind\` (unit, integration, e2e or other). ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in \`summary\`.`,
   "End-to-end tests that take longer than about 30 minutes: put a sample of a few cases, one per kind of case, before them in `checks.final`. The sample has the same `argv` as the full command plus the arguments that select its cases; ADE recognises it by that and does not start a full command once something is red. When the runner can repeat only what failed, give the full command `retryArgs`, the arguments for that: after a red round ADE runs with them first, and runs the full command once when that is green. Split a full command that needs more than 4 hours.",
+  "When the end-to-end tests are a list of cases (a test sheet, one row per case), ADE follows every case. One base flow writes or extends the runner; it lives in a directory `e2e` or `e2e-<name>` with everything only the tests need. The full command gets `caseArgs`, the arguments that select cases, with `{cases}` for the ids (`caseJoin` joins them, a comma when absent). The runner prints one `ADE-CASE` line per case. ADE then shows the progress, stops a full run at 10 red cases, repeats first what was red, and goes on with the rest after an interruption. Leave out `caseArgs` when the command cannot do that.",
+  "The sample of such a list covers every way a case is set up and judged: per criterion or group one case that must be allowed and one that must be refused, plus every case with a set-up of its own. Most red cases of a first run come from wrong test data, and the sample is where that is cheap to find.",
   integrationTests
     ? "The person chose integration tests for this job: `checks.final` must have the command that runs them, when the project has any."
     : "The person did not choose integration tests for this job: no command in `checks.final` may run them, even when the goal or a document asks for them.",
@@ -104,6 +107,24 @@ const planRules = (integrationTests: boolean): string[] => [
   "`parallel`: how many agents work at the same time, 1 to 16. Judge by the amount and weight of the work: about one per flow that can go on without another, less when flows share files or their tests are heavy for one machine.",
   "`questions`: only business decisions the documents leave open and nobody may guess. That flow waits until the person has answered, the others go on; nobody approves the list. When several flows need the answer, ask it in a base flow they depend on. " + QUESTION_RULE,
 ];
+
+/** How a runner of many end-to-end cases has to work, so that ADE can repeat single cases and tell a wrong test from wrong code. */
+const caseRunnerRules: string[] = [
+  "Before anything runs, print `ADE-CASE planned <id>` for every selected case; after each case `ADE-CASE passed <id>`, `ADE-CASE failed <id> <reason>` or `ADE-CASE undecided <id> <reason>`. One line each, no spaces in the id, the reason short: what was expected, what came, the code and message of the innermost error. No personal data and no secrets.",
+  "`undecided` is only for a case whose expected result contradicts an agreed rule, so that the person has to decide; the reason names both sides. It is neither for a case that is hard to set up nor for one that sometimes fails.",
+  "Accept the selection of single cases on the command line. An unknown id is an error. The exit code is 1 as soon as one case failed or has no result; undecided cases alone leave it 0.",
+  "A case that could not be set up is `failed` with the step and the error of the system. Never report it as passed, skipped or a business reason.",
+  "Every case sets up its own data, checks it before judging (the value the system measured is the one the case wants) and puts back what it changed, also after an error and on SIGTERM. When putting back fails, stop: later cases would run on a wrong state.",
+  "A result needs evidence from every layer the case names (response, stored state, screen). A case that must be refused or allowed has a control that differs in exactly one condition and ends the other way; otherwise an unrelated refusal looks like a pass.",
+  "Save time where it does not change the result: keep the login session of a user until it expires, reuse the browser, wait for a condition and never for a fixed time. Run cases one after another when they change shared settings.",
+];
+
+/** Only for the flow that owns files of an end-to-end command whose cases ADE follows. */
+function caseRunnerSection({ board, flow, plans }: Pick<FlowPromptInput, "board" | "flow" | "plans">): string {
+  if (!board.checks.final.some(({ kind, caseArgs }) => kind === "e2e" && caseArgs)) return "";
+  const files = [...(flow.contract?.files ?? []), ...(plans.get(flow.id)?.files ?? [])];
+  return files.some((file) => slowTest([file]) === "e2e" || isEndToEndFile(file)) ? section("The runner of the end-to-end cases", list(caseRunnerRules)) : "";
+}
 
 /** What the person said while the job ran, for the whole job and for one flow. */
 export function directionsFor(run: Pick<AdeRun, "directives">, flowId?: string): string {
@@ -256,6 +277,7 @@ function flowContext(input: FlowPromptInput): string {
     section("Contracts already locked", otherContracts(input)),
     run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
     section("Answers of the person to this flow", list(flow.answers)),
+    caseRunnerSection(input),
   );
 }
 
@@ -490,11 +512,21 @@ export function codePrompt(input: CodePromptInput): string {
 export interface TestFixPromptInput extends FlowPromptInput {
   /** The weak tests the Critic named, with its advice. */
   weakTests: readonly { id: string; advice: string }[];
+  /** They come from red final tests: the tests are wrong, the code is not. */
+  testFault: boolean;
 }
 
-const testFixRules: string[] = [
+const weakTestRules: string[] = [
   "Change only the tests of the contract, so that each weak item turns red on the wrong code it names. The code is done and stays as it is.",
   "Never weaken a test to get it green: add the exact case the Critic describes.",
+];
+const wrongTestRules: string[] = [
+  "Change only tests, their data and their runner, so that each item checks what the contract says. The code is done and stays as it is.",
+  "Find the root cause in the test and fix it once, for every case it affects, also those that are not red yet. The expected result of a case stays unless it contradicts the contract; never skip a case, catch its error or accept more results to get it green.",
+  "When you find that the code is wrong after all, change nothing and say so in `contractProblem`.",
+];
+
+const testFixRules: string[] = [
   "Do NOT compile, type check or run any test, and do not start servers or containers. ADE runs the tests again after your change.",
   "Never run git commands that change state (add, commit, stash, checkout, restore, reset, clean). Reading (status, diff, log) is fine.",
   "Scratch files, reports and test results go into `.artifacts/`, never beside the code.",
@@ -503,14 +535,16 @@ const testFixRules: string[] = [
 ];
 
 export function testFixPrompt(input: TestFixPromptInput): string {
-  const { flow, weakTests } = input;
+  const { flow, weakTests, testFault } = input;
   return join(
-    `You fix the tests of flow ${flow.id}. Its contract tests stay green with wrong code, so the Critic found them too weak. The code is done: change tests only.`,
+    testFault
+      ? `You correct the tests of flow ${flow.id}. The final tests of the job are red because these tests are wrong, not the code: change tests only.`
+      : `You fix the tests of flow ${flow.id}. Its contract tests stay green with wrong code, so the Critic found them too weak. The code is done: change tests only.`,
     flowContext(input),
     section("Contract", contractText(flow)),
-    section("Weak items", list(weakTests.map(({ id, advice }) => `${id}: ${advice}`))),
+    section(testFault ? "Wrong tests" : "Weak items", list(weakTests.map(({ id, advice }) => `${id}: ${advice}`))),
     section("Test selectors", list(flow.contract?.tests.map(({ selector, covers }) => `${selector} covers ${covers.join(", ")}`) ?? [])),
-    section("Rules", list(testFixRules)),
+    section("Rules", list([...(testFault ? wrongTestRules : weakTestRules), ...testFixRules])),
   );
 }
 
@@ -567,7 +601,7 @@ export function assignPrompt(input: {
     [
       `The code is in ${cwd}. Read the failing tests and the code; compare with the state before the job (git log, git diff). ${READ_ONLY}`,
       kind === "tests"
-        ? "- `flows`: each flow that must work again, with `reason` (the cause), `evidence` and `root`. `evidence` is one whole line of Failures, copied exactly as it is there, without colours. `root` is true when this flow is the cause of that line. It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows. Several flows may cite the same line, but only one of them is its root; a failure with several real causes cites a different line for each."
+        ? "- `flows`: each flow that must work again, with `reason` (the cause), `evidence` and `root`. `evidence` is one whole line of Failures, copied exactly as it is there, without colours. `root` is true when this flow is the cause of that line. It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows. Several flows may cite the same line, but only one of them is its root; a failure with several real causes cites a different line for each.\n- `fault`, optional: `\"fault\": \"test\"` in the entry when the code does what the contract says and the test is wrong: its data breaks another rule before the point it checks, it reads the wrong place of the screen, waits too short, or expects something the contract does not say. Name the flow whose files hold that test, and give the proof from the code in `reason`. ADE then has only the test corrected. Leave `fault` out when the code is wrong or you are not sure. Red cases of one cause are one entry; look at each red case before you say they share it."
         : "- `flows`: each flow that must work again, with the cause and the exact evidence (test name, message). It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows.",
       ...(kind === "tests"
         ? ["- `open`: failures no flow caused, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure. Each entry is one plain text: the failing test, then the proof."]

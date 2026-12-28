@@ -3,7 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { AdeRun } from "../../shared/contracts";
-import type { FlowState } from "../../shared/flows";
+import { caseProgress, finalCases, type FlowState } from "../../shared/flows";
 import { isTerminalRunStatus } from "../lib/ade-helpers";
 import { FINAL_STATUS_META, FINAL_STEP_META, flowStateText, formatMinutes } from "../lib/flow-helpers";
 import { spacing } from "../lib/ui-tokens";
@@ -102,6 +102,8 @@ function Header({ fit, theme }: { fit: "wide" | "line"; theme: Theme }) {
   );
 }
 
+const MAX_SHOWN_CASES = 20;
+
 function FinalTests({ run, theme }: { run: AdeRun; theme: Theme }) {
   const board = run.flows!;
   const { sm } = fontSizes(theme);
@@ -113,12 +115,13 @@ function FinalTests({ run, theme }: { run: AdeRun; theme: Theme }) {
         <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>Test cuối</Text>
         {final ? (
           <>
-            {final.steps.map(({ name, status, durationMs }) => (
+            {final.steps.map(({ name, status, durationMs, cases, leftMs }) => (
               <Text key={name} style={muted}>
                 {name}:{" "}
                 <Text style={{ color: toneColors(theme, FINAL_STEP_META[status].tone === "accent" ? "neutral" : FINAL_STEP_META[status].tone).fg }}>
                   {FINAL_STEP_META[status].label.toLowerCase()}
                 </Text>
+                {cases ? `, ${caseProgress({ cases, leftMs })}` : ""}
                 {durationMs === undefined ? "" : `, ${formatMinutes(durationMs)}`}
               </Text>
             ))}
@@ -138,6 +141,12 @@ function FinalTests({ run, theme }: { run: AdeRun; theme: Theme }) {
           ) : null;
         })()}
       </View>
+      {[...finalCases(final, "failed"), ...finalCases(final, "undecided")].slice(0, MAX_SHOWN_CASES).map(({ id, step, status, why }) => (
+        <Text key={`${step} ${id} ${status}`} style={{ color: status === "failed" ? theme.colors.statusDanger : theme.colors.statusWarning, fontSize: sm }}>
+          {id}: {status === "failed" ? "đỏ" : "chờ bạn chốt"}
+          {why ? `, ${why}` : ""}
+        </Text>
+      ))}
       {final?.open.map((failure) => (
         <Text key={failure} style={{ color: theme.colors.statusDanger, fontSize: sm }}>
           {failure}

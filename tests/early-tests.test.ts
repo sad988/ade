@@ -3,7 +3,7 @@ import type { FlowCheckStep } from "../shared/flows";
 import { createContext } from "../server/flows/runner";
 import type { CommandResult } from "../server/flows/workspace/command";
 import { askPerson } from "../server/flows/context";
-import { cutEarly, openEarly, runEarlyTests } from "../server/flows/early/early-tests";
+import { cutEarly, openEarly, runEarlyTests } from "../server/flows/whole-job/early-tests";
 import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
 

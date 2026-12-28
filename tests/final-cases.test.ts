@@ -1,0 +1,246 @@
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { finalGateSummary } from "../server/flows/job";
+import { isRunGreen } from "../server/debate-engine";
+import { runCommand } from "../server/flows/workspace/command";
+import { carryOver, caseLog, caseProblem, parseCaseLine, stepRuns } from "../server/flows/whole-job/cases";
+import { caseProgress, type FlowCase, type FlowFinalStep } from "../shared/flows";
+import { block } from "./support/fake-job";
+import { bad, OK, world } from "./support/flow-world";
+
+const step = (name: string, argv: string[], more = {}) => ({ name, argv, cwd: "", timeoutMinutes: 15, kind: "e2e" as const, ...more });
+const suite = step("full", ["e2e"], { caseArgs: ["--only", "{cases}"] });
+const entry = (id: string, status: FlowCase["status"]): FlowCase => ({ id, status });
+
+describe("the lines a command prints", () => {
+  it("reads a case with its reason, also behind a prefix and in colour", () => {
+    expect(parseCaseLine("ADE-CASE failed 90 HTTP 403 OUT_OF_AUTHORITY")).toEqual({ id: "90", status: "failed", why: "HTTP 403 OUT_OF_AUTHORITY" });
+    expect(parseCaseLine("[INFO] \u001b[32mADE-CASE passed login:ok\u001b[0m")).toEqual({ id: "login:ok", status: "passed" });
+    expect(["ADE-CASE", "ADE-CASE broken 1", "xADE-CASE passed 1", "passed 1"].map(parseCaseLine)).toEqual([null, null, null, null]);
+  });
+
+  it("estimates the rest from the pace of this run only", () => {
+    const log = caseLog([entry("1", "passed"), ...["2", "3", "4", "5", "6"].map((id) => entry(id, "planned"))]);
+    for (const id of ["2", "3"]) log.add(entry(id, "passed"));
+    expect(log.leftMs(60_000)).toBeUndefined();
+    log.add(entry("4", "failed"));
+    log.add(entry("4", "planned"));
+    expect(log.count("failed")).toBe(1);
+    expect(log.leftMs(60_000)).toBe(40_000);
+    expect(caseProgress({ cases: log.all(), leftMs: 3_700_000 })).toBe("4/6 case, 1 đỏ, còn khoảng 1 giờ 2 phút");
+  });
+
+  it("calls a listed case without a result a problem, an undecided one not", () => {
+    expect(caseProblem([entry("1", "passed"), entry("2", "undecided")])).toBe("");
+    expect(caseProblem([entry("1", "passed"), entry("2", "planned")])).toContain("no result: 2");
+  });
+});
+
+describe("what a step runs next", () => {
+  const before = (more: Partial<FlowFinalStep>): FlowFinalStep => ({ name: "full", status: "pending", ...more });
+  const kinds = (state: FlowFinalStep, check = suite) => stepRuns(check, state).map(({ argv }) => argv.join(" "));
+
+  it("goes on with the open cases on the same code", () => {
+    const cut = carryOver(before({ cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "undecided"), entry("4", "planned")] }), true);
+    expect(kinds(cut)).toEqual(["e2e --only 2,4"]);
+  });
+
+  it("runs everything on the same code when the command never listed its cases", () => {
+    expect(kinds(carryOver(before({ cases: [entry("1", "passed")] }), true))).toEqual(["e2e"]);
+  });
+
+  it("trusts no result on new code, but remembers what was red until the step gets its turn", () => {
+    const red = carryOver(before({ status: "failed", cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "planned")] }), false);
+    expect(red.cases).toEqual([entry("2", "planned")]);
+    expect(kinds(carryOver(red, false))).toEqual(["e2e --only 2", "e2e"]);
+    expect(kinds(carryOver(before({ status: "passed", cases: [entry("1", "passed")] }), false))).toEqual(["e2e"]);
+  });
+
+  it("joins the ids as the command wants them and falls back to retryArgs", () => {
+    const red = carryOver(before({ status: "failed", cases: [entry("a", "failed"), entry("b", "failed")] }), false);
+    expect(kinds(red, step("full", ["e2e"], { caseArgs: ["-g", "({cases})$"], caseJoin: "|" }))).toEqual(["e2e -g (a|b)$", "e2e"]);
+    expect(kinds(red, step("full", ["e2e"], { retryArgs: ["--red"] }))).toEqual(["e2e --red", "e2e"]);
+  });
+});
+
+describe("final tests by case", () => {
+  /** A suite of `ids`; `verdict` says how a case ends each time it runs. */
+  function suiteWorld(ids: string[], verdict: (id: string, times: number) => string, final = [suite]) {
+    const w = world([{ id: "L1" }]);
+    w.board.checks.final = final;
+    const times = new Map<string, number>();
+    w.command.run = (argv) => {
+      if (argv[0] !== "e2e") return OK;
+      const at = argv.indexOf("--only");
+      const chosen = at < 0 ? ids : argv[at + 1]!.split(",");
+      const lines = chosen.map((id) => {
+        times.set(id, (times.get(id) ?? 0) + 1);
+        return `ADE-CASE ${verdict(id, times.get(id)!)}`;
+      });
+      return { ...OK, output: [...chosen.map((id) => `ADE-CASE planned ${id}`), ...lines].join("\n") };
+    };
+    const runs = () => w.events.filter((event) => event.startsWith("e2e"));
+    return { w, runs };
+  }
+  const blameCase = (more = {}) => (_turn: unknown, prompt: string) =>
+    block("ade_assign", { flows: [{ id: "L1", reason: "wrong", evidence: /ADE-CASE failed.*/.exec(prompt)![0], root: true, ...more }], open: [] });
+
+  it("is red when a case is red although the command ends well, then runs that case before the whole suite", async () => {
+    const { w, runs } = suiteWorld(["1", "2", "3"], (id, times) => (id === "2" && times === 1 ? `failed 2 HTTP 403` : `passed ${id}`));
+    w.reply.reviewer = blameCase();
+    await w.start();
+    expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
+    expect(w.flow("L1")).toMatchObject({ returns: 1, bugs: [{ id: "BUG-1" }] });
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+    expect(w.board.final!.steps[0]!.cases!.map(({ status }) => status)).toEqual(["passed", "passed", "passed"]);
+  });
+
+  it("only corrects the test when the test is wrong: no debate, no bug, no return", async () => {
+    const { w, runs } = suiteWorld(["1", "2"], (id, times) => (id === "2" && times === 1 ? `failed 2 premium does not fit` : `passed ${id}`));
+    w.reply.reviewer = blameCase({ fault: "test" });
+    const prompts: string[] = [];
+    w.reply.executor = (_turn, prompt) => {
+      prompts.push(prompt);
+      return "done";
+    };
+    await w.start();
+    expect(w.count("proposer:L1")).toBe(1);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("## Wrong tests\n- TEST-1: wrong\nLog: ADE-CASE failed 2 premium does not fit");
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0, bugs: [], sendBacks: [], testFaults: 1, weakTests: [] });
+    expect(w.flow("L1").testFault).toBeUndefined();
+    expect(w.count("test-review:L1")).toBe(2);
+    expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
+  });
+
+  it("tells only the flow that owns the runner how it has to work", async () => {
+    const w = world([{ id: "L1", files: ["tools/e2e-orders/"] }, { id: "L2" }]);
+    w.board.checks.final = [suite];
+    const prompts = new Map<string, string>();
+    w.reply.executor = ({ flowId }, prompt) => {
+      prompts.set(flowId!, prompt);
+      return "done";
+    };
+    await w.start();
+    expect(prompts.get("L1")).toContain("ADE-CASE planned <id>");
+    expect(prompts.get("L2")).not.toContain("ADE-CASE");
+  });
+
+  it("debates after all when correcting the test did not help three times", async () => {
+    const { w } = suiteWorld(["1"], (id, times) => (times <= 4 ? `failed ${id} still` : `passed ${id}`));
+    w.reply.reviewer = blameCase({ fault: "test" });
+    await w.start();
+    expect(w.count("proposer:L1")).toBe(2);
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, testFaults: 0 });
+  });
+
+  it("stops a full run at ten red cases and repeats only those first", async () => {
+    const ids = Array.from({ length: 30 }, (_, index) => `c${index}`);
+    const { w, runs } = suiteWorld(ids, (id, times) => (times === 1 ? `failed ${id}` : `passed ${id}`));
+    let seen: FlowCase[] = [];
+    w.reply.reviewer = (turn, prompt) => {
+      seen = structuredClone(w.board.final!.steps[0]!.cases!);
+      expect(prompt).toContain("stopped after 10 red cases");
+      return blameCase()(turn, prompt);
+    };
+    await w.start();
+    expect(seen.filter(({ status }) => status === "failed")).toHaveLength(10);
+    expect(seen.filter(({ status }) => status === "planned")).toHaveLength(20);
+    expect(runs()).toEqual(["e2e", `e2e --only ${ids.slice(0, 10).join(",")}`, "e2e"]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+  });
+
+  it("runs every sample before the first full suite", async () => {
+    const more = { caseArgs: ["--only", "{cases}"] };
+    const final = [step("A", ["e2e", "A"], more), step("sample A", ["e2e", "A", "--only", "1"]), step("B", ["e2e", "B"], more), step("sample B", ["e2e", "B", "--only", "2"])];
+    const { w, runs } = suiteWorld(["1", "2"], (id) => `passed ${id}`, final);
+    await w.start();
+    expect(runs()).toEqual(["e2e A --only 1", "e2e B --only 2", "e2e A", "e2e B"]);
+    expect(w.board.final!.steps.map(({ name }) => name)).toEqual(["A", "sample A", "B", "sample B"]);
+  });
+
+  it("goes on with the open cases after a restart, and starts over when a flow changed", async () => {
+    const cut = () => {
+      const made = suiteWorld(["1", "2", "3"], (id) => `passed ${id}`);
+      Object.assign(made.w.flow("L1"), { phase: "passed" });
+      made.w.board.final = { status: "running", round: 2, open: [], steps: [{ name: "full", status: "running", cases: [entry("1", "passed"), entry("2", "planned"), entry("3", "planned")] }] };
+      return made;
+    };
+    const same = cut();
+    await same.w.start();
+    expect(same.runs()).toEqual(["e2e --only 2,3"]);
+    expect(same.w.board.final).toMatchObject({ status: "passed", round: 2, steps: [{ cases: [{ id: "1" }, { id: "2" }, { id: "3" }] }] });
+    const changed = cut();
+    Object.assign(changed.w.flow("L1"), { phase: "drafting" });
+    await changed.w.start();
+    expect(changed.runs()).toEqual(["e2e"]);
+  });
+
+  it("passes with an undecided case, but leaves the result to the person", async () => {
+    const { w } = suiteWorld(["1", "19"], (id) => (id === "19" ? "undecided 19 the role has no right to create" : `passed ${id}`));
+    await w.start();
+    expect(w.board.final!.status).toBe("passed");
+    expect(isRunGreen(w.run)).toBe(false);
+    expect(finalGateSummary(w.run)).toContain("full: 2/2 case, 1 chờ chốt");
+    expect(finalGateSummary(w.run)).toContain("## Case chờ bạn chốt\n- 19: the role has no right to create");
+    w.board.final!.steps[0]!.cases = [entry("1", "passed")];
+    expect(isRunGreen(w.run)).toBe(true);
+  });
+
+  it("leaves a command without case lines as it was", async () => {
+    const w = world([{ id: "L1" }]);
+    w.board.checks.final = [suite];
+    let broken = true;
+    w.command.run = (argv) => {
+      if (argv[0] !== "e2e" || !broken) return OK;
+      broken = false;
+      return bad("FAIL page");
+    };
+    w.reply.reviewer = () => block("ade_assign", { flows: [{ id: "L1", reason: "broken", evidence: "FAIL page", root: true }], open: [] });
+    await w.start();
+    expect(w.count("e2e")).toBe(2);
+    expect(w.board.final!.steps[0]!.cases).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === "win32")("follows a real runner: stops it, lets it put its data back, then runs single cases", async () => {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "ade-cases-")));
+    try {
+      // Red as long as there is no file `fixed`; notes every start and every clean end.
+      await writeFile(
+        path.join(dir, "run.mjs"),
+        `import { appendFileSync, existsSync } from "node:fs";
+const at = process.argv.indexOf("--only");
+const ids = at < 0 ? Array.from({ length: 14 }, (_, i) => "c" + i) : process.argv[at + 1].split(",");
+const note = (text) => appendFileSync("log.txt", text + "\\n");
+note("start " + ids.length);
+process.on("SIGTERM", () => { note("restored"); process.exit(1); });
+for (const id of ids) console.log("ADE-CASE planned " + id);
+const ok = existsSync("fixed");
+for (const id of ids) {
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  console.log("ADE-CASE " + (ok ? "passed " : "failed ") + id);
+}
+await new Promise((resolve) => setTimeout(resolve, ok ? 0 : 5000));
+process.exit(ok ? 0 : 1);
+`,
+      );
+      const w = world([{ id: "L1" }]);
+      w.board.checks.final = [step("full", [process.execPath, "run.mjs"], { caseArgs: ["--only", "{cases}"] })];
+      const fake = w.deps.command;
+      w.deps.command = (argv, options) => (argv[1] === "run.mjs" ? runCommand(argv, { ...options, cwd: dir }) : fake(argv, options));
+      w.reply.reviewer = async (turn, prompt) => {
+        await writeFile(path.join(dir, "fixed"), "");
+        return blameCase()(turn, prompt);
+      };
+      await w.start();
+      const [first, restored, again, all] = (await readFile(path.join(dir, "log.txt"), "utf8")).split("\n");
+      expect([first, restored, all]).toEqual(["start 14", "restored", "start 14"]);
+      expect(Number(again!.split(" ")[1])).toBeGreaterThanOrEqual(10);
+      expect(w.board.final!.steps[0]!.cases!.filter(({ status }) => status === "passed")).toHaveLength(14);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

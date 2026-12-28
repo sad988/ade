@@ -18,6 +18,7 @@ import {
   RUN_PRIORITY_MIN,
   type SubmitJobInput,
 } from "../shared/contracts";
+import { caseProgress } from "../shared/flows";
 import type { adeSettingsSchema } from "../shared/settings";
 import { isWithinRoot, readDocSafe, resolveUserPath } from "./docs-reader";
 import {
@@ -362,6 +363,8 @@ export function describeRunForAgent(
   ];
   const asking = run.status === "executing" ? (run.flows?.flows.filter(({ phase }) => phase === "asking") ?? []) : [];
   for (const { id, question } of asking) lines.push(`Waiting for the person's answer about ${id}: ${question ? questionLine(question) : ""}`);
+  const final = run.status === "executing" ? run.flows?.final : undefined;
+  if (final) lines.push(`Final tests, round ${final.round}: ${final.steps.map((step) => `${step.name} ${[step.status, caseProgress(step)].filter(Boolean).join(", ")}`).join("; ")}`);
   if (depNames.length > 0) {
     lines.push(`Waiting on: ${depNames.join(", ")}`);
   }

@@ -83,6 +83,7 @@ describe("parseFlowPlan", () => {
     ["a shell command", read("/app", undefined, checks(["sudo", "{tests}"])), "is not allowed"],
     ["no final tests", read("/app", undefined, checks(["vitest", "{tests}"], [])), "`final`"],
     ["final tests outside the worktree", read("/app", undefined, checks(["vitest", "{tests}"], [{ name: "e2e", argv: ["npm"], cwd: "../x" }])), "inside the worktree"],
+    ["case arguments that select nothing", read("/app", undefined, checks(["vitest", "{tests}"], [{ name: "e2e", argv: ["e2e"], caseArgs: ["--only"] }])), '"{cases}"'],
     ["a flow nobody tests", read("/app", undefined, checks(["vitest", "{tests}"], undefined, ["L2"])), "check L1"],
     ["a question for no flow", read("/app", undefined, { questions: ["Who?"] }), "`questions`"],
     ["no block", parseFlowPlan('{"flows":[]}', [APP]), "<ade_flows>"],

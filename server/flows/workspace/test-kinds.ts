@@ -4,13 +4,18 @@ import type { FlowCheckStep } from "../../../shared/flows";
 export type SlowTest = "integration" | "e2e";
 
 const TEST_DIRECTORIES = new Set(["test", "tests", "__tests__"]);
+/** `e2e/`, `e2e-orders/`: an end-to-end runner with its data and helpers. */
+const E2E_DIRECTORY = /^e2e([-_][^.]+)?$/i;
 const TEST_NAMES = [/\.(test|spec)\./i, /Tests?\.java$/, /^test_.*\.py$/, /_test\.[^.]+$/];
+
+/** Part of an end-to-end runner: by its folder, whatever the file is called. */
+export const isEndToEndFile = (file: string): boolean => file.split("/").some((part) => E2E_DIRECTORY.test(part));
 
 /** A test file by its folder or its name; every other changed file is code. */
 export function isTestFile(file: string): boolean {
   const parts = file.split("/");
   const name = parts.pop() ?? "";
-  return parts.some((part) => TEST_DIRECTORIES.has(part)) || TEST_NAMES.some((pattern) => pattern.test(name));
+  return isEndToEndFile(parts.join("/")) || parts.some((part) => TEST_DIRECTORIES.has(part)) || TEST_NAMES.some((pattern) => pattern.test(name));
 }
 
 const E2E = [

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { FlowCheckStep } from "../shared/flows";
 import type { FlowContext } from "../server/flows/context";
 import { createContext } from "../server/flows/runner";
-import { handleFailures } from "../server/flows/early/early-blame";
+import { handleFailures } from "../server/flows/whole-job/early-blame";
 import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
 

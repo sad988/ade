@@ -69,7 +69,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
     executor: () => "done",
     reviewer: () => block("ade_assign", { flows: [], open: ["nobody"] }),
   };
-  const command = { run: (_argv: readonly string[]): CommandResult | Promise<CommandResult> => OK };
+  const command = { run: (_argv: readonly string[], _onLine?: (line: string) => string | undefined): CommandResult | Promise<CommandResult> => OK };
   /** Like the real ones, agents and commands end when their step is stopped. */
   const untilStopped = async <T>(work: T | Promise<T>, signal: AbortSignal, stopped: () => T): Promise<T> => {
     let stop = () => {};
@@ -99,13 +99,19 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
       return text;
     },
     directory: async () => "/work",
-    command: async (argv, { signal }) => {
+    command: async (argv, { signal, onLine }) => {
       events.push(argv.join(" "));
       await new Promise((resolve) => setImmediate(resolve));
-      return untilStopped(command.run(argv), signal, () => {
+      const result = await untilStopped(command.run(argv, onLine), signal, () => {
         events.push(`${argv.join(" ")} stopped`);
         return bad("killed");
       });
+      const lines = result.output.split("\n");
+      for (const [index, line] of lines.entries()) {
+        const reason = onLine?.(line);
+        if (reason) return bad([...lines.slice(0, index + 1), `error: ${argv[0]} ${reason}`].join("\n"));
+      }
+      return result;
     },
     programExists: async (program) => program !== "missing",
     checkpoints: async () =>

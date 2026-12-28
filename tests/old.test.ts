@@ -449,8 +449,8 @@ describe("the code before a fix", () => {
   });
 });
 
-describe("R7: old-code.ts does not import checks.ts or early/", () => {
-  test("every import path of server/flows/old-code.ts is read, and none is ./checks or ./early", () => {
+describe("R7: old-code.ts does not import checks.ts or whole-job/", () => {
+  test("every import path of server/flows/old-code.ts is read, and none is ./checks or ./whole-job", () => {
     const source = readFileSync(new URL("../server/flows/old-code.ts", import.meta.url), "utf8");
     const paths = [
       ...source.matchAll(/\bfrom\s+["']([^"']+)["']/g),
@@ -460,6 +460,6 @@ describe("R7: old-code.ts does not import checks.ts or early/", () => {
     // Guard: the file was really read, so an empty list cannot pass.
     expect(paths).toContain("./context");
     expect(paths.length).toBeGreaterThan(0);
-    expect(paths.filter((item) => item === "./checks" || item.startsWith("./early"))).toEqual([]);
+    expect(paths.filter((item) => item === "./checks" || item.startsWith("./whole-job"))).toEqual([]);
   });
 });

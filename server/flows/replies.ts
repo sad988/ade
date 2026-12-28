@@ -97,6 +97,8 @@ function checksProblem(checks: FlowChecks, ids: readonly string[], integrationTe
   if (unwanted) {
     return `checks: \`${unwanted.argv.join(" ")}\` in \`final\` runs integration tests, which the person did not choose for this job. Leave them out; when one command runs unit and integration tests, use the one that runs only the unit tests.`;
   }
+  const blindCases = checks.final.find(({ caseArgs }) => caseArgs && !caseArgs.some((arg) => arg.includes("{cases}")));
+  if (blindCases) return `checks: \`caseArgs\` of "${blindCases.name}" needs a "{cases}" argument.`;
   if (checks.final.length === 0) return "checks: `final` must list the commands for the final tests of the project.";
   return null;
 }
@@ -420,8 +422,8 @@ export function parseCodeReport(raw: string, targetCwd: string, flowId: string):
 }
 
 export interface Assignment {
-  /** What goes back to which flow; `evidence` is the line of the failures that shows it (final tests only). */
-  flows: { id: string; reason: string; evidence?: string }[];
+  /** What goes back to which flow; `evidence` is the line of the failures that shows it (final tests only); `fault`: the test is wrong, the code is not. */
+  flows: { id: string; reason: string; evidence?: string; fault?: "test" }[];
   /** Not caused by any flow: there before the job, or the machine. */
   open: string[];
   /** Work no flow covers (only for a person's note). */
@@ -443,6 +445,7 @@ interface Cited {
   reason: string;
   evidence: string;
   root: boolean;
+  fault?: "test";
 }
 
 /** How a line is compared: colours gone, spaces folded, the ends cut. */
@@ -457,7 +460,7 @@ export function parseAssignment(raw: string, ids: readonly string[], commands: r
   if (!obj) return missing("ade_assign");
   const entries = (Array.isArray(obj.flows) ? obj.flows : []).map((entry): Cited => {
     const flow = record(entry);
-    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), root: flow.root === true };
+    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), root: flow.root === true, ...(flow.fault === "test" ? { fault: "test" } : {}) };
   });
   const unknown = entries.find(({ id, reason }) => !ids.includes(id) || !reason);
   if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
@@ -500,7 +503,7 @@ function citations(entries: readonly Cited[], value: Assignment, proof: Proof): 
       unresolved.push(...group);
       continue;
     }
-    blamed.push(...group.filter(({ id }) => id === root).map(({ id, reason }) => ({ id, reason, evidence })));
+    blamed.push(...group.filter(({ id }) => id === root).map(({ id, reason, fault }) => ({ id, reason, evidence, ...(fault ? { fault } : {}) })));
     for (const id of cites) if (id !== root && !spared.has(id)) spared.set(id, root);
   }
   const rejected = [...wrong, ...unresolved];

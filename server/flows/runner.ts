@@ -1,13 +1,14 @@
 /** Runs the flows of a job, until the final tests are through. */
 import { type Directive, EARLY_UNIT_FLOWS, type FlowBoard, type FlowCheckStep, type FlowDifficulty, type FlowPhase, type FlowState } from "../../shared/flows";
-import { assign, checkTests, cutBatch, finalTests, joinGroup, runNamed, setUp, testBatch } from "./checks";
+import { assign, checkTests, cutBatch, joinGroup, runNamed, setUp, testBatch } from "./checks";
+import { finalTests } from "./whole-job/final-tests";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
 import { brokenStepQuestion } from "./questions";
 import { draft, prove, review } from "./debate";
 import { dependencies, flowsToCode, flowsToRelease, isCoded, mayCheck, mayReview, nextBatch, ownerOf } from "./schedule";
 import { earlyPlan, newlyPassed } from "./workspace/early-plan";
-import { abandonEarly, cutEarly, goStraight, openEarly, runEarlyTests } from "./early/early-tests";
+import { abandonEarly, cutEarly, goStraight, openEarly, runEarlyTests } from "./whole-job/early-tests";
 import { tasksConflict } from "./workspace/files";
 
 const ANSWER_POLL_MS = 2_000;
@@ -84,6 +85,7 @@ export const newFlow = (id: string, now: string, difficulty: FlowDifficulty = "n
   testEdits: [],
   weakenedTests: [],
   testFixes: 0,
+  testFaults: 0,
   weakTests: [],
   weakCaught: 0,
   falseClaims: [],
@@ -319,7 +321,8 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       // The next final tests start a new count.
       delete run.flows!.final;
     });
-  } else if (boardOf(ctx).final?.status === "running") {
+  } else if (boardOf(ctx).final?.status === "running" && boardOf(ctx).flows.some(({ phase, recall }) => phase !== "passed" || recall)) {
+    // With every flow still passed the code is the same, so the final tests go on where the restart cut them off.
     deps.mutate((run) => {
       delete run.flows!.final;
     });

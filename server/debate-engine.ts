@@ -17,6 +17,7 @@ import {
   type SpecDocument,
   type WorkspaceTargetInput,
 } from "../shared/contracts";
+import { finalCases } from "../shared/flows";
 import { DEBATE_THREAD_ID, type ForumPost, GENERAL_THREAD_ID } from "../shared/forum";
 import type { FormalState } from "../shared/formal";
 import type { adeSettingsSchema } from "../shared/settings";
@@ -123,13 +124,14 @@ export function resumePointFor(run: AdeRun): ResumePoint {
 
 /**
  * "Green" is what ADE accepts without asking: every flow passed its contract tests, the final tests
- * passed, every formal property is proved, and every recorded quality gate is green.
+ * passed without a case the person has to decide, every formal property is proved, and every recorded
+ * quality gate is green.
  */
 export function isRunGreen(run: AdeRun): boolean {
   if (!run.flows?.flows.length || run.flows.flows.some(({ phase }) => phase !== "passed")) return false;
   if (run.formal && run.formal.properties.some((p) => p.status !== "proved")) return false;
   if (!gatesOk(run.gates ?? [])) return false;
-  return run.flows.final?.status === "passed";
+  return run.flows.final?.status === "passed" && finalCases(run.flows.final, "undecided").length === 0;
 }
 
 /**
@@ -145,8 +147,10 @@ export function bentRules(run: AdeRun): boolean {
 /** Why the person is asked, and what the three answers do. */
 function gateQuestion(run: AdeRun, conflicts: number): string {
   const unplaced = run.flows?.unplacedStrays ?? [];
+  const undecided = finalCases(run.flows?.final, "undecided").length;
   const reasons = [
     ...(run.flows?.final?.status !== "passed" ? ["test cuối chưa đạt"] : []),
+    ...(undecided > 0 ? [`${undecided} case chờ bạn chốt kết quả mong đợi`] : []),
     ...(run.formal?.properties.some(({ status }) => status !== "proved") ? ["còn tính chất AnTT chưa được chứng minh"] : []),
     ...(!gatesOk(run.gates ?? []) ? ["cổng chất lượng chưa đạt"] : []),
     ...(conflicts > 0 ? [`sửa trùng file với ${conflicts} job khác chưa merge`] : []),

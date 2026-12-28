@@ -291,7 +291,9 @@ export async function sendBack(
     flow.returns = returns;
     flow.blockedBy = [];
     flow.testFixes = 0;
+    flow.testFaults = 0;
     flow.weakTests = [];
+    delete flow.testFault;
     flow.sendBacks = [...flow.sendBacks, { at, why, counts }];
     delete flow.recall;
     delete flow.directed;
