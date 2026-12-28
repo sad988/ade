@@ -1,4 +1,4 @@
-import type { AdeRun, ModelStatRow } from "../../shared/contracts";
+import type { AdeRun, ModelStatRow, PairStatRow } from "../../shared/contracts";
 import {
   FLOW_DIFFICULTY_LABELS,
   FLOW_PHASE_LABELS,
@@ -89,22 +89,48 @@ const MODEL_ROLE_LABELS: Record<FlowModelRole, string> = {
   prover: "Chứng minh",
 };
 
+const PAIR_LABELS: Record<PairStatRow["pair"], string> = {
+  "same-provider": "Cùng nhà cung cấp",
+  "different-provider": "Khác nhà cung cấp",
+};
+
+const roundOne = (value: number) => String(Math.round(value * 10) / 10);
+
+/** The flow count; a group below MIN_MODEL_FLOWS says it is not enough data yet. */
+function flowCountText(flows: number): string {
+  return `${flows} luồng${flows < MIN_MODEL_FLOWS ? " · chưa đủ dữ liệu" : ""}`;
+}
+
+/** The average score; a missing one says so instead of a zero. */
+function scoreText(score: number | null): string {
+  return score === null ? "chưa có điểm" : `điểm ${roundOne(score)}`;
+}
+
+function averagesText(returns: number, weakTests: number): string {
+  return `trung bình ${roundOne(returns)} lần trả về · ${roundOne(weakTests)} test yếu`;
+}
+
 /** One line of the model statistics; a missing number says so instead of a zero. */
 export function modelStatText(row: ModelStatRow): string {
-  const rounded = (value: number) => String(Math.round(value * 10) / 10);
   const lines = (value: number | null) => (value === null ? "chưa đo được dòng" : String(Math.round(value)));
-  const flows = `${row.flows} luồng${row.flows < MIN_MODEL_FLOWS ? " · chưa đủ dữ liệu" : ""}`;
-  const score = row.score === null ? "chưa có điểm" : `điểm ${rounded(row.score)}`;
   const parts = [
-    flows,
-    score,
-    `trung bình ${rounded(row.returns)} lần trả về`,
-    `${rounded(row.weakTests)} test yếu`,
-    `${rounded(row.flags)} cờ`,
+    flowCountText(row.flows),
+    scoreText(row.score),
+    averagesText(row.returns, row.weakTests),
+    `${roundOne(row.flags)} cờ`,
     `dòng code ${lines(row.codeLines)}`,
     `dòng test ${lines(row.testLines)}`,
   ];
   return `${MODEL_ROLE_LABELS[row.role]} · ${row.model} · ${FLOW_DIFFICULTY_LABELS[row.difficulty]}: ${parts.join(" · ")}`;
+}
+
+/** One line per provider pair and difficulty, in the order the statistics came. Read only: nothing is ranked. */
+export function pairStatLines(pairs: readonly PairStatRow[]): string[] {
+  if (pairs.length === 0) return ["Chưa có luồng nào đủ thông tin model của cả hai vai."];
+  return pairs.map(
+    (row) =>
+      `${FLOW_DIFFICULTY_LABELS[row.difficulty]} · ${PAIR_LABELS[row.pair]}: ${flowCountText(row.flows)} · ${scoreText(row.score)} · ${averagesText(row.returns, row.weakTests)}`,
+  );
 }
 
 export function formatMinutes(milliseconds: number): string {

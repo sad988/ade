@@ -1,10 +1,16 @@
-import { describe, expect, it } from "vitest";
-import { askingFlows, flowCounts, flowFindings, flowWaitsFor, formatMinutes, modelStatText } from "../client/lib/flow-helpers";
+import { describe, expect, it, vi } from "vitest";
+import { ModelStats } from "../client/components/ModelStats";
+import { askingFlows, flowCounts, flowFindings, flowWaitsFor, formatMinutes, modelStatText, pairStatLines } from "../client/lib/flow-helpers";
 import { sortFlows, stepMarks } from "../client/lib/work-helpers";
 import { newFlow } from "../server/flows/runner";
-import type { ModelStatRow, WorkspaceTaskPlan } from "../shared/contracts";
+import type { ModelStatRow, PairStatRow, WorkspaceTaskPlan } from "../shared/contracts";
 import { FLOW_PHASE_LABELS, FlowContractSchema, type FlowPhase, type FlowState, MIN_MODEL_FLOWS } from "../shared/flows";
 import { storedFlows } from "./support/fake-job";
+
+const stats = vi.hoisted(() => ({ query: { data: undefined as unknown, isError: false } }));
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => () => undefined }));
+vi.mock("@tanstack/react-query", () => ({ useQuery: () => stats.query }));
+vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
 
 const task = (id: string, extra: Partial<WorkspaceTaskPlan> = {}): WorkspaceTaskPlan => ({
   id,
@@ -103,6 +109,104 @@ describe("flow helpers", () => {
     expect(modelStatText({ ...row, flows: 10 })).toBe(
       "Đề xuất · b/y · Thường: 10 luồng · điểm 71.5 · trung bình 0 lần trả về · 0 test yếu · 0 cờ · dòng code 12 · dòng test 4",
     );
+  });
+
+  describe("the statistics of provider pairs", () => {
+    const pair = (extra: Partial<PairStatRow> = {}): PairStatRow => ({
+      pair: "different-provider",
+      difficulty: "hard",
+      flows: 12,
+      score: 71.46,
+      returns: 1.25,
+      weakTests: 0.5,
+      ...extra,
+    });
+
+    it("tells one pair in a line, with its label and the numbers it has", () => {
+      expect(pairStatLines([pair()])).toEqual([
+        "Khó · Khác nhà cung cấp: 12 luồng · điểm 71.5 · trung bình 1.3 lần trả về · 0.5 test yếu",
+      ]);
+    });
+
+    it("says a missing score is missing, and a thin group is thin, with its numbers", () => {
+      expect(pairStatLines([pair({ pair: "same-provider", difficulty: "normal", flows: 9, score: null, returns: 0, weakTests: 0 })])).toEqual([
+        "Thường · Cùng nhà cung cấp: 9 luồng · chưa đủ dữ liệu · chưa có điểm · trung bình 0 lần trả về · 0 test yếu",
+      ]);
+    });
+
+    it("keeps one line per pair, in the order it was given", () => {
+      const lines = pairStatLines([pair({ difficulty: "very_hard" }), pair({ pair: "same-provider", difficulty: "normal" }), pair({ difficulty: "hard" })]);
+      expect(lines.map((line) => line.split(":")[0])).toEqual(["Rất khó · Khác nhà cung cấp", "Thường · Cùng nhà cung cấp", "Khó · Khác nhà cung cấp"]);
+    });
+
+    it("says there are no flows with both models when nothing is given", () => {
+      expect(pairStatLines([])).toEqual(["Chưa có luồng nào đủ thông tin model của cả hai vai."]);
+    });
+
+    it("says a group is thin exactly below MIN_MODEL_FLOWS, for every count of flows", () => {
+      for (let flows = 0; flows <= 3 * MIN_MODEL_FLOWS; flows++) {
+        const [line] = pairStatLines([pair({ flows })]);
+        expect(line.includes("chưa đủ dữ liệu"), `flows ${flows}`).toBe(flows < MIN_MODEL_FLOWS);
+        expect(line.startsWith(`Khó · Khác nhà cung cấp: ${flows} luồng`), `flows ${flows}`).toBe(true);
+      }
+    });
+
+    describe("on the model statistics screen", () => {
+      const TITLE = "Đề xuất và Phản biện: cùng hay khác nhà cung cấp";
+      const theme = { colors: { foreground: "#111", foregroundMuted: "#777" }, fontSize: { sm: 12 } };
+      const row: ModelStatRow = {
+        role: "proposer",
+        model: "a/x",
+        difficulty: "normal",
+        flows: 12,
+        score: 70,
+        returns: 0,
+        weakTests: 0,
+        flags: 0,
+        codeLines: null,
+        testLines: null,
+      };
+      /** The text of every element the screen renders, in order, read from the element tree. */
+      const renderedText = (node: unknown): string[] => {
+        if (typeof node === "string") return [node];
+        if (Array.isArray(node)) return node.flatMap(renderedText);
+        if (node && typeof node === "object" && "props" in node) return renderedText((node as { props: { children?: unknown } }).props.children);
+        return [];
+      };
+      const screen = (pairs: PairStatRow[], rows: ModelStatRow[] = [row]) => {
+        stats.query = { data: { rows, pairs }, isError: false };
+        const props = { host: { id: "host" }, theme } as unknown as Parameters<typeof ModelStats>[0];
+        return renderedText(ModelStats(props));
+      };
+
+      it("shows one line per pair in the order the statistics came, without sorting or merging them", () => {
+        const pairs: PairStatRow[] = [
+          { pair: "different-provider", difficulty: "very_hard", flows: 12, score: 60, returns: 1, weakTests: 0 },
+          { pair: "same-provider", difficulty: "normal", flows: 11, score: 70, returns: 0, weakTests: 1 },
+          { pair: "same-provider", difficulty: "very_hard", flows: 10, score: null, returns: 2, weakTests: 0 },
+          { pair: "different-provider", difficulty: "normal", flows: 9, score: 65, returns: 0.5, weakTests: 0 },
+        ];
+        const texts = screen(pairs);
+        expect(texts.indexOf(TITLE)).toBeGreaterThan(-1);
+        expect(texts.slice(texts.indexOf(TITLE) + 1)).toEqual([
+          "Rất khó · Khác nhà cung cấp: 12 luồng · điểm 60 · trung bình 1 lần trả về · 0 test yếu",
+          "Thường · Cùng nhà cung cấp: 11 luồng · điểm 70 · trung bình 0 lần trả về · 1 test yếu",
+          "Rất khó · Cùng nhà cung cấp: 10 luồng · chưa có điểm · trung bình 2 lần trả về · 0 test yếu",
+          "Thường · Khác nhà cung cấp: 9 luồng · chưa đủ dữ liệu · điểm 65 · trung bình 0.5 lần trả về · 0 test yếu",
+        ]);
+      });
+
+      it("says no flow has both models when the pairs are empty, and still shows the title", () => {
+        const texts = screen([]);
+        expect(texts.slice(texts.indexOf(TITLE) + 1)).toEqual(["Chưa có luồng nào đủ thông tin model của cả hai vai."]);
+      });
+
+      it("shows no pair section while no flow has been measured yet", () => {
+        expect(screen([{ pair: "same-provider", difficulty: "hard", flows: 9, score: null, returns: 0, weakTests: 0 }], [])).toEqual([
+          "Chưa có luồng nào được đo.",
+        ]);
+      });
+    });
   });
 
   it("writes durations", () => {

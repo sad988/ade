@@ -2,7 +2,7 @@ import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { Text, View } from "react-native";
 import { modelStatsRpc } from "../../shared/contracts";
-import { modelStatText } from "../lib/flow-helpers";
+import { modelStatText, pairStatLines } from "../lib/flow-helpers";
 
 /** Read only: what the finished jobs recorded per model, role and difficulty. Nothing here changes a setting. */
 export function ModelStats({ host, theme }: Pick<PluginSurfaceProps, "host" | "theme">) {
@@ -27,6 +27,12 @@ export function ModelStats({ host, theme }: Pick<PluginSurfaceProps, "host" | "t
       {statsQuery.data.rows.map((row) => (
         <Text key={`${row.role}|${row.model}|${row.difficulty}`} style={{ color: theme.colors.foreground, fontSize }}>
           {modelStatText(row)}
+        </Text>
+      ))}
+      <Text style={{ color: theme.colors.foreground, fontSize }}>Đề xuất và Phản biện: cùng hay khác nhà cung cấp</Text>
+      {pairStatLines(statsQuery.data.pairs).map((line) => (
+        <Text key={line} style={{ color: theme.colors.foreground, fontSize }}>
+          {line}
         </Text>
       ))}
     </View>
