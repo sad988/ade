@@ -243,7 +243,7 @@ const at = process.argv.indexOf("--only");
 const ids = at < 0 ? Array.from({ length: 14 }, (_, i) => "c" + i) : process.argv[at + 1].split(",");
 const note = (text) => appendFileSync("log.txt", text + "\\n");
 note("start " + ids.length);
-process.on("SIGTERM", () => { note("restored"); process.exit(1); });
+process.on("SIGTERM", () => { console.log("ADE-CASE failed cut by the stop"); note("restored"); process.exit(1); });
 for (const id of ids) console.log("ADE-CASE planned " + id);
 const ok = existsSync("fixed");
 for (const id of ids) {
@@ -260,6 +260,8 @@ process.exit(ok ? 0 : 1);
       w.deps.command = (argv, options) => (argv[1] === "run.mjs" ? runCommand(argv, { ...options, cwd: dir }) : fake(argv, options));
       onBlame(w, async (prompt) => {
         await writeFile(path.join(dir, "fixed"), "");
+        expect(prompt).toContain("ADE-CASE failed c9");
+        expect(prompt).not.toContain("ADE-CASE failed cut");
         return blameCase()(prompt);
       });
       await w.start();

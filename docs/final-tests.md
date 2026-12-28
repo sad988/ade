@@ -20,7 +20,7 @@ unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
 1. **Mẫu trước.** Mẫu là lệnh đủ cộng tham số chọn vài case: mỗi tiêu chí một case được phép, một case bị chặn, và mọi case có cách
    dựng dữ liệu riêng. Mọi mẫu chạy trước mọi bộ đủ. Mẫu đỏ thì không chạy bộ đủ.
 2. **Dừng sớm.** Bộ đủ có 10 case đỏ (`MAX_RED_CASES`) thì dừng, vì code sắp đổi và phần còn lại sẽ phải chạy lại. ADE gửi SIGTERM và
-   chờ tối đa 60 giây để lệnh trả lại dữ liệu, rồi mới tắt hẳn.
+   chờ tối đa 60 giây để lệnh trả lại dữ liệu, rồi mới tắt hẳn. Case đỏ in ra sau lúc đó không tính, vì có thể đỏ chỉ do bị dừng.
 3. **Case đỏ trước, rồi đủ một lần.** Code đã đổi thì kết quả cũ không còn giá trị, kể cả case đã đạt. ADE chạy lại các case đỏ;
    chúng xanh thì chạy đủ một lần. Vì vậy job xanh luôn có một lượt đủ trên đúng bản code cuối.
 4. **Bị ngắt thì chạy tiếp.** Nạp lại plugin hoặc có chỉ đạo mà code không đổi thì case đã đạt được giữ, chỉ chạy phần còn lại.

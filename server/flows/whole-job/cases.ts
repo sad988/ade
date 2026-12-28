@@ -91,6 +91,13 @@ export function caseProblem(cases: readonly FlowCase[]): string {
   return open.length > 0 ? `${open.length} cases were listed but have no result: ${named(open)}` : "";
 }
 
+/** The output without the lines of single cases, once these are listed on their own. */
+export const withoutCases = (output: string): string =>
+  output
+    .split("\n")
+    .filter((line) => !parseCaseLine(line))
+    .join("\n");
+
 /** The red cases, one line each, so that an agent can cite them as evidence. */
 export function failedCaseLines(cases: readonly FlowCase[]): string {
   const failed = cases.filter(({ status }) => status === "failed");

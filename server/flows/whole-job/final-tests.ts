@@ -4,7 +4,7 @@ import { flowPayoffNow } from "../../payoff";
 import { blame, commandText, returnBlamed, run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
 import type { Assignment } from "../replies";
-import { carryOver, caseLog, caseProblem, failedCaseLines, parseCaseLine, staysRed, stepRuns } from "./cases";
+import { carryOver, caseLog, caseProblem, failedCaseLines, parseCaseLine, staysRed, stepRuns, withoutCases } from "./cases";
 import type { CommandResult } from "../workspace/command";
 import { excerpt } from "../workspace/judge";
 
@@ -42,14 +42,17 @@ async function runCases(ctx: FlowContext, { root, step, index, full }: StepRun, 
       Object.assign(run.flows!.final!.steps[index]!, { cases: log.all(), leftMs: log.leftMs(at - started) }, more);
     });
   };
+  let stopped = false;
   const result = await run(ctx, root, step, argv, (line) => {
     const entry = parseCaseLine(line);
-    if (!entry) return undefined;
+    // The case that ran when the command was told to stop may fail only because of that; it stays open.
+    if (!entry || (stopped && entry.status === "failed")) return undefined;
     log.add(entry);
     const at = now();
     if (at - saved >= SAVE_EVERY_MS) save(at);
     const red = log.count("failed");
-    return full && step.caseArgs && red >= MAX_RED_CASES ? `stopped after ${red} red cases` : undefined;
+    stopped ||= full && step.caseArgs !== undefined && red >= MAX_RED_CASES;
+    return stopped ? `stopped after ${red} red cases` : undefined;
   });
   if (log.all().length === 0) return result;
   save(now(), { leftMs: undefined });
@@ -136,7 +139,7 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     setStep(index, { status: result.ok ? "passed" : "failed", durationMs: result.durationMs });
     if (!result.ok) {
       const red = failedCaseLines(boardOf(ctx).final!.steps[index]!.cases ?? []);
-      failures.push([`### ${step.name}`, `$ ${commandText(step)}`, red, excerpt(result.output, 12_000)].filter(Boolean).join("\n"));
+      failures.push([`### ${step.name}`, `$ ${commandText(step)}`, red, excerpt(red ? withoutCases(result.output) : result.output, 12_000)].filter(Boolean).join("\n"));
       broken.push(result.output);
     }
   }
