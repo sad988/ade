@@ -1,5 +1,6 @@
-import type { AdeRun, ModelStatRow } from "../shared/contracts";
+import type { AdeRun, ModelStatRow, PairStatRow } from "../shared/contracts";
 import { FLOW_DIFFICULTY_LABELS, FlowModelRoleSchema, type FlowDifficulty, type FlowModelRole, type FlowState } from "../shared/flows";
+import { sharedPair } from "../shared/project-config";
 import type { ExecFn } from "./continuous-extras";
 import { isTestFile } from "./flows/workspace/test-kinds";
 import { TERMINAL_RUN_STATUSES } from "./store";
@@ -96,6 +97,9 @@ interface ModelGroup {
 
 const DIFFICULTIES = Object.keys(FLOW_DIFFICULTY_LABELS) as FlowDifficulty[];
 const ROLES = FlowModelRoleSchema.options;
+const PAIRS: PairStatRow["pair"][] = ["same-provider", "different-provider"];
+
+const average = (sum: number, count: number) => (count > 0 ? sum / count : null);
 
 const emptyGroup = (role: FlowModelRole, model: string, difficulty: FlowDifficulty): ModelGroup => ({
   role,
@@ -140,7 +144,6 @@ export function modelStats(stats: readonly FlowStat[]): ModelStatRow[] {
       }
     }
   }
-  const average = (sum: number, count: number) => (count > 0 ? sum / count : null);
   return [...groups.values()]
     .map((group) => ({
       role: group.role,
@@ -160,4 +163,50 @@ export function modelStats(stats: readonly FlowStat[]): ModelStatRow[] {
         DIFFICULTIES.indexOf(a.difficulty) - DIFFICULTIES.indexOf(b.difficulty) ||
         a.model.localeCompare(b.model),
     );
+}
+
+interface PairGroup {
+  pair: PairStatRow["pair"];
+  difficulty: FlowDifficulty;
+  flows: number;
+  scoreSum: number;
+  scoreCount: number;
+  returns: number;
+  weakTests: number;
+}
+
+/**
+ * Per pair of providers and difficulty: the flows that answered with a Proposer and a Critic model, and their averages.
+ * A flow is "same-provider" when some answered Proposer model and some answered Critic model share a provider, so one that
+ * changed provider mid-way (out of quota) is "same-provider" when any answered pair shares; otherwise "different-provider".
+ * A flow missing either role is in no group.
+ */
+export function pairStats(stats: readonly FlowStat[]): PairStatRow[] {
+  const groups = new Map<string, PairGroup>();
+  for (const stat of stats) {
+    const proposers = stat.models.filter((m) => m.role === "proposer").map((m) => m.providerModel);
+    const critics = stat.models.filter((m) => m.role === "critic").map((m) => m.providerModel);
+    if (proposers.length === 0 || critics.length === 0) continue;
+    const pair = proposers.some((p) => critics.some((c) => sharedPair(p, c) !== null)) ? "same-provider" : "different-provider";
+    const key = JSON.stringify([pair, stat.difficulty]);
+    const group = groups.get(key) ?? { pair, difficulty: stat.difficulty, flows: 0, scoreSum: 0, scoreCount: 0, returns: 0, weakTests: 0 };
+    groups.set(key, group);
+    group.flows += 1;
+    group.returns += stat.returns;
+    group.weakTests += stat.weakTests;
+    if (stat.score !== undefined) {
+      group.scoreSum += stat.score;
+      group.scoreCount += 1;
+    }
+  }
+  return [...groups.values()]
+    .sort((a, b) => DIFFICULTIES.indexOf(a.difficulty) - DIFFICULTIES.indexOf(b.difficulty) || PAIRS.indexOf(a.pair) - PAIRS.indexOf(b.pair))
+    .map((group) => ({
+      pair: group.pair,
+      difficulty: group.difficulty,
+      flows: group.flows,
+      score: average(group.scoreSum, group.scoreCount),
+      returns: group.returns / group.flows,
+      weakTests: group.weakTests / group.flows,
+    }));
 }

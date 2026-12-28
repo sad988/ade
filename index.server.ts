@@ -53,7 +53,7 @@ import {
   resolveProjectMemoryContext,
 } from "./server/memory-registry";
 import { ProjectMemoryStatusStore } from "./server/memory-status-store";
-import { flowStats, modelStats, type FlowStat } from "./server/model-stats";
+import { flowStats, modelStats, pairStats, type FlowStat } from "./server/model-stats";
 import { ProjectPrefsStore } from "./server/project-prefs";
 import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
 import { AdeRunStore } from "./server/store";
@@ -138,7 +138,7 @@ export default function contribute(server: PluginServerContext) {
     store.forEachRun((run) => {
       for (const stat of flowStats(run)) stats.push(stat);
     });
-    return { rows: modelStats(stats) };
+    return { rows: modelStats(stats), pairs: pairStats(stats) };
   });
 
   server.handle(listProjectPrefsRpc, async () => {

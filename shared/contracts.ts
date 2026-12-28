@@ -593,11 +593,23 @@ export const ModelStatRowSchema = z.object({
 });
 export type ModelStatRow = z.infer<typeof ModelStatRowSchema>;
 
+/** One provider pair (Proposer and Critic) at one difficulty. Every number is an average over its flows, except `flows`. */
+export const PairStatRowSchema = z.object({
+  pair: z.enum(["same-provider", "different-provider"]),
+  difficulty: FlowDifficultySchema,
+  flows: z.number().int().nonnegative(),
+  score: z.number().nullable(),
+  returns: z.number(),
+  weakTests: z.number(),
+});
+export type PairStatRow = z.infer<typeof PairStatRowSchema>;
+
 export const modelStatsRpc = defineRpc({
   name: "ade.stats.models",
   input: z.object({}),
   output: z.object({
     rows: z.array(ModelStatRowSchema),
+    pairs: z.array(PairStatRowSchema),
   }),
 });
 

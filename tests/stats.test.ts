@@ -6,8 +6,8 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { type ExecFn, defaultExec } from "../server/continuous-extras";
 import { newFlow } from "../server/flows/runner";
-import { type FlowStat, flowStats, measureFlow, modelStats, unmeasuredFlows } from "../server/model-stats";
-import type { AdeRun, ModelStatRow } from "../shared/contracts";
+import { type FlowStat, flowStats, measureFlow, modelStats, pairStats, unmeasuredFlows } from "../server/model-stats";
+import { type AdeRun, type ModelStatRow, modelStatsRpc } from "../shared/contracts";
 import { FlowBoardSchema, type FlowState } from "../shared/flows";
 import { type JobEngine, jobEngine, waitUntil } from "./support/job-engine";
 
@@ -190,16 +190,17 @@ describe("unmeasuredFlows", () => {
   });
 });
 
+const stat = (changes: Partial<FlowStat> = {}): FlowStat => ({
+  flowId: "L1",
+  models: [{ role: "proposer", providerModel: "a/x", at: NOW }],
+  difficulty: "normal",
+  returns: 0,
+  weakTests: 0,
+  flags: 0,
+  ...changes,
+});
+
 describe("modelStats", () => {
-  const stat = (changes: Partial<FlowStat> = {}): FlowStat => ({
-    flowId: "L1",
-    models: [{ role: "proposer", providerModel: "a/x", at: NOW }],
-    difficulty: "normal",
-    returns: 0,
-    weakTests: 0,
-    flags: 0,
-    ...changes,
-  });
   const find = (rows: ModelStatRow[], role: string, model: string, difficulty = "normal") =>
     rows.find((row) => row.role === role && row.model === model && row.difficulty === difficulty);
 
@@ -323,6 +324,125 @@ describe("modelStats", () => {
         expect(row.testLines).toEqual(old.testLines);
       }
     }
+  });
+});
+
+describe("pairStats", () => {
+  const answered = (proposers: string[], critics: string[]): FlowStat["models"] => [
+    ...proposers.map((providerModel) => ({ role: "proposer" as const, providerModel, at: NOW })),
+    ...critics.map((providerModel) => ({ role: "critic" as const, providerModel, at: NOW })),
+  ];
+
+  it("puts a flow in same-provider when a proposer and a critic model share a provider, whatever the order (R1)", () => {
+    const rows = pairStats([stat({ models: answered(["a/x"], ["b/y", "a/z"]) })]);
+    expect(rows).toEqual([{ pair: "same-provider", difficulty: "normal", flows: 1, score: null, returns: 0, weakTests: 0 }]);
+  });
+
+  it("puts a flow with the same model on both roles in same-provider (R1)", () => {
+    expect(pairStats([stat({ models: answered(["a/x"], ["a/x"]) })])).toMatchObject([{ pair: "same-provider" }]);
+  });
+
+  it("puts a flow in different-provider when every pair differs (R1)", () => {
+    expect(pairStats([stat({ models: answered(["a/x"], ["b/y", "c/z"]) })])).toMatchObject([{ pair: "different-provider", flows: 1 }]);
+  });
+
+  it("puts a flow that switched provider mid-way in same-provider when any answered pair shares (R1)", () => {
+    expect(pairStats([stat({ models: answered(["a/x", "b/y"], ["c/z", "b/w"]) })])).toMatchObject([{ pair: "same-provider" }]);
+  });
+
+  it("leaves out a flow without a proposer or without a critic model (R2)", () => {
+    const flows = [
+      stat({ models: answered([], ["b/y"]) }),
+      stat({ models: answered(["a/x"], []) }),
+      stat({ models: [{ role: "executor", providerModel: "a/x", at: NOW }] }),
+      stat({ models: [] }),
+    ];
+    expect(pairStats(flows)).toEqual([]);
+  });
+
+  it("averages per flow, the score only over the flows that have one, and keeps difficulties apart (R3)", () => {
+    const rows = pairStats([
+      stat({ models: answered(["a/x"], ["a/x"]), returns: 2, weakTests: 1, score: 80 }),
+      stat({ flowId: "L2", models: answered(["a/x"], ["a/x"]), returns: 0, weakTests: 0 }),
+      stat({ flowId: "L3", models: answered(["a/x"], ["b/y"]), returns: 1, weakTests: 2, score: 60 }),
+      stat({ flowId: "L4", models: answered(["a/x"], ["a/x"]), difficulty: "hard", returns: 5, weakTests: 4 }),
+    ]);
+    expect(rows).toEqual([
+      { pair: "same-provider", difficulty: "normal", flows: 2, score: 80, returns: 1, weakTests: 0.5 },
+      { pair: "different-provider", difficulty: "normal", flows: 1, score: 60, returns: 1, weakTests: 2 },
+      { pair: "same-provider", difficulty: "hard", flows: 1, score: null, returns: 5, weakTests: 4 },
+    ]);
+  });
+
+  it("gives null, not zero, for the score when no flow of a group has one (R3)", () => {
+    expect(pairStats([stat({ models: answered(["a/x"], ["b/y"]) })])).toMatchObject([{ score: null }]);
+  });
+
+  it("gives rows only for groups with flows, ordered by difficulty and then same before different (R4)", () => {
+    const rows = pairStats([
+      stat({ flowId: "L1", models: answered(["a/x"], ["b/y"]), difficulty: "very_hard" }),
+      stat({ flowId: "L2", models: answered(["a/x"], ["a/x"]), difficulty: "hard" }),
+      stat({ flowId: "L3", models: answered(["a/x"], ["b/y"]) }),
+      stat({ flowId: "L4", models: answered(["a/x"], ["a/x"]) }),
+    ]);
+    expect(rows.map(({ pair, difficulty }) => [pair, difficulty])).toEqual([
+      ["same-provider", "normal"],
+      ["different-provider", "normal"],
+      ["same-provider", "hard"],
+      ["different-provider", "very_hard"],
+    ]);
+  });
+
+  it("gives no rows without flows (R4)", () => {
+    expect(pairStats([])).toEqual([]);
+  });
+
+  it("puts every flow with both roles in exactly one group, different only when no pair shares a provider (FP-1)", () => {
+    let seed = 23;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed % n;
+    };
+    const models = ["a/x", "a/y", "b/x", "c"];
+    const difficulties = ["normal", "hard", "very_hard"] as const;
+    const providerName = (id: string) => (id.includes("/") ? id.slice(0, id.indexOf("/")) : id);
+    const pick = (count: number) => Array.from({ length: count }, () => models[random(models.length)]!);
+    for (let round = 0; round < 300; round += 1) {
+      const stats = Array.from({ length: random(8) }, (_, index) =>
+        stat({ flowId: `F${index}`, models: answered(pick(random(3)), pick(random(3))), difficulty: difficulties[random(3)]!, returns: random(4) }),
+      );
+
+      const expected = new Map<string, { flows: number; returns: number }>();
+      let eligible = 0;
+      for (const s of stats) {
+        const proposers = s.models.filter((m) => m.role === "proposer").map((m) => m.providerModel);
+        const critics = s.models.filter((m) => m.role === "critic").map((m) => m.providerModel);
+        if (proposers.length === 0 || critics.length === 0) continue;
+        eligible += 1;
+        const shares = proposers.some((p) => critics.some((c) => providerName(p) === providerName(c)));
+        const key = `${shares ? "same-provider" : "different-provider"}|${s.difficulty}`;
+        const group = expected.get(key) ?? { flows: 0, returns: 0 };
+        expected.set(key, { flows: group.flows + 1, returns: group.returns + s.returns });
+      }
+
+      const rows = pairStats(stats);
+      expect(rows.reduce((sum, row) => sum + row.flows, 0)).toBe(eligible);
+      expect(rows.length).toBe(expected.size);
+      for (const row of rows) {
+        const key = `${row.pair}|${row.difficulty}`;
+        expect(expected.has(key)).toBe(true);
+        const want = expected.get(key)!;
+        expect(row.flows).toBe(want.flows);
+        expect(row.returns).toBeCloseTo(want.returns / want.flows, 9);
+      }
+    }
+  });
+});
+
+describe("modelStatsRpc output", () => {
+  it("fails to parse without the pairs next to the rows (R5)", () => {
+    expect(modelStatsRpc.output.safeParse({ rows: [] }).success).toBe(false);
+    expect(modelStatsRpc.output.safeParse({ rows: [], pairs: [] }).success).toBe(true);
   });
 });
 
