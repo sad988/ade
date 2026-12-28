@@ -4,7 +4,7 @@ import type {
   ProviderOption,
   RoleSuggestion,
 } from "../shared/contracts";
-import { findRequestedOption, pickBestOption } from "../shared/role-models";
+import { findRequestedOption, pickBestOption, resolveDebatePair } from "../shared/role-models";
 
 export { scoreModelForRole } from "../shared/role-models";
 
@@ -159,32 +159,50 @@ export async function resolveRoleLaunches(
   const availableOptions = filtered.length > 0 ? filtered : allOptions;
 
   const entryByProvider = new Map(snapshot.entries.map((p) => [p.provider, p]));
-  const suggestions = suggestRoleModels(availableOptions);
-  const suggestionMap = new Map(suggestions.map((s) => [s.role, s.providerId]));
-  const fallbackOption = availableOptions[0]!;
-
-  const resolveOne = (role: AgentRoleKind): ResolvedRoleLaunch => {
-    const req = requested[role]?.trim();
-    let chosen: ProviderOption | undefined = findRequestedOption(availableOptions, req ?? "");
-    if (!chosen && req && req !== "auto") options?.onFallback?.(role, req);
-    if (!chosen) {
-      const suggestedId = suggestionMap.get(role);
-      chosen =
-        (suggestedId ? availableOptions.find((o) => o.id === suggestedId) : undefined) ??
-        fallbackOption;
+  const requestedOf = (role: AgentRoleKind): string => requested[role]?.trim() ?? "";
+  for (const role of ["proposer", "critic", "executor", "reviewer"] as const) {
+    const req = requestedOf(role);
+    if (req !== "" && req !== "auto" && !findRequestedOption(availableOptions, req)) {
+      options?.onFallback?.(role, req);
     }
-    const providerEntry = entryByProvider.get(chosen.provider);
+  }
+
+  const pair = resolveDebatePair(availableOptions, {
+    proposer: requestedOf("proposer"),
+    critic: requestedOf("critic"),
+  })!;
+  const suggestionMap = new Map(suggestRoleModels(availableOptions).map((s) => [s.role, s.providerId]));
+  const fallbackOption = availableOptions[0]!;
+  const suggestedOption = (role: AgentRoleKind): ProviderOption | undefined => {
+    const suggestedId = suggestionMap.get(role);
+    return suggestedId ? availableOptions.find((o) => o.id === suggestedId) : undefined;
+  };
+  const chosen: Record<AgentRoleKind, ProviderOption> = {
+    proposer: pair.proposer,
+    critic: pair.critic,
+    executor:
+      findRequestedOption(availableOptions, requestedOf("executor")) ??
+      suggestedOption("executor") ??
+      fallbackOption,
+    reviewer:
+      findRequestedOption(availableOptions, requestedOf("reviewer")) ??
+      suggestedOption("reviewer") ??
+      fallbackOption,
+  };
+
+  const launchFor = (role: AgentRoleKind): ResolvedRoleLaunch => {
+    const providerEntry = entryByProvider.get(chosen[role].provider);
     const modeId = pickModeForRole(role, providerEntry?.modes);
     return {
-      providerModel: chosen.id,
+      providerModel: chosen[role].id,
       ...(modeId ? { modeId } : {}),
     };
   };
 
   return {
-    proposer: resolveOne("proposer"),
-    critic: resolveOne("critic"),
-    executor: resolveOne("executor"),
-    reviewer: resolveOne("reviewer"),
+    proposer: launchFor("proposer"),
+    critic: launchFor("critic"),
+    executor: launchFor("executor"),
+    reviewer: launchFor("reviewer"),
   };
 }
