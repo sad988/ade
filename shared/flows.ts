@@ -275,6 +275,8 @@ export const FlowStateSchema = z.object({
   codeKey: z.string().optional(),
   /** Weak tests caught in all. */
   weakCaught: z.number().int().nonnegative().default(0),
+  /** Replies of the Critic that call a file or a test absent although ADE had just read it; the items never count as weak. */
+  falseClaims: z.array(z.object({ at: z.string(), model: z.string().optional(), ids: z.array(z.string()) })).default([]),
   /** Every send-back, oldest first; `counts` is false when the flow is not to blame. */
   sendBacks: z.array(z.object({ at: z.string(), why: z.string(), counts: z.boolean() })).default([]),
   /** Reviews of this flow that raised blocking concerns. */

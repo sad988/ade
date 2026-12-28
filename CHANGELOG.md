@@ -10,6 +10,9 @@ Settings schema: v14.
 
 ### Added
 
+- **The Critic can no longer send a flow back over a file that is there.** Each test review runs in a new session and gets the current
+  test files in the prompt. When the Critic says that a file or a test does not exist and ADE has just read it, it is asked once more;
+  if it insists, the item is dropped: no test fix, no return, no lost points. The statistics count these false claims per Critic model.
 - **A finished job always leaves a branch, a local commit and the push command.** The branch gets the name `{project}/{type}/{task-name}`
   instead of `ade/<id>-…`, also when an agent left the worktree on no branch. The result, `ade_job_status`, the job view (with a copy
   button) and the notification give the command; ADE still never pushes. Submodules are covered: code left uncommitted there is
@@ -134,6 +137,8 @@ Settings schema: v14.
 
 ### Fixed
 
+- The agent that assigns failures of the final tests often writes its `open` entries as objects. ADE dropped them without a word and then
+  asked for the place of every problem; now their text is kept.
 - Flows no longer wait for each other in a circle: a coded flow whose base has no code yet puts its code aside when it holds a
   file others need or breaks their tests. Before, the same contract tests ran again and again.
 - Two flows that hold the same file no longer stop the job: one that is back in its debate or waits to be coded lets the other go on.

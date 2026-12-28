@@ -130,6 +130,20 @@ describe("answers during the debate, the code and the final tests", () => {
     expect(problemOf(read({ flows: [] }))).toContain("needs a place");
   });
 
+  it("keeps an `open` entry that is an object or a single text, as agents often write them", () => {
+    const open = (value: unknown) => {
+      const parsed = parseAssignment(block("ade_assign", { flows: [], open: value }), ["L1"]);
+      return parsed.ok ? parsed.value.open : parsed.problem;
+    };
+    expect(open([{ test: "ModuleDagTest.policy", reason: "there before the job" }, "port 8080 is taken"])).toEqual([
+      "ModuleDagTest.policy: there before the job",
+      "port 8080 is taken",
+    ]);
+    expect(open([{ failure: "IT", tests: ["AIT", "BIT"], known: true }])).toEqual(["IT: AIT, BIT"]);
+    expect(open("only the machine")).toEqual(["only the machine"]);
+    expect(open([{}, { known: true }, " "])).toContain("needs a place");
+  });
+
   it("runs only final commands the job has, and only for a direction", () => {
     const read = (value: unknown, commands?: string[]) => parseAssignment(block("ade_assign", value), ["L1"], commands);
     expect(read({ flows: [], run: ["unit"] }, ["unit", "e2e"])).toMatchObject({ ok: true, value: { run: ["unit"] } });

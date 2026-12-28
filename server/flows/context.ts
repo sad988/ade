@@ -29,8 +29,10 @@ export interface FlowTurn {
   flowId: string | null;
   /** What the turn does, shown to people: "L3 · Vòng 1". */
   label: string;
-  /** Work on the whole job that goes on beside other such work: it gets an agent of its own. */
+  /** Work that goes on beside other work of this role, or must not mix with it: it gets an agent of its own. */
   task?: string;
+  /** Starts with a new agent, so that nothing it saw or said before is left. */
+  anew?: boolean;
   /** `fresh`: this agent knows nothing yet (first turn, or ADE was restarted). */
   prompt: (fresh: boolean) => string;
 }
@@ -41,7 +43,7 @@ export interface FlowDeps {
   mutate: (fn: (run: AdeRun) => void) => void;
   log: (level: "info" | "warn", message: string) => void;
   now: () => string;
-  /** One agent turn. The same role and flow always reach the same agent. */
+  /** One agent turn. The same role, flow and task reach the same agent, unless the turn starts anew. */
   turn: (turn: FlowTurn, signal: AbortSignal) => Promise<string>;
   /** Directory the flow is coded in; creates the job's worktree the first time. */
   directory: (flowId: string) => Promise<string>;
@@ -137,7 +139,7 @@ export async function askAgent<T>(ctx: FlowContext, turn: FlowTurn, read: (raw: 
   ctx.deps.log("warn", `${turn.label}: câu trả lời chưa dùng được, yêu cầu gửi lại. ${first.problem}`);
   // An agent that took over has not seen the question, so it gets that as well.
   const again = (fresh: boolean) => (fresh ? `${turn.prompt(true)}\n\n` : "") + retryPrompt(first.problem);
-  const second = read(await ctx.slots(() => ctx.deps.turn({ ...turn, prompt: again }, ctx.signal)), true);
+  const second = read(await ctx.slots(() => ctx.deps.turn({ ...turn, anew: false, prompt: again }, ctx.signal)), true);
   if (second.ok) return second.value;
   throw new Error(`${turn.label}: câu trả lời của agent không dùng được sau 2 lần. ${second.problem}`);
 }

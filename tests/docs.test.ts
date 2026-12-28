@@ -124,7 +124,7 @@ describe("docs/job-flows.md", () => {
     const doc = await readDoc("docs/job-flows.md");
     const data = section(doc, "Dữ liệu và mã nguồn");
     const schemaKeys = [...Object.keys(FlowStateSchema.shape), ...Object.keys(FlowBoardSchema.shape)];
-    for (const name of ["sendBacks", "weakCaught", "testFixes", "finalRounds", "earlyTests"]) {
+    for (const name of ["sendBacks", "weakCaught", "falseClaims", "testFixes", "finalRounds", "earlyTests"]) {
       expect(data).toContain(name);
       expect(schemaKeys).toContain(name);
     }

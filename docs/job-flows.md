@@ -35,6 +35,9 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
    Chỉ chặn khi test không chứng minh được quy tắc hoặc bug; góp ý văn phong, đặt tên không chặn.
    Test yếu lần đầu thì coder chỉ sửa test theo góp ý, tối đa 1 lần (`MAX_TEST_FIXES`), rồi chạy lại test contract và soi lại.
    Vẫn yếu, hoặc coder sửa ra ngoài file test, thì luồng về tranh luận, lý do ghi vào lịch sử, và không tính là BUG.
+   Mỗi lần soi dùng một phiên Critic mới, tách khỏi phiên tranh luận, và ADE đưa sẵn nội dung hiện tại của các file test.
+   Critic nói một file hoặc test không tồn tại mà ADE vừa đọc thấy thì bị hỏi lại một lần. Vẫn nói thế thì ADE bỏ mục đó:
+   không sửa test, không trả luồng về, không trừ điểm. Mỗi lần nói sai được ghi theo model.
    Critic lỗi hoặc hết quota mọi model thì luồng hỏi bạn. Soi đạt thì luồng được commit và sang đạt.
 8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng; mỗi lỗi kèm một dòng log làm bằng chứng. Sửa xong thì chạy lại cả lượt.
@@ -140,6 +143,7 @@ Trước khi khoá contract, ADE kiểm hai việc. Kiểm `reuse` không dùng 
   số cờ bẻ luật, số dòng thay đổi của code và của test (tách riêng). Job cũ không có số liệu vẫn đọc được như thường.
 - **Xem ở đâu:** màn cài đặt ADE có mục chỉ xem "Số liệu theo model", gộp theo vai, model và độ khó, luôn ghi số luồng đã đo.
   Nhóm có ít hơn `MIN_MODEL_FLOWS` luồng thì ghi thêm "chưa đủ dữ liệu".
+- **Critic nói sai:** dòng của vai Phản biện có thêm tổng số lần model đó nói một file hoặc test không tồn tại trong khi nó có.
 - **Cùng hay khác nhà cung cấp:** mục "Số liệu theo model" có phần "Đề xuất và Phản biện: cùng hay khác nhà cung cấp", gồm hai nhóm
   "Cùng nhà cung cấp" và "Khác nhà cung cấp", tách theo độ khó. Mỗi nhóm ghi số luồng đã đo, số lần trả về trung bình mỗi luồng,
   số test yếu trung bình mỗi luồng và điểm trung bình. Luồng thiếu model của một trong hai vai không vào nhóm nào.
@@ -231,6 +235,7 @@ Cố định cho mọi job, không có ô cài đặt:
 | Agent hỏng hoặc hết quota mọi model | Luồng đó hỏi bạn |
 | Test cuối lỗi mà không do luồng nào | Hỏi bạn về kết quả |
 | Test yếu | Lần đầu: coder chỉ sửa test theo góp ý, rồi chạy test contract và soi lại. Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG |
+| Critic nói file hoặc test không tồn tại, nhưng có | Hỏi lại một lần rồi bỏ mục đó. Không trả luồng, không trừ điểm; ghi vào `falseClaims` theo model |
 | Quy lỗi thiếu bằng chứng | Hỏi agent lại một lần. Vẫn thiếu thì lỗi đó vào `open`, không trả luồng nào |
 | Nhiều luồng cùng bằng chứng | Chỉ luồng gốc do agent chỉ ra bị trả. Luồng còn lại giữ đạt, được kiểm lại ở test cuối kế tiếp |
 | Unit sớm lỗi | Quy lỗi mới theo bằng chứng; nghi phạm là luồng đạt từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp. Test cuối vẫn chạy đủ |
@@ -299,6 +304,7 @@ số lần sửa test yếu (`MAX_TEST_FIXES`), số luồng đạt để chạy
 - `run.flows`: trạng thái từng luồng, contract, lượt test, test cuối. `run.tasksPlan` và `run.executions` giữ
   một mục cho mỗi luồng.
 - Để đếm được: mỗi lần trả về nằm trong `sendBacks` của luồng (lý do, `counts`); số test yếu bị bắt là `weakCaught`;
+  mỗi câu trả lời của Critic nói sai là không có file hoặc test nằm trong `falseClaims` (model, các mục);
   số lần sửa test là `testFixes`; mỗi lượt test cuối nằm trong `finalRounds` (luồng bị trả); mỗi lượt unit sớm nằm trong `earlyTests`
   (kết quả, luồng bị trả, ghi chú).
 - `run.timings`: thời gian cắt luồng và thời điểm bắt đầu code.

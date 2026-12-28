@@ -29,6 +29,12 @@ const record = (value: unknown): Json => (value && typeof value === "object" && 
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 const texts = (value: unknown): string[] => (Array.isArray(value) ? value.map(text).filter(Boolean) : []);
 
+/** Like `texts`, for lists of free text where an agent may write an entry as an object: its texts are joined, so that no entry is lost. */
+const looseTexts = (value: unknown): string[] =>
+  (Array.isArray(value) ? value : [value])
+    .map((entry) => text(entry) || Object.values(record(entry)).map((part) => text(part) || texts(part).join(", ")).filter(Boolean).join(": "))
+    .filter(Boolean);
+
 /** The reply's own tag; a stray JSON block of something else is not an answer. */
 function tagged(raw: string, tag: string): Json | null {
   if (!new RegExp(`<${tag}>`, "i").test(raw)) return null;
@@ -457,7 +463,7 @@ export function parseAssignment(raw: string, ids: readonly string[], commands: r
   if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
   const value: Assignment = {
     flows: entries.map(({ id, reason }) => ({ id, reason })),
-    open: texts(obj.open),
+    open: looseTexts(obj.open),
     newFlow: text(obj.newFlow),
     run: commands.length > 0 ? texts(obj.run) : [],
   };

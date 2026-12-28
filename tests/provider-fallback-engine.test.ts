@@ -361,6 +361,12 @@ describe("quota fallback — engine", () => {
     }, 15000, "run to settle");
     expect(done.status).toBe("completed");
 
+    // The debate and the review of the tests have a Critic of their own; the review remembers nothing of the debate.
+    const critics = done.debateMessages.filter((m) => m.role === "critic" && m.flowId === "L1");
+    const [reviewer] = critics.filter(({ title }) => title?.endsWith("· Soi test")).map(({ agentId }) => agentId);
+    expect(reviewer).toBeDefined();
+    expect(critics.filter(({ title }) => !title?.endsWith("· Soi test")).map(({ agentId }) => agentId)).not.toContain(reviewer);
+
     expect(done.roleOverrides?.executor).toBe("google/gemini-3-pro");
     const ex = done.executions.find((e) => e.taskId === "L1")!;
     expect(ex.status).toBe("completed");

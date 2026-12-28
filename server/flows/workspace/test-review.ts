@@ -27,6 +27,13 @@ function reviewItems(flow: FlowState): ReviewItem[] {
   return items.filter((item, index) => items.findIndex((other) => same(other.id, item.id)) === index);
 }
 
+/** The files of the flow as ADE read them just before the review (see `readFlowFiles`). */
+interface SeenFiles {
+  present: readonly string[];
+  missing: readonly string[];
+  tests: readonly { path: string; text: string }[];
+}
+
 interface TestReviewInput {
   flow: FlowState;
   cwd: string;
@@ -34,10 +41,47 @@ interface TestReviewInput {
   contract: string;
   /** The directions of the person for this flow, from `directionsFor`; empty when there are none. */
   directions: string;
+  seen: SeenFiles;
+}
+
+/** Characters of test files a prompt takes; a file that does not fit is named and the Critic opens it. */
+const MAX_TEST_TEXT = 100_000;
+const MAX_NAMED = 30;
+
+const fenced = (content: string): string => {
+  const longest = Math.max(2, ...[...content.matchAll(/`{3,}/g)].map(([ticks]) => ticks.length));
+  const fence = "`".repeat(longest + 1);
+  return `${fence}\n${content.replace(/\n$/, "")}\n${fence}`;
+};
+
+function seenText({ present, missing, tests }: SeenFiles, cwd: string): string {
+  let left = MAX_TEST_TEXT;
+  const shown: string[] = [];
+  const long: string[] = [];
+  for (const file of tests) {
+    if (file.text.length > left) {
+      long.push(`- ${file.path} (${file.text.length} characters)`);
+      continue;
+    }
+    left -= file.text.length;
+    shown.push(`### ${file.path}\n${fenced(file.text)}`);
+  }
+  if (present.length === 0 && missing.length === 0) return "";
+  const others = present.filter((file) => !tests.some(({ path }) => path === file));
+  const names = (files: readonly string[]) => [...files.slice(0, MAX_NAMED), ...(files.length > MAX_NAMED ? [`- … and ${files.length - MAX_NAMED} more`] : [])];
+  return [
+    `## Files of the flow now\nADE read these files in ${cwd} just now, after the tests ran green. This is their current state: do not judge them from memory or from another checkout, and do not say that one of them does not exist.`,
+    ...shown,
+    long.length > 0 ? `Also there, too long to show. Open them yourself:\n${names(long).join("\n")}` : "",
+    others.length > 0 ? `Also there:\n${names(others.map((file) => `- ${file}`)).join("\n")}` : "",
+    missing.length > 0 ? `Named in the contract but not there:\n${names(missing.map((file) => `- ${file}`)).join("\n")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 /** Sent once the contract tests are green: the Critic judges whether they would catch the wrong code. */
-export function testReviewPrompt({ flow, cwd, contract, directions }: TestReviewInput): string {
+export function testReviewPrompt({ flow, cwd, contract, directions, seen }: TestReviewInput): string {
   const items = reviewItems(flow);
   const tests = flow.contract?.tests ?? [];
   const example = { checks: [{ id: "R1", red: false, gap: "the wrong code that stays green", fix: "how the test must change" }] };
@@ -50,8 +94,9 @@ export function testReviewPrompt({ flow, cwd, contract, directions }: TestReview
       items.length > 0 ? items.map((item) => `- ${item.id} (${item.kind}): ${item.text}`).join("\n") : "None: the contract has no rules and no bugs to check."
     }`,
     `## Test selectors\n${tests.map(({ selector, covers }) => `- ${selector} covers ${covers.join(", ")}`).join("\n")}`,
+    seenText(seen, cwd),
     [
-      "Read every test file of the flow, the files of the test selectors including untracked ones, and the git diff of the working directory. For each item, decide whether one of these tests fails when the code breaks that item.",
+      "Read every test file of the flow, the files of the test selectors including untracked ones, and the git diff of the working directory. A file shown above in full need not be opened again. For each item, decide whether one of these tests fails when the code breaks that item.",
       "`red: true` when a test would fail. `red: false` when the wrong code stays green: name it in `gap` and say how the test must change in `fix`.",
       "Change no file, run no test, and do not comment on wording, names or style. Answer in text: do not call tools like ExitPlanMode or AskUserQuestion.",
     ].join("\n"),
@@ -66,6 +111,39 @@ export interface WeakTest {
   id: string;
   gap: string;
   fix: string;
+}
+
+const ABSENT = /\b(?:does|do|did)(?:\s+not|n['’]t)\s+(?:yet\s+|currently\s+|even\s+)?exist\b|(?:không|chưa)\s+(?:hề\s+)?tồn tại/i;
+/** `if a.json does not exist` tells what the code should do, not what is on disk. */
+const SUPPOSED = /(^|[^\p{L}])(if|when|whenever|unless|nếu|khi)(?![\p{L}])/iu;
+const FILE_NAME = /[\w@./-]*\w\.[A-Za-z]\w{0,7}(?![\w/])/g;
+
+/** Whether the claim that something does not exist, up to the verb in `before`, is wrong. Doubt counts as not wrong. */
+function wrongClaim(before: string, flow: FlowState, seen: SeenFiles): boolean {
+  if (SUPPOSED.test(before)) return false;
+  // What the sentence says is absent stands right before the verb.
+  const subject = before.replace(/[\s"'`)\]’”]+$/, "");
+  const last = subject.split(/[\s"'`(\[‘“,]+/).pop() ?? "";
+  const names = (flow.contract?.tests ?? []).map(({ selector }) => /(?:#|::)([^#:]+)$/.exec(selector)?.[1]?.trim() ?? "");
+  const test = last.split(/#|::/).pop()!;
+  if (test && names.includes(test)) return seen.tests.some((file) => file.text.includes(test));
+  const files = subject.match(FILE_NAME) ?? [];
+  const there = (name: string) => seen.present.some((file) => file === name || file.endsWith(`/${name}`) || name.endsWith(`/${file}`));
+  if (files.length > 0) return (files.at(-1) === last || /^(files?|tệp)$/i.test(last)) && files.every(there);
+  return /(test files?|files? tests?|tệp test)$/i.test(subject) && seen.tests.length > 0 && seen.missing.length === 0;
+}
+
+/**
+ * The weak items that rest on a file or a test that "does not exist" although ADE read it just before the review.
+ * Only claims about the files of the flow and the tests its contract names are judged; every other claim stands.
+ */
+export function wrongAbsences(weak: readonly WeakTest[], flow: FlowState, seen: SeenFiles): WeakTest[] {
+  return weak.filter(({ gap }) =>
+    gap.split(/(?<=[.;!?])\s+|\n/).some((sentence) => {
+      const match = ABSENT.exec(sentence);
+      return match !== null && wrongClaim(sentence.slice(0, match.index), flow, seen);
+    }),
+  );
 }
 
 const answerOk = (answer: Json): boolean =>

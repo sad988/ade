@@ -583,7 +583,10 @@ export const listProvidersRpc = defineRpc({
   }),
 });
 
-/** One model in one role at one difficulty. Every number is an average over its flows, except `flows`. */
+/**
+ * One model in one role at one difficulty. Every number is an average over its flows, except `flows` and `falseClaims`: how many times
+ * this model as the Critic called a file or a test absent that was there.
+ */
 export const ModelStatRowSchema = z.object({
   role: FlowModelRoleSchema,
   model: z.string(),
@@ -592,6 +595,7 @@ export const ModelStatRowSchema = z.object({
   score: z.number().nullable(),
   returns: z.number(),
   weakTests: z.number(),
+  falseClaims: z.number().int().nonnegative().default(0),
   flags: z.number(),
   codeLines: z.number().nullable(),
   testLines: z.number().nullable(),

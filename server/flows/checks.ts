@@ -24,7 +24,8 @@ import { flowPayoffNow } from "../payoff";
 import { type Assignment, parseAssignment } from "./replies";
 import { promptInput } from "./debate";
 import { allDependents, isCoded, ownerOf } from "./schedule";
-import { parseTestReview, testReviewPrompt } from "./workspace/test-review";
+import { readFlowFiles } from "./workspace/old-tree";
+import { parseTestReview, testReviewPrompt, type WeakTest, wrongAbsences } from "./workspace/test-review";
 
 export const commandText = ({ argv, cwd }: FlowCheckStep): string => `${cwd ? `(${cwd}) ` : ""}${argv.join(" ")}`;
 
@@ -300,19 +301,50 @@ async function testGroup(ctx: FlowContext, group: FlowCheckGroup, ids: readonly 
   return failed;
 }
 
+/** Notes that the Critic called something absent that is there, under the model that said it. */
+function noteFalseClaims(ctx: FlowContext, id: string, wrong: readonly WeakTest[], last: boolean): void {
+  const ids = wrong.map((entry) => entry.id);
+  update(
+    ctx,
+    id,
+    (flow) => {
+      const model = flow.models.filter(({ role }) => role === "critic").at(-1)?.providerModel;
+      flow.falseClaims = [...flow.falseClaims, { at: ctx.deps.now(), ...(model ? { model } : {}), ids }];
+    },
+    `Critic nói file hoặc test không tồn tại (${ids.join(", ")}) nhưng ADE vừa đọc thấy: ${last ? "bỏ qua các mục này." : "yêu cầu soi lại."}`,
+  );
+}
+
 /** The Critic reads the tests of a flow whose contract tests are green: weak tests send it back, sound ones pass it. */
 export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
   const since = sendBackCounts(ctx);
   if (await leaveCheck(ctx, id, since)) return;
   const { run, flow, cwd } = await promptInput(ctx, id);
+  const group = boardOf(ctx).checks.groups.find((candidate) => candidate.flows.includes(id));
   // Before the Critic reads anything: a test that stays green on the code before its fix is weak whatever the Critic says.
-  const greens = await judgeOldCode(ctx, id, boardOf(ctx).checks.groups.find((group) => group.flows.includes(id)), oldCheck(ctx));
+  const greens = await judgeOldCode(ctx, id, group, oldCheck(ctx));
   if (await leaveCheck(ctx, id, since)) return;
-  const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(run, id) };
+  const seen = await readFlowFiles(cwd, {
+    files: flow.contract?.files ?? [],
+    selectors: flow.contract?.tests.map(({ selector }) => selector) ?? [],
+    testDir: group?.test.cwd ?? "",
+  });
+  const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(run, id), seen };
   const review = await askAgent(
     ctx,
-    { role: "critic", flowId: id, label: `${id} · Soi test`, prompt: () => testReviewPrompt(reviewInput) },
-    (raw) => parseTestReview(raw, flowOf(ctx, id)),
+    // Its own agent, new each time: in the debate the code was put aside, so the Critic there remembers files that are not there yet.
+    { role: "critic", flowId: id, task: "tests", anew: true, label: `${id} · Soi test`, prompt: () => testReviewPrompt(reviewInput) },
+    (raw, last) => {
+      const read = parseTestReview(raw, flowOf(ctx, id));
+      const wrong = read.ok ? wrongAbsences(read.value.weak, flow, seen) : [];
+      if (!read.ok || wrong.length === 0) return read;
+      noteFalseClaims(ctx, id, wrong, last);
+      if (last) return { ok: true, value: { weak: read.value.weak.filter((entry) => !wrong.includes(entry)) } };
+      return {
+        ok: false,
+        problem: `${wrong.map((entry) => entry.id).join(", ")}: you say that a file or a test does not exist, but ADE read it in ${cwd} just before your review. Judge every item again by the files shown under "Files of the flow now".`,
+      };
+    },
   ).catch((error: unknown) => {
     // A flow that went back while the Critic worked: its breakdown no longer matters.
     if (flowOf(ctx, id).phase !== "checking") return null;

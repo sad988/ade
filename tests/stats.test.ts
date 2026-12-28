@@ -141,6 +141,7 @@ describe("flowStats", () => {
           pastReturns: 2,
           returns: 1,
           weakCaught: 3,
+          falseClaims: [{ at: NOW, model: "b/y", ids: ["R1", "R2"] }],
           strayFiles: ["x.ts"],
           weakenedTests: ["T1"],
           score: { value: 80, parts: [], at: NOW },
@@ -156,6 +157,7 @@ describe("flowStats", () => {
         score: 80,
         returns: 3,
         weakTests: 3,
+        falseClaims: [{ model: "b/y", items: 2 }],
         flags: 2,
         codeLines: 10,
         testLines: 4,
@@ -196,6 +198,7 @@ const stat = (changes: Partial<FlowStat> = {}): FlowStat => ({
   difficulty: "normal",
   returns: 0,
   weakTests: 0,
+  falseClaims: [],
   flags: 0,
   ...changes,
 });
@@ -210,7 +213,24 @@ describe("modelStats", () => {
       stat({ flowId: "L2", returns: 0, weakTests: 0, flags: 3 }),
     ]);
     expect(rows).toEqual([
-      { role: "proposer", model: "a/x", difficulty: "normal", flows: 2, score: null, returns: 1, weakTests: 0.5, flags: 1.5, codeLines: 10, testLines: 4 },
+      { role: "proposer", model: "a/x", difficulty: "normal", flows: 2, score: null, returns: 1, weakTests: 0.5, falseClaims: 0, flags: 1.5, codeLines: 10, testLines: 4 },
+    ]);
+  });
+
+  it("adds up the false claims under the Critic model that made them, and under no other role or model", () => {
+    const models: FlowStat["models"] = [
+      { role: "proposer", providerModel: "b/y", at: NOW },
+      { role: "critic", providerModel: "b/y", at: NOW },
+      { role: "critic", providerModel: "c/z", at: NOW },
+    ];
+    const rows = modelStats([
+      stat({ models, falseClaims: [{ model: "b/y", items: 2 }, { model: "b/y", items: 1 }, { items: 4 }] }),
+      stat({ flowId: "L2", models, falseClaims: [{ model: "c/z", items: 1 }, { model: "b/y", items: 1 }] }),
+    ]);
+    expect(rows.map(({ role, model, falseClaims }) => [role, model, falseClaims])).toEqual([
+      ["proposer", "b/y", 0],
+      ["critic", "b/y", 4],
+      ["critic", "c/z", 1],
     ]);
   });
 

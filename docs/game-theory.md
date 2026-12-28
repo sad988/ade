@@ -130,3 +130,15 @@ Sau đánh giá này, năm việc dưới đây đã được thêm. Không vi�
 - **(c) Phản biện chặn phải có ca cụ thể.** Mỗi mục chặn có đầu vào, kết quả sai và kết quả đúng, hoặc chỉ đúng chỗ (đường dẫn, tên, mã quy tắc). Thiếu thì hỏi lại một lần, rồi hạ thành góp ý (`server/flows/prompts.ts`).
 - **(d) Hai bên khác nhà cung cấp.** Khi một vai chọn tay, vai còn lại tự động tránh nhà cung cấp thật của vai đó; khi cả hai chọn tay thì giữ nguyên, kể cả khi trùng. Khi hai vai trùng, màn cài đặt có một dòng báo và nút đổi Phản biện sang model khác nhà cung cấp, chỉ đổi trong form, không chặn việc chạy (`server/provider-selector.ts#scoreModelForRole` không đổi).
 - **(e) Số liệu model và số dòng chỉ để xem.** Gộp theo vai, model và độ khó, thêm so nhóm cùng và khác nhà cung cấp theo độ khó; số dòng code và test tách riêng. Không vào điểm, không dùng để chọn model, không vào prompt (`server/flows/job.ts`). Nhóm dưới ngưỡng `MIN_MODEL_FLOWS` ghi "chưa đủ dữ liệu".
+
+## Đối chiếu với job thật (2026-12-28)
+
+Đọc lại 12 job đã chạy cho thấy hai chỗ cơ chế phạt nhầm người, và cả hai đã được sửa:
+
+- **Critic được tin mà không ai kiểm.** Critic nói "file test không tồn tại" thì luồng bị trả về và mất 10 điểm, dù file có thật. Nguyên nhân:
+  phiên Critic dùng lại từ lúc tranh luận, khi code của luồng còn được cất đi. Bốn luồng 0 điểm đều do vòng lặp này, không phải do code kém.
+  Nay mỗi lần soi là một phiên mới có sẵn nội dung test, và ADE tự kiểm câu nói đó (`server/flows/workspace/test-review.ts#wrongAbsences`).
+- **Lỗi đã giải thích bị bỏ mất.** Mục `open` viết dạng object bị bỏ im lặng (`server/flows/replies.ts#parseAssignment`).
+
+Hệ quả: điểm của các job trước lần sửa này lẫn lỗi của Critic, nên không dùng để so model. Số lần nói sai của từng model Critic được đếm riêng
+(`falseClaims`), chỉ để xem. Điểm vẫn chưa được dùng để chọn model.

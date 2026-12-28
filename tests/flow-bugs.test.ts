@@ -63,9 +63,9 @@ describe("the bugs of a flow", () => {
   });
 
   it("gives flows and boards stored before the check of the tests their defaults", () => {
-    const { testFixes: _fixes, weakTests: _weak, weakCaught: _caught, sendBacks: _sent, ...old } = newFlow("L1", AT);
-    expect(FlowStateSchema.parse(old)).toMatchObject({ testFixes: 0, weakTests: [], weakCaught: 0, sendBacks: [] });
-    expect(newFlow("L1", AT)).toMatchObject({ testFixes: 0, weakTests: [], weakCaught: 0, sendBacks: [] });
+    const { testFixes: _fixes, weakTests: _weak, weakCaught: _caught, falseClaims: _claims, sendBacks: _sent, ...old } = newFlow("L1", AT);
+    expect(FlowStateSchema.parse(old)).toMatchObject({ testFixes: 0, weakTests: [], weakCaught: 0, falseClaims: [], sendBacks: [] });
+    expect(newFlow("L1", AT)).toMatchObject({ testFixes: 0, weakTests: [], weakCaught: 0, falseClaims: [], sendBacks: [] });
     expect(FlowBoardSchema.parse({ checks: {}, setupDone: true, flows: [] })).toMatchObject({ finalRounds: [], earlyTests: [] });
   });
 

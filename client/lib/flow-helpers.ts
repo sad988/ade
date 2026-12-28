@@ -117,6 +117,7 @@ export function modelStatText(row: ModelStatRow): string {
     flowCountText(row.flows),
     scoreText(row.score),
     averagesText(row.returns, row.weakTests),
+    ...(row.role === "critic" ? [`${row.falseClaims} lần nói sai là không có`] : []),
     `${roundOne(row.flags)} cờ`,
     `dòng code ${lines(row.codeLines)}`,
     `dòng test ${lines(row.testLines)}`,

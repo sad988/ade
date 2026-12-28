@@ -80,12 +80,13 @@ describe("flow helpers", () => {
       score: null,
       returns: 1.25,
       weakTests: 0,
+      falseClaims: 3,
       flags: 2,
       codeLines: null,
       testLines: null,
     };
     expect(modelStatText(row)).toBe(
-      "Phản biện · a/x · Khó: 12 luồng · chưa có điểm · trung bình 1.3 lần trả về · 0 test yếu · 2 cờ · dòng code chưa đo được dòng · dòng test chưa đo được dòng",
+      "Phản biện · a/x · Khó: 12 luồng · chưa có điểm · trung bình 1.3 lần trả về · 0 test yếu · 3 lần nói sai là không có · 2 cờ · dòng code chưa đo được dòng · dòng test chưa đo được dòng",
     );
   });
 
@@ -99,6 +100,7 @@ describe("flow helpers", () => {
       score: 71.46,
       returns: 0,
       weakTests: 0,
+      falseClaims: 0,
       flags: 0,
       codeLines: 12.4,
       testLines: 3.6,
@@ -162,6 +164,7 @@ describe("flow helpers", () => {
         score: 70,
         returns: 0,
         weakTests: 0,
+        falseClaims: 0,
         flags: 0,
         codeLines: null,
         testLines: null,

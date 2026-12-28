@@ -86,6 +86,7 @@ export const newFlow = (id: string, now: string, difficulty: FlowDifficulty = "n
   testFixes: 0,
   weakTests: [],
   weakCaught: 0,
+  falseClaims: [],
   sendBacks: [],
   blockingFindings: 0,
   productiveFindings: 0,

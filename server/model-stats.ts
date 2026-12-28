@@ -58,6 +58,8 @@ export interface FlowStat {
   score?: number;
   returns: number;
   weakTests: number;
+  /** Items of the tests' review where the Critic called something absent that was there, per reply with its model. */
+  falseClaims: { model?: string | undefined; items: number }[];
   flags: number;
   codeLines?: number;
   testLines?: number;
@@ -75,6 +77,7 @@ export function flowStats(run: AdeRun): FlowStat[] {
       ...(flow.score ? { score: flow.score.value } : {}),
       returns: flow.pastReturns + flow.returns,
       weakTests: flow.weakCaught,
+      falseClaims: flow.falseClaims.map(({ model, ids }) => ({ model, items: ids.length })),
       flags: flow.strayFiles.length + flow.weakenedTests.length,
       ...(flow.measure ? { codeLines: flow.measure.codeLines, testLines: flow.measure.testLines } : {}),
     }));
@@ -89,6 +92,7 @@ interface ModelGroup {
   scoreCount: number;
   returns: number;
   weakTests: number;
+  falseClaims: number;
   flags: number;
   codeSum: number;
   testSum: number;
@@ -110,6 +114,7 @@ const emptyGroup = (role: FlowModelRole, model: string, difficulty: FlowDifficul
   scoreCount: 0,
   returns: 0,
   weakTests: 0,
+  falseClaims: 0,
   flags: 0,
   codeSum: 0,
   testSum: 0,
@@ -132,6 +137,7 @@ export function modelStats(stats: readonly FlowStat[]): ModelStatRow[] {
       group.flows += 1;
       group.returns += stat.returns;
       group.weakTests += stat.weakTests;
+      if (role === "critic") for (const claim of stat.falseClaims) if (claim.model === model) group.falseClaims += claim.items;
       group.flags += stat.flags;
       if (stat.score !== undefined) {
         group.scoreSum += stat.score;
@@ -153,6 +159,7 @@ export function modelStats(stats: readonly FlowStat[]): ModelStatRow[] {
       score: average(group.scoreSum, group.scoreCount),
       returns: group.returns / group.flows,
       weakTests: group.weakTests / group.flows,
+      falseClaims: group.falseClaims,
       flags: group.flags / group.flows,
       codeLines: average(group.codeSum, group.measured),
       testLines: average(group.testSum, group.measured),

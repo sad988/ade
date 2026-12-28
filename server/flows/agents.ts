@@ -1,4 +1,4 @@
-/** Agent turns of a job: one agent per role and flow, shown on the forum, with quota fallback. */
+/** Agent turns of a job: one agent per role, flow and task, shown on the forum, with quota fallback. */
 import type { PaseoAgentHandle, PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
 import type { AdeRun, DebateMessage } from "../../shared/contracts";
 import { DEBATE_THREAD_ID, forumThreadIdForTask, type ForumPost, GENERAL_THREAD_ID } from "../../shared/forum";
@@ -141,7 +141,7 @@ export class JobAgents {
       }
     };
 
-    const key = `${role}:${flowId ?? turn.task ?? "job"}`;
+    const key = [role, flowId ?? "job", ...(turn.task ? [turn.task] : [])].join(":");
     /** After a failed turn nobody may still be at work, and the next turn starts with a new agent. */
     const abandon = async () => {
       this.slots.delete(key);
@@ -149,6 +149,7 @@ export class JobAgents {
       await Promise.all([...live].map((agent) => this.stop(agent)));
     };
 
+    if (turn.anew) this.slots.delete(key);
     let slot = this.slots.get(key);
     try {
       if (!slot) {
