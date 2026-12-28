@@ -120,6 +120,28 @@ describe("final tests by case", () => {
     expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
   });
 
+  it("opens a flow for a bug of the product that no flow covers, then runs its cases first", async () => {
+    const { w, runs } = suiteWorld(["1", "2"], (id) => (id === "2" && w.board.flows.length === 1 ? "failed 2 the button shows" : `passed ${id}`));
+    w.run.goal = "Fix what the cases find.";
+    const drafts: string[] = [];
+    onBlame(w, (prompt) => {
+      expect(prompt).toContain("## Goal of the job\nFix what the cases find.");
+      return block("ade_assign", { flows: [{ id: "NEW", question: "When may the button show?", reason: "page.vue:9 ignores the owner", cases: ["2"] }], open: [] });
+    });
+    const usual = w.reply.proposer!;
+    w.reply.proposer = (turn, prompt) => {
+      if (turn.flowId === "L2") drafts.push(prompt);
+      return usual(turn, prompt);
+    };
+    await w.start();
+    expect(w.run.tasksPlan[1]).toMatchObject({ id: "L2", title: "When may the button show?" });
+    expect(drafts[0]).toContain("page.vue:9 ignores the owner\n\nLog: ADE-CASE failed 2 the button shows");
+    expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
+    expect(w.flow("L2").phase).toBe("passed");
+    expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+  });
+
   it("tells only the flow that owns the runner how it has to work", async () => {
     const w = world([{ id: "L1", files: ["tools/e2e-orders/"] }, { id: "L2" }]);
     w.board.checks.final = [suite];

@@ -53,6 +53,15 @@ describe("red cases named by id", () => {
     expect(valueOf(place(flows, open, true)).open).toEqual([...open, "Case đỏ chưa rõ do luồng nào: 11."]);
   });
 
+  it("takes a new flow only from the final tests, with its question", () => {
+    const flows = [{ id: "NEW", question: "Who may issue?", reason: "Scope.java:490", cases: ["11", "116", "653"] }];
+    const read = (entries: unknown[], mayAdd: boolean) =>
+      parseAssignment(block("ade_assign", { flows: entries, open: [] }), IDS, [], { lines: CASES, last: false, mayAdd });
+    expect(valueOf(read(flows, true))).toMatchObject({ flows: [], added: [{ question: "Who may issue?", reason: "Scope.java:490" }] });
+    expect(read(flows, false)).toMatchObject({ ok: false, problem: expect.stringContaining("NEW") });
+    expect(read([{ ...flows[0], question: "" }], true)).toMatchObject({ ok: false, problem: expect.stringContaining("`question`") });
+  });
+
   it("does not take a case that is not red", () => {
     expect(place([{ id: "L1", reason: "data", cases: ["11", "116", "653", "7"] }])).toMatchObject({ ok: false, problem: expect.stringContaining("L1") });
   });

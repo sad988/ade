@@ -92,7 +92,7 @@ function runOrder(steps: readonly FlowCheckStep[], samples: ReadonlySet<FlowChec
 }
 
 /** Runs the final commands, then sends each failure to the flow that caused it. */
-export async function finalTests(ctx: FlowContext): Promise<void> {
+export async function finalTests(ctx: FlowContext, addFlow: (question: string, details: string) => string): Promise<void> {
   const { checks, final: earlier, flows } = boardOf(ctx);
   const root = await ctx.deps.directory(flows[0]!.id);
   // Cut off without any change to the code: what passed stays, only the rest runs again.
@@ -156,16 +156,20 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
     return;
   }
 
-  const assignment = await blame(ctx, failures.join("\n\n")).catch((error: unknown): Assignment => {
+  const assignment = await blame(ctx, failures.join("\n\n"), { mayAdd: true }).catch((error: unknown): Assignment => {
     if (ctx.signal.aborted) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     return { flows: [], open: [`Chưa xác định được luồng gây lỗi (${reason}).\n${failures.join("\n").slice(0, 2000)}`], newFlow: "", run: [] };
   });
   const returned = [...new Set(assignment.flows.map(({ id }) => id))];
+  const ids = (assignment.added ?? []).map(({ question, reason, evidence }) =>
+    addFlow(question, `The final tests of the whole job found this bug of the product:\n${reason}\n\nLog: ${evidence}`),
+  );
+  if (ids.length > 0) ctx.deps.log("info", `Test cuối tìm ra lỗi sản phẩm chưa có luồng nào giữ: thêm ${ids.join(", ")}.`);
   ctx.deps.mutate((r) => {
-    r.flows!.final!.status = returned.length > 0 ? "fixing" : "failed";
+    r.flows!.final!.status = returned.length + ids.length > 0 ? "fixing" : "failed";
     r.flows!.final!.open = assignment.open;
-    r.flows!.finalRounds.push({ round: r.flows!.final!.round, at: ctx.deps.now(), returned });
+    r.flows!.finalRounds.push({ round: r.flows!.final!.round, at: ctx.deps.now(), returned: [...returned, ...ids] });
   });
   await returnBlamed(ctx, assignment, {
     opening: "The final tests of the whole job failed because of this flow:",

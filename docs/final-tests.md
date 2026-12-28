@@ -32,7 +32,10 @@ unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
 6. **Mọi case đỏ phải có chỗ.** Agent chia lỗi nêu mã case (`cases`), không phải chép dòng log. Case chưa có luồng nào nhận thì bị hỏi
    lại một lần, vẫn thiếu thì ghi vào phần chờ bạn xem. Lỗi có case đỏ do model của vai trò Đề xuất chẩn đoán, vì phải lần từ thông báo
    tới dòng code hoặc dữ liệu gây ra nó; các lỗi test cuối khác vẫn do Reviewer.
-7. **Chờ chốt.** Case có kết quả mong đợi trái với luật đã chốt thì ghi `undecided` kèm hai phía mâu thuẫn. Nó không làm đỏ và không
+7. **Lỗi sản phẩm chưa có luồng nào giữ thì thành luồng mới.** Khi mục tiêu của job có việc sửa lỗi sản phẩm, agent chia lỗi mở luồng mới
+   cho từng lỗi, từng repo, tối đa 4 luồng một lần. Nếu chỉ ghi lại thì case đó đỏ mãi và bộ đủ không bao giờ chạy hết. Việc mục tiêu
+   cấm, cần người quyết định, hoặc chỉ sửa được ở code dùng chung thì vẫn ghi vào phần chờ bạn xem.
+8. **Chờ chốt.** Case có kết quả mong đợi trái với luật đã chốt thì ghi `undecided` kèm hai phía mâu thuẫn. Nó không làm đỏ và không
    chặn các case khác. ADE không tự nhận job còn case chờ chốt, mà liệt kê để bạn quyết định.
 
 ## Dòng kết quả của từng case

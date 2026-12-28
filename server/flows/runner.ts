@@ -123,11 +123,13 @@ async function applyNote(ctx: FlowContext, note: string): Promise<void> {
     });
   }
   for (const remark of open) ctx.deps.log("info", `Không cần sửa code: ${remark}`);
-  if (extra) addFlow(ctx, extra, note);
+  if (extra) addFlow(ctx, extra, personsWords(note));
 }
 
-/** Work no flow covers. Returns the id of the new flow. */
-function addFlow(ctx: FlowContext, extra: string, note: string): string {
+const personsWords = (note: string): string => `The person's words: ${note}`;
+
+/** Work no flow covers; `details` says where it comes from. Returns the id of the new flow. */
+function addFlow(ctx: FlowContext, extra: string, details: string): string {
   const now = ctx.deps.now();
   let added = "";
   ctx.deps.mutate((run) => {
@@ -141,7 +143,7 @@ function addFlow(ctx: FlowContext, extra: string, note: string): string {
     run.tasksPlan.push({
       id,
       title,
-      description: `${extra}\n\nThe person's words: ${note}`,
+      description: `${extra}\n\n${details}`,
       targetCwd,
       ...(targetWorkspaceId ? { targetWorkspaceId } : {}),
       acceptanceCriteria: [title],
@@ -224,7 +226,7 @@ async function directJob(ctx: FlowContext, { id: task, text }: Directive, steps:
   if (flows.length > 0 || extra) await steps.halt("final");
   for (const { id, reason } of flows) direct(ctx, id, `${text}\n\nWhat goes against it: ${reason}`, steps);
   if (flows.length > 0) said.push(`${[...new Set(flows.map(({ id }) => id))].join(", ")} làm lại.`);
-  if (extra) said.push(`Thêm luồng ${addFlow(ctx, extra, text)}.`);
+  if (extra) said.push(`Thêm luồng ${addFlow(ctx, extra, personsWords(text))}.`);
   return [...said, ...open].join(" ");
 }
 
@@ -430,7 +432,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     if (plan) startEarly(plan);
     if (working.size === 0 && !finished(boardOf(ctx)) && allPassed) {
       if (latest.checkpoints && latest.flows.length >= EARLY_UNIT_FLOWS && newlyPassed(latest).length > 0) goStraight(ctx, latest.flows.map(({ id }) => id));
-      begin("final", finalTests, stop, () =>
+      begin("final", (own) => finalTests(own, (question, details) => addFlow(own, question, details)), stop, () =>
         deps.mutate((run) => {
           for (const step of run.flows!.final?.steps ?? []) if (step.status === "running") step.status = "pending";
         }),

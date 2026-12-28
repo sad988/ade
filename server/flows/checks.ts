@@ -469,7 +469,7 @@ export async function assign(ctx: FlowContext, kind: "note" | "directive", probl
 }
 
 /** Finds the flows that caused failed final tests; each one must cite a line of the failures as its evidence. */
-export async function blame(ctx: FlowContext, problems: string, options: { suspects?: readonly string[]; task?: string } = {}): Promise<Assignment> {
+export async function blame(ctx: FlowContext, problems: string, options: { suspects?: readonly string[]; task?: string; mayAdd?: boolean } = {}): Promise<Assignment> {
   const { flows } = boardOf(ctx);
   const cwd = await ctx.deps.directory(flows[0]!.id);
   const lines = problems.split("\n");
@@ -481,9 +481,9 @@ export async function blame(ctx: FlowContext, problems: string, options: { suspe
       flowId: null,
       ...(options.task ? { task: options.task } : {}),
       label: "Tìm luồng gây lỗi",
-      prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind: "tests", suspects: options.suspects }),
+      prompt: () => assignPrompt({ run: ctx.deps.getRun(), board: boardOf(ctx), plans: plansOf(ctx), cwd, problems, kind: "tests", suspects: options.suspects, mayAdd: options.mayAdd }),
     },
-    (raw, last) => parseAssignment(raw, flows.map(({ id }) => id), [], { lines, last }),
+    (raw, last) => parseAssignment(raw, flows.map(({ id }) => id), [], { lines, last, mayAdd: options.mayAdd }),
   );
 }
 

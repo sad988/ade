@@ -428,6 +428,8 @@ export interface Assignment {
   open: string[];
   /** Work no flow covers (only for a person's note). */
   newFlow: string;
+  /** Bugs of the product the final tests found that no flow covers and the goal of the job wants fixed: each becomes a flow. */
+  added?: { question: string; reason: string; evidence: string }[];
   /** Final commands the person wants to see run now (only for a direction). */
   run: string[];
   /** Flows that cite a line whose root is another flow: they keep their state and are tested again. */
@@ -438,7 +440,14 @@ export interface Assignment {
 export interface Proof {
   lines: readonly string[];
   last: boolean;
+  /** Whether an entry may ask for a new flow (`NEW_FLOW`). */
+  mayAdd?: boolean;
 }
+
+/** The `id` of an entry about a bug of the product that no flow covers. */
+export const NEW_FLOW = "NEW";
+/** More bugs than this in one run: the rest waits for the person or the next run. */
+const MAX_NEW_FLOWS = 4;
 
 interface Cited {
   id: string;
@@ -448,6 +457,8 @@ interface Cited {
   cases: string[];
   root: boolean;
   fault?: "test";
+  /** Only for a new flow: what it has to answer. */
+  question?: string;
 }
 
 /** How a line is compared: colours gone, spaces folded, the ends cut. */
@@ -500,9 +511,12 @@ export function parseAssignment(raw: string, ids: readonly string[], commands: r
   if (!obj) return missing("ade_assign");
   const entries = (Array.isArray(obj.flows) ? obj.flows : []).map((entry): Cited => {
     const flow = record(entry);
-    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), cases: caseIds(flow.cases), root: flow.root === true, ...(flow.fault === "test" ? { fault: "test" } : {}) };
+    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), cases: caseIds(flow.cases), root: flow.root === true, ...(flow.fault === "test" ? { fault: "test" } : {}), ...(text(flow.question) ? { question: text(flow.question) } : {}) };
   });
-  const unknown = entries.find(({ id, reason }) => !ids.includes(id) || !reason);
+  const added = entries.filter(({ id }) => id === NEW_FLOW && proof?.mayAdd);
+  if (added.some(({ question }) => !question)) return fail(`An entry with the id ${NEW_FLOW} needs a \`question\`: what the new flow has to answer, in one sentence.`);
+  if (added.length > MAX_NEW_FLOWS) return fail(`At most ${MAX_NEW_FLOWS} new flows at once: join bugs with one cause, and name the least important ones in \`open\`.`);
+  const unknown = entries.find((entry) => (!ids.includes(entry.id) && !added.includes(entry)) || !entry.reason);
   if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
   const value: Assignment = {
     flows: entries.map(({ id, reason }) => ({ id, reason })),
@@ -514,8 +528,8 @@ export function parseAssignment(raw: string, ids: readonly string[], commands: r
   if (missingCommand) return fail(`\`run\` takes the names of final commands (${commands.join(", ")}); "${missingCommand}" is none.`);
   const result = proof ? citations(entries, value, proof) : { ok: true as const, value };
   if (!result.ok) return result;
-  const { flows, open, newFlow, run } = result.value;
-  if (flows.length === 0 && open.length === 0 && !newFlow && run.length === 0) return fail("Every problem needs a place: `flows` or `open`.");
+  const { flows, open, newFlow, run, added: found = [] } = result.value;
+  if (flows.length + open.length + found.length + run.length === 0 && !newFlow) return fail("Every problem needs a place: `flows` or `open`.");
   return { ok: true, value: result.value };
 }
 
@@ -559,20 +573,23 @@ function citations(entries: readonly Cited[], value: Assignment, proof: Proof): 
     ];
     return fail(problems.filter(Boolean).join(" "));
   }
-  const blamed = [...proven].map(([{ id, reason, fault }, cited]) => ({ id, reason, evidence: cited.join("\n"), ...(fault ? { fault } : {}) }));
+  const settled = [...proven].map(([entry, cited]) => ({ ...entry, evidence: cited.join("\n") }));
+  const blamed = settled.filter(({ id }) => id !== NEW_FLOW).map(({ id, reason, evidence, fault }) => ({ id, reason, evidence, ...(fault ? { fault } : {}) }));
+  const added = settled.flatMap(({ id, question, reason, evidence }) => (id === NEW_FLOW && question ? [{ question, reason, evidence }] : []));
   const blamedIds = new Set(blamed.map(({ id }) => id));
   return {
     ok: true,
     value: {
       ...value,
       flows: blamed,
+      ...(added.length > 0 ? { added } : {}),
       open: [
         ...value.open,
         ...wrong.map(({ id, reason }) => `${id}: ${reason} (không có dòng log nào khớp với bằng chứng, nên luồng này không bị trả về)`),
         ...[...unresolved].map(({ id, reason }) => `${id}: ${reason} (cùng dòng log với luồng khác mà không có đúng một gốc, nên không trả luồng nào về)`),
         ...(homeless.length > 0 ? [`Case đỏ chưa rõ do luồng nào: ${homeless.join(", ")}.`] : []),
       ],
-      spared: [...spared].filter(([id]) => !blamedIds.has(id)).map(([id, root]) => ({ id, root })),
+      spared: [...spared].filter(([id]) => id !== NEW_FLOW && !blamedIds.has(id)).map(([id, root]) => ({ id, root })),
     },
   };
 }

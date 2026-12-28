@@ -15,6 +15,8 @@ Settings schema: v14.
   off by a restart goes on with the open cases. When the test is wrong and the code is right, only the test is corrected: no debate, no
   bug, no lost points. Cases that need a decision of the person are listed as "chờ chốt" and ADE asks before it accepts the job.
   See [docs/final-tests.md](docs/final-tests.md).
+- **A bug of the product that the final tests find gets a flow of its own** when no flow covers it and the goal of the job wants it fixed.
+  It used to end as a remark for the person, stayed red, and kept the full suite from ever running to its end.
 - **Every red case gets a place.** The agent that places failed final tests names red cases by id instead of copying log lines, and is
   asked again when one has no place, so no cause gets lost until the next round. The model of the proposer does it when there are red cases.
 - **A corrected test is reviewed for the correction only.** The Critic no longer reopens the whole flow then. An objection that names

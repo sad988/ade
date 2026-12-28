@@ -5,7 +5,7 @@ import type { FormalPropertyState } from "../../shared/formal";
 import { PAYOFF } from "../payoff";
 import { capSpecMarkdown } from "./workspace/text";
 import { dependencies, isLocked, type Plans } from "./schedule";
-import { hasRedCases } from "./replies";
+import { hasRedCases, NEW_FLOW } from "./replies";
 import { isEndToEndFile, slowTest } from "./workspace/test-kinds";
 
 const MAX_CONTEXT = 24_000;
@@ -567,6 +567,8 @@ export function setupPrompt(input: { cwd: string; setup: string; builds: readonl
 // Who has to fix it
 // ---------------------------------------------------------------------------
 
+const MAX_GOAL = 12_000;
+
 const CASE_BLAME_RULES = [
   "The failures hold red cases (`ADE-CASE failed <id> <reason>`). For them:",
   "- Name them by id in `cases` of an entry, for example `\"cases\": [\"90\", \"157\"]`; `evidence` can then stay empty. Every red case needs a place: `cases` of one flow, or `open` with its id and your proof.",
@@ -574,6 +576,15 @@ const CASE_BLAME_RULES = [
   "- That a commit touched the area is no proof. When a similar case passed, say what differs between the two.",
   "- A refusal of the product before the point a case checks (invalid data, a sum or date that does not fit, no approver, a missing record or user) is nearly always the runner's data: `\"fault\": \"test\"`, in the flow whose files hold that runner.",
 ].join("\n");
+
+/** What the final tests find in the product may have no flow yet; without one it would stay red in every round. */
+const newFlowRules = (goal: string): string =>
+  [
+    `- A bug of the product that no flow covers, when the goal below asks for product bugs to be fixed or for what the red cases check: an entry with the id "${NEW_FLOW}", with \`question\` (what the new flow has to answer, one sentence), \`reason\` (the cause as file:line, what is right, and which rule or case says so) and \`cases\`. That it was there before the job does not matter.`,
+    "- One such entry per bug and per repository: a flow is tested with the tools of one repository.",
+    "- It goes to `open` instead when the goal forbids the change or leaves it to a person, when it needs a decision nobody has made, or when only code shared with other products can fix it. Say which.",
+    section("Goal of the job", goal.slice(0, MAX_GOAL)),
+  ].join("\n");
 
 const ASSIGN_OPENING = {
   tests: "Every flow of a job passed its own tests, but the final tests of the whole job failed. Find out which flow caused each failure.",
@@ -583,17 +594,19 @@ const ASSIGN_OPENING = {
 } as const;
 
 export function assignPrompt(input: {
-  run: Pick<AdeRun, "directives">;
+  run: Pick<AdeRun, "directives" | "goal">;
   board: FlowBoard;
   plans: Plans;
   cwd: string;
   problems: string;
+  /** Whether an entry may ask for a new flow (final tests only). */
+  mayAdd?: boolean;
   /** `note`: a person asks for changes to the result; `directive`: to the running job; `tests`: the final tests failed. */
   kind: "note" | "directive" | "tests";
   /** Flows that passed since the last early unit run: the first ones to check. */
   suspects?: readonly string[];
 }): string {
-  const { run, board, plans, cwd, problems, kind, suspects } = input;
+  const { run, board, plans, cwd, problems, kind, suspects, mayAdd } = input;
   const flows = board.flows.map((flow) => {
     const plan = plans.get(flow.id);
     const { answer, rules, files } = flow.contract ?? { answer: plan?.description ?? "", rules: [], files: plan?.files ?? [] };
@@ -613,13 +626,14 @@ export function assignPrompt(input: {
         ? "- `flows`: each flow that must work again, with `reason` (the cause), `evidence` and `root`. `evidence` is one whole line of Failures, copied exactly as it is there, without colours. `root` is true when this flow is the cause of that line. It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows. Several flows may cite the same line, but only one of them is its root; a failure with several real causes cites a different line for each.\n- `fault`, optional: `\"fault\": \"test\"` in the entry when the code does what the contract says and the test is wrong: its data breaks another rule before the point it checks, it reads the wrong place of the screen, waits too short, or expects something the contract does not say. Name the flow whose files hold that test, and give the proof from the code in `reason`. ADE then has only the test corrected. Leave `fault` out when the code is wrong or you are not sure. Red cases of one cause are one entry; look at each red case before you say they share it."
         : "- `flows`: each flow that must work again, with the cause and the exact evidence (test name, message). It goes back into its debate with your text, so make it complete. Name the flow that is wrong, not the one where it shows.",
       ...(kind === "tests"
-        ? ["- `open`: failures no flow caused, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure. Each entry is one plain text: the failing test, then the proof."]
+        ? ["- `open`: failures no flow caused and no flow has to fix, with your proof: they were there before the job, or the machine is the reason (port, container, network, memory). Say so only when you are sure. Each entry is one plain text: the failing test, then the proof."]
         : ["- `newFlow`: a change no flow covers, written as one question plus what is wanted. Otherwise empty.",
             kind === "directive"
               ? "- `run`: names of final commands, only when the person wants something run or tested now. ADE runs them at once and shows you the output; you run nothing.\n- `open`: what the person asked to know, in one to three short sentences with the cause; also one short sentence when no flow goes against the direction. A flow whose contract already fits stays out of `flows`, and so does every flow when they only want a run or a report."
               : "- `open`: what needs no change in the code, such as only running the final tests again."]),
     ].join("\n"),
     kind === "tests" && hasRedCases(problems) ? CASE_BLAME_RULES : "",
+    mayAdd ? newFlowRules(run.goal) : "",
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_assign", {
       flows: [kind === "tests" ? { id: "L3", reason: "...", evidence: "...", root: true } : { id: "L3", reason: "..." }],
       open: [],
