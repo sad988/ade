@@ -406,6 +406,8 @@ export const AdeRunSchema = z.object({
   createdWorkspaceIds: z.array(z.string()).optional(),
   /** Set once the retention sweep archived this run's ADE worktrees. */
   worktreesArchivedAt: z.string().optional(),
+  /** Set when the person put the finished job away; it only leaves the list. */
+  archivedAt: z.string().optional(),
   /** When the run got a scheduler slot (left "queued"). */
   startedAt: z.string().optional(),
   /** Set when a daemon/plugin restart interrupted the run; cleared once it resumes. */
@@ -522,6 +524,7 @@ export const AdeRunSummarySchema = z.object({
   flowPhases: z.array(FlowPhaseSchema).optional(),
   /** Local branches the finished job was committed on. */
   branches: z.array(z.string()).optional(),
+  archivedAt: z.string().optional(),
   sourceRunId: z.string().optional(),
   spec: SpecDocumentSchema.nullable().optional(),
   inputsUpdatedAt: z.string().optional(),
@@ -878,6 +881,18 @@ export const deleteRunRpc = defineRpc({
   }),
   output: z.object({
     deleted: z.boolean(),
+  }),
+});
+
+/** Puts a finished job away, or back on the list. Its branches, worktrees and records stay. */
+export const archiveRunRpc = defineRpc({
+  name: "ade.runs.archive",
+  input: z.object({
+    runId: z.string(),
+    archived: z.boolean(),
+  }),
+  output: z.object({
+    run: AdeRunSchema,
   }),
 });
 

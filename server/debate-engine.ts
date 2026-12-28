@@ -682,6 +682,7 @@ export class AdeDebateEngine {
       delete r.error;
       delete r.interruptedAt;
       delete r.stoppedNormally;
+      delete r.archivedAt;
     });
     this.store.appendLog(runId, "info", "Bạn cho job chạy tiếp từ chỗ dừng.");
     this.resumeRun(runId);

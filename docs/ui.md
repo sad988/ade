@@ -22,7 +22,10 @@ Only colors of the Paseo theme. Each means one thing: green passed, foreground a
 - **Đang chạy**: one block per flow, how many passed, and for how long the job runs.
 - **Đang chờ** (`WaitingRows.tsx`): in the order the scheduler takes them. Drag the grip or press the arrows to change it
   (`ade.queue.reorder`), press a row to edit the job while nothing has touched it.
-- **Đã xong**: the last ten with what came of them; all of them with a search field on demand.
+- **Đã xong** (`FinishedRows.tsx`): the last ten with what came of them; all of them with a search field on demand. Swipe a row
+  (`SwipeRow.tsx`, finger or mouse) to the left to delete it, which asks first, or to the right to archive it. "Đã lưu trữ" shows the
+  archived ones; there a swipe to the right brings a job back. Archiving (`ade.runs.archive`) only takes the job off the list: its
+  branches, worktrees and records stay, and a failed job that goes on returns by itself.
 
 A project filter, "Tạm dừng" and the way to the project config stand in the top bar.
 
@@ -32,7 +35,7 @@ A project filter, "Tạm dừng" and the way to the project config stand in the 
   directed. A flow opens at the side (`FlowSide.tsx`), over the table when there is less than 980 px.
 - **Trao đổi** is the forum, **Yêu cầu** what the job was given, **Nhật ký** agents, proofs and log.
 - The box at the bottom directs the job, or the open flow. The forum has its own box, so it is not there on "Trao đổi".
-- "…" holds: change and run again, save as template, copy the id, archive the worktrees, cancel or delete.
+- "…" holds: change and run again, save as template, copy the id, archive the worktrees, archive the job or bring it back, cancel or delete.
 
 ## Forms
 

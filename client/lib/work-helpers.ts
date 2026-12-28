@@ -67,6 +67,8 @@ export interface WorkGroups {
   running: AdeRunSummary[];
   waiting: AdeRunSummary[];
   finished: AdeRunSummary[];
+  /** Finished jobs the person put away. */
+  archived: AdeRunSummary[];
 }
 
 const FINISHED = new Set<AdeRunSummary["status"]>(["completed", "failed", "canceled"]);
@@ -74,11 +76,13 @@ const FINISHED = new Set<AdeRunSummary["status"]>(["completed", "failed", "cance
 export function groupWork(runs: readonly AdeRunSummary[], queue: QueueState | null, project: string | null): WorkGroups {
   const mine = runs.filter((run) => runMatchesProject(run, project));
   const { working, waiting, gates } = queueSections(mine, queue);
+  const ended = mine.filter(({ status }) => FINISHED.has(status)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return {
     asking: [...gates, ...working.filter(({ askingCount }) => askingCount)],
     running: working,
     waiting,
-    finished: mine.filter(({ status }) => FINISHED.has(status)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    finished: ended.filter(({ archivedAt }) => !archivedAt),
+    archived: ended.filter(({ archivedAt }) => archivedAt),
   };
 }
 

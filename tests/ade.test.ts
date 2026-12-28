@@ -134,6 +134,20 @@ describe("ADE server core", () => {
       expect(store2.get("run_gate")?.status).toBe("awaiting_final_approval");
       expect(store2.get("run_gate")?.interruptedAt).toBeTypeOf("string");
       expect(store2.listUnfinished().map((r) => r.id).sort()).toEqual(["run_active", "run_gate"]);
+
+      // Putting a finished run away survives a restart and does not change when it ended.
+      const ended = store2.upsert(makeRun("run_done", "completed"));
+      expect(store2.setPutAway("run_done", true).updatedAt).toBe(ended.updatedAt);
+      expect(() => store2.setPutAway("run_active", true)).toThrow("đã xong");
+      expect(() => store2.setPutAway("run_none", true)).toThrow("Không tìm thấy");
+      await store2.flush();
+      const store3 = new AdeRunStore(storePath);
+      await store3.init();
+      const summaryOf = (id: string) => store3.listSummaries().find((r) => r.id === id);
+      expect(summaryOf("run_done")?.archivedAt).toBeTypeOf("string");
+      store3.setPutAway("run_done", false);
+      expect(summaryOf("run_done")).not.toHaveProperty("archivedAt");
+      await store3.flush();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

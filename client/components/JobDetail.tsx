@@ -7,6 +7,7 @@ import { Pressable, Text, View } from "react-native";
 import {
   type AdeRun,
   type AdeRunSummary,
+  archiveRunRpc,
   cancelRunRpc,
   cleanupWorktreesRpc,
   deleteRunRpc,
@@ -87,6 +88,7 @@ export function JobDetail({
   const { base } = fontSizes(theme);
 
   const cancelRun = useRpc(cancelRunRpc);
+  const archiveRun = useRpc(archiveRunRpc);
   const deleteRun = useRpc(deleteRunRpc);
   const cleanupWorktrees = useRpc(cleanupWorktreesRpc);
   const saveTemplate = useRpc(saveJobTemplateRpc);
@@ -102,6 +104,14 @@ export function JobDetail({
       toast.show("Đã xóa việc");
       void queryClient.invalidateQueries({ queryKey: ["ade", "runs", host.id] });
       onBack();
+    },
+    onError,
+  });
+  const archive = useMutation({
+    mutationFn: (archived: boolean) => archiveRun({ runId: run.id, archived }),
+    onSuccess: (_result, archived) => {
+      toast.show(archived ? "Đã lưu trữ việc" : "Đã đưa việc về danh sách");
+      void queryClient.invalidateQueries({ queryKey: ["ade", "runs", host.id] });
     },
     onError,
   });
@@ -150,6 +160,10 @@ export function JobDetail({
     },
     ...(terminal && !run.worktreesArchivedAt && run.executions.some((e) => e.isWorktree && e.executionWorkspaceId)
       ? [{ label: "Lưu trữ worktree", onPress: () => cleanup.mutate() }]
+      : []),
+    // A job past the live history is not on the list, so there is nothing to put away.
+    ...(terminal && runs.some(({ id }) => id === run.id)
+      ? [{ label: run.archivedAt ? "Đưa về danh sách" : "Lưu trữ việc này", onPress: () => archive.mutate(!run.archivedAt) }]
       : []),
     terminal
       ? { label: "Xóa việc này", confirm: "Bấm lần nữa để xóa", onPress: () => remove.mutate() }

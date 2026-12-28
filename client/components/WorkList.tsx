@@ -2,38 +2,25 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { type AdeRunSummary, getRunRpc, type QueueState, setQueuePausedRpc } from "../../shared/contracts";
 import { askingFlows } from "../lib/flow-helpers";
-import { relativeTime } from "../lib/queue-helpers";
-import { filterRuns } from "../lib/run-board-helpers";
 import { spacing } from "../lib/ui-tokens";
-import { elapsedText, flowStrip, groupWork, outcomeText, pauseText, progressText, runningText } from "../lib/work-helpers";
+import { elapsedText, flowStrip, groupWork, pauseText, progressText, runningText } from "../lib/work-helpers";
 import { ResultQuestion } from "./AskCard";
+import { FinishedRows } from "./FinishedRows";
 import { FlowStrip } from "./FlowMarks";
 import { FlowQuestion } from "./FlowQuestion";
+import { Group, JobRow } from "./JobRow";
 import { Menu } from "./Menu";
 import { TopBar } from "./TopBar";
-import { ActionButton, fontSizes, IconButton, SearchBar } from "./ui-primitives";
+import { ActionButton, fontSizes, IconButton } from "./ui-primitives";
 import { WaitingRows } from "./WaitingRows";
 
 type Theme = PluginHostProps["theme"];
 
-const FINISHED_SHOWN = 10;
 const ALL_PROJECTS = "Mọi dự án";
-
-function Group({ title, note, theme, children }: { title: string; note?: string | null; theme: Theme; children: ReactNode }) {
-  return (
-    <View style={{ gap: 6 }}>
-      <Text style={{ paddingHorizontal: spacing.md, color: theme.colors.foregroundMuted, fontSize: fontSizes(theme).sm }}>
-        <Text accessibilityRole="header">{title}</Text>
-        {note ? `   ${note}` : ""}
-      </Text>
-      {children}
-    </View>
-  );
-}
 
 /** The questions of one job, answered without opening it. */
 function JobQuestions({ run, hostId, theme, touch, onOpen }: { run: AdeRunSummary; hostId: string; theme: Theme; touch: boolean; onOpen: () => void }) {
@@ -56,46 +43,6 @@ function JobQuestions({ run, hostId, theme, touch, onOpen }: { run: AdeRunSummar
       ))}
       <ResultQuestion run={full} theme={theme} touch={touch} from={from} />
     </>
-  );
-}
-
-function JobRow({ title, about, bad, middle, right, touch, theme, onPress }: {
-  title: string;
-  about: string;
-  bad?: boolean;
-  middle?: ReactNode;
-  right: string;
-  touch: boolean;
-  theme: Theme;
-  onPress: () => void;
-}) {
-  const { sm, base } = fontSizes(theme);
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      style={({ pressed }) => ({
-        paddingHorizontal: spacing.md,
-        paddingVertical: 11,
-        borderRadius: 10,
-        gap: spacing.sm,
-        backgroundColor: pressed ? theme.colors.surface1 : "transparent",
-      })}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: touch ? spacing.md : 24 }}>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: base, fontWeight: middle ? "600" : "400" }}>
-            {title}
-          </Text>
-          <Text numberOfLines={1} style={{ color: bad ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: sm }}>
-            {about}
-          </Text>
-        </View>
-        {middle && !touch ? <View style={{ width: 250 }}>{middle}</View> : null}
-        <Text style={{ minWidth: touch ? undefined : 104, textAlign: "right", color: theme.colors.foregroundMuted, fontSize: sm }}>{right}</Text>
-      </View>
-      {middle && touch ? middle : null}
-    </Pressable>
   );
 }
 
@@ -142,8 +89,6 @@ export function WorkList({
   const queryClient = useQueryClient();
   const [project, setProject] = useState<string | null>(ownProject ?? null);
   const [projectsOpen, setProjectsOpen] = useState(false);
-  const [showAll, setShowAll] = useState(false);
-  const [search, setSearch] = useState("");
   const { base } = fontSizes(theme);
 
   const setPaused = useRpc(setQueuePausedRpc);
@@ -156,10 +101,8 @@ export function WorkList({
   const projects = useMemo(() => [...new Set([...(ownProject ? [ownProject] : []), ...runs.flatMap((run) => run.projects ?? [])])].sort(), [runs, ownProject]);
   // The last job of the chosen project may be gone.
   const chosen = project && projects.includes(project) ? project : null;
-  const { asking, running, waiting, finished } = useMemo(() => groupWork(runs, queue, chosen), [runs, queue, chosen]);
-  const found = filterRuns(finished, search);
-  const shown = showAll ? found : finished.slice(0, FINISHED_SHOWN);
-  const empty = asking.length + running.length + waiting.length + finished.length === 0;
+  const { asking, running, waiting, finished, archived } = useMemo(() => groupWork(runs, queue, chosen), [runs, queue, chosen]);
+  const empty = asking.length + running.length + waiting.length + finished.length + archived.length === 0;
   const gutter = touch ? spacing.sm : 28;
 
   return (
@@ -242,31 +185,7 @@ export function WorkList({
             </Group>
           ) : null}
 
-          {finished.length > 0 ? (
-            <Group title="Đã xong" theme={theme}>
-              {showAll ? <SearchBar value={search} onChangeText={setSearch} placeholder="Tìm theo tên, yêu cầu hoặc mã việc" theme={theme} touch={touch} /> : null}
-              {shown.map((run) => (
-                <JobRow
-                  key={run.id}
-                  title={run.title}
-                  about={outcomeText(run)}
-                  bad={run.status === "failed"}
-                  right={relativeTime(run.updatedAt, now)}
-                  touch={touch}
-                  theme={theme}
-                  onPress={() => onOpen(run.id)}
-                />
-              ))}
-              {showAll && found.length === 0 ? (
-                <Text style={{ padding: spacing.md, color: theme.colors.foregroundMuted, fontSize: base }}>Không có việc nào khớp.</Text>
-              ) : null}
-              {!showAll && finished.length > FINISHED_SHOWN ? (
-                <View style={{ flexDirection: "row" }}>
-                  <ActionButton label={`Xem cả ${finished.length} việc`} variant="ghost" touch={touch} theme={theme} onPress={() => setShowAll(true)} />
-                </View>
-              ) : null}
-            </Group>
-          ) : null}
+          <FinishedRows finished={finished} archived={archived} hostId={host.id} now={now} theme={theme} touch={touch} onOpen={onOpen} />
         </View>
       </ScrollView>
 

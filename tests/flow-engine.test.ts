@@ -148,8 +148,10 @@ describe("a person at the job", () => {
     expect((await job.settled(id)).status).toBe("failed");
     expect(() => job.engine.directRun({ runId: id, text: "x" })).toThrow("Chạy tiếp");
     missing = false;
+    job.store.setPutAway(id, true);
     job.engine.continueRun(id);
     const done = await job.settled(id);
+    expect(done.archivedAt).toBeUndefined();
     expect(done).toMatchObject({ status: "completed", resumeCount: 0 });
     expect(done.error).toBeUndefined();
     expect(job.turns.filter(({ step }) => step === "code")).toHaveLength(2);

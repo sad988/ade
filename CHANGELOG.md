@@ -10,6 +10,8 @@ Settings schema: v14.
 
 ### Added
 
+- **Finished jobs can be swiped.** To the left deletes the job after a second press, to the right archives it. Archived jobs are behind
+  "Đã lưu trữ" and come back with the same swipe. The menu of a job has both too. See [docs/ui.md](docs/ui.md).
 - **Long end-to-end tests no longer run for nothing.** When a job has a sample (the full command plus arguments that select a few cases)
   and any final test is red, ADE runs the samples but not the full commands. A command with `retryArgs` that was red in the round
   before first repeats only what failed, then runs in full once.

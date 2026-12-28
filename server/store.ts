@@ -90,6 +90,7 @@ export function toRunSummary(run: AdeRun): AdeRunSummary {
     ...(asking > 0 ? { askingCount: asking } : {}),
     ...(run.flows ? { flowPhases: run.flows.flows.map(({ phase }) => phase) } : {}),
     ...(branches.length > 0 ? { branches } : {}),
+    ...(run.archivedAt ? { archivedAt: run.archivedAt } : {}),
     sourceRunId: run.sourceRunId,
     spec: run.spec ?? null,
     inputsUpdatedAt: run.inputsUpdatedAt,
@@ -544,6 +545,22 @@ export class AdeRunStore {
       }
     });
     return structuredClone(pending);
+  }
+
+  /** Puts a finished run away, or back. `updatedAt` stays: it says when the run ended, and the worktree sweep counts from it. */
+  setPutAway(runId: string, away: boolean): AdeRun {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error("Không tìm thấy việc này.");
+    if (!TERMINAL_RUN_STATUSES.has(run.status)) throw new Error("Chỉ lưu trữ được việc đã xong.");
+    const next = structuredClone(run);
+    if (away) next.archivedAt = new Date().toISOString();
+    else delete next.archivedAt;
+    this.runs.set(runId, next);
+    this.dirty.add(runId);
+    this.schedulePersist();
+    this.emit({ type: "run_updated", run: structuredClone(next) });
+    this.emit({ type: "runs_updated", runs: this.listSummaries() });
+    return structuredClone(next);
   }
 
   delete(runId: string): boolean {

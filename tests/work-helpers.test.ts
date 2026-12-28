@@ -40,11 +40,19 @@ describe("groupWork", () => {
   const ids = (project: string | null) => Object.fromEntries(Object.entries(groupWork(runs, null, project)).map(([name, list]) => [name, list.map(({ id }: { id: string }) => id)]));
 
   it("lists a job with a question under the questions, and under the running ones while its other flows go on", () => {
-    expect(ids(null)).toEqual({ asking: ["result", "asks"], running: ["asks", "works"], waiting: ["waits"], finished: ["new", "old"] });
+    expect(ids(null)).toEqual({ asking: ["result", "asks"], running: ["asks", "works"], waiting: ["waits"], finished: ["new", "old"], archived: [] });
   });
 
   it("keeps the jobs of one project, also those that have no workspace yet", () => {
-    expect(ids("Beta")).toEqual({ asking: [], running: ["works"], waiting: ["waits"], finished: ["new"] });
+    expect(ids("Beta")).toEqual({ asking: [], running: ["works"], waiting: ["waits"], finished: ["new"], archived: [] });
+  });
+
+  it("takes jobs that were put away off the finished ones, but never one that runs again", () => {
+    const archivedAt = "2026-12-21T00:00:00.000Z";
+    const groups = groupWork([summary("away", "completed", { archivedAt }), summary("here", "completed"), summary("again", "executing", { archivedAt })], null, null);
+    expect(groups.archived.map(({ id }) => id)).toEqual(["away"]);
+    expect(groups.finished.map(({ id }) => id)).toEqual(["here"]);
+    expect(groups.running.map(({ id }) => id)).toEqual(["again"]);
   });
 });
 

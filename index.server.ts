@@ -4,6 +4,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   adeEventsSub,
   approveRunRpc,
+  archiveRunRpc,
   cancelRunRpc,
   cleanupWorktreesRpc,
   createRunRpc,
@@ -315,6 +316,11 @@ export default function contribute(server: PluginServerContext) {
       await removeGateCacheForRun(runId).catch(() => {});
     }
     return { deleted };
+  });
+
+  server.handle(archiveRunRpc, async ({ runId, archived }) => {
+    await initPromise;
+    return { run: store.setPutAway(runId, archived) };
   });
 
   server.handle(cleanupWorktreesRpc, async ({ runId, force }, { paseo }) => {
