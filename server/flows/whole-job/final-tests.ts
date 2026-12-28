@@ -30,6 +30,8 @@ interface StepRun {
 
 /** Runs one command and saves the results of its cases while it runs. Red cases make it red whatever its exit code says. */
 async function runCases(ctx: FlowContext, { root, step, index, full }: StepRun, argv: readonly string[], start: readonly FlowCase[]): Promise<CommandResult> {
+  // The unit tests of a runner print such lines too, and those are no cases of the job.
+  if (step.kind !== "e2e" && !step.caseArgs) return run(ctx, root, step, argv);
   const log = caseLog(start);
   const now = () => Date.parse(ctx.deps.now());
   const started = now();

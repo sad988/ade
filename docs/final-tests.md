@@ -44,6 +44,7 @@ ADE-CASE undecided 19 case cho Kế toán tạo bản chào, vai trò không có
 
 - `planned` in cho mọi case được chọn, trước khi chạy case đầu tiên. Mã case không có khoảng trắng.
 - Có dòng `failed`, hoặc case `planned` không có kết quả, thì bước đỏ dù mã thoát là 0.
+- ADE chỉ đọc các dòng này ở bước E2E và bước có `caseArgs`. Unit test của chính bộ chạy cũng có thể in ra chúng.
 - Lệnh không in dòng nào thì vẫn chạy như trước, chỉ có đạt hoặc lỗi cho cả lệnh.
 - ADE giữ tối đa 3000 case mỗi lệnh. Lý do bị cắt ở 300 ký tự và không được chứa dữ liệu cá nhân.
 

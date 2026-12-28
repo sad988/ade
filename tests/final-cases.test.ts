@@ -189,6 +189,14 @@ describe("final tests by case", () => {
     expect(isRunGreen(w.run)).toBe(true);
   });
 
+  it("reads no cases from unit tests, which may print such lines themselves", async () => {
+    const { w, runs } = suiteWorld(["8"], () => "failed 8 example", [{ ...step("unit", ["e2e"]), kind: "unit" as never }]);
+    await w.start();
+    expect(runs()).toEqual(["e2e"]);
+    expect(w.board.final).toMatchObject({ status: "passed", steps: [{ status: "passed" }] });
+    expect(w.board.final!.steps[0]!.cases).toBeUndefined();
+  });
+
   it("leaves a command without case lines as it was", async () => {
     const w = world([{ id: "L1" }]);
     w.board.checks.final = [suite];
