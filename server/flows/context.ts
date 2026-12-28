@@ -1,9 +1,19 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import { type FlowBoard, type FlowCheckStep, type FlowPhase, type FlowState, contractKey, MAX_RETURNS, MAX_SAME_FAILURES, type PersonQuestion } from "../../shared/flows";
+import {
+  type FlowBoard,
+  type FlowBug,
+  type FlowCheckStep,
+  type FlowPhase,
+  type FlowState,
+  contractKey,
+  MAX_RETURNS,
+  MAX_SAME_FAILURES,
+  type PersonQuestion,
+} from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
 import type { Checkpoints } from "./workspace/checkpoints";
-import type { EarlyWorktree } from "./workspace/early-worktree";
+import type { EarlyWorktree, EarlyWorktreeResult } from "./workspace/early-worktree";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
 import { failureKey, noteBug } from "./workspace/judge";
@@ -41,6 +51,8 @@ export interface FlowDeps {
   checkpoints: (cwd: string) => Promise<Checkpoints | null>;
   /** A temporary worktree at `commit` (HEAD) for the early unit tests. Null when it cannot be made; the reason is logged. */
   earlyWorktree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string) => Promise<EarlyWorktree | null>;
+  /** A temporary worktree at `commit` for the old code of a bug; when it cannot be made, the reason says why. */
+  oldTree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit: string) => Promise<EarlyWorktreeResult>;
   /** A new proof state for the properties of a contract; the model lives in `root`. */
   formalState: (root: string, properties: readonly FormalProperty[]) => Promise<FormalState>;
   /** Proves the properties; resolves with what is still wrong. */
@@ -164,25 +176,44 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
   );
 }
 
-/** Takes the uncommitted code of a flow out of the way, so others can use its files. */
-export async function putAside(ctx: FlowContext, id: string): Promise<void> {
+/**
+ * Takes the uncommitted code of a flow out of the way, so others can use its files. Returns the patches that hold its code now;
+ * null when the code could not be put aside.
+ */
+export async function putAside(ctx: FlowContext, id: string): Promise<string[] | null> {
   const flow = flowOf(ctx, id);
-  if (!flow.holdsFiles || !boardOf(ctx).checkpoints) return;
+  if (!flow.holdsFiles) return flow.patches;
+  if (!boardOf(ctx).checkpoints) return null;
   const cwd = await ctx.deps.directory(id);
   const checkpoints = await ctx.deps.checkpoints(cwd);
-  if (!checkpoints) return withoutCheckpoints(ctx);
+  if (!checkpoints) {
+    withoutCheckpoints(ctx);
+    return null;
+  }
   try {
     const { targetCwd, files = [] } = ownerOf(flow, plansOf(ctx));
     // The model is nobody else's file, and a proof that still holds is kept.
     const code = files.filter((file) => !file.startsWith(`${ctx.formalDir}/`));
-    const patches = await checkpoints.putAside({ targetCwd, files: code }, `${id}-${flow.history.length}`);
+    const patches = await checkpoints.putAside({ targetCwd, files: code }, `${id}-${flow.sendBacks.length}-${flow.history.length}`);
     update(ctx, id, (f) => {
       f.patches = patches;
       f.holdsFiles = false;
     });
+    return patches;
   } catch (error) {
     stopCheckpoints(ctx, error);
+    return null;
   }
+}
+
+const GIT_TIMEOUT = 60_000;
+
+/** The commit the flow's folder is at, or undefined when git does not say (no repository, no checkpoints, a failed command). */
+export async function headOf(ctx: FlowContext, id: string): Promise<string | undefined> {
+  const cwd = await ctx.deps.directory(id);
+  const result = await ctx.deps.command(["git", "rev-parse", "--verify", "HEAD"], { cwd, timeoutMs: GIT_TIMEOUT, signal: ctx.signal }).catch(() => null);
+  const sha = result?.ok ? result.output.trim() : "";
+  return /^[0-9a-f]{7,64}$/.test(sha) ? sha : undefined;
 }
 
 /** Puts coded work aside until the code it builds on exists. */
@@ -214,6 +245,13 @@ export function stopCheckpoints(ctx: FlowContext, error: unknown): void {
   ctx.deps.log("warn", `Không commit hoặc cất code theo từng luồng được: ${message}. Từ đây luồng lỗi giữ khoá file cho đến khi sửa xong.`);
 }
 
+/** The code before the fix: the commit (HEAD unless given) with the patches that hold the code that shows the bug. Undefined when it is not known. */
+async function codeBeforeFix(ctx: FlowContext, id: string, patches: string[] | null, commit?: string): Promise<NonNullable<FlowBug["oldCode"]> | undefined> {
+  if (patches === null) return undefined;
+  const sha = commit ?? (await headOf(ctx, id));
+  return sha === undefined ? undefined : { commit: sha, patches };
+}
+
 /**
  * Sends a flow back into its own debate with the evidence. It goes on by itself as long as the failures change; a person is asked
  * when the same one keeps coming or after very many returns.
@@ -230,10 +268,15 @@ export async function sendBack(
     failure?: readonly string[] | false;
     /** The bug in the code this shows, when it is one. The next contract must have a test for it. */
     bug?: string | undefined;
+    /** The commit of the code that shows the bug when it is not HEAD: the commit an early run tested. */
+    commit?: string;
+    /** The red log of the bug's tests on that code, when the run that failed named them. */
+    red?: NonNullable<FlowBug["redLog"]>;
   },
 ): Promise<void> {
-  await putAside(ctx, id);
-  const { why, counts = true, failure = [evidence], bug } = options;
+  const saved = await putAside(ctx, id);
+  const { why, counts = true, failure = [evidence], bug, commit, red } = options;
+  const oldCode = bug ? await codeBeforeFix(ctx, id, saved, commit) : undefined;
   const before = flowOf(ctx, id);
   const returns = before.returns + (counts ? 1 : 0);
   const key = failure ? failureKey(why, failure) : undefined;
@@ -252,7 +295,17 @@ export async function sendBack(
     delete flow.directed;
     if (key === undefined) delete flow.failure;
     else flow.failure = { key, times };
-    if (bug) noteBug(flow, { text: bug, key: key ?? failureKey(why, [bug]), at });
+    if (!bug) return;
+    const bugKey = key ?? failureKey(why, [bug]);
+    noteBug(flow, { text: bug, key: bugKey, at });
+    // A bug seen again gets the code and the log of this time: what was kept before is not about this code.
+    const entry = flow.bugs.find((other) => other.key === bugKey);
+    if (!entry) return;
+    delete entry.oldRun;
+    delete entry.redLog;
+    if (oldCode) entry.oldCode = oldCode;
+    else delete entry.oldCode;
+    if (red) entry.redLog = red;
   };
   const same = times >= MAX_SAME_FAILURES;
   if (same || returns > MAX_RETURNS) {

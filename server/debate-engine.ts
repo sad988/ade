@@ -45,6 +45,7 @@ import {
 import { provisionProjectMemory } from "./memory-provision";
 import { ensureProjectMemory } from "./memory-registry";
 import type { ProjectMemoryStatusStore } from "./memory-status-store";
+import { measureFlow, unmeasuredFlows } from "./model-stats";
 import {
   discoverAvailableProviders,
   pickModeForRole,
@@ -344,6 +345,13 @@ export class AdeDebateEngine {
         );
       }
     }
+    // Finished jobs that lack line counts are counted in the background: git must not hold up start().
+    for (const run of this.store.listRuns()) {
+      if (!TERMINAL_RUN_STATUSES.has(run.status)) continue;
+      void this.measureFlows(run.id, (message) => console.error(`[ADE] ${message}`)).catch((err) =>
+        console.error(`[ADE] Line count failed for ${run.id}:`, err),
+      );
+    }
     this.ready = true;
     this.publishQueue();
 
@@ -395,6 +403,11 @@ export class AdeDebateEngine {
   // ---------------------------------------------------------------------------
   // Continuous Mode: queue state, recovery, intake
   // ---------------------------------------------------------------------------
+
+  /** The given model ids whose quota is on cooldown now (in memory, from earlier quota hits). */
+  exhaustedOf(ids: string[]): string[] {
+    return ids.filter((id) => this.exhaustedModels.isExhausted(id));
+  }
 
   getQueueState(): QueueState {
     const snap = this.scheduler.snapshot();
@@ -739,7 +752,11 @@ export class AdeDebateEngine {
   private async onRunFinished(runId: string): Promise<void> {
     let run = this.store.get(runId);
     if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return;
-    if (run.status === "completed") {
+    await this.measureFlows(runId, (message) => this.store.appendLog(runId, "warn", message)).catch((err) =>
+      console.error(`[ADE] Line count failed for ${runId}:`, err),
+    );
+    // A plugin that stops while the lines are counted leaves the delivery to the next start().
+    if (run.status === "completed" && !this.disposing) {
       await this.delivery.settleDelivery(runId).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.store.appendLog(runId, "warn", `Delivery settle failed: ${msg}`);
@@ -778,6 +795,31 @@ export class AdeDebateEngine {
         workspaces: run.targets.filter(isExecutionTarget).map((t) => ({ name: t.name, cwd: t.cwd })),
       }).catch((err) => console.error("[ADE] Could not write inbox result:", err));
     }
+  }
+
+  /**
+   * Counts the lines of the flows of a finished job that still lack them. Writes only the counts it
+   * got, and only while the job is still finished and the commits are the ones counted.
+   */
+  private async measureFlows(runId: string, report: (message: string) => void): Promise<void> {
+    const run = this.store.get(runId);
+    if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return;
+    const counted = new Map<string, { lines: { codeLines: number; testLines: number }; commits: string }>();
+    for (const flow of unmeasuredFlows(run)) {
+      const lines = await measureFlow(flow, this.exec);
+      if (this.disposing) return;
+      if (lines) counted.set(flow.id, { lines, commits: JSON.stringify(flow.commits) });
+      else report(`Không đo được dòng của luồng ${flow.id}: git không đọc được hết commit.`);
+    }
+    if (counted.size === 0) return;
+    const at = new Date().toISOString();
+    this.store.mutate(runId, (r) => {
+      if (!TERMINAL_RUN_STATUSES.has(r.status)) return;
+      for (const flow of r.flows?.flows ?? []) {
+        const done = counted.get(flow.id);
+        if (done && !flow.measure && JSON.stringify(flow.commits) === done.commits) flow.measure = { at, ...done.lines };
+      }
+    });
   }
 
   /** Commit a completed run's result locally (commit mode), at most once. See {@link RunDelivery}. */
@@ -1763,6 +1805,10 @@ export class AdeDebateEngine {
           resumeGate = this.store.get(runId)?.pendingGate ?? null;
           skipExecution = false;
         } else {
+          // Lines are counted again once the job ends: the old counts would miss what this round changes.
+          this.store.mutate(runId, (r) => {
+            for (const flow of r.flows?.flows ?? []) delete flow.measure;
+          });
           await job.execute({ resumed, revisionNote }, signal);
           resumed = false;
           revisionNote = undefined;

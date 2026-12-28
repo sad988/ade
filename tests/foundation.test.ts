@@ -6,7 +6,12 @@ import contribute from "../index.server";
 import { AdeDebateEngine } from "../server/debate-engine";
 import { formatContextBrief } from "../server/docs-reader";
 import { registerAdeHooks } from "../server/hooks";
-import { pickModeForRole, resolveRoleLaunches } from "../server/provider-selector";
+import {
+  discoverAvailableProviders,
+  pickModeForRole,
+  resolveRoleLaunches,
+  suggestRoleModels,
+} from "../server/provider-selector";
 import { AdeRunStore, toRunSummary } from "../server/store";
 import {
   AdeRunSchema,
@@ -53,6 +58,13 @@ function makeSettingsPlugin(overrides: Partial<AdeSettings> = {}) {
 
 function makeFakePaseo(wsDir: string, options?: {
   modes?: { id: string; label: string; isUnattended?: boolean }[];
+  entries?: {
+    provider: string;
+    label: string;
+    enabled: boolean;
+    status: string;
+    models: { id: string; label: string }[];
+  }[];
 }) {
   const reply = fakeJobReply({});
   const modes = options?.modes ?? [
@@ -63,7 +75,7 @@ function makeFakePaseo(wsDir: string, options?: {
     providers: {
       async waitForReady() {
         return {
-          entries: [
+          entries: options?.entries ?? [
             {
               provider: "antigravity",
               enabled: true,
@@ -384,6 +396,105 @@ describe("provider-selector permission modes", () => {
     );
     expect(launches.proposer.modeId).toBe("plan");
     expect(launches.executor.modeId).toBe("yolo");
+  });
+});
+
+describe("provider-selector debate pair", () => {
+  const O = "claude/opus-5";
+  const G = "opencode/glm-5.4";
+  const X = "codex/gpt-6";
+  const PROVIDERS = ["claude", "opencode", "codex"];
+  const roleEntries = [
+    { provider: "claude", label: "Claude", enabled: true, status: "ready", models: [{ id: "opus-5", label: "Opus 5" }] },
+    { provider: "opencode", label: "OpenCode", enabled: true, status: "ready", models: [{ id: "glm-5.4", label: "GLM 5.4" }] },
+    { provider: "codex", label: "Codex", enabled: true, status: "ready", models: [{ id: "gpt-6", label: "GPT 6" }] },
+  ];
+  // Raw choices the spec allows: an id, or a provider name (its default model, or the first one).
+  const manualIds: Record<string, string> = { [O]: O, [G]: G, [X]: X, claude: O, opencode: G, codex: X };
+  const providerOf = (providerModel: string) => providerModel.split("/")[0]!;
+  const usableManual = (requested: string, usable: readonly string[]) => {
+    const id = manualIds[requested];
+    return id && usable.includes(providerOf(id)) ? id : undefined;
+  };
+
+  async function resolveWith(
+    requested: { proposer: string; critic: string },
+    usable: readonly string[] = PROVIDERS,
+  ) {
+    const onFallback = vi.fn();
+    const paseo = makeFakePaseo("/tmp/ws", { entries: roleEntries });
+    const launches = await resolveRoleLaunches(
+      paseo as never,
+      { ...requested, executor: "auto", reviewer: "auto" },
+      { onFallback, isExhausted: (providerModel) => !usable.includes(providerOf(providerModel)) },
+    );
+    return { launches, fallbacks: onFallback.mock.calls.map(([role, value]) => [role, value]) };
+  }
+
+  it.each([
+    { name: "manual proposer, automatic critic", requested: { proposer: G, critic: "auto" }, usable: PROVIDERS, pair: [G, O], fallbacks: [] },
+    { name: "automatic proposer, manual critic", requested: { proposer: "auto", critic: O }, usable: PROVIDERS, pair: [G, O], fallbacks: [] },
+    { name: "both automatic", requested: { proposer: "auto", critic: "auto" }, usable: PROVIDERS, pair: [O, G], fallbacks: [] },
+    { name: "both manual on the same model", requested: { proposer: O, critic: O }, usable: PROVIDERS, pair: [O, O], fallbacks: [] },
+    { name: "unknown manual proposer counts as automatic", requested: { proposer: "ghost/x", critic: O }, usable: PROVIDERS, pair: [G, O], fallbacks: [["proposer", "ghost/x"]] },
+    { name: "manual proposer on quota counts as automatic", requested: { proposer: O, critic: G }, usable: ["opencode", "codex"], pair: [X, G], fallbacks: [["proposer", O]] },
+    { name: "only one provider left", requested: { proposer: O, critic: "auto" }, usable: ["claude"], pair: [O, O], fallbacks: [] },
+  ])("resolves the pair: $name", async ({ requested, usable, pair, fallbacks: expectedFallbacks }) => {
+    const { launches, fallbacks } = await resolveWith(requested, usable);
+    expect([launches.proposer.providerModel, launches.critic.providerModel]).toEqual(pair);
+    expect(fallbacks).toEqual(expectedFallbacks);
+  });
+
+  it("automatic critic avoids the provider of a manually chosen proposer", async () => {
+    const { launches } = await resolveWith({ proposer: G, critic: "auto" });
+    expect(launches.critic.providerModel).toBe(O);
+  });
+
+  it("holds for every choice of proposer and critic on every set of usable providers", async () => {
+    const choices = ["auto", "", "ghost/x", O, G, X, "claude", "opencode", "codex"];
+    const usableSets: string[][] = [];
+    for (let mask = 1; mask < 1 << PROVIDERS.length; mask++) {
+      usableSets.push(PROVIDERS.filter((_, i) => (mask >> i) & 1));
+    }
+
+    for (const usable of usableSets) {
+      const available = (
+        await discoverAvailableProviders(makeFakePaseo("/tmp/ws", { entries: roleEntries }) as never)
+      ).filter((o) => usable.includes(o.provider));
+      const suggested = suggestRoleModels(available);
+      const suggestedFor = (role: string) => suggested.find((s) => s.role === role)?.providerId;
+
+      for (const proposer of choices) {
+        for (const critic of choices) {
+          const { launches, fallbacks } = await resolveWith({ proposer, critic }, usable);
+          const manualP = usableManual(proposer, usable);
+          const manualC = usableManual(critic, usable);
+          const providerP = providerOf(launches.proposer.providerModel);
+          const providerC = providerOf(launches.critic.providerModel);
+
+          if (manualP) expect(launches.proposer.providerModel).toBe(manualP);
+          if (manualC) expect(launches.critic.providerModel).toBe(manualC);
+          if (manualP && !manualC && usable.some((p) => p !== providerOf(manualP))) {
+            expect(providerC).not.toBe(providerOf(manualP));
+          }
+          if (!manualP && manualC && usable.some((p) => p !== providerOf(manualC))) {
+            expect(providerP).not.toBe(providerOf(manualC));
+          }
+          if (!manualP && !manualC) {
+            expect(launches.proposer.providerModel).toBe(suggestedFor("proposer"));
+            expect(launches.critic.providerModel).toBe(suggestedFor("critic"));
+          }
+
+          expect(launches.executor.providerModel).toBe(suggestedFor("executor"));
+          expect(launches.reviewer.providerModel).toBe(suggestedFor("reviewer"));
+          const expectedFallbacks = [
+            ["proposer", proposer],
+            ["critic", critic],
+          ].filter(([, value]) => value !== "" && value !== "auto" && !usableManual(value, usable));
+          expect(fallbacks).toEqual(expectedFallbacks);
+        }
+      }
+    }
   });
 });
 

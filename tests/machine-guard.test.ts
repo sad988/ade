@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runningText } from "../client/lib/work-helpers";
-import { guardedCommand } from "../server/flows/guarded-command";
+import { guardedCommand } from "../server/flows/workspace/guarded-command";
 import type { CommandResult } from "../server/flows/workspace/command";
 import { MachineGuard, type MachineRoom, readOomKills, readRoom, workersFor } from "../server/machine-guard";
 

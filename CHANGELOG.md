@@ -16,6 +16,17 @@ Settings schema: v14.
   committed, commits on no branch get one, and their push command comes first.
 - **ADE no longer freezes the machine.** While memory is short, agent turns and checks wait, and test runners get only the workers
   that fit. A check hit by a kernel out-of-memory kill runs once more. `scripts/install-memory-limit.sh` caps Paseo itself. See [docs/machine-guard.md](docs/machine-guard.md).
+- **Bug tests must fail on the old code.** For each test that covers a `BUG-…`, ADE runs it on the code before the fix in a temporary
+  worktree. Red is valid; green marks a weak test; a result that cannot be told is recorded with its reason and never blocks.
+- **`reuse` names are checked by ADE, not by a model.** Every `path#name` must exist in the code. A wrong one goes back to the Proposer
+  once; if it is still wrong, the Critic blocks the contract.
+- **A blocking remark needs a concrete case.** It must give an input, the wrong result and the right result, or point to the exact place.
+  Without one it is asked once more, then becomes a non-blocking remark.
+- **A shared provider or model is shown once.** When the Proposer and the Critic use the same provider or model, the project settings and
+  the result say so in one line. Each flow records the model that answered each role.
+- **Model statistics and diff size are for viewing only.** The settings screen shows, per role, model and difficulty, the flows, returns,
+  weak tests, flags, score, and changed lines of code and tests. They never change the score or the model choice; a group with too few
+  flows is marked as not enough data.
 - **ADE opens when Paseo starts, and as a tab in every workspace.** The button "ADE" in the sidebar opens the page with every job; the
   desktop and web app start with it. The tab "ADE" of a workspace is now the full interface, starting with the jobs of its project.
   See [docs/ui.md](docs/ui.md).
@@ -73,6 +84,14 @@ Settings schema: v14.
   other flow relocks, by its rules and surface only: a changed contract proves the Critic right, an unchanged one proves
   it wrong (`reopenHits`/`reopenMisses`). Both show up next to the flow's facts and in the gate summary, so praise
   without effect and claims without substance are visible instead of free.
+- **Automatic roles avoid the other role's provider.** When one of the Proposer and the Critic is hand-picked, the automatic one takes
+  the best model from another provider than the model that really runs for the other role. Two hand-picked models are kept even when
+  they share a provider; with one usable provider, the flow still runs and is not blocked.
+- **One click moves the Critic to another provider.** When the two roles share a provider or model, the project settings offer a button
+  that switches the Critic to the best model of another provider. It only changes the form; save as usual. No button when no other provider exists.
+- **Model statistics compare same and different providers.** The viewing-only "Model statistics" section groups the Proposer/Critic pairs
+  by difficulty into same-provider and different-provider flows: measured flows, returns, weak tests and average score. A group with
+  too few flows is marked as not enough data.
 
 ### Changed
 

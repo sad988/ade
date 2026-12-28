@@ -1,15 +1,21 @@
 /** Runs check commands only when the machine has room, and once more when the kernel killed one for lack of memory. */
-import type { MachineGuard } from "../machine-guard";
-import type { FlowDeps } from "./context";
-import { argvExe } from "../process-runner";
+import path from "node:path";
+import type { CommandOptions, CommandResult } from "./command";
 
-type RunCommand = FlowDeps["command"];
+/** What this needs of the machine guard; this folder imports nothing from above it. */
+interface Guard {
+  enter(signal: AbortSignal, onWait: (reason: string) => void): Promise<void>;
+  oomKills(): Promise<number>;
+  env(divideBy: number): Promise<Record<string, string>>;
+}
 
-export function guardedCommand(run: RunCommand, guard: MachineGuard | undefined, log: FlowDeps["log"]): RunCommand {
+type RunCommand = (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
+
+export function guardedCommand(run: RunCommand, guard: Guard | undefined, log: (level: "info" | "warn", message: string) => void): RunCommand {
   if (!guard) return run;
   return async (argv, options) => {
     // Git is light, and holding it back would only keep a flow from finishing.
-    if (argvExe(argv) === "git") return run(argv, options);
+    if (path.basename(argv[0] ?? "") === "git") return run(argv, options);
     const attempt = async (divideBy: number) => {
       await guard.enter(options.signal, (reason) => log("warn", `"${argv.join(" ")}": ${reason}, đang chờ máy rảnh.`));
       const before = await guard.oomKills();

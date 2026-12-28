@@ -45,3 +45,5 @@ Thứ tự là bắt buộc: nếu điểm còn lách được (H2–H6 còn), m
 **Cách đo:** Chạy bóng (không quyết định model thật) cho từng model ứng viên trên các flow cùng `difficulty` (`normal` hoặc khó hơn, `server/flows/runner.ts#newFlow`). So sánh trong cùng difficulty: tỉ lệ đạt contract, số lần quay lại tranh luận, và chi phí mỗi flow. Chỉ làm khi mục 1 và mục 2 đã đạt.
 
 **Code:** `server/provider-selector.ts#scoreModelForRole`, `server/flows/runner.ts#newFlow`
+
+**Đã có:** Số liệu theo model ở màn cài đặt ADE (chỉ xem, gộp theo vai, model, độ khó; xem `docs/job-flows.md`). `scoreModelForRole` không đổi. Chưa chạy bóng.

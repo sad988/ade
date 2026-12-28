@@ -1,4 +1,4 @@
-import { DirectiveSchema, FlowBoardSchema, FlowPhaseSchema } from "./flows";
+import { DirectiveSchema, FlowBoardSchema, FlowDifficultySchema, FlowModelRoleSchema, FlowPhaseSchema } from "./flows";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
@@ -579,6 +579,42 @@ export const listProvidersRpc = defineRpc({
   output: z.object({
     providers: z.array(ProviderOptionSchema),
     suggestions: z.array(RoleSuggestionSchema).default([]),
+    exhausted: z.array(z.string()).default([]),
+  }),
+});
+
+/** One model in one role at one difficulty. Every number is an average over its flows, except `flows`. */
+export const ModelStatRowSchema = z.object({
+  role: FlowModelRoleSchema,
+  model: z.string(),
+  difficulty: FlowDifficultySchema,
+  flows: z.number().int().nonnegative(),
+  score: z.number().nullable(),
+  returns: z.number(),
+  weakTests: z.number(),
+  flags: z.number(),
+  codeLines: z.number().nullable(),
+  testLines: z.number().nullable(),
+});
+export type ModelStatRow = z.infer<typeof ModelStatRowSchema>;
+
+/** One provider pair (Proposer and Critic) at one difficulty. Every number is an average over its flows, except `flows`. */
+export const PairStatRowSchema = z.object({
+  pair: z.enum(["same-provider", "different-provider"]),
+  difficulty: FlowDifficultySchema,
+  flows: z.number().int().nonnegative(),
+  score: z.number().nullable(),
+  returns: z.number(),
+  weakTests: z.number(),
+});
+export type PairStatRow = z.infer<typeof PairStatRowSchema>;
+
+export const modelStatsRpc = defineRpc({
+  name: "ade.stats.models",
+  input: z.object({}),
+  output: z.object({
+    rows: z.array(ModelStatRowSchema),
+    pairs: z.array(PairStatRowSchema),
   }),
 });
 

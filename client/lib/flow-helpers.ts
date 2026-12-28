@@ -1,5 +1,13 @@
-import type { AdeRun } from "../../shared/contracts";
-import { FLOW_PHASE_LABELS, type FlowFinal, type FlowPhase, type FlowState } from "../../shared/flows";
+import type { AdeRun, ModelStatRow, PairStatRow } from "../../shared/contracts";
+import {
+  FLOW_DIFFICULTY_LABELS,
+  FLOW_PHASE_LABELS,
+  type FlowFinal,
+  type FlowModelRole,
+  type FlowPhase,
+  type FlowState,
+  MIN_MODEL_FLOWS,
+} from "../../shared/flows";
 import { isTerminalRunStatus } from "./ade-helpers";
 
 export type FlowTone = "neutral" | "accent" | "success" | "warning" | "danger";
@@ -73,7 +81,78 @@ export const FINAL_STEP_META: Record<FlowFinal["steps"][number]["status"], { lab
   failed: { label: "Lỗi", tone: "danger" },
 };
 
+const MODEL_ROLE_LABELS: Record<FlowModelRole, string> = {
+  proposer: "Đề xuất",
+  critic: "Phản biện",
+  executor: "Viết code",
+  reviewer: "Đánh giá",
+  prover: "Chứng minh",
+};
+
+const PAIR_LABELS: Record<PairStatRow["pair"], string> = {
+  "same-provider": "Cùng nhà cung cấp",
+  "different-provider": "Khác nhà cung cấp",
+};
+
+const roundOne = (value: number) => String(Math.round(value * 10) / 10);
+
+/** The flow count; a group below MIN_MODEL_FLOWS says it is not enough data yet. */
+function flowCountText(flows: number): string {
+  return `${flows} luồng${flows < MIN_MODEL_FLOWS ? " · chưa đủ dữ liệu" : ""}`;
+}
+
+/** The average score; a missing one says so instead of a zero. */
+function scoreText(score: number | null): string {
+  return score === null ? "chưa có điểm" : `điểm ${roundOne(score)}`;
+}
+
+function averagesText(returns: number, weakTests: number): string {
+  return `trung bình ${roundOne(returns)} lần trả về · ${roundOne(weakTests)} test yếu`;
+}
+
+/** One line of the model statistics; a missing number says so instead of a zero. */
+export function modelStatText(row: ModelStatRow): string {
+  const lines = (value: number | null) => (value === null ? "chưa đo được dòng" : String(Math.round(value)));
+  const parts = [
+    flowCountText(row.flows),
+    scoreText(row.score),
+    averagesText(row.returns, row.weakTests),
+    `${roundOne(row.flags)} cờ`,
+    `dòng code ${lines(row.codeLines)}`,
+    `dòng test ${lines(row.testLines)}`,
+  ];
+  return `${MODEL_ROLE_LABELS[row.role]} · ${row.model} · ${FLOW_DIFFICULTY_LABELS[row.difficulty]}: ${parts.join(" · ")}`;
+}
+
+/** One line per provider pair and difficulty, in the order the statistics came. Read only: nothing is ranked. */
+export function pairStatLines(pairs: readonly PairStatRow[]): string[] {
+  if (pairs.length === 0) return ["Chưa có luồng nào đủ thông tin model của cả hai vai."];
+  return pairs.map(
+    (row) =>
+      `${FLOW_DIFFICULTY_LABELS[row.difficulty]} · ${PAIR_LABELS[row.pair]}: ${flowCountText(row.flows)} · ${scoreText(row.score)} · ${averagesText(row.returns, row.weakTests)}`,
+  );
+}
+
 export function formatMinutes(milliseconds: number): string {
   const seconds = Math.round(milliseconds / 1000);
   return seconds < 60 ? `${seconds} giây` : `${Math.floor(seconds / 60)} phút ${seconds % 60} giây`;
+}
+
+/** The wrong cases the Critic named and the objections it lowered to remarks; empty lists are left out. */
+export function flowFindings(flow: FlowState): { title: string; items: string[] }[] {
+  const tests = flow.contract?.tests ?? [];
+  const declined = flow.contract?.declinedCases ?? [];
+  const cases = flow.cases.map(({ id, input, wrong, right }) => {
+    const code = id.toLowerCase();
+    const named = tests.filter(({ covers }) => covers.some((item) => item.toLowerCase() === code)).map(({ selector }) => selector);
+    const refused = declined.find((item) => item.id.toLowerCase() === code);
+    const guard = named.length > 0 ? `test: ${named.join(", ")}` : refused ? `không nhận: ${refused.reason}` : "chưa có test";
+    return `${id}: ${input} → sai: ${wrong}; đúng: ${right} (${guard})`;
+  });
+  return [
+    ...(cases.length > 0 ? [{ title: "Ca lỗi Critic nêu", items: cases }] : []),
+    ...(flow.softened.length > 0
+      ? [{ title: `Phản biện thiếu ca, đã hạ thành góp ý (${flow.softened.length})`, items: flow.softened }]
+      : []),
+  ];
 }
