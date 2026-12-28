@@ -25,6 +25,7 @@ import {
   parseGraphifyPathMappingsText,
 } from "./lib/ade-helpers";
 import { AutomaticRules } from "./components/AutomaticRules";
+import { ModelStats } from "./components/ModelStats";
 import { QualityGatesSection } from "./components/QualityGatesPanel";
 
 type FormalTextKey =
@@ -311,6 +312,14 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
         <SettingsCard>
           <View style={{ padding: spacing.md }}>
             <AutomaticRules theme={theme} />
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Số liệu theo model (chỉ để xem)">
+        <SettingsCard>
+          <View style={{ padding: spacing.md }}>
+            <ModelStats host={host} theme={theme} />
           </View>
         </SettingsCard>
       </SettingsSection>

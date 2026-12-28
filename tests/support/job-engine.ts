@@ -2,6 +2,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { ExecFn } from "../../server/continuous-extras";
 import { AdeDebateEngine } from "../../server/debate-engine";
 import { AdeRunStore } from "../../server/store";
 import type { AdeRun, RunConfig } from "../../shared/contracts";
@@ -19,6 +20,8 @@ export interface JobEngineOptions extends Omit<FakeJobOptions, "onStep"> {
   /** Like `onStep` of the fake job, but also told where the code lives. */
   onStep?: (turn: Turn, appDir: string) => string | undefined | Promise<string | undefined>;
   onCommand?: (argv: readonly string[]) => string | undefined;
+  /** Runs the engine's git commands (default: the real ones). */
+  exec?: ExecFn;
 }
 
 const MODES = [{ id: "plan", label: "Plan" }, { id: "auto", label: "Auto", isUnattended: true }];
@@ -80,6 +83,7 @@ export async function jobEngine(options: JobEngineOptions = {}) {
     store,
     settings: { read: async () => ({ status: "ready" as const, revision: "1", values }), subscribe: () => () => {} } as never,
     notifications: { send: async () => ({ status: "sent" as const }) } as never,
+    ...(options.exec ? { exec: options.exec } : {}),
   });
   const target = { workspaceId: "wks_app", cwd: appDir, name: "main", projectName: "app", isGit: false, targetRole: "full" as const };
   return {

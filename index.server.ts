@@ -27,6 +27,7 @@ import {
   listRunsRpc,
   listWorkspaceProfilesRpc,
   loopPingRpc,
+  modelStatsRpc,
   projectMemoryEnsureRpc,
   projectMemoryStatusRpc,
   saveProjectPrefsRpc,
@@ -52,6 +53,7 @@ import {
   resolveProjectMemoryContext,
 } from "./server/memory-registry";
 import { ProjectMemoryStatusStore } from "./server/memory-status-store";
+import { flowStats, modelStats, type FlowStat } from "./server/model-stats";
 import { ProjectPrefsStore } from "./server/project-prefs";
 import { discoverAvailableProviders, suggestRoleModels } from "./server/provider-selector";
 import { AdeRunStore } from "./server/store";
@@ -127,6 +129,16 @@ export default function contribute(server: PluginServerContext) {
     const providers = await discoverAvailableProviders(paseo);
     const suggestions = suggestRoleModels(providers);
     return { providers, suggestions };
+  });
+
+  server.handle(modelStatsRpc, async () => {
+    await initPromise;
+    // Only the jobs still held in memory: older ones sit in the archive and are not counted.
+    const stats: FlowStat[] = [];
+    store.forEachRun((run) => {
+      for (const stat of flowStats(run)) stats.push(stat);
+    });
+    return { rows: modelStats(stats) };
   });
 
   server.handle(listProjectPrefsRpc, async () => {

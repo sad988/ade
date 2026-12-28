@@ -77,9 +77,56 @@ lỗi, unit test sớm lỗi, bạn yêu cầu sửa kết quả, và bug mà lu
    unit test ở test cuối.
 
 Bug không viết được unit test, hoặc thật ra không phải bug, thì contract ghi lý do trong `untestedBugs` để Critic kiểm tra. Lỗi biên dịch, lượt test treo
-và lỗi AnTT không tính là bug. ADE không tự chạy lại test trên code cũ để xem nó có lỗi thật không; việc đó dựa vào Critic.
+và lỗi AnTT không tính là bug. Test phủ bug được ADE kiểm trên code cũ, xem mục dưới.
 
 Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết quả. Mã nguồn: `server/flows/workspace/judge.ts`.
+
+## Test của bug phải đỏ trên code cũ
+
+Với mỗi test có `covers` là một `BUG-…`, ADE chạy test đó trên **code cũ**, trong worktree tạm. Worktree của job không bị đụng tới.
+Test chỉ phủ quy tắc của tính năng mới không qua bước này.
+
+Code cũ là:
+
+- **Bug phát sinh trong job** (test contract, unit sớm hoặc test cuối lỗi): commit lúc bị trả về, cộng bản vá code lỗi vừa cất.
+  ADE lưu bản này là `oldCode`.
+- **Bug mà luồng được tạo ra để sửa:** commit trước khi luồng sửa.
+
+Kết quả chạy trên code cũ (`oldRun`) là một trong ba:
+
+- **Đỏ:** test lỗi đúng vì hành vi sai. Hợp lệ.
+- **Xanh:** test không bắt được lỗi, nên là test yếu. Xử lý như test yếu ở trên: coder sửa test một lần, vẫn yếu thì về tranh luận.
+  Không tính là BUG mới.
+- **Không kết luận được:** ghi rõ lý do và không chặn luồng. Ví dụ: code cũ không biên dịch với test mới, thiếu hàm mới, lệnh treo,
+  không tạo được worktree tạm, dự án không dùng Git, có submodule. Lỗi biên dịch không được coi là bằng chứng đỏ.
+  Phần soi test của Critic vẫn quyết định.
+
+Nếu đã có log đỏ của đúng test đó (`redLog`) thì dùng log đó, không chạy lại. Kết quả từng bug hiện trong chi tiết luồng và báo cáo kết quả.
+
+## Kiểm reuse và phản biện chặn
+
+Trước khi khoá contract, ADE kiểm hai việc. Kiểm `reuse` không dùng LLM.
+
+- **`reuse` dạng `path#name`:** file phải có thật trong code và tên phải có trong file. Sai thì trả Proposer một lần, kèm đúng mục sai.
+  Vẫn sai thì Critic chặn và contract không được khoá. File mà contract khác của job sẽ tạo được tính là có, để không chặn nhầm
+  luồng dựa vào luồng nền. Mục không có `#name` chỉ kiểm file. Ngôn ngữ hoặc dạng tên ADE không đọc được thì chỉ ghi lưu ý, không chặn.
+- **Mục `blocking` của Critic:** phải có một ca gồm đầu vào, kết quả sai và kết quả đúng. Lỗi không phải hành vi (thiếu file,
+  trùng code có sẵn, trái chỉ đạo hoặc contract khác) thì chỉ đúng chỗ: đường dẫn, tên hoặc mã quy tắc.
+  Thiếu thì hỏi Critic lại một lần. Vẫn thiếu thì mục đó thành góp ý không chặn, và được đếm để người xem.
+  Ca hành vi được Proposer chấp nhận phải có test phủ ca đó (ghi `CASE-n` trong `covers`), hoặc lý do trong `declinedCases`.
+  Bước kiểm tra cách cắt luồng không áp dụng quy tắc này.
+
+## Báo trùng model và số liệu
+
+- **Báo trùng:** khi Proposer và Critic dùng chung nhà cung cấp hoặc cùng model, màn cài đặt của dự án và báo cáo kết quả có một dòng báo.
+  Chỉ báo, không chặn, không tự đổi model. Việc chọn dự án nào dùng hai nhà cung cấp là của bạn.
+- **Model thật đã dùng:** mỗi luồng lưu cặp nhà cung cấp/model đã trả lời cho từng vai, kể cả khi bị đổi vì hết quota.
+- **Số liệu khi job kết thúc:** ADE ghi theo từng luồng: model của từng vai, độ khó, điểm, số lần trả về, số test yếu,
+  số cờ bẻ luật, số dòng thay đổi của code và của test (tách riêng). Job cũ không có số liệu vẫn đọc được như thường.
+- **Xem ở đâu:** màn cài đặt ADE có mục chỉ xem "Số liệu theo model", gộp theo vai, model và độ khó, luôn ghi số luồng đã đo.
+  Nhóm có ít hơn `MIN_MODEL_FLOWS` luồng thì ghi thêm "chưa đủ dữ liệu".
+- **Không dùng để chấm:** độ gọn của diff không vào điểm, không dùng để tự chọn model, không sửa `scoreModelForRole`,
+  không đưa vào prompt của agent.
 
 ## Tránh code thừa
 
@@ -167,6 +214,9 @@ Cố định cho mọi job, không có ô cài đặt:
 | Unit sớm lỗi | Quy lỗi mới theo bằng chứng; nghi phạm là luồng đạt từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp. Test cuối vẫn chạy đủ |
 | Lỗi có từ trước job | Không quy cho luồng nào; chỉ lỗi mới mới bị quy |
 | Không tạo được worktree tạm | Ví dụ submodule, thư viện phụ thuộc: ghi cảnh báo rồi bỏ qua lượt sớm. Không trả luồng nào, job không hỏng |
+| Test bug xanh trên code cũ | Test yếu: coder sửa test một lần, vẫn xanh thì về tranh luận. Không tính là BUG |
+| Không kết luận được đỏ hay xanh | Ghi lý do ở luồng, không chặn. Critic soi test vẫn quyết định |
+| Ca lỗi thiếu hoặc `reuse` sai | Hỏi Critic lại một lần rồi hạ thành góp ý (ca lỗi); `reuse` sai thì trả Proposer một lần, vẫn sai thì chặn contract |
 
 ## Chỉ đạo khi job đang chạy
 
@@ -211,6 +261,7 @@ từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nh�
 - Nếu code đã commit nhưng chưa kịp ghi là đạt, thì không commit lần hai.
 - Lượt unit sớm dở dang được chạy lại.
 - Worktree tạm còn sót lại được dọn khi khởi động.
+- Lượt kiểm code cũ dở dang được chạy lại.
 
 ## Cài đặt liên quan
 
@@ -229,5 +280,7 @@ số lần sửa test yếu (`MAX_TEST_FIXES`), số luồng đạt để chạy
   số lần sửa test là `testFixes`; mỗi lượt test cuối nằm trong `finalRounds` (luồng bị trả); mỗi lượt unit sớm nằm trong `earlyTests`
   (kết quả, luồng bị trả, ghi chú).
 - `run.timings`: thời gian cắt luồng và thời điểm bắt đầu code.
+- Trường mới (luồng cũ vẫn đọc được; giá trị mặc định là rỗng, nghĩa là chưa có số liệu): `bugs[].oldCode`, `bugs[].oldRun`,
+  `bugs[].redLog`; `contract.declinedCases`; `cases`, `softened`, `models`, `measure` của luồng.
 - `server/flows/schedule.ts` quyết định luồng nào được làm gì tiếp; `runner.ts` chạy các bước; `job.ts` nối với
   Paseo, git và AnTT.

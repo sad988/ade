@@ -20,6 +20,7 @@ import {
   type PersonQuestion,
 } from "../../shared/flows";
 import { DEBATE_THREAD_ID, forumThreadIdForTask } from "../../shared/forum";
+import { providerOfModelId, sharedPair } from "../../shared/project-config";
 import { commitTypeForRun, type ExecFn, isSecretPath } from "../continuous-extras";
 import { isByProduct, submodulesOf } from "../by-products";
 import type { AnttConfig } from "../formal";
@@ -30,7 +31,7 @@ import { flowPayoffNow } from "../payoff";
 import type { AdeRunStore } from "../store";
 import { type AgentHost, JobAgents } from "./agents";
 import { type Checkpoints, gitCheckpoints } from "./workspace/checkpoints";
-import { guardedCommand } from "./guarded-command";
+import { guardedCommand } from "./workspace/guarded-command";
 import { programExists, runCommand } from "./workspace/command";
 import type { FlowContext, FlowDeps, FlowTurn } from "./context";
 import { splitJob } from "./debate";
@@ -40,7 +41,7 @@ import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
 import { createContext, newFlow, runFlows } from "./runner";
 import { ownerOf } from "./schedule";
-import { type EarlyWorktree, earlyWorktree } from "./workspace/early-worktree";
+import { type EarlyWorktree, type EarlyWorktreeResult, makeEarlyWorktree } from "./workspace/early-worktree";
 import { isIntegrationStep } from "./workspace/test-kinds";
 import { createSharedWorktree, isRunWorktree } from "./workspace/worktree";
 import { StrayTracker } from "./workspace/stray";
@@ -470,17 +471,14 @@ export class FlowJob {
     });
   }
 
-  /** C2, C6: a temporary worktree at `commit` (HEAD) of the job's own worktree; null when the code is not in one. */
-  private async earlyWorktree(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string): Promise<EarlyWorktree | null> {
+  /** A temporary worktree at `commit` (HEAD) of the job's own worktree, or the reason it cannot be made. */
+  private async treeAt(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string): Promise<EarlyWorktreeResult> {
     const board = this.run().flows;
     const first = board?.flows[0];
-    if (!board || !first) return null;
+    if (!board || !first) return { reason: "job chưa có luồng" };
     const place = await this.place(first.id);
-    if (!place.own) {
-      this.log("warn", "Code nằm trong thư mục của bạn, không phải worktree của job, nên không chạy lượt test sớm.");
-      return null;
-    }
-    return earlyWorktree({
+    if (!place.own) return { reason: "code nằm trong thư mục của bạn, không phải worktree của job" };
+    return makeEarlyWorktree({
       root: place.cwd,
       patchDir: this.patchDir,
       steps,
@@ -491,6 +489,14 @@ export class FlowJob {
       programExists: this.host.programExists ?? programExists,
       log: this.log,
     });
+  }
+
+  /** C2, C6: the temporary worktree for the early unit tests; null, with the reason logged, when the code is not in one. */
+  private async earlyWorktree(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string): Promise<EarlyWorktree | null> {
+    const made = await this.treeAt(steps, signal, commit);
+    if ("tree" in made) return made.tree;
+    this.log("warn", `Không chạy được lượt test sớm, bỏ qua lượt này: ${made.reason}. Không luồng nào bị quy lỗi vì việc này.`);
+    return null;
   }
 
   private async checkpointsFor(cwd: string): Promise<Checkpoints | null> {
@@ -535,6 +541,7 @@ export class FlowJob {
       programExists: host.programExists ?? programExists,
       checkpoints: (cwd) => this.checkpointsFor(cwd),
       earlyWorktree: (steps, signal, commit) => this.earlyWorktree(steps, signal, commit),
+      oldTree: (steps, signal, commit) => this.treeAt(steps, signal, commit),
       formalState: (root, properties) => newFormalState(proofs, root, properties),
       prove: (flowId, signal) => prove(proofs, flowId, signal),
       prepareGates: async (signal) => host.prepareGates(await this.repositories(), signal),
@@ -699,11 +706,33 @@ function payoffLine(flow: FlowState): string {
   return `- ${flow.id}: ${score.value}/100${flags.length > 0 ? ` (${flags.join(", ")})` : ""}`;
 }
 
+/**
+ * One line naming the flows whose proposer and critic share a model (or only a provider), grouped by
+ * what they share. Flows that recorded no model of both roles are left out; no data means no line.
+ */
+function sharedPairLine(run: AdeRun): string {
+  const groups = new Map<string, string[]>();
+  for (const flow of run.flows?.flows ?? []) {
+    const proposed = flow.models.filter(({ role }) => role === "proposer").map(({ providerModel }) => providerModel);
+    const critiqued = flow.models.filter(({ role }) => role === "critic").map(({ providerModel }) => providerModel);
+    const pairs = proposed.flatMap((p) => critiqued.map((c) => ({ p, kind: sharedPair(p, c) }))).filter(({ kind }) => kind !== null);
+    const best = pairs.find(({ kind }) => kind === "same-model") ?? pairs[0];
+    if (!best) continue;
+    const label = best.kind === "same-model" ? `cùng model ${best.p}` : `cùng nhà cung cấp ${providerOfModelId(best.p)}`;
+    groups.set(label, [...(groups.get(label) ?? []), flow.id]);
+  }
+  const parts = [...groups].map(([label, ids]) => `${ids.join(", ")} ${label}`);
+  return parts.length > 0 ? `⚠ Đề xuất và Phản biện: ${parts.join("; ")}.` : "";
+}
+
 /** The text of the final gate about the flows. */
 export function finalGateSummary(run: AdeRun): string {
   const final = run.flows?.final;
   if (!final) return "";
   const bugs = run.flows!.flows.flatMap((flow) => flow.bugs.map((bug) => `- ${flow.id} ${bugLine(bug)}`));
+  const softened = run.flows!.flows
+    .filter((flow) => flow.softened.length > 0)
+    .map((flow) => `- ${flow.id}: ${flow.softened.length} mục đã hạ thành góp ý`);
   const scored = run.flows!.flows.filter((flow) => flow.score);
   const icon = { passed: "✓", failed: "✗", running: "…", pending: "–" } as const;
   return [
@@ -713,7 +742,9 @@ export function finalGateSummary(run: AdeRun): string {
       ? `## Điểm luồng\n${scored.map(payoffLine).join("\n")}`
       : "",
     integrationNote(run),
+    sharedPairLine(run),
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
+    softened.length > 0 ? `## Phản biện thiếu ca\n${softened.join("\n")}` : "",
     bugs.length > 0 ? `## Bug đã sửa\n${bugs.join("\n")}` : "",
   ]
     .filter(Boolean)

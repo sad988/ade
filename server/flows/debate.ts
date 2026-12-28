@@ -5,11 +5,35 @@ import { DEBATE_ROUNDS, findingKey, type FlowState } from "../../shared/flows";
 import type { FormalState } from "../../shared/formal";
 import { approvedPropertiesHash } from "../formal";
 import { askAgent, askPerson, boardOf, type FlowContext, flowOf, lockContract, planOf, plansOf, sendBack, update } from "./context";
-import { draftPrompt, type FlowPromptInput, redraftPrompt, reviewEvidencePrompt, reviewPrompt, splitPrompt, splitReviewPrompt, splitRevisionPrompt } from "./prompts";
+import {
+  concernFixPrompt,
+  draftPrompt,
+  type FlowPromptInput,
+  redraftPrompt,
+  retryPrompt,
+  reviewEvidencePrompt,
+  reviewPrompt,
+  splitPrompt,
+  splitReviewPrompt,
+  splitRevisionPrompt,
+} from "./prompts";
 import { isFirstDraft, noteFirstBug } from "./workspace/judge";
+import { type ReuseCheck, type ReuseOwner, checkReuse } from "./workspace/reuse";
 import { disagreementQuestion } from "./questions";
-import { type ContractDraft, type FlowPlan, parseContract, parseContractReview, parseFlowPlan, vacuousAgreement } from "./replies";
-import { allDependents, isLocked } from "./schedule";
+import {
+  type CaseInput,
+  concernFixes,
+  type ContractDraft,
+  type FlowPlan,
+  isComplete,
+  type Objection,
+  parseContract,
+  parseContractReview,
+  parseFlowPlan,
+  repairObjection,
+  vacuousAgreement,
+} from "./replies";
+import { allDependents, isLocked, ownerOf } from "./schedule";
 
 // ---------------------------------------------------------------------------
 // Splitting the job
@@ -75,6 +99,36 @@ export async function promptInput(ctx: FlowContext, id: string): Promise<FlowPro
   };
 }
 
+/** The `reuse` of a contract, checked against the code: before setup also where the code is copied from. */
+async function reuseCheck(
+  ctx: FlowContext,
+  input: FlowPromptInput,
+  id: string,
+  reuse: readonly string[],
+  include: (flow: FlowState) => boolean,
+): Promise<ReuseCheck> {
+  // Board and plans are read together, before the first await: a flow that a direction adds meanwhile has its plan here too.
+  const board = boardOf(ctx);
+  const plans = plansOf(ctx);
+  const roots = [input.cwd, ...(board.setupDone ? [] : [planOf(ctx, id).targetCwd, input.sourceCwd])].filter(
+    (root): root is string => Boolean(root),
+  );
+  const owners = board.flows.filter(include);
+  const others: ReuseOwner[] = await Promise.all(
+    owners.map(async (flow) => ({
+      id: flow.id,
+      cwd: await ctx.deps.directory(flow.id),
+      files: ownerOf(flow, plans).files ?? [],
+    })),
+  );
+  return checkReuse(reuse, { roots, others });
+}
+
+const reuseProblem = (wrong: readonly string[]): string => {
+  const lines = wrong.map((line) => `- ${line}`).join("\n");
+  return retryPrompt(`these reuse entries do not match the code:\n${lines}\nName only files and names that exist, or remove the entry.`);
+};
+
 /** The model of a flow lives in its own directory, which belongs to the flow like its code. */
 const formalDirectory = (ctx: FlowContext, id: string): string => `${ctx.formalDir}/flows/${id}/`;
 
@@ -92,23 +146,46 @@ async function formalFor(ctx: FlowContext, flow: FlowState, draft: ContractDraft
 export async function draft(ctx: FlowContext, id: string): Promise<void> {
   const input = await promptInput(ctx, id);
   const { flow } = input;
-  const reply = await askAgent(
+  const label = `${roundLabel(flow)} · Đề xuất`;
+  const read = (raw: string, last: boolean) =>
+    parseContract(raw, planOf(ctx, id).targetCwd, {
+      formal: ctx.formal,
+      formalFiles: formalDirectory(ctx, id),
+      bugs: isFirstDraft(flow) ? "first" : flow.bugs.map((bug) => bug.id),
+      cases: flow.cases.map(({ id }) => id),
+      last,
+    });
+  const first = await askAgent(
     ctx,
     {
       role: "proposer",
       flowId: id,
-      label: `${roundLabel(flow)} · Đề xuất`,
+      label,
       // A later round only answers the Critic; a return or a new agent needs the whole picture.
       prompt: (fresh) => (fresh || flow.round === 1 ? draftPrompt({ ...input, formal: ctx.formal }) : redraftPrompt(input)),
     },
-    (raw, last) =>
-      parseContract(raw, planOf(ctx, id).targetCwd, {
-        formal: ctx.formal,
-        formalFiles: formalDirectory(ctx, id),
-        bugs: isFirstDraft(flow) ? "first" : flow.bugs.map((bug) => bug.id),
-        last,
-      }),
+    read,
   );
+  // Sent back once; what is still wrong at the review blocks the contract.
+  const check = await reuseCheck(ctx, input, id, first.contract.reuse, (other) => other.id !== id);
+  const reply =
+    check.wrong.length === 0
+      ? first
+      : await askAgent(
+          ctx,
+          {
+            role: "proposer",
+            flowId: id,
+            label,
+            // A new agent has not seen the contract it sent, so it gets that as well.
+            prompt: (fresh) => {
+              if (!fresh) return reuseProblem(check.wrong);
+              const earlier = JSON.stringify(first.contract, null, 2);
+              return `${draftPrompt({ ...input, formal: ctx.formal })}\n\nYour first version:\n${earlier}\n\n${reuseProblem(check.wrong)}`;
+            },
+          },
+          read,
+        );
   const formal = await formalFor(ctx, flow, reply);
   update(ctx, id, (f) => {
     // Files it still holds stay its own, or nobody would ever release them.
@@ -127,9 +204,42 @@ export async function draft(ctx: FlowContext, id: string): Promise<void> {
   if (reply.question) askPerson(ctx, id, reply.question);
 }
 
+const caseKey = ({ input, wrong, right }: CaseInput): string =>
+  [input, wrong, right].map((value) => value.replace(/\s+/g, " ").trim().toLowerCase()).join("\n");
+
+/** A case the Critic raised is kept once; a repeat of a known one keeps its id. */
+function recordCase(flow: FlowState, found: CaseInput, at: string): void {
+  if (flow.cases.some((known) => caseKey(known) === caseKey(found))) return;
+  const last = Math.max(0, ...flow.cases.map(({ id }) => Number(id.replace(/^CASE-/, "")) || 0));
+  flow.cases.push({ id: `CASE-${last + 1}`, at, ...found });
+}
+
+/**
+ * A blocking concern names a case or a place. The Critic is asked once for the ones that name neither;
+ * what still names neither is softened into a remark and does not block.
+ */
+async function checkObjections(ctx: FlowContext, flow: FlowState, objections: readonly Objection[]): Promise<{ blocking: Objection[]; softened: string[] }> {
+  const open = objections.flatMap((objection, index) => (isComplete(objection) ? [] : [{ n: index + 1, text: objection.text }]));
+  if (open.length === 0) return { blocking: [...objections], softened: [] };
+  const fixes = await askAgent(
+    ctx,
+    { role: "critic", flowId: flow.id, label: `${roundLabel(flow)} · Ca cụ thể`, prompt: () => concernFixPrompt(flow, open) },
+    concernFixes,
+  );
+  const repaired = objections.map((objection, index) => repairObjection(objection, fixes.get(index + 1)));
+  return {
+    blocking: repaired.filter(isComplete),
+    softened: repaired.filter((objection) => !isComplete(objection)).map(({ text }) => text),
+  };
+}
+
 export async function review(ctx: FlowContext, id: string): Promise<void> {
   const input = await promptInput(ctx, id);
   const { flow } = input;
+  // Before the Critic and any reopen: a file that a locked contract is about to create is still there to be named.
+  const reuse = await reuseCheck(ctx, input, id, flow.contract?.reuse ?? [], (other) =>
+    other.id === id ? other.patches.length > 0 : isLocked(other),
+  );
   const read = (raw: string, last: boolean) => parseContractReview(raw, { last });
   let reply = await askAgent(
     ctx,
@@ -156,9 +266,15 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
     }
     reply = again;
   }
+  // Every blocking concern lands in exactly one place: the blocking ones here, the others in `softened`. Recorded before any exit below.
+  const { blocking: objections, softened } = await checkObjections(ctx, flow, reply.objections);
+  update(ctx, id, (f) => {
+    f.softened.push(...softened);
+    for (const { case: found } of objections) if (found) recordCase(f, found, ctx.deps.now());
+  });
   if (reply.question) return askPerson(ctx, id, reply.question);
 
-  const blocking = [...reply.blocking];
+  const blocking = objections.map(({ text }) => text);
   const recalled: string[] = [];
   if (blocking.length > 0) {
     update(ctx, id, (f) => {
@@ -186,6 +302,8 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
       if (plan && !plan.dependsOn.includes(other)) plan.dependsOn.push(other);
     });
   }
+  // Counted as blocking so the contract is not locked, but not as a finding of the Critic.
+  blocking.push(...reuse.wrong);
   if (blocking.length > 0) {
     if (flow.round >= DEBATE_ROUNDS[flow.difficulty]) {
       update(ctx, id, (f) => (f.concerns = blocking));
@@ -205,11 +323,17 @@ export async function review(ctx: FlowContext, id: string): Promise<void> {
   // Reviewed again once the other contract is locked anew.
   if (recalled.length > 0) return update(ctx, id, () => {}, `Đợi ${recalled.join(", ")} sửa contract đang trái nhau.`);
 
-  update(ctx, id, (f) => {
-    f.concerns = [];
-    f.remarks = reply.minor;
-    f.phase = "proving";
-  });
+  update(
+    ctx,
+    id,
+    (f) => {
+      f.concerns = [];
+      // The softened ones of this flow are remarks too, not only the Critic's last words.
+      f.remarks = [...new Set([...reply.minor, ...reuse.notes, ...f.softened])];
+      f.phase = "proving";
+    },
+    reuse.notes.length > 0 ? `Chưa kiểm được reuse: ${reuse.notes.join("; ")}` : undefined,
+  );
 }
 
 export async function prove(ctx: FlowContext, id: string): Promise<void> {

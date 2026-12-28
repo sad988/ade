@@ -1,5 +1,13 @@
-import type { AdeRun } from "../../shared/contracts";
-import { FLOW_PHASE_LABELS, type FlowFinal, type FlowPhase, type FlowState } from "../../shared/flows";
+import type { AdeRun, ModelStatRow } from "../../shared/contracts";
+import {
+  FLOW_DIFFICULTY_LABELS,
+  FLOW_PHASE_LABELS,
+  type FlowFinal,
+  type FlowModelRole,
+  type FlowPhase,
+  type FlowState,
+  MIN_MODEL_FLOWS,
+} from "../../shared/flows";
 import { isTerminalRunStatus } from "./ade-helpers";
 
 export type FlowTone = "neutral" | "accent" | "success" | "warning" | "danger";
@@ -73,7 +81,52 @@ export const FINAL_STEP_META: Record<FlowFinal["steps"][number]["status"], { lab
   failed: { label: "Lỗi", tone: "danger" },
 };
 
+const MODEL_ROLE_LABELS: Record<FlowModelRole, string> = {
+  proposer: "Đề xuất",
+  critic: "Phản biện",
+  executor: "Viết code",
+  reviewer: "Đánh giá",
+  prover: "Chứng minh",
+};
+
+/** One line of the model statistics; a missing number says so instead of a zero. */
+export function modelStatText(row: ModelStatRow): string {
+  const rounded = (value: number) => String(Math.round(value * 10) / 10);
+  const lines = (value: number | null) => (value === null ? "chưa đo được dòng" : String(Math.round(value)));
+  const flows = `${row.flows} luồng${row.flows < MIN_MODEL_FLOWS ? " · chưa đủ dữ liệu" : ""}`;
+  const score = row.score === null ? "chưa có điểm" : `điểm ${rounded(row.score)}`;
+  const parts = [
+    flows,
+    score,
+    `trung bình ${rounded(row.returns)} lần trả về`,
+    `${rounded(row.weakTests)} test yếu`,
+    `${rounded(row.flags)} cờ`,
+    `dòng code ${lines(row.codeLines)}`,
+    `dòng test ${lines(row.testLines)}`,
+  ];
+  return `${MODEL_ROLE_LABELS[row.role]} · ${row.model} · ${FLOW_DIFFICULTY_LABELS[row.difficulty]}: ${parts.join(" · ")}`;
+}
+
 export function formatMinutes(milliseconds: number): string {
   const seconds = Math.round(milliseconds / 1000);
   return seconds < 60 ? `${seconds} giây` : `${Math.floor(seconds / 60)} phút ${seconds % 60} giây`;
+}
+
+/** The wrong cases the Critic named and the objections it lowered to remarks; empty lists are left out. */
+export function flowFindings(flow: FlowState): { title: string; items: string[] }[] {
+  const tests = flow.contract?.tests ?? [];
+  const declined = flow.contract?.declinedCases ?? [];
+  const cases = flow.cases.map(({ id, input, wrong, right }) => {
+    const code = id.toLowerCase();
+    const named = tests.filter(({ covers }) => covers.some((item) => item.toLowerCase() === code)).map(({ selector }) => selector);
+    const refused = declined.find((item) => item.id.toLowerCase() === code);
+    const guard = named.length > 0 ? `test: ${named.join(", ")}` : refused ? `không nhận: ${refused.reason}` : "chưa có test";
+    return `${id}: ${input} → sai: ${wrong}; đúng: ${right} (${guard})`;
+  });
+  return [
+    ...(cases.length > 0 ? [{ title: "Ca lỗi Critic nêu", items: cases }] : []),
+    ...(flow.softened.length > 0
+      ? [{ title: `Phản biện thiếu ca, đã hạ thành góp ý (${flow.softened.length})`, items: flow.softened }]
+      : []),
+  ];
 }

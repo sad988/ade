@@ -6,6 +6,8 @@ import type {
   RoleProviderSelection,
 } from "../../shared/contracts";
 import { ADE_ROLE_NAMES } from "../../shared/contracts";
+import type { AdeSettings } from "../../shared/settings";
+import { providerOfModelId, sharedPair } from "../../shared/project-config";
 
 /**
  * Pure form state for `ProjectConfigPanel`: the documents and a model per role, loaded from the
@@ -68,4 +70,38 @@ export function pickerValueToRoleSelection(
   const opt = providers.find((p) => p.id === id);
   if (opt) return { providerId: opt.id, provider: opt.provider, model: opt.model };
   return id;
+}
+
+/**
+ * The model a proposer or critic will run on: its own choice in the form, else the general setting.
+ * `auto` means the model ADE suggests for that role.
+ */
+function runningModelId(
+  role: AdeRoleName,
+  sel: RoleProviderSelection | undefined,
+  setting: string,
+  suggestions: readonly { role: string; providerId: string }[],
+): string | undefined {
+  const chosen = sel === undefined ? setting : roleSelectionPickerValue(sel);
+  if (chosen !== "auto") return chosen;
+  return suggestions.find((suggestion) => suggestion.role === role)?.providerId;
+}
+
+/**
+ * A line for the settings when the proposer and the critic share a model or only a provider.
+ * It only informs: saving is still allowed. Null when a model is unknown (no data yet) or nothing is shared.
+ */
+export function sharedPairNote(
+  form: ProjectConfigFormState,
+  general: Pick<AdeSettings, "proposerProvider" | "criticProvider"> | null,
+  suggestions: readonly { role: string; providerId: string }[],
+): string | null {
+  if (!general) return null;
+  const proposer = runningModelId("proposer", form.models.proposer, general.proposerProvider, suggestions);
+  const critic = runningModelId("critic", form.models.critic, general.criticProvider, suggestions);
+  if (!proposer || !critic) return null;
+  const shared = sharedPair(proposer, critic);
+  if (shared === "same-model") return `Đề xuất và Phản biện cùng model ${proposer}.`;
+  if (shared === "same-provider") return `Đề xuất và Phản biện cùng nhà cung cấp ${providerOfModelId(proposer)}.`;
+  return null;
 }

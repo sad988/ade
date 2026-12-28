@@ -54,7 +54,7 @@ async function runJob({ count = 6, tree = "fake", finalFails, blame = [], whenEa
     seen.push(w.board.earlyTests.map(({ status }) => status));
     w.events.push("early tree");
     open();
-    return tree === "none" ? null : { dir: "/early", commit: "abcdef0123", remove: async () => void w.events.push("early removed") };
+    return tree === "none" ? null : { dir: "/early", repoRoot: "/early", commit: "abcdef0123", remove: async () => void w.events.push("early removed") };
   };
 
   const calls: Played["calls"] = [];
@@ -195,7 +195,7 @@ describe("runEarlyTests", () => {
     const w = world(jobOf(1));
     const logs: string[] = [];
     w.deps.log = (level, message) => void logs.push(`${level} ${message}`);
-    w.deps.earlyWorktree = async () => ({ dir: "/early", commit: "abcdef0123", remove: async () => void w.events.push("early removed") });
+    w.deps.earlyWorktree = async () => ({ dir: "/early", repoRoot: "/early", commit: "abcdef0123", remove: async () => void w.events.push("early removed") });
     const base = w.deps.command;
     const calls: string[] = [];
     w.deps.command = async (argv, options) => {

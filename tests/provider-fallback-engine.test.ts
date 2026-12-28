@@ -6,7 +6,7 @@ import { AdeDebateEngine } from "../server/debate-engine";
 import { AdeRunStore } from "../server/store";
 import type { AdeRun, WorkspaceTargetInput } from "../shared/contracts";
 import { adeSettingsSchema, type AdeSettings } from "../shared/settings";
-import { block, fakeCommands, fakeJobReply, stepOf } from "./support/fake-job";
+import { block, fakeCommands, fakeJobReply, flowsReply, stepOf } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
 const engines: AdeDebateEngine[] = [];
@@ -181,6 +181,7 @@ const THREE_PROVIDERS: ProviderSpec[] = [
 async function setup(opts: {
   settings?: Partial<AdeSettings>;
   providers?: ProviderSpec[];
+  commands?: ReturnType<typeof fakeCommands>;
   onTurn?: (call: TurnCall, callIndex: number) => { text?: string; error?: string } | Promise<{ text?: string; error?: string }>;
 } = {}) {
   const dir = await makeTmpDir();
@@ -195,7 +196,7 @@ async function setup(opts: {
     onTurn: opts.onTurn ?? ((call) => defaultTurn(call)),
   });
   const engine = new AdeDebateEngine({
-    job: fakeCommands(),
+    job: opts.commands ?? fakeCommands(),
     paseo: fake.paseo as never,
     store,
     settings: settingsWith(opts.settings) as never,
@@ -274,7 +275,7 @@ describe("quota fallback — engine", () => {
       onTurn: async (call) => {
         if (call.provider === "claude/opus") return { text: QUOTA_TEXT };
         if (stepOf(call.prompt, call.title) === "review" && (reviews += 1) === 1) {
-          return { text: block("ade_contract_review", { summary: "Needs work", concerns: [{ text: "Say what happens on empty input" }] }) };
+          return { text: block("ade_contract_review", { summary: "Needs work", concerns: [{ text: "Say what happens on empty input", where: "R1" }] }) };
         }
         return defaultTurn(call);
       },
@@ -322,13 +323,22 @@ describe("quota fallback — engine", () => {
     expect(proposalPost?.provider).toBe("google/gemini-3-pro");
     expect(proposals[0]).toMatchObject({ provider: "google/gemini-3-pro", agentId: proposalPost?.agentId });
     expect(agents.get(proposals[0]!.agentId!)?.providerModel).toBe("google/gemini-3-pro");
+
+    // A flow records the model that answered: the quota-hit model never reaches it.
+    const flowOne = done.flows?.flows.find(({ id }) => id === "L1");
+    expect(flowOne?.models.filter(({ role }) => role === "proposer").map(({ providerModel }) => providerModel)).toEqual([
+      "google/gemini-3-pro",
+    ]);
   }, 20000);
 
   it("executor swap recreates the agent, updates executorAgentId/executorProvider, and the prompt carries the git note", async () => {
     const { engine, store, wsDir, turns, agents } = await setup({
       settings: noGates,
       onTurn: (call) => {
-        if (call.provider === "claude/opus") return { text: QUOTA_TEXT };
+        const step = stepOf(call.prompt, call.title);
+        // claude/opus prepares the worktree first, so the flow has a setup turn before its code turn.
+        if (step === "split") return { text: flowsReply(wsDir, undefined, { setup: "npm ci" }) };
+        if (call.provider === "claude/opus" && step === "code") return { text: QUOTA_TEXT };
         return defaultTurn(call);
       },
     });
@@ -357,7 +367,13 @@ describe("quota fallback — engine", () => {
     expect(ex.executorAgentId).toBeDefined();
     expect(agents.get(ex.executorAgentId!)?.providerModel).toBe("google/gemini-3-pro");
 
-    const execTurns = turns.filter((t) => t.title.startsWith("[ADE Code]"));
+    // The executor models of the flow: the quota-hit claude/opus code turn is not recorded, the setup turn is not either.
+    const flowOne = done.flows?.flows.find(({ id }) => id === "L1");
+    expect(flowOne?.models.filter(({ role }) => role === "executor").map(({ providerModel }) => providerModel)).toEqual([
+      "google/gemini-3-pro",
+    ]);
+
+    const execTurns = turns.filter((t) => stepOf(t.prompt, t.title) === "code");
     expect(execTurns).toHaveLength(2);
     expect(execTurns[0]!.provider).toBe("claude/opus");
     const retried = execTurns[1]!;
@@ -603,6 +619,60 @@ describe("quota fallback — engine", () => {
     const run = store.get("run_swap_fail")!;
     expect(run.roleOverrides?.executor).toBe("c/m1");
     expect(run.logs.some((l) => l.level === "warn" && l.message.includes("fallback to b/m1 failed"))).toBe(true);
+  }, 20000);
+});
+
+describe("models recorded on the flows of a job", () => {
+  it("records the reviewer of a blame for failed final tests on every flow of the board", async () => {
+    let finalRuns = 0;
+    let blamed = false;
+    const answer = fakeJobReply({ flows: [{ id: "L1", title: "Run step" }, { id: "L2", title: "Other step" }] });
+    const { engine, store, wsDir, turns } = await setup({
+      settings: noGates,
+      // Only the first run of the final tests fails, so the job can go on once the blame is answered.
+      commands: fakeCommands((argv) => (argv[0] === "final-tests" && (finalRuns += 1) === 1 ? "FAIL final L1" : undefined)),
+      onTurn: async (call) => {
+        if (blamed || stepOf(call.prompt, call.title) !== "assign") return { text: await answer(call.title, call.prompt) };
+        blamed = true;
+        return {
+          text: block("ade_assign", {
+            flows: [{ id: "L1", reason: "breaks the final tests", evidence: "FAIL final L1", root: true }],
+            open: [],
+          }),
+        };
+      },
+    });
+    const run = await engine.startRun({
+      goal: "Blame records the reviewer",
+      targets: [target(wsDir)],
+      knowledgePaths: [],
+      configOverrides: {
+        ...noGates,
+        proposerProvider: "openai/gpt-5.2",
+        criticProvider: "openai/gpt-5.2",
+        executorProvider: "openai/gpt-5.2",
+        reviewerProvider: "google/gemini-3-pro",
+      },
+    });
+    const done = await waitFor(() => {
+      const r = store.get(run.id);
+      return r && (r.status === "completed" || r.status === "failed" || r.status === "awaiting_final_approval") ? r : null;
+    }, 15000, "run to settle");
+
+    const flows = done.flows?.flows ?? [];
+    expect(flows.map(({ id }) => id)).toEqual(["L1", "L2"]);
+    expect(turns.some((t) => stepOf(t.prompt, t.title) === "assign")).toBe(true);
+    // L1 is sent back by the blame, so its proposer answers again after the reviewer; L2 got the reviewer last.
+    const [flowOne, flowTwo] = flows;
+    const reviewerAt = flowOne!.models.findIndex(({ role }) => role === "reviewer");
+    const proposerAt = flowOne!.models.findIndex(({ role }) => role === "proposer");
+    expect(reviewerAt).toBeGreaterThan(-1);
+    expect(proposerAt).toBeGreaterThan(reviewerAt);
+    const lastOfTwo = flowTwo!.models[flowTwo!.models.length - 1];
+    expect(lastOfTwo).toMatchObject({ role: "reviewer", providerModel: "google/gemini-3-pro" });
+    for (const flow of flows) {
+      expect(flow.models).toContainEqual(expect.objectContaining({ role: "reviewer", providerModel: "google/gemini-3-pro" }));
+    }
   }, 20000);
 });
 

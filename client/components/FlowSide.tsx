@@ -5,7 +5,7 @@ import { Text, View } from "react-native";
 import type { AdeRun } from "../../shared/contracts";
 import { bugLine, FLOW_DIFFICULTY_LABELS, type FlowState, MAX_RETURNS } from "../../shared/flows";
 import { clock } from "../lib/direction-helpers";
-import { flowStateText } from "../lib/flow-helpers";
+import { flowFindings, flowStateText } from "../lib/flow-helpers";
 import { spacing } from "../lib/ui-tokens";
 import { fontSizes, IconButton } from "./ui-primitives";
 
@@ -116,6 +116,9 @@ export function FlowSide({ run, flow, onClose, theme, touch }: { run: AdeRun; fl
       <Rules flow={flow} theme={theme} />
       <Lines title="Test" items={contract?.tests.map(({ selector }) => selector) ?? []} theme={theme} mono />
       <Lines title="Bug đã gặp" items={flow.bugs.map(bugLine)} theme={theme} />
+      {flowFindings(flow).map(({ title, items }) => (
+        <Lines key={title} title={title} items={items} theme={theme} />
+      ))}
       <Lines title="File" items={contract?.files ?? plan?.files ?? []} theme={theme} mono />
       {flow.score ? (
         <Section title={`Điểm ${flow.score.value}/100`} theme={theme}>

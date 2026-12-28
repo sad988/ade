@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { type FlowPlan, hasContractAnchor, parseAssignment, parseCodeReport, parseContractReview, parseFlowPlan, type Parsed, replyGist, vacuousAgreement } from "../server/flows/replies";
+import {
+  type FlowPlan,
+  hasContractAnchor,
+  isComplete,
+  parseAssignment,
+  parseCodeReport,
+  parseContract,
+  parseContractReview,
+  parseFlowPlan,
+  type Parsed,
+  replyGist,
+  vacuousAgreement,
+} from "../server/flows/replies";
 import type { WorkspaceTargetInput } from "../shared/contracts";
 import { block, contractReply, type FakeFlow, flowsReply, QUESTION } from "./support/fake-job";
 
@@ -168,5 +180,70 @@ describe("hasContractAnchor and vacuousAgreement", () => {
     expect(vacuousAgreement(review({ summary: "R1 verified against tests/a.test.ts" }), contract)).toBe(false);
     expect(vacuousAgreement(review({ summary: "fine", concerns: [{ text: "R2 missing" }] }), contract)).toBe(false);
     expect(vacuousAgreement(review({ summary: "fine" }), undefined)).toBe(false);
+  });
+});
+
+describe("the case or the place of a blocking concern", () => {
+  const full = { input: "empty list", wrong: "returns 0", right: "returns []" };
+  const concern = (value: Record<string, unknown>) => parseContractReview(block("ade_contract_review", { summary: "s", concerns: [value] }));
+
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ["a case with three filled fields", { text: "t", case: full }, true],
+    ["a case with an empty right result", { text: "t", case: { ...full, right: " " } }, false],
+    ["a case with an empty wrong result", { text: "t", case: { ...full, wrong: "" } }, false],
+    ["a case with an empty input", { text: "t", case: { ...full, input: "  " } }, false],
+    ["a place that names a path", { text: "t", where: "src/a.ts" }, true],
+    ["a place that names a code name", { text: "t", where: "mayApprove" }, true],
+    ["a place that names a rule R1", { text: "t", where: "R1" }, true],
+    ["a place that names a requirement REQ-1", { text: "t", where: "REQ-1" }, true],
+    ["a place that names a flow L2", { text: "t", where: "L2" }, true],
+    ["a place that names a case CASE-1", { text: "t", where: "CASE-1" }, true],
+    ["a place that names a property FP-1", { text: "t", where: "FP-1" }, true],
+    ["a place that names a bug BUG-1", { text: "t", where: "BUG-1" }, true],
+    ["a place that is only the word contract", { text: "t", where: "contract" }, false],
+    ["a text with no place", { text: "t", where: "trùng code có sẵn" }, false],
+    ["neither a case nor a place", { text: "t" }, false],
+  ])("counts %s as complete: %s", (_label, value, complete) => {
+    const parsed = concern(value);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(isComplete(parsed.value.objections[0]!)).toBe(complete);
+  });
+
+  it("keeps the split review's blocking concerns as they are, without a case", () => {
+    const parsed = parseContractReview(block("ade_contract_review", { summary: "s", concerns: [{ severity: "blocking", text: "two questions" }] }));
+    expect(parsed).toMatchObject({ ok: true, value: { blocking: ["two questions"], objections: [{ text: "two questions" }] } });
+  });
+
+  const contractWith = (tests: Array<{ selector: string; covers: string[] }>, declinedCases?: Array<{ id: string; reason: string }>) =>
+    block("ade_contract", {
+      answer: "a",
+      rules: [{ id: "R1", text: "rule" }],
+      files: ["src/a.ts", "tests/a.test.ts"],
+      tests,
+      ...(declinedCases ? { declinedCases } : {}),
+    });
+
+  it("accepts a contract only when every case is covered by a test or declined, also on its last reply", () => {
+    const CASES = ["CASE-1", "CASE-2", "CASE-3"];
+    const states = ["covered", "declined", "open"] as const;
+    for (const last of [false, true]) {
+      for (const first of states) {
+        for (const second of states) {
+          for (const third of states) {
+            const picked = [first, second, third];
+            const covers = ["R1", ...CASES.filter((_, index) => picked[index] === "covered")];
+            const declined = CASES.flatMap((id, index) => (picked[index] === "declined" ? [{ id, reason: "not wanted" }] : []));
+            const parsed = parseContract(contractWith([{ selector: "tests/a.test.ts", covers }], declined.length > 0 ? declined : undefined), "/app", {
+              formal: false,
+              formalFiles: "",
+              cases: CASES,
+              last,
+            });
+            expect({ picked, last, ok: parsed.ok }).toEqual({ picked, last, ok: picked.every((state) => state !== "open") });
+            if (!parsed.ok) expect(parsed.problem).toContain("CASE-");
+          }
+        }
+      }
+    }
   });
 });

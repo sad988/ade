@@ -102,7 +102,7 @@ export async function runEarlyTests(ctx: FlowContext, id: string, steps: readonl
   }
   if (failures.length > 0) {
     endEarly(ctx, id, "failed", [`Lỗi ở ${failures.map(({ step }) => `"${step.name}"`).join(", ")}.`, ...problems].join(" "));
-    await handleFailures(ctx, id, failures);
+    await handleFailures(ctx, id, failures, early.commit);
   } else if (problems.length > 0) {
     endEarly(ctx, id, "skipped", problems.join(" "));
   } else {

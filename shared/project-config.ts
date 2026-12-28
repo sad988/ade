@@ -60,6 +60,27 @@ export const ProjectRoleModelsPatchSchema = z.object({
 export type ProjectRoleModelsPatch = z.infer<typeof ProjectRoleModelsPatchSchema>;
 
 // ---------------------------------------------------------------------------
+// Models two roles share
+// ---------------------------------------------------------------------------
+
+/** Provider of a model id `provider/model`: the part before the first `/`. A bare provider name is its own provider. */
+export function providerOfModelId(id: string): string {
+  const slash = id.indexOf("/");
+  return slash > 0 ? id.slice(0, slash) : id;
+}
+
+/**
+ * What two model ids share: the same model, only the same provider, or nothing (null).
+ * A bare provider name never names a model, so two of them share only the provider.
+ */
+export type SharedPair = "same-model" | "same-provider" | null;
+
+export function sharedPair(a: string, b: string): SharedPair {
+  if (providerOfModelId(a) !== providerOfModelId(b)) return null;
+  return a === b && providerOfModelId(a) !== a ? "same-model" : "same-provider";
+}
+
+// ---------------------------------------------------------------------------
 // Per-project Hindsight bank slug (shared by server and client)
 // ---------------------------------------------------------------------------
 

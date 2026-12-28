@@ -75,8 +75,9 @@ function record(ctx: FlowContext, id: string, returned: readonly string[], notes
 /**
  * Blames a failed early run. Each failed step runs again alone at the commit before the job; an error line that commit already had is old.
  * Only a failure that is new makes the reviewer name flows, and only a passed flow that has not changed since the run began goes back.
+ * `tested` is the commit the run failed on: the code before the fix of a blamed flow.
  */
-export async function handleFailures(ctx: FlowContext, id: string, failures: readonly EarlyFailure[]): Promise<void> {
+export async function handleFailures(ctx: FlowContext, id: string, failures: readonly EarlyFailure[], tested: string): Promise<void> {
   const board = boardOf(ctx);
   const index = board.earlyTests.findIndex((other) => other.id === id);
   const current = board.earlyTests[index];
@@ -159,5 +160,9 @@ export async function handleFailures(ctx: FlowContext, id: string, failures: rea
   });
   notes.push(...assignment.open.map((text) => `Chưa quy được: ${text}`));
   record(ctx, id, returned, notes);
-  await returnBlamed(ctx, { ...assignment, flows: kept, spared }, { opening: UNIT_OPENING, why: UNIT_WHY });
+  await returnBlamed(
+    ctx,
+    { ...assignment, flows: kept, spared },
+    { opening: UNIT_OPENING, why: UNIT_WHY, old: { commit: tested, output: failures.map(({ output }) => output).join("\n") } },
+  );
 }

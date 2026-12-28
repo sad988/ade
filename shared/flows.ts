@@ -24,6 +24,8 @@ export const MAX_TEST_FIXES = 1;
 /** Passed flows after which the unit tests of the whole job run early. They never make the job green: the final tests do. */
 export const EARLY_UNIT_FLOWS = 5;
 export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
+/** Flows of one model, role and difficulty below which its statistics are only a first look. */
+export const MIN_MODEL_FLOWS = 10;
 
 /** Agents at work at the same time when the job does not say. */
 export const DEFAULT_PARALLEL = 6;
@@ -84,6 +86,8 @@ export const FlowContractSchema = z.object({
   tests: z.array(z.object({ selector: z.string().min(1), covers: z.array(z.string()).default([]) })).min(1),
   /** Bugs of the flow without a test of their own, and why no unit test can have caught them. */
   untestedBugs: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1) })).default([]),
+  /** Cases the Proposer did not accept, and why. Not part of contractKey or findingKey. */
+  declinedCases: z.array(z.object({ id: z.string().min(1), reason: z.string().trim().min(1) })).optional(),
   /** Why AnTT has nothing to prove here; only when there is no property. */
   noProofReason: z.string().optional(),
 });
@@ -144,8 +148,8 @@ export const contractKey = (contract: Pick<FlowContract, "inputs" | "outputs" | 
   JSON.stringify({ inputs: contract.inputs, outputs: contract.outputs, errors: contract.errors, rules: contract.rules });
 
 /**
- * What a criticism changed: contractKey plus files and tests, in any order. Not part of it: the statements of formal properties and
- * untestedBugs, so a criticism that only rewrites those scores as unproductive.
+ * What a criticism changed: contractKey plus files and tests, in any order. Not part of it: the statements of formal properties,
+ * untestedBugs and declinedCases, so a criticism that only rewrites those scores as unproductive.
  */
 export const findingKey = (contract: Pick<FlowContract, "inputs" | "outputs" | "errors" | "rules" | "files" | "tests">): string =>
   JSON.stringify({
@@ -166,15 +170,38 @@ export const FlowBugSchema = z.object({
   /** The tests that keep it from coming back. */
   tests: z.array(z.string()).default([]),
   noTestReason: z.string().optional(),
+  /** The code before the flow: its commit, and `patches` as paths of patch files, like FlowState.patches. */
+  oldCode: z.object({ commit: z.string(), patches: z.array(z.string()).default([]) }).optional(),
+  /** A red run ADE already had of these tests on the old code; it is used instead of a new run. */
+  redLog: z.object({ tests: z.array(z.string()), text: z.string(), at: z.string() }).optional(),
+  /** The tests run on the old code. `key` is the fingerprint of the old code and the tests: the same key means no new run. */
+  oldRun: z
+    .union([
+      z.object({ result: z.enum(["red", "green"]), from: z.enum(["run", "log"]), key: z.string(), at: z.string() }),
+      z.object({ result: z.literal("unknown"), reason: z.string().trim().min(1), key: z.string(), at: z.string() }),
+    ])
+    .optional(),
 });
 export type FlowBug = z.infer<typeof FlowBugSchema>;
 
-/** One line for people: the bug and what guards against it. */
-export function bugLine({ id, text, fixedAt, tests, noTestReason }: FlowBug): string {
+/** The first line of a text, cut to 160 characters. */
+const firstLine = (text: string): string => {
   const line = text.split("\n")[0]!;
-  const short = line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+  return line.length <= 160 ? line : `${line.slice(0, 159)}…`;
+};
+
+/** What the old code showed: only a red run reads as red. */
+const oldRunText = (oldRun: NonNullable<FlowBug["oldRun"]>): string => {
+  if (oldRun.result === "unknown") return `không kết luận được: ${firstLine(oldRun.reason)}`;
+  if (oldRun.result === "green") return "vẫn xanh, test chưa bắt được lỗi";
+  return oldRun.from === "log" ? "đỏ, theo log đã có" : "đỏ";
+};
+
+/** One line for people: the bug, what guards against it, and what the old code did. */
+export function bugLine({ id, text, fixedAt, tests, noTestReason, oldRun }: FlowBug): string {
   const guard = tests.length > 0 ? `test giữ lại: ${tests.join(", ")}` : `chưa có test riêng${noTestReason ? `: ${noTestReason}` : ""}`;
-  return `${id}: ${short} (${fixedAt ? guard : "đang sửa"})`;
+  const old = oldRun ? ` · code cũ: ${oldRunText(oldRun)}` : "";
+  return `${id}: ${firstLine(text)} (${fixedAt ? guard : "đang sửa"})${old}`;
 }
 
 /** The changed files of one worktree at the last look, and the coders that worked there since. */
@@ -184,6 +211,9 @@ export const StrayWatchSchema = z.object({
   coders: z.array(z.string()),
 });
 export type StrayWatch = z.infer<typeof StrayWatchSchema>;
+
+export const FlowModelRoleSchema = z.enum(["proposer", "critic", "executor", "reviewer", "prover"]);
+export type FlowModelRole = z.infer<typeof FlowModelRoleSchema>;
 
 export const FlowStateSchema = z.object({
   /** Id of its entry in `run.tasksPlan`. */
@@ -259,6 +289,18 @@ export const FlowStateSchema = z.object({
   reopenHits: z.number().int().nonnegative().default(0),
   /** Reopen claims that proved wrong: the other contract locked unchanged. */
   reopenMisses: z.number().int().nonnegative().default(0),
+  /** Cases the flow was checked on: a wrong input and the right result. Oldest first. `at` is an ISO time, like the other `at` fields. */
+  cases: z
+    .array(z.object({ id: z.string().min(1), at: z.string(), input: z.string(), wrong: z.string(), right: z.string() }))
+    .default([]),
+  /** Blocking objections the Critic lowered to remarks, word for word; their number is the length. */
+  softened: z.array(z.string()).default([]),
+  /** Provider and model each role actually used, also after a switch for lack of quota. Oldest first. */
+  models: z.array(z.object({ role: FlowModelRoleSchema, providerModel: z.string(), at: z.string() })).default([]),
+  /** Lines changed in the code and in the tests, kept apart. Never part of the score. */
+  measure: z
+    .object({ at: z.string(), codeLines: z.number().int().nonnegative(), testLines: z.number().int().nonnegative() })
+    .optional(),
   /** Deterministic payoff score (server/payoff.ts); absent until the flow first passes its contract tests. */
   score: z
     .object({

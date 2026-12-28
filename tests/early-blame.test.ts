@@ -7,6 +7,8 @@ import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
 
 const ROOT = "root0000";
+/** The commit the early run tested: not HEAD, so the old code is taken from here. */
+const TESTED = "tested0000";
 const RUN_START = "2026-06-01T00:00:00.000Z";
 const PREVIOUS_START = "2026-02-01T00:00:00.000Z";
 const SINCE_BEFORE = "2026-01-01T00:00:00.000Z";
@@ -72,7 +74,7 @@ function scene(ids: readonly string[], options: Options = {}): Scene {
   w.deps.earlyWorktree = async (steps, _signal, commit) => {
     trees.push({ commit: commit ?? "HEAD", steps: steps.map(({ name }) => name) });
     if (root.kind === "none") return null;
-    return { dir: "/root", commit: commit ?? "HEAD", remove: async () => void (removed += 1) };
+    return { dir: "/root", repoRoot: "/root", commit: commit ?? "HEAD", remove: async () => void (removed += 1) };
   };
   w.reply.reviewer = (_turn, prompt) => {
     prompts.push(prompt);
@@ -94,7 +96,7 @@ function scene(ids: readonly string[], options: Options = {}): Scene {
     prompts,
     gitCalls,
     removed: () => removed,
-    check: (output) => handleFailures(ctx, EARLY_RUN, [{ step: UNIT, output, dir: "/early" }]),
+    check: (output) => handleFailures(ctx, EARLY_RUN, [{ step: UNIT, output, dir: "/early" }], TESTED),
   };
 }
 
@@ -155,6 +157,15 @@ describe("handleFailures: R1, the failed step runs alone at the commit before th
     const failed = scene(["ALPHA", "BETA"], { root: { kind: "fail", output: lineOf("ALPHA") } });
     await failed.check(lineOf("ALPHA"));
     expect(failed.w.board.baseline["early:unit"]).toEqual([lineOf("ALPHA")]);
+  });
+
+  it("puts the tested commit, not HEAD, into the old code of the bug it sends back", async () => {
+    const s = scene(["ALPHA", "BETA"], { reviewer: citing(["ALPHA"]) });
+    await s.check(lineOf("ALPHA"));
+    const withOld = s.w.flow("ALPHA").bugs.filter((bug) => bug.oldCode);
+    expect(withOld).toHaveLength(1);
+    expect(withOld[0]!.oldCode!.commit).toBe(TESTED);
+    expect(withOld[0]!.oldCode!.commit).not.toBe(ROOT);
   });
 });
 
