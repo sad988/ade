@@ -295,6 +295,7 @@ import {
   projectConfigFormFromPrefs,
   projectConfigFormToSaveInput,
   roleSelectionPickerValue,
+  criticSwap,
   sharedPairNote,
   type ProjectConfigFormState,
 } from "../client/lib/project-config-form";
@@ -451,6 +452,52 @@ describe("shared models of proposer and critic", () => {
               expect(note !== null).toBe(shares);
             }
           }
+        }
+      }
+    }
+  });
+
+  it("offers the best model of another provider only for a shared pair, from the models not on quota", () => {
+    const swapId = (proposer: string, critic: string, exhausted: string[] = []) =>
+      criticSwap(formWith({ proposer, critic }), auto, options, exhausted)?.id ?? null;
+    expect(swapId(O, O)).toBe(G);
+    expect(swapId("claude", O)).toBe(G);
+    expect(swapId(O, O, [G])).toBe(X);
+    expect(swapId(O, O, [G, X])).toBeNull();
+    expect(sharedPairNote(formWith({ proposer: O, critic: O }), auto, options, [G, X])).toBe(sameModel(O));
+    expect(swapId(O, O, [O, G, X])).toBe(G);
+    expect(swapId(G, O)).toBeNull();
+    expect(swapId(O, "auto")).toBeNull();
+    expect(swapId("auto", O)).toBeNull();
+    expect(criticSwap(formWith({ proposer: O, critic: O }), null, options, [])).toBeNull();
+    expect(criticSwap(formWith({ proposer: O, critic: O }), auto, [], [])).toBeNull();
+  });
+
+  it("separates every shared pair by swapping the critic, and keeps the proposer's model", () => {
+    const choices = ["auto", O, G, X];
+    const quotaStates: string[][] = [[], [O], [G], [X], [O, G], [O, X], [G, X], [O, G, X]];
+    for (const proposer of choices) {
+      for (const critic of choices) {
+        for (const exhausted of quotaStates) {
+          const form = formWith({ proposer, critic });
+          const live = options.filter((o) => !exhausted.includes(o.id));
+          const pool = live.length > 0 ? live : options;
+          const pair = resolveDebatePair(pool, { proposer, critic });
+          expect(pair).not.toBeNull();
+          const shares = pair?.proposer.provider === pair?.critic.provider;
+          const hasOther = pool.some((o) => o.provider !== pair?.proposer.provider);
+
+          const swap = criticSwap(form, auto, options, exhausted);
+          expect(swap !== null).toBe(shares && hasOther);
+          expect(criticSwap(form, null, options, exhausted)).toBeNull();
+          if (swap === null) continue;
+
+          const after = { ...form, models: { ...form.models, critic: pickerValueToRoleSelection(swap.id, options) } };
+          expect(sharedPairNote(after, auto, options, exhausted)).toBeNull();
+          const swapped = resolveDebatePair(pool, { proposer, critic: swap.id });
+          expect(swapped?.critic.id).toBe(swap.id);
+          expect(swapped?.proposer.provider).not.toBe(swapped?.critic.provider);
+          expect(swapped?.proposer.id).toBe(pair?.proposer.id);
         }
       }
     }

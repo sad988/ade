@@ -8,7 +8,7 @@ import type {
 import { ADE_ROLE_NAMES } from "../../shared/contracts";
 import type { AdeSettings } from "../../shared/settings";
 import { sharedPair } from "../../shared/project-config";
-import { resolveDebatePair } from "../../shared/role-models";
+import { pickBestOption, resolveDebatePair } from "../../shared/role-models";
 
 /**
  * Pure form state for `ProjectConfigPanel`: the documents and a model per role, loaded from the
@@ -79,10 +79,29 @@ function requestedModel(sel: RoleProviderSelection | undefined, setting: string)
 }
 
 /**
+ * The models a job draws from (those not on quota, or all of them when every one is) and the
+ * pair it would run. Null when the settings are not loaded or there are no models.
+ */
+function debatePairFor(
+  form: ProjectConfigFormState,
+  general: Pick<AdeSettings, "proposerProvider" | "criticProvider"> | null,
+  providers: readonly ProviderOption[],
+  exhausted: readonly string[],
+): { pool: readonly ProviderOption[]; pair: { proposer: ProviderOption; critic: ProviderOption } } | null {
+  if (!general) return null;
+  const live = providers.filter((provider) => !exhausted.includes(provider.id));
+  const pool = live.length > 0 ? live : providers;
+  const pair = resolveDebatePair(pool, {
+    proposer: requestedModel(form.models.proposer, general.proposerProvider),
+    critic: requestedModel(form.models.critic, general.criticProvider),
+  });
+  return pair ? { pool, pair } : null;
+}
+
+/**
  * A line for the settings when the proposer and the critic share a model or only a provider.
- * The pair is the one a job would run: `resolveDebatePair` over the models not on quota (all of
- * them when every model is). It only informs: saving is still allowed. Null when the settings
- * are not loaded, there are no models, or nothing is shared.
+ * The pair is the one a job would run (see `debatePairFor`). It only informs: saving is still
+ * allowed. Null when the settings are not loaded, there are no models, or nothing is shared.
  */
 export function sharedPairNote(
   form: ProjectConfigFormState,
@@ -90,15 +109,27 @@ export function sharedPairNote(
   providers: readonly ProviderOption[],
   exhausted: readonly string[],
 ): string | null {
-  if (!general) return null;
-  const live = providers.filter((provider) => !exhausted.includes(provider.id));
-  const pair = resolveDebatePair(live.length > 0 ? live : providers, {
-    proposer: requestedModel(form.models.proposer, general.proposerProvider),
-    critic: requestedModel(form.models.critic, general.criticProvider),
-  });
-  if (!pair) return null;
-  const shared = sharedPair(pair.proposer.id, pair.critic.id);
-  if (shared === "same-model") return `Đề xuất và Phản biện cùng model ${pair.proposer.id}.`;
-  if (shared === "same-provider") return `Đề xuất và Phản biện cùng nhà cung cấp ${pair.proposer.provider}.`;
+  const debate = debatePairFor(form, general, providers, exhausted);
+  if (!debate) return null;
+  const shared = sharedPair(debate.pair.proposer.id, debate.pair.critic.id);
+  if (shared === "same-model") return `Đề xuất và Phản biện cùng model ${debate.pair.proposer.id}.`;
+  if (shared === "same-provider") return `Đề xuất và Phản biện cùng nhà cung cấp ${debate.pair.proposer.provider}.`;
   return null;
+}
+
+/**
+ * The model the "Đổi Phản biện" button puts on the critic: the best of the pool on a provider
+ * other than the proposer's. Null unless the pair a job would run shares a provider and the pool
+ * has another one. It only changes the form; saving stays a separate step.
+ */
+export function criticSwap(
+  form: ProjectConfigFormState,
+  general: Pick<AdeSettings, "proposerProvider" | "criticProvider"> | null,
+  providers: readonly ProviderOption[],
+  exhausted: readonly string[],
+): ProviderOption | null {
+  const debate = debatePairFor(form, general, providers, exhausted);
+  if (!debate || sharedPair(debate.pair.proposer.id, debate.pair.critic.id) === null) return null;
+  const { option, distinctFromAvoided } = pickBestOption(debate.pool, "critic", [debate.pair.proposer.provider]);
+  return distinctFromAvoided ? option : null;
 }

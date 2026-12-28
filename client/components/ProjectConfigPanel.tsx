@@ -16,6 +16,7 @@ import {
 } from "../../shared/contracts";
 import { adeSettings } from "../../shared/settings";
 import {
+  criticSwap,
   pickerValueToRoleSelection,
   projectConfigFormFromPrefs,
   projectConfigFormToSaveInput,
@@ -130,7 +131,9 @@ function ProjectConfigEditor({
   const suggestions = providersQuery.data?.suggestions ?? [];
   const exhausted = providersQuery.data?.exhausted ?? [];
   const settingsState = useSettings(adeSettings);
-  const pairNote = sharedPairNote(form, settingsState.status === "ready" ? settingsState.values : null, providers, exhausted);
+  const general = settingsState.status === "ready" ? settingsState.values : null;
+  const pairNote = sharedPairNote(form, general, providers, exhausted);
+  const swap = criticSwap(form, general, providers, exhausted);
   const modelOptions = [
     { value: "auto", label: "Tự động" },
     ...providers.map(({ id, label }) => ({ value: id, label })),
@@ -241,6 +244,11 @@ function ProjectConfigEditor({
                 );
               })}
               {pairNote ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>{pairNote}</Text> : null}
+              {swap ? (
+                <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
+                  <ActionButton label={`Đổi Phản biện sang ${swap.id}`} compact touch={compact} theme={theme} onPress={() => setModel("critic", swap.id)} />
+                </View>
+              ) : null}
               {suggestions.length > 0 ? (
                 <View style={{ flexDirection: "row" }}>
                   <ActionButton label="Dùng mô hình ADE gợi ý" compact touch={compact} theme={theme} onPress={applySuggestions} />
