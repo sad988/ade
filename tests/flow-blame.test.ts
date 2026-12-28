@@ -23,6 +23,46 @@ const valueOf = (parsed: Parsed<Assignment>): Assignment => {
 const L1_LINE = "FAIL tests/L1.test.ts > rejects another unit";
 const L2_LINE = "FAIL tests/L2.test.ts > keeps the old permission";
 
+describe("red cases named by id", () => {
+  const CASES = [
+    "ADE-CASE failed 11 HTTP 403 995",
+    "ADE-CASE failed 116 HTTP 400 COINSURANCE | issue: HTTP 400 COINSURANCE",
+    "ADE-CASE failed 653 HTTP 403 995",
+    "2026-12-29 row 116",
+    "ADE-CASE failed 116 HTTP 400 COINSURANCE | issue: HTTP 400 COINSURANCE | amendment: HTTP 400",
+  ];
+  const place = (flows: unknown[], open: string[] = [], last = false) => parseAssignment(block("ade_assign", { flows, open }), IDS, [], { lines: CASES, last });
+
+  it("takes ids for whole lines, one line per case, and keeps the fault", () => {
+    const parsed = place([{ id: "L1", reason: "data", cases: ["11", 116], fault: "test" }, { id: "L2", reason: "rule", cases: ["653"] }]);
+    expect(valueOf(parsed).flows).toEqual([
+      { id: "L1", reason: "data", evidence: `${CASES[0]}\n${CASES[1]}`, fault: "test" },
+      { id: "L2", reason: "rule", evidence: CASES[2] },
+    ]);
+  });
+
+  it("knows the case of a line that was shortened when it was copied", () => {
+    const parsed = place([{ id: "L1", reason: "data", evidence: "ADE-CASE failed 116 HTTP 400 - an old error", cases: ["11", "653"] }]);
+    expect(valueOf(parsed).flows[0]!.evidence!.split("\n")).toHaveLength(3);
+  });
+
+  it("asks for the cases nobody took, and lists them for the person on the last reply", () => {
+    const flows = [{ id: "L1", reason: "data", cases: ["116"] }];
+    const open = ["Case 653: the database was down"];
+    expect(place(flows, open)).toMatchObject({ ok: false, problem: expect.stringContaining("no place yet: 11.") });
+    expect(valueOf(place(flows, open, true)).open).toEqual([...open, "Case đỏ chưa rõ do luồng nào: 11."]);
+  });
+
+  it("does not take a case that is not red", () => {
+    expect(place([{ id: "L1", reason: "data", cases: ["11", "116", "653", "7"] }])).toMatchObject({ ok: false, problem: expect.stringContaining("L1") });
+  });
+
+  it("sends a case two flows name only to its root", () => {
+    const parsed = place([{ id: "L1", reason: "a", cases: ["11", "116"], root: true }, { id: "L2", reason: "b", cases: ["11"] }, { id: "L3", reason: "c", cases: ["653"] }]);
+    expect(valueOf(parsed)).toMatchObject({ flows: [{ id: "L1" }, { id: "L3" }], spared: [{ id: "L2", root: "L1" }] });
+  });
+});
+
 describe("evidence of a flow sent back by the final tests", () => {
   it.each([
     ["the whole line", L1_LINE, L1_LINE],

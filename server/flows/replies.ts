@@ -422,7 +422,7 @@ export function parseCodeReport(raw: string, targetCwd: string, flowId: string):
 }
 
 export interface Assignment {
-  /** What goes back to which flow; `evidence` is the line of the failures that shows it (final tests only); `fault`: the test is wrong, the code is not. */
+  /** What goes back to which flow; `evidence` holds the lines of the failures that show it (final tests only); `fault`: the test is wrong, the code is not. */
   flows: { id: string; reason: string; evidence?: string; fault?: "test" }[];
   /** Not caused by any flow: there before the job, or the machine. */
   open: string[];
@@ -444,6 +444,8 @@ interface Cited {
   id: string;
   reason: string;
   evidence: string;
+  /** Red cases of the final tests, by id: each one stands for its line of the failures. */
+  cases: string[];
   root: boolean;
   fault?: "test";
 }
@@ -455,12 +457,50 @@ const plain = (line: string): string => line.replace(ANSI, "").replace(/\s+/g, "
 const proofLines = (lines: readonly string[]): Set<string> =>
   new Set(lines.map(plain).filter((line) => line.length >= 8 && /\p{L}/u.test(line) && !line.startsWith("### ") && !line.startsWith("$ ")));
 
+const RED_CASE = /^ADE-CASE failed (\S+)/;
+
+/** Whether the failures hold red cases of a runner. */
+export const hasRedCases = (failures: string): boolean => failures.split("\n").some((line) => RED_CASE.test(line));
+
+/** The output repeats the line of a case, perhaps longer; one line per case is enough. */
+function oncePerCase(lines: ReadonlySet<string>): Set<string> {
+  const seen = new Set<string>();
+  return new Set(
+    [...lines].filter((line) => {
+      const id = RED_CASE.exec(line)?.[1];
+      if (id === undefined) return true;
+      return !seen.has(id) && Boolean(seen.add(id));
+    }),
+  );
+}
+
+const caseIds = (value: unknown): string[] => (Array.isArray(value) ? value.map((id) => String(id).trim()).filter(Boolean) : []);
+
+/** Names the case as a word of its own, so that case 11 is not found in "116". */
+const mentions = (remarks: readonly string[], id: string): boolean =>
+  remarks.some((remark) => remark.split(/[^\p{L}\p{N}_-]+/u).includes(id) || remark.includes(`ADE-CASE failed ${id} `));
+
+/** The lines of the failures an entry stands on: its evidence and one line per case it names. Null when it names something that is not there. */
+function citedLines({ evidence, cases }: Cited, lines: ReadonlySet<string>): string[] | null {
+  const line = plain(evidence);
+  // A long case line is often shortened or merged when it is copied; its id says all the same which one is meant.
+  const cited = RED_CASE.exec(line)?.[1];
+  const ids = new Set([...cases, ...(cited ? [cited] : [])]);
+  const found = [...lines].filter((entry) => ids.has(RED_CASE.exec(entry)?.[1] ?? ""));
+  if ([...ids].some((id) => !found.some((entry) => RED_CASE.exec(entry)?.[1] === id))) return null;
+  if (line && !cited) {
+    if (lines.has(line)) found.push(line);
+    else if (found.length === 0) return null;
+  }
+  return found.length > 0 ? found : null;
+}
+
 export function parseAssignment(raw: string, ids: readonly string[], commands: readonly string[] = [], proof?: Proof): Parsed<Assignment> {
   const obj = tagged(raw, "ade_assign");
   if (!obj) return missing("ade_assign");
   const entries = (Array.isArray(obj.flows) ? obj.flows : []).map((entry): Cited => {
     const flow = record(entry);
-    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), root: flow.root === true, ...(flow.fault === "test" ? { fault: "test" } : {}) };
+    return { id: text(flow.id), reason: text(flow.reason), evidence: text(flow.evidence), cases: caseIds(flow.cases), root: flow.root === true, ...(flow.fault === "test" ? { fault: "test" } : {}) };
   });
   const unknown = entries.find(({ id, reason }) => !ids.includes(id) || !reason);
   if (unknown) return fail(`\`flows\` must name existing flows (${ids.join(", ")}) with a reason; "${unknown.id}" does not.`);
@@ -480,41 +520,46 @@ export function parseAssignment(raw: string, ids: readonly string[], commands: r
 }
 
 /**
- * Final tests: a flow goes back only with a line of the failures as evidence. Several flows that cite one line: only the root goes back,
- * the others are spared. What still does not hold on the last reply goes to `open`, so that it is not lost.
+ * Final tests: a flow goes back only with lines of the failures as evidence. Several flows that cite one line: only the root goes back,
+ * the others are spared. Every red case needs a place. What still does not hold on the last reply goes to `open`, so that it is not lost.
  */
 function citations(entries: readonly Cited[], value: Assignment, proof: Proof): Parsed<Assignment> {
-  const lines = proofLines(proof.lines);
+  const lines = oncePerCase(proofLines(proof.lines));
   const wrong: Cited[] = [];
   const groups = new Map<string, Cited[]>();
   for (const entry of entries) {
-    const evidence = plain(entry.evidence);
-    if (!lines.has(evidence)) wrong.push(entry);
-    else groups.set(evidence, [...(groups.get(evidence) ?? []), { ...entry, evidence }]);
+    const cited = citedLines(entry, lines);
+    if (!cited) wrong.push(entry);
+    for (const line of cited ?? []) groups.set(line, [...(groups.get(line) ?? []), entry]);
   }
-  const blamed: Assignment["flows"] = [];
+  const proven = new Map<Cited, string[]>();
   const spared = new Map<string, string>();
-  const unresolved: Cited[] = [];
-  for (const [evidence, group] of groups) {
+  const unresolved = new Set<Cited>();
+  for (const [line, group] of groups) {
     const cites = [...new Set(group.map(({ id }) => id))];
     const roots = cites.filter((id) => group.some((entry) => entry.id === id && entry.root));
     const root = cites.length === 1 ? cites[0] : roots.length === 1 ? roots[0] : undefined;
     if (root === undefined) {
-      unresolved.push(...group);
+      for (const entry of group) unresolved.add(entry);
       continue;
     }
-    blamed.push(...group.filter(({ id }) => id === root).map(({ id, reason, fault }) => ({ id, reason, evidence, ...(fault ? { fault } : {}) })));
+    for (const entry of group) if (entry.id === root) proven.set(entry, [...(proven.get(entry) ?? []), line]);
     for (const id of cites) if (id !== root && !spared.has(id)) spared.set(id, root);
   }
-  const rejected = [...wrong, ...unresolved];
-  if (rejected.length > 0 && !proof.last) {
-    const names = [...new Set(rejected.map(({ id }) => id))].join(", ");
+  const homeless = [...lines]
+    .filter((line) => !groups.has(line))
+    .flatMap((line) => RED_CASE.exec(line)?.[1] ?? [])
+    .filter((id) => !mentions(value.open, id));
+  if (wrong.length + unresolved.size + homeless.length > 0 && !proof.last) {
+    const names = (rejected: Iterable<Cited>) => [...new Set([...rejected].map(({ id }) => id))].join(", ");
     const problems = [
-      wrong.length > 0 && `No line of the failures equals the \`evidence\` of ${[...new Set(wrong.map(({ id }) => id))].join(", ")}: copy one whole line exactly as it is there.`,
-      unresolved.length > 0 && `${[...new Set(unresolved.map(({ id }) => id))].join(", ")} cite the same line: name exactly one of them with \`root\`: true, or give each flow its own line.`,
+      wrong.length > 0 && `No line of the failures equals the \`evidence\` of ${names(wrong)}: copy one whole line exactly as it is there, or name red cases by id in \`cases\`.`,
+      unresolved.size > 0 && `${names(unresolved)} cite the same line: name exactly one of them with \`root\`: true, or give each flow its own line.`,
+      homeless.length > 0 && `These red cases have no place yet: ${homeless.join(", ")}. Put each one into \`cases\` of the flow that has to fix it, or name it in \`open\` with your proof.`,
     ];
-    return fail(`${problems.filter(Boolean).join(" ")} (${names})`);
+    return fail(problems.filter(Boolean).join(" "));
   }
+  const blamed = [...proven].map(([{ id, reason, fault }, cited]) => ({ id, reason, evidence: cited.join("\n"), ...(fault ? { fault } : {}) }));
   const blamedIds = new Set(blamed.map(({ id }) => id));
   return {
     ok: true,
@@ -524,7 +569,8 @@ function citations(entries: readonly Cited[], value: Assignment, proof: Proof): 
       open: [
         ...value.open,
         ...wrong.map(({ id, reason }) => `${id}: ${reason} (không có dòng log nào khớp với bằng chứng, nên luồng này không bị trả về)`),
-        ...unresolved.map(({ id, reason }) => `${id}: ${reason} (cùng dòng log với luồng khác mà không có đúng một gốc, nên không trả luồng nào về)`),
+        ...[...unresolved].map(({ id, reason }) => `${id}: ${reason} (cùng dòng log với luồng khác mà không có đúng một gốc, nên không trả luồng nào về)`),
+        ...(homeless.length > 0 ? [`Case đỏ chưa rõ do luồng nào: ${homeless.join(", ")}.`] : []),
       ],
       spared: [...spared].filter(([id]) => !blamedIds.has(id)).map(([id, root]) => ({ id, root })),
     },

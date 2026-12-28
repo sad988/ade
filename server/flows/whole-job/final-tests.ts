@@ -4,7 +4,7 @@ import { flowPayoffNow } from "../../payoff";
 import { blame, commandText, returnBlamed, run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
 import type { Assignment } from "../replies";
-import { carryOver, caseLog, caseProblem, failedCaseLines, parseCaseLine, stepRuns } from "./cases";
+import { carryOver, caseLog, caseProblem, failedCaseLines, parseCaseLine, staysRed, stepRuns } from "./cases";
 import type { CommandResult } from "../workspace/command";
 import { excerpt } from "../workspace/judge";
 
@@ -96,14 +96,16 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
   const goesOn = earlier?.status === "running";
   const steps = checks.final.map(({ name }): FlowFinalStep => {
     const before = earlier?.steps.find((step) => step.name === name);
-    return before ? carryOver(before, goesOn) : { name, status: "pending" };
+    if (!before) return { name, status: "pending" };
+    return goesOn && staysRed(before) ? before : carryOver(before, goesOn);
   });
   const passed = new Set(steps.filter(({ status }) => status === "passed").map(({ name }) => name));
+  const known = new Set(steps.filter(staysRed).map(({ name }) => name));
   ctx.deps.mutate((r) => {
     r.flows!.final = { status: "running", round: (earlier?.round ?? 0) + (goesOn ? 0 : 1), steps, open: [] };
   });
-  const names = checks.final.map(({ name }) => name).filter((name) => !passed.has(name));
-  ctx.deps.log("info", `${goesOn ? "Chạy tiếp" : "Mọi luồng đã đạt. Bắt đầu"} test cuối: ${names.join(", ")}.`);
+  const names = checks.final.map(({ name }) => name).filter((name) => !passed.has(name) && !known.has(name));
+  ctx.deps.log("info", `${goesOn ? "Chạy tiếp" : "Mọi luồng đã đạt. Bắt đầu"} test cuối: ${names.join(", ") || "chỉ còn tìm luồng gây lỗi"}.`);
   const setStep = (index: number, change: Partial<FlowFinalStep>) =>
     ctx.deps.mutate((r) => {
       Object.assign(r.flows!.final!.steps[index]!, change);
@@ -116,6 +118,11 @@ export async function finalTests(ctx: FlowContext): Promise<void> {
   for (const index of runOrder(checks.final, samples)) {
     const step = checks.final[index]!;
     if (passed.has(step.name)) continue;
+    if (known.has(step.name)) {
+      failures.push(`### ${step.name}\n$ ${commandText(step)}\n${failedCaseLines(steps[index]!.cases ?? [])}`);
+      broken.push(failedCaseLines(steps[index]!.cases ?? []));
+      continue;
+    }
     const full = step.kind === "e2e" && !samples.has(step);
     // The code changes after a failure and everything runs again, so hours of end-to-end tests would be thrown away.
     // The samples still run: one round of fixing should see as many problems as it can get cheaply.

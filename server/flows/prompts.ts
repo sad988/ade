@@ -5,6 +5,7 @@ import type { FormalPropertyState } from "../../shared/formal";
 import { PAYOFF } from "../payoff";
 import { capSpecMarkdown } from "./workspace/text";
 import { dependencies, isLocked, type Plans } from "./schedule";
+import { hasRedCases } from "./replies";
 import { isEndToEndFile, slowTest } from "./workspace/test-kinds";
 
 const MAX_CONTEXT = 24_000;
@@ -566,6 +567,14 @@ export function setupPrompt(input: { cwd: string; setup: string; builds: readonl
 // Who has to fix it
 // ---------------------------------------------------------------------------
 
+const CASE_BLAME_RULES = [
+  "The failures hold red cases (`ADE-CASE failed <id> <reason>`). For them:",
+  "- Name them by id in `cases` of an entry, for example `\"cases\": [\"90\", \"157\"]`; `evidence` can then stay empty. Every red case needs a place: `cases` of one flow, or `open` with its id and your proof.",
+  "- Group them by cause, not by message. Take one case of each group from its message to the line that produces it: the check in the product that refused, and the data or the user the runner sent. `reason` names both places as file:line, what was sent and what was expected.",
+  "- That a commit touched the area is no proof. When a similar case passed, say what differs between the two.",
+  "- A refusal of the product before the point a case checks (invalid data, a sum or date that does not fit, no approver, a missing record or user) is nearly always the runner's data: `\"fault\": \"test\"`, in the flow whose files hold that runner.",
+].join("\n");
+
 const ASSIGN_OPENING = {
   tests: "Every flow of a job passed its own tests, but the final tests of the whole job failed. Find out which flow caused each failure.",
   note: "The person looked at the finished job and wants changes. Decide which flow each change belongs to.",
@@ -610,6 +619,7 @@ export function assignPrompt(input: {
               ? "- `run`: names of final commands, only when the person wants something run or tested now. ADE runs them at once and shows you the output; you run nothing.\n- `open`: what the person asked to know, in one to three short sentences with the cause; also one short sentence when no flow goes against the direction. A flow whose contract already fits stays out of `flows`, and so does every flow when they only want a run or a report."
               : "- `open`: what needs no change in the code, such as only running the final tests again."]),
     ].join("\n"),
+    kind === "tests" && hasRedCases(problems) ? CASE_BLAME_RULES : "",
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_assign", {
       flows: [kind === "tests" ? { id: "L3", reason: "...", evidence: "...", root: true } : { id: "L3", reason: "..." }],
       open: [],

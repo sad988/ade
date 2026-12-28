@@ -77,6 +77,10 @@ export function stepRuns(step: FlowCheckStep, { redOnly, cases = [] }: FlowFinal
   return [{ kind: "rest", argv: caseArgv(step, open.map(({ id }) => id)), start: [...cases.filter(isSettled), ...planned(open)] }];
 }
 
+/** A red step whose cases all have a result says the same again on the same code, so running it once more tells nothing. */
+export const staysRed = ({ status, cases = [] }: FlowFinalStep): boolean =>
+  status === "failed" && cases.some((entry) => entry.status === "failed") && cases.every(hasResult);
+
 /** Why a command that ended well is red all the same; empty when it is not. */
 export function caseProblem(cases: readonly FlowCase[]): string {
   const ids = (status: FlowCase["status"]) => cases.filter((entry) => entry.status === status).map(({ id }) => id);

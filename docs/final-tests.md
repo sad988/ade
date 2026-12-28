@@ -24,11 +24,15 @@ unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
 3. **Case đỏ trước, rồi đủ một lần.** Code đã đổi thì kết quả cũ không còn giá trị, kể cả case đã đạt. ADE chạy lại các case đỏ;
    chúng xanh thì chạy đủ một lần. Vì vậy job xanh luôn có một lượt đủ trên đúng bản code cuối.
 4. **Bị ngắt thì chạy tiếp.** Nạp lại plugin hoặc có chỉ đạo mà code không đổi thì case đã đạt được giữ, chỉ chạy phần còn lại.
+   Bước đỏ mà mọi case đã có kết quả thì giữ luôn kết quả đó và ADE chia lỗi tiếp, vì chạy lại trên cùng code không cho biết gì thêm.
    Lệnh không liệt kê case từ đầu thì phải chạy lại cả lệnh, vì không biết còn thiếu gì.
 5. **Tách lỗi bộ test khỏi lỗi code.** Khi chia lỗi, agent ghi `fault: "test"` nếu code đúng contract còn test sai. Luồng giữ test đó
    chỉ được sửa file test, bộ chạy và dữ liệu test; đổi code thì bị trả về tranh luận. Sau đó test contract chạy lại và Critic soi lại,
    nên không thể làm yếu test để lấy màu xanh. Quá 3 lần (`MAX_TEST_FAULTS`) thì luồng về tranh luận. Không chắc thì coi là lỗi code.
-6. **Chờ chốt.** Case có kết quả mong đợi trái với luật đã chốt thì ghi `undecided` kèm hai phía mâu thuẫn. Nó không làm đỏ và không
+6. **Mọi case đỏ phải có chỗ.** Agent chia lỗi nêu mã case (`cases`), không phải chép dòng log. Case chưa có luồng nào nhận thì bị hỏi
+   lại một lần, vẫn thiếu thì ghi vào phần chờ bạn xem. Lỗi có case đỏ do model của vai trò Đề xuất chẩn đoán, vì phải lần từ thông báo
+   tới dòng code hoặc dữ liệu gây ra nó; các lỗi test cuối khác vẫn do Reviewer.
+7. **Chờ chốt.** Case có kết quả mong đợi trái với luật đã chốt thì ghi `undecided` kèm hai phía mâu thuẫn. Nó không làm đỏ và không
    chặn các case khác. ADE không tự nhận job còn case chờ chốt, mà liệt kê để bạn quyết định.
 
 ## Dòng kết quả của từng case

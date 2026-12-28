@@ -15,6 +15,8 @@ Settings schema: v14.
   off by a restart goes on with the open cases. When the test is wrong and the code is right, only the test is corrected: no debate, no
   bug, no lost points. Cases that need a decision of the person are listed as "chờ chốt" and ADE asks before it accepts the job.
   See [docs/final-tests.md](docs/final-tests.md).
+- **Every red case gets a place.** The agent that places failed final tests names red cases by id instead of copying log lines, and is
+  asked again when one has no place, so no cause gets lost until the next round. The model of the proposer does it when there are red cases.
 - **Finished jobs can be swiped.** To the left deletes the job after a second press, to the right archives it. Archived jobs are behind
   "Đã lưu trữ" and come back with the same swipe. The menu of a job has both too. See [docs/ui.md](docs/ui.md).
 - **Long end-to-end tests no longer run for nothing.** When a job has a sample (the full command plus arguments that select a few cases)

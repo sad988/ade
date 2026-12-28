@@ -66,6 +66,11 @@ describe("what a step runs next", () => {
 });
 
 describe("final tests by case", () => {
+  /** The proposer places red cases; its other turns stay the usual ones. */
+  function onBlame(w: ReturnType<typeof world>, answer: (prompt: string) => string | Promise<string>) {
+    const usual = w.reply.proposer!;
+    w.reply.proposer = (turn, prompt) => (turn.label === "Tìm luồng gây lỗi" ? answer(prompt) : usual(turn, prompt));
+  }
   /** A suite of `ids`; `verdict` says how a case ends each time it runs. */
   function suiteWorld(ids: string[], verdict: (id: string, times: number) => string, final = [suite]) {
     const w = world([{ id: "L1" }]);
@@ -84,12 +89,12 @@ describe("final tests by case", () => {
     const runs = () => w.events.filter((event) => event.startsWith("e2e"));
     return { w, runs };
   }
-  const blameCase = (more = {}) => (_turn: unknown, prompt: string) =>
-    block("ade_assign", { flows: [{ id: "L1", reason: "wrong", evidence: /ADE-CASE failed.*/.exec(prompt)![0], root: true, ...more }], open: [] });
+  const blameCase = (more = {}) => (prompt: string) =>
+    block("ade_assign", { flows: [{ id: "L1", reason: "wrong", cases: [...new Set([...prompt.matchAll(/^ADE-CASE failed (\w+)/gm)].map(([, id]) => id))], ...more }], open: [] });
 
   it("is red when a case is red although the command ends well, then runs that case before the whole suite", async () => {
     const { w, runs } = suiteWorld(["1", "2", "3"], (id, times) => (id === "2" && times === 1 ? `failed 2 HTTP 403` : `passed ${id}`));
-    w.reply.reviewer = blameCase();
+    onBlame(w, blameCase());
     await w.start();
     expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
     expect(w.flow("L1")).toMatchObject({ returns: 1, bugs: [{ id: "BUG-1" }] });
@@ -99,7 +104,7 @@ describe("final tests by case", () => {
 
   it("only corrects the test when the test is wrong: no debate, no bug, no return", async () => {
     const { w, runs } = suiteWorld(["1", "2"], (id, times) => (id === "2" && times === 1 ? `failed 2 premium does not fit` : `passed ${id}`));
-    w.reply.reviewer = blameCase({ fault: "test" });
+    onBlame(w, blameCase({ fault: "test" }));
     const prompts: string[] = [];
     w.reply.executor = (_turn, prompt) => {
       prompts.push(prompt);
@@ -130,7 +135,7 @@ describe("final tests by case", () => {
 
   it("debates after all when correcting the test did not help three times", async () => {
     const { w } = suiteWorld(["1"], (id, times) => (times <= 4 ? `failed ${id} still` : `passed ${id}`));
-    w.reply.reviewer = blameCase({ fault: "test" });
+    onBlame(w, blameCase({ fault: "test" }));
     await w.start();
     expect(w.count("proposer:L1")).toBe(2);
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, testFaults: 0 });
@@ -140,11 +145,11 @@ describe("final tests by case", () => {
     const ids = Array.from({ length: 30 }, (_, index) => `c${index}`);
     const { w, runs } = suiteWorld(ids, (id, times) => (times === 1 ? `failed ${id}` : `passed ${id}`));
     let seen: FlowCase[] = [];
-    w.reply.reviewer = (turn, prompt) => {
+    onBlame(w, (prompt) => {
       seen = structuredClone(w.board.final!.steps[0]!.cases!);
       expect(prompt).toContain("stopped after 10 red cases");
-      return blameCase()(turn, prompt);
-    };
+      return blameCase()(prompt);
+    });
     await w.start();
     expect(seen.filter(({ status }) => status === "failed")).toHaveLength(10);
     expect(seen.filter(({ status }) => status === "planned")).toHaveLength(20);
@@ -176,6 +181,21 @@ describe("final tests by case", () => {
     Object.assign(changed.w.flow("L1"), { phase: "drafting" });
     await changed.w.start();
     expect(changed.runs()).toEqual(["e2e"]);
+  });
+
+  it("places what was red when it is cut off after the run, without running it again on the same code", async () => {
+    const { w, runs } = suiteWorld(["1", "2"], (id) => `passed ${id}`);
+    Object.assign(w.flow("L1"), { phase: "passed" });
+    const red = { ...entry("2", "failed"), why: "HTTP 403" };
+    w.board.final = { status: "running", round: 2, open: [], steps: [{ name: "full", status: "failed", cases: [entry("1", "passed"), red] }] };
+    onBlame(w, (prompt) => {
+      expect(prompt).toContain("### full\n$ e2e\nADE-CASE failed 2 HTTP 403");
+      expect(runs()).toEqual([]);
+      return blameCase()(prompt);
+    });
+    await w.start();
+    expect(runs()).toEqual(["e2e --only 2", "e2e"]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 3 });
   });
 
   it("passes with an undecided case, but leaves the result to the person", async () => {
@@ -238,10 +258,10 @@ process.exit(ok ? 0 : 1);
       w.board.checks.final = [step("full", [process.execPath, "run.mjs"], { caseArgs: ["--only", "{cases}"] })];
       const fake = w.deps.command;
       w.deps.command = (argv, options) => (argv[1] === "run.mjs" ? runCommand(argv, { ...options, cwd: dir }) : fake(argv, options));
-      w.reply.reviewer = async (turn, prompt) => {
+      onBlame(w, async (prompt) => {
         await writeFile(path.join(dir, "fixed"), "");
-        return blameCase()(turn, prompt);
-      };
+        return blameCase()(prompt);
+      });
       await w.start();
       const [first, restored, again, all] = (await readFile(path.join(dir, "log.txt"), "utf8")).split("\n");
       expect([first, restored, all]).toEqual(["start 14", "restored", "start 14"]);

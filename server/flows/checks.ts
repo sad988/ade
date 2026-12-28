@@ -20,7 +20,7 @@ import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
 import { codeKeyOf } from "./code";
 import { assignPrompt, contractText, directionsFor, setupPrompt } from "./prompts";
-import { type Assignment, parseAssignment } from "./replies";
+import { type Assignment, hasRedCases, parseAssignment } from "./replies";
 import { promptInput } from "./debate";
 import { flowPayoffNow } from "../payoff";
 import { allDependents, isCoded, ownerOf } from "./schedule";
@@ -476,7 +476,8 @@ export async function blame(ctx: FlowContext, problems: string, options: { suspe
   return askAgent(
     ctx,
     {
-      role: "reviewer",
+      // Red cases of one run have many causes in product and runner; telling them apart takes the model that plans, not the one that checks.
+      role: hasRedCases(problems) ? "proposer" : "reviewer",
       flowId: null,
       ...(options.task ? { task: options.task } : {}),
       label: "Tìm luồng gây lỗi",
