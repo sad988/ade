@@ -100,6 +100,21 @@ describe("the Critic's check of the tests", () => {
   });
 
   describe("the weak items", () => {
+    it("drops an objection without content on the last reply, and only there", () => {
+      const checks = [{ id: "R1", red: false, gap: "", fix: "" }, { id: "R2", red: false, gap: "stays green", fix: "assert it" }];
+      const raw = block("ade_test_review", { checks });
+      expect(parseTestReview(raw, flowOf())).toMatchObject({ ok: false, problem: expect.stringContaining("R1 (invalid)") });
+      expect(parseTestReview(raw, flowOf(), true)).toEqual({ ok: true, value: { weak: [{ id: "R2", gap: "stays green", fix: "assert it" }] } });
+      expect(parseTestReview(block("ade_test_review", { checks: [{ id: "R1", red: false, gap: "half" }, checks[1]] }), flowOf(), true).ok).toBe(false);
+    });
+
+    it("asks only about the correction when the final tests returned the tests alone", () => {
+      const ask = (testFaults: number) =>
+        testReviewPrompt({ flow: { ...flowOf(), testFaults }, cwd: "/w", contract: "", directions: "", seen: { tests: [], present: [], missing: [] } });
+      expect(ask(1)).toContain("Judge the correction");
+      expect(ask(0)).not.toContain("Judge the correction");
+    });
+
     it("lists only the items with red false, with gap and fix trimmed", () => {
       expect(
         review([

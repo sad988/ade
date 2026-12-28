@@ -95,6 +95,10 @@ export function testReviewPrompt({ flow, cwd, contract, directions, seen }: Test
     }`,
     `## Test selectors\n${tests.map(({ selector, covers }) => `- ${selector} covers ${covers.join(", ")}`).join("\n")}`,
     seenText(seen, cwd),
+    // Set when the final tests returned only the tests, and cleared when the flow goes back to its debate.
+    flow.testFaults > 0
+      ? "## What changed\nThese tests passed your check before. Then the final tests showed that the tests or their data were wrong, and only those were corrected (git diff). Judge the correction: `red: false` only when it took a check away or weakened one, so that wrong code stays green now and did not before. A gap that was there before is no objection here."
+      : "",
     [
       "Read every test file of the flow, the files of the test selectors including untracked ones, and the git diff of the working directory. A file shown above in full need not be opened again. For each item, decide whether one of these tests fails when the code breaks that item.",
       "`red: true` when a test would fail. `red: false` when the wrong code stays green: name it in `gap` and say how the test must change in `fix`.",
@@ -149,13 +153,18 @@ export function wrongAbsences(weak: readonly WeakTest[], flow: FlowState, seen: 
 const answerOk = (answer: Json): boolean =>
   typeof answer.red === "boolean" && (answer.red || (text(answer.gap) !== "" && text(answer.fix) !== ""));
 
+/** An objection that names neither the wrong code nor a change: nobody could act on it. */
+const saysNothing = (answer: Json): boolean => answer.red === false && text(answer.gap) === "" && text(answer.fix) === "";
+
 /**
- * Reads the Critic's check. `weak` holds the items with `red: false`; the caller joins `gap` and `fix`
+ * Reads the Critic's check. On the `last` reply an objection without content counts as none, since the Critic was asked for it once more.
+ * `weak` holds the items with `red: false`; the caller joins `gap` and `fix`
  * into the `advice` of `FlowState.weakTests`. Entries for other ids are not read.
  */
 export function parseTestReview(
   raw: string,
   flow: FlowState,
+  last = false,
 ): { ok: true; value: { weak: WeakTest[] } } | { ok: false; problem: string } {
   const value = /<ade_test_review>/i.test(raw) ? extractTaggedOrJson(raw, TAG) : null;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -172,6 +181,7 @@ export function parseTestReview(
       unclear.push(`${item.id} (missing)`);
       continue;
     }
+    if (last && mine.every(saysNothing)) continue;
     if (!mine.every(answerOk)) {
       unclear.push(`${item.id} (invalid)`);
       continue;

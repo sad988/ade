@@ -28,7 +28,7 @@ unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
    Lệnh không liệt kê case từ đầu thì phải chạy lại cả lệnh, vì không biết còn thiếu gì.
 5. **Tách lỗi bộ test khỏi lỗi code.** Khi chia lỗi, agent ghi `fault: "test"` nếu code đúng contract còn test sai. Luồng giữ test đó
    chỉ được sửa file test, bộ chạy và dữ liệu test; đổi code thì bị trả về tranh luận. Sau đó test contract chạy lại và Critic soi lại,
-   nên không thể làm yếu test để lấy màu xanh. Quá 3 lần (`MAX_TEST_FAULTS`) thì luồng về tranh luận. Không chắc thì coi là lỗi code.
+   nên không thể làm yếu test để lấy màu xanh. Critic chỉ xét phần vừa sửa có làm mất phép kiểm nào không, không soi lại cả luồng. Quá 3 lần (`MAX_TEST_FAULTS`) thì luồng về tranh luận. Không chắc thì coi là lỗi code.
 6. **Mọi case đỏ phải có chỗ.** Agent chia lỗi nêu mã case (`cases`), không phải chép dòng log. Case chưa có luồng nào nhận thì bị hỏi
    lại một lần, vẫn thiếu thì ghi vào phần chờ bạn xem. Lỗi có case đỏ do model của vai trò Đề xuất chẩn đoán, vì phải lần từ thông báo
    tới dòng code hoặc dữ liệu gây ra nó; các lỗi test cuối khác vẫn do Reviewer.

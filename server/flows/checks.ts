@@ -342,7 +342,7 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
     // Its own agent, new each time: in the debate the code was put aside, so the Critic there remembers files that are not there yet.
     { role: "critic", flowId: id, task: "tests", anew: true, label: `${id} · Soi test`, prompt: () => testReviewPrompt(reviewInput) },
     (raw, last) => {
-      const read = parseTestReview(raw, flowOf(ctx, id));
+      const read = parseTestReview(raw, flowOf(ctx, id), last);
       const wrong = read.ok ? wrongAbsences(read.value.weak, flow, seen) : [];
       if (!read.ok || wrong.length === 0) return read;
       noteFalseClaims(ctx, id, wrong, last);
