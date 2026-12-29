@@ -54,8 +54,11 @@ export interface FlowDeps {
   checkpoints: (cwd: string) => Promise<Checkpoints | null>;
   /** A temporary worktree at `commit` (HEAD) for the early unit tests. Null when it cannot be made; the reason is logged. */
   earlyWorktree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string) => Promise<EarlyWorktree | null>;
-  /** A temporary worktree at `commit` for the old code of a bug; when it cannot be made, the reason says why. */
-  oldTree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit: string) => Promise<EarlyWorktreeResult>;
+  /**
+   * A temporary worktree at `commit` for the old code of a bug; when it cannot be made, the reason says why. With `repo`, a repository
+   * in the worktree of the job, it is a tree of that one, with packages of its own.
+   */
+  oldTree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit: string, repo?: string) => Promise<EarlyWorktreeResult>;
   /** A new proof state for the properties of a contract; the model lives in `root`. */
   formalState: (root: string, properties: readonly FormalProperty[]) => Promise<FormalState>;
   /** Proves the properties; resolves with what is still wrong. */

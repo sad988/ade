@@ -26,6 +26,9 @@ Settings schema: v14.
   never runs again: not after a fix, a restart or a direction, and not in the full suite when it passed in the sample. When the test is wrong and the code is right, only the test is corrected: no debate, no
   bug, no lost points. Cases that need a decision of the person are listed as "chờ chốt" and ADE asks before it accepts the job.
   See [docs/final-tests.md](docs/final-tests.md).
+- **Failures from before the job no longer count.** A final command that is red runs once more on the code before the job, also in a
+  submodule. Failures that are there too are listed and left out: no flow goes back for them, and with nothing else red the command
+  passes. When the old code cannot run, every failure counts as before. See [docs/final-tests.md](docs/final-tests.md).
 - **A runner that does not take the final commands is found at once.** The flow that writes the end-to-end runner gets the exact commands,
   and ADE tries them with `ADE_DRY_RUN=1` before the flow passes. A command that still breaks off before its first case in the final tests
   goes back to that flow without an agent looking for the cause.

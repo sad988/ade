@@ -365,6 +365,8 @@ export const FlowFinalStepSchema = z.object({
   redOnly: z.boolean().optional(),
   /** Estimate for the cases without a result, from the pace of this run. */
   leftMs: z.number().optional(),
+  /** Failures the code before the job has as well. They do not count: with nothing else red the command passed. */
+  old: z.array(z.string()).optional(),
 });
 export type FlowFinalStep = z.infer<typeof FlowFinalStepSchema>;
 
@@ -445,15 +447,15 @@ export function finalCases(final: FlowFinal | undefined, status: FlowCase["statu
 }
 
 /** One line for people: how far the cases of a command are; empty when it reports none. */
-export function caseProgress({ cases = [], leftMs }: Pick<FlowFinalStep, "cases" | "leftMs">): string {
-  if (cases.length === 0) return "";
+export function caseProgress({ cases = [], leftMs, old = [] }: Pick<FlowFinalStep, "cases" | "leftMs" | "old">): string {
   const count = (status: FlowCase["status"]) => cases.filter((entry) => entry.status === status).length;
   const minutes = leftMs === undefined ? 0 : Math.max(1, Math.round(leftMs / 60_000));
   const left = [minutes >= 60 && `${Math.floor(minutes / 60)} giờ`, minutes % 60 > 0 && `${minutes % 60} phút`].filter(Boolean).join(" ");
   return [
-    `${cases.length - count("planned")}/${cases.length} case`,
+    cases.length > 0 && `${cases.length - count("planned")}/${cases.length} case`,
     count("failed") > 0 && `${count("failed")} đỏ`,
     count("undecided") > 0 && `${count("undecided")} chờ chốt`,
+    old.length > 0 && `bỏ qua ${old.length} lỗi có từ trước job`,
     left && `còn khoảng ${left}`,
   ]
     .filter(Boolean)

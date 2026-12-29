@@ -49,6 +49,15 @@ unit → mọi lượt mẫu → bộ E2E đủ 1 → bộ E2E đủ 2 → … �
    chặn các case khác. ADE không tự nhận job còn case chờ chốt, mà liệt kê để bạn quyết định. Case này chỉ chạy lại
    khi bạn ra chỉ đạo hoặc trả lời.
 
+9. **Lỗi có từ trước job thì bỏ qua.** Lệnh đỏ được chạy lại trên code ngay trước commit đầu tiên của job, rồi so từng test hoặc từng dòng
+   lint bị lỗi (`server/flows/whole-job/before-job.ts`). Lỗi có ở cả hai bên không tính cho luồng nào; chỉ còn lỗi như vậy thì bước được
+   coi là đạt. Lỗi mới thì trả về luồng gây ra nó, agent chia lỗi được báo bỏ qua phần cũ. Kết quả ở code cũ được giữ, mỗi lệnh chỉ chạy
+   một lần cho cả job. Các lỗi đã bỏ qua vẫn hiện trong chi tiết job và báo cáo kết quả.
+   - Cùng một lỗi nghĩa là cùng tên test, hoặc cùng file và cùng thông báo lint. Test đã đỏ từ trước mà nay đỏ vì lý do khác vẫn là lỗi cũ.
+   - Cây code cũ có `node_modules` riêng bằng hard link và bản chép của `.nuxt`, `.svelte-kit`. Lệnh trong submodule dùng cây của submodule đó.
+   - Không so được thì mọi lỗi đều được tính, kèm lý do trong nhật ký: lệnh E2E và lệnh chọn từng case (cần cả hệ thống), lệnh chạy ở repo
+     có submodule, code cũ không chạy được, hoặc job làm thẳng trong thư mục của bạn.
+
 ## Dòng kết quả của từng case
 
 Lệnh in ra mỗi case một dòng, ở stdout hoặc stderr:
@@ -117,5 +126,5 @@ Máy chạy ADE cần có `agent-browser`, `lightpanda` và Chrome trong `PATH`.
 Chi tiết job hiện số case đã chạy, số đỏ, số chờ chốt và thời gian còn lại, tính theo tốc độ của chính lượt đó. Case đỏ và chờ chốt hiện
 kèm lý do. `ade_job_status` và báo cáo kết quả có cùng số liệu.
 
-Mã nguồn trong `server/flows/whole-job/`: `final-tests.ts` (thứ tự chạy), `triage.ts` (chia lỗi song song), `cases.ts` (kết quả từng case),
+Mã nguồn trong `server/flows/whole-job/`: `final-tests.ts` (thứ tự chạy), `before-job.ts` (tách lỗi có từ trước), `triage.ts` (chia lỗi song song), `cases.ts` (kết quả từng case),
 `server/flows/workspace/final-commands.ts` chạy thử lệnh.

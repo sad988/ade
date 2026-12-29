@@ -115,13 +115,13 @@ function FinalTests({ run, theme }: { run: AdeRun; theme: Theme }) {
         <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>Test cuối</Text>
         {final ? (
           <>
-            {final.steps.map(({ name, status, durationMs, cases, leftMs }) => (
+            {final.steps.map(({ name, status, durationMs, cases, leftMs, old }) => (
               <Text key={name} style={muted}>
                 {name}:{" "}
                 <Text style={{ color: toneColors(theme, FINAL_STEP_META[status].tone === "accent" ? "neutral" : FINAL_STEP_META[status].tone).fg }}>
                   {FINAL_STEP_META[status].label.toLowerCase()}
                 </Text>
-                {cases ? `, ${caseProgress({ cases, leftMs })}` : ""}
+                {cases || old ? `, ${caseProgress({ cases, leftMs, old })}` : ""}
                 {durationMs === undefined ? "" : `, ${formatMinutes(durationMs)}`}
               </Text>
             ))}

@@ -1,7 +1,7 @@
 /** Temporary worktrees for the early unit tests (C2, C6, C7): the commit the passed flows are on, apart from the job's worktree. */
 import { randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { lstat, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { FlowCheckStep } from "../../../shared/flows";
 import type { ExecFn } from "../../continuous-extras";
@@ -31,6 +31,11 @@ export interface EarlyWorktreeInput {
   commit?: string;
   /** Repositories the flows committed in. One nested inside the job's worktree means its commits are not in the tree. */
   commitRepos: readonly string[];
+  /**
+   * The packages become hard links instead of one link to the folder of the job, and what a framework generated is copied. Tools that
+   * refuse files outside of their project (Nuxt, Vite) need it.
+   */
+  ownPackages?: boolean;
   signal: AbortSignal;
   exec: ExecFn;
   programExists: (program: string, cwd: string) => Promise<boolean>;
@@ -38,6 +43,16 @@ export interface EarlyWorktreeInput {
 }
 
 const exists = (file: string): Promise<boolean> => lstat(file).then(() => true, () => false);
+
+/** Folders a framework generates beside its package.json and a config of the project reads; git ignores them. */
+const GENERATED = [".nuxt", ".svelte-kit"];
+
+/** Hard links take a second for 100,000 files. The caches in there are left out: a tool would write into the files of the job. */
+async function linkPackages(from: string, to: string, exec: ExecFn): Promise<void> {
+  await exec("cp", ["-al", from, to], { cwd: path.dirname(to), timeoutMs: GIT_TIMEOUT });
+  const entries = await readdir(to);
+  await Promise.all(entries.filter((name) => name.startsWith(".") && name !== ".bin" && name !== ".pnpm").map((name) => rm(path.join(to, name), { recursive: true, force: true })));
+}
 
 /** Symlinks that sit directly in `modules` or in one of its scope folders. */
 async function linkedPackages(modules: string): Promise<string[]> {
@@ -111,7 +126,12 @@ export async function makeEarlyWorktree(input: EarlyWorktreeInput): Promise<Earl
     for (const pkg of packages) {
       const from = path.join(top, pkg, "node_modules");
       const to = path.join(tree, pkg, "node_modules");
-      if ((await exists(from)) && !(await exists(to))) await symlink(from, to, "dir");
+      if ((await exists(from)) && !(await exists(to))) await (input.ownPackages ? linkPackages(from, to, exec) : symlink(from, to, "dir"));
+      for (const name of input.ownPackages ? GENERATED : []) {
+        const generated = path.join(top, pkg, name);
+        const copy = path.join(tree, pkg, name);
+        if ((await exists(generated)) && !(await exists(copy))) await cp(generated, copy, { recursive: true });
+      }
     }
     const dir = path.resolve(tree, prefix);
     for (const step of input.steps) {

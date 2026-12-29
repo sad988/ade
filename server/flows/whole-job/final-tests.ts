@@ -6,6 +6,7 @@ import { boardOf, type FlowContext } from "../context";
 import type { CommandResult } from "../workspace/command";
 import { brokenCommand, parseCaseLine, sampleSteps } from "../workspace/final-commands";
 import { excerpt } from "../workspace/judge";
+import { oldFailures } from "./before-job";
 import { type CaseRun, carryOver, caseLog, caseProblem, doneIds, hasNewCases, nextRun, startCases, takeResults, withoutCases } from "./cases";
 import { runnerAtRest, startTriage, type Triage } from "./triage";
 
@@ -136,6 +137,14 @@ function runOrder(steps: readonly FlowCheckStep[], samples: ReadonlyMap<FlowChec
   return [...indexes.filter((index) => !waits(steps[index]!)), ...indexes.filter((index) => waits(steps[index]!))];
 }
 
+/** What the agent reads about a red command. Failures that are old are named once, so that no flow goes back for them. */
+function failureText(step: FlowCheckStep, output: string, { old, fresh }: { old: readonly string[]; fresh: readonly string[] }): string {
+  const head = [`### ${step.name}`, `$ ${commandText(step)}`];
+  if (old.length === 0) return [...head, excerpt(output, 12_000)].join("\n");
+  const known = `ADE ran the command on the code before the job as well. ${old.length} failures are there too; leave them out, also where the log below shows them. New since the job:`;
+  return [...head, known, ...fresh, "", excerpt(output, 12_000)].join("\n");
+}
+
 /** Runs the final commands. The flow that caused a failure goes back at once, but its product code is only written once this ends. */
 export async function finalTests(ctx: FlowContext, addFlow: (question: string, details: string) => string): Promise<void> {
   const { checks, final: earlier, flows } = boardOf(ctx);
@@ -184,7 +193,14 @@ export async function finalTests(ctx: FlowContext, addFlow: (question: string, d
     const runner = broken && (stateOf(index).cases ?? []).length === 0 ? runnerFlows(ctx, root, step)[0] : undefined;
     const refused = runner && (await brokenCommand(step, (own, argv, options) => run(ctx, root, own, argv, options)));
     if (runner && refused) await triage.returnRunner(runner, refused);
-    else if (broken) failures.push([`### ${step.name}`, `$ ${commandText(step)}`, excerpt(select ? withoutCases(output) : output, 12_000)].join("\n"));
+    else if (broken) {
+      // An end-to-end command needs its whole system, which only stands for the code of the job.
+      const compared = select || step.kind === "e2e" ? null : await oldFailures(ctx, root, step, output);
+      const { old = [], fresh = [] } = compared ?? {};
+      if (old.length > 0) setStep(index, { old, ...(fresh.length === 0 ? { status: "passed" } : {}) });
+      if (compared && fresh.length === 0) return void ctx.deps.log("info", `${step.name}: ${old.length} lỗi đều có từ trước job, bỏ qua.`);
+      failures.push(failureText(step, select ? withoutCases(output) : output, { old, fresh }));
+    }
     if (!stopped) return;
     halted = true;
     ctx.deps.log("warn", `${step.name}: ${MAX_RED_IN_A_ROW} case đỏ liên tiếp, có thể cả hệ thống đang hỏng. Dừng test để tìm nguyên nhân.`);

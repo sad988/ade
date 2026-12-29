@@ -24,7 +24,7 @@ type EarlyRun = FlowBoard["earlyTests"][number];
 type AtRoot = { ok: boolean; output: string; dir: string } | { problem: string };
 
 /** The commit before the job's first flow commit: the parent of the octopus merge base of the commits on the board. Null when git cannot tell. */
-async function rootOf(ctx: FlowContext, cwd: string, commits: readonly string[]): Promise<string | null> {
+export async function rootOf(ctx: FlowContext, cwd: string, commits: readonly string[]): Promise<string | null> {
   if (commits.length === 0) return null;
   const git = (args: string[]) => ctx.deps.command(["git", ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS, signal: ctx.signal });
   const base = await git(["merge-base", "--octopus", ...commits]);

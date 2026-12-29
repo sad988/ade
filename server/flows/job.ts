@@ -474,14 +474,15 @@ export class FlowJob {
   }
 
   /** A temporary worktree at `commit` (HEAD) of the job's own worktree, or the reason it cannot be made. */
-  private async treeAt(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string): Promise<EarlyWorktreeResult> {
+  private async treeAt(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string, repo?: string): Promise<EarlyWorktreeResult> {
     const board = this.run().flows;
     const first = board?.flows[0];
     if (!board || !first) return { reason: "job chưa có luồng" };
     const place = await this.place(first.id);
     if (!place.own) return { reason: "code nằm trong thư mục của bạn, không phải worktree của job" };
     return makeEarlyWorktree({
-      root: place.cwd,
+      root: repo ?? place.cwd,
+      ownPackages: repo !== undefined,
       patchDir: this.patchDir,
       steps,
       commit,
@@ -543,7 +544,7 @@ export class FlowJob {
       programExists: host.programExists ?? programExists,
       checkpoints: (cwd) => this.checkpointsFor(cwd),
       earlyWorktree: (steps, signal, commit) => this.earlyWorktree(steps, signal, commit),
-      oldTree: (steps, signal, commit) => this.treeAt(steps, signal, commit),
+      oldTree: (steps, signal, commit, repo) => this.treeAt(steps, signal, commit, repo),
       formalState: (root, properties) => newFormalState(proofs, root, properties),
       prove: (flowId, signal) => prove(proofs, flowId, signal),
       prepareGates: async (signal) => host.prepareGates(await this.repositories(), signal),
@@ -743,6 +744,10 @@ export function finalGateSummary(run: AdeRun): string {
     const more = found.length > MAX_GATE_CASES ? [`- và ${found.length - MAX_GATE_CASES} case nữa`] : [];
     return found.length > 0 ? `## ${title}\n${[...found.slice(0, MAX_GATE_CASES).map((entry) => `- ${entry.id}${entry.why ? `: ${entry.why}` : ""}`), ...more].join("\n")}` : "";
   };
+  const old = final.steps.flatMap(({ name, old: lines = [] }) => [
+    ...lines.slice(0, MAX_GATE_CASES).map((line) => `- ${name}: ${line}`),
+    ...(lines.length > MAX_GATE_CASES ? [`- ${name}: và ${lines.length - MAX_GATE_CASES} lỗi nữa`] : []),
+  ]);
   const icon = { passed: "✓", failed: "✗", running: "…", pending: "–" } as const;
   return [
     "## Test cuối",
@@ -754,6 +759,7 @@ export function finalGateSummary(run: AdeRun): string {
       : "",
     integrationNote(run),
     sharedPairLine(run),
+    old.length > 0 ? `## Lỗi có từ trước job, đã bỏ qua\n${old.join("\n")}` : "",
     final.open.length > 0 ? `⚠ Lỗi không thuộc luồng nào, cần bạn quyết định:\n${final.open.map((item) => `- ${item}`).join("\n")}` : "",
     softened.length > 0 ? `## Phản biện thiếu ca\n${softened.join("\n")}` : "",
     bugs.length > 0 ? `## Bug đã sửa\n${bugs.join("\n")}` : "",
