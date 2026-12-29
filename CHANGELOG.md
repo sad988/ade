@@ -10,6 +10,12 @@ Settings schema: v14.
 
 ### Added
 
+- **Weak tests no longer go round in circles.** The coder is told to write, for every rule, a test that fails when the code breaks it. The
+  Critic sees the objections of the last review and does not raise again what is answered. Weak tests are fixed up to twice before the
+  flow goes back to its debate. The same rules being weak again counts as the same failure even when the Critic words it differently, and
+  the second send-back for them asks you.
+- **Contracts are checked against the code before they are locked.** The Proposer opens every file it names, includes earlier checks on the
+  same path, claims tests only for behaviour a unit test can turn red, and asks nothing of the coder that it may not do.
 - **The final tests know every case.** An end-to-end command that prints `ADE-CASE` lines gets its progress shown case by case. All
   samples run before the first full suite, and red cases run again before the rest. A case that passed
   never runs again: not after a fix, a restart or a direction, and not in the full suite when it passed in the sample. When the test is wrong and the code is right, only the test is corrected: no debate, no

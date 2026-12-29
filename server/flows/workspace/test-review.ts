@@ -80,6 +80,17 @@ function seenText({ present, missing, tests }: SeenFiles, cwd: string): string {
     .join("\n\n");
 }
 
+/** The objections of the last review to items that are still there. The Critic is new each time and would raise them again in other words. */
+function earlierObjections(flow: FlowState, items: readonly ReviewItem[]): string {
+  // A correction after the final tests is judged by itself, see "What changed".
+  const seen = flow.testFaults > 0 ? [] : flow.weakSeen.filter(({ id }) => items.some((item) => same(item.id, id)));
+  if (seen.length === 0) return "";
+  return `## Objections of the last review
+${seen.map(({ id, advice }) => `- ${id}: ${advice.replace(/\n/g, "\n  ")}`).join("\n")}
+
+The tests were changed because of these, and the contract may have changed too; the contract above counts. Check each one first. It is answered when a test now fails on the wrong code it names: do not raise it again in other words. Set \`red: false\` for that item only when the objection still stands, and then name the exact input and assertion that is missing, or when other wrong code breaks the item and stays green.`;
+}
+
 /** Sent once the contract tests are green: the Critic judges whether they would catch the wrong code. */
 export function testReviewPrompt({ flow, cwd, contract, directions, seen }: TestReviewInput): string {
   const items = reviewItems(flow);
@@ -99,6 +110,7 @@ export function testReviewPrompt({ flow, cwd, contract, directions, seen }: Test
     flow.testFaults > 0
       ? "## What changed\nThese tests passed your check before. Then the final tests showed that the tests or their data were wrong, and only those were corrected (git diff). Judge the correction: `red: false` only when it took a check away or weakened one, so that wrong code stays green now and did not before. A gap that was there before is no objection here."
       : "",
+    earlierObjections(flow, items),
     [
       "Read every test file of the flow, the files of the test selectors including untracked ones, and the git diff of the working directory. A file shown above in full need not be opened again. For each item, decide whether one of these tests fails when the code breaks that item.",
       "`red: true` when a test would fail. `red: false` when the wrong code stays green: name it in `gap` and say how the test must change in `fix`. When the tests already cover the item, `red` is true and both stay empty.",

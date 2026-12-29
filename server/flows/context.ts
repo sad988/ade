@@ -9,6 +9,7 @@ import {
   contractKey,
   MAX_RETURNS,
   MAX_SAME_FAILURES,
+  MAX_SAME_WEAK,
   type PersonQuestion,
 } from "../../shared/flows";
 import type { FormalProperty, FormalState } from "../../shared/formal";
@@ -16,7 +17,7 @@ import type { Checkpoints } from "./workspace/checkpoints";
 import type { EarlyWorktree, EarlyWorktreeResult } from "./workspace/early-worktree";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
-import { failureKey, noteBug } from "./workspace/judge";
+import { failedIdsKey, failureKey, noteBug } from "./workspace/judge";
 import { retryPrompt } from "./prompts";
 import { stuckQuestion } from "./questions";
 import { dependents, ownerOf, type Plans } from "./schedule";
@@ -268,6 +269,8 @@ export async function sendBack(
     counts?: boolean;
     /** What failed, to recognise the same failure; false when nothing failed. */
     failure?: readonly string[] | false;
+    /** The rules and bugs whose tests are weak. They tell the same failure in place of `failure`: the Critic words it anew each time. */
+    weakIds?: readonly string[];
     /** The bug in the code this shows, when it is one. The next contract must have a test for it. */
     bug?: string | undefined;
     /** The commit of the code that shows the bug when it is not HEAD: the commit an early run tested. */
@@ -277,11 +280,11 @@ export async function sendBack(
   },
 ): Promise<void> {
   const saved = await putAside(ctx, id);
-  const { why, counts = true, failure = [evidence], bug, commit, red } = options;
+  const { why, counts = true, failure = [evidence], weakIds, bug, commit, red } = options;
   const oldCode = bug ? await codeBeforeFix(ctx, id, saved, commit) : undefined;
   const before = flowOf(ctx, id);
   const returns = before.returns + (counts ? 1 : 0);
-  const key = failure ? failureKey(why, failure) : undefined;
+  const key = weakIds ? failedIdsKey(why, weakIds) : failure ? failureKey(why, failure) : undefined;
   const times = key !== undefined && before.failure?.key === key ? before.failure.times + 1 : 1;
   const at = ctx.deps.now();
   const change = (flow: FlowState) => {
@@ -311,7 +314,7 @@ export async function sendBack(
     else delete entry.oldCode;
     if (red) entry.redLog = red;
   };
-  const same = times >= MAX_SAME_FAILURES;
+  const same = times >= (weakIds ? MAX_SAME_WEAK : MAX_SAME_FAILURES);
   if (same || returns > MAX_RETURNS) {
     update(ctx, id, change);
     askPerson(ctx, id, stuckQuestion({ why, times: same ? times : MAX_RETURNS, same, evidence }));

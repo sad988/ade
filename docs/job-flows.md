@@ -33,7 +33,7 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
 7. **Critic soi test.** Mọi luồng có test, mọi độ khó. Critic đọc diff các file test của luồng cùng contract, rồi trả lời
    từng quy tắc và từng bug: test có đỏ nếu code làm sai điều đó không. Critic chỉ đọc, không sửa file, không chạy test.
    Chỉ chặn khi test không chứng minh được quy tắc hoặc bug; góp ý văn phong, đặt tên không chặn.
-   Test yếu lần đầu thì coder chỉ sửa test theo góp ý, tối đa 1 lần (`MAX_TEST_FIXES`), rồi chạy lại test contract và soi lại.
+   Test yếu thì coder chỉ sửa test theo góp ý, tối đa 2 lần (`MAX_TEST_FIXES`), rồi chạy lại test contract và soi lại.
    Vẫn yếu, hoặc coder sửa ra ngoài file test, thì luồng về tranh luận, lý do ghi vào lịch sử, và không tính là BUG.
    Mỗi lần soi dùng một phiên Critic mới, tách khỏi phiên tranh luận, và ADE đưa sẵn nội dung hiện tại của các file test.
    Critic nói một file hoặc test không tồn tại mà ADE vừa đọc thấy thì bị hỏi lại một lần. Vẫn nói thế thì ADE bỏ mục đó:
@@ -102,7 +102,7 @@ Code cũ là:
 Kết quả chạy trên code cũ (`oldRun`) là một trong ba:
 
 - **Đỏ:** test lỗi đúng vì hành vi sai. Hợp lệ.
-- **Xanh:** test không bắt được lỗi, nên là test yếu. Xử lý như test yếu ở trên: coder sửa test một lần, vẫn yếu thì về tranh luận.
+- **Xanh:** test không bắt được lỗi, nên là test yếu. Xử lý như test yếu ở trên: coder sửa test tối đa 2 lần, vẫn yếu thì về tranh luận.
   Không tính là BUG mới.
 - **Không kết luận được:** ghi rõ lý do và không chặn luồng. Ví dụ: code cũ không biên dịch với test mới, thiếu hàm mới, lệnh treo,
   không tạo được worktree tạm, dự án không dùng Git, có submodule. Lỗi biên dịch không được coi là bằng chứng đỏ.
@@ -242,14 +242,14 @@ Cố định cho mọi job, không có ô cài đặt:
 | 10 case đỏ liên tiếp (`MAX_RED_IN_A_ROW`) | Dừng nhẹ để lệnh tự dọn, rồi chia lỗi. Phần chưa chạy sẽ chạy ở lượt sau |
 | Case có kết quả mong đợi trái luật đã chốt | Ghi "chờ chốt", không làm đỏ. Job xanh vẫn hỏi bạn trước khi nhận |
 | Test cuối bị ngắt (nạp lại plugin, chỉ đạo) mà code không đổi | Giữ case đã đạt, chạy tiếp phần còn lại |
-| Test yếu | Lần đầu: coder chỉ sửa test theo góp ý, rồi chạy test contract và soi lại. Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG |
+| Test yếu | Coder chỉ sửa test theo góp ý, tối đa 2 lần, mỗi lần chạy lại test contract và soi lại. Critic được xem góp ý lần trước (`weakSeen`). Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG. Cùng các quy tắc còn yếu đến lần trả về thứ 2 (`MAX_SAME_WEAK`): hỏi bạn. ADE so theo mã quy tắc, không theo câu chữ của Critic |
 | Critic nói file hoặc test không tồn tại, nhưng có | Hỏi lại một lần rồi bỏ mục đó. Không trả luồng, không trừ điểm; ghi vào `falseClaims` theo model |
 | Quy lỗi thiếu bằng chứng | Hỏi agent lại một lần. Vẫn thiếu thì lỗi đó vào `open`, không trả luồng nào |
 | Nhiều luồng cùng bằng chứng | Chỉ luồng gốc do agent chỉ ra bị trả. Luồng còn lại giữ đạt, được kiểm lại ở test cuối kế tiếp |
 | Unit sớm lỗi | Quy lỗi mới theo bằng chứng; nghi phạm là luồng đạt từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp. Test cuối vẫn chạy đủ |
 | Lỗi có từ trước job | Không quy cho luồng nào; chỉ lỗi mới mới bị quy |
 | Không tạo được worktree tạm | Ví dụ submodule, thư viện phụ thuộc: ghi cảnh báo rồi bỏ qua lượt sớm. Không trả luồng nào, job không hỏng |
-| Test bug xanh trên code cũ | Test yếu: coder sửa test một lần, vẫn xanh thì về tranh luận. Không tính là BUG |
+| Test bug xanh trên code cũ | Test yếu: coder sửa test tối đa 2 lần, vẫn xanh thì về tranh luận. Không tính là BUG |
 | Không kết luận được đỏ hay xanh | Ghi lý do ở luồng, không chặn. Critic soi test vẫn quyết định |
 | Ca lỗi thiếu hoặc `reuse` sai | Hỏi Critic lại một lần rồi hạ thành góp ý (ca lỗi); `reuse` sai thì trả Proposer một lần, vẫn sai thì chặn contract |
 
@@ -306,7 +306,7 @@ từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nh�
 | `verificationMode: antt`, `maxProofAttempts` | Chứng minh contract, xem `docs/formal-verification.md` |
 
 Các con số cố định nằm trong `shared/flows.ts`: độ khó, số luồng chạy cùng lúc, gom 2 đến 3 luồng một lượt test,
-số lần sửa test yếu (`MAX_TEST_FIXES`), số luồng đạt để chạy unit sớm (`EARLY_UNIT_FLOWS`).
+số lần sửa test yếu (`MAX_TEST_FIXES`), số lần trả về vì cùng các quy tắc có test yếu (`MAX_SAME_WEAK`), số luồng đạt để chạy unit sớm (`EARLY_UNIT_FLOWS`).
 
 ## Dữ liệu và mã nguồn
 

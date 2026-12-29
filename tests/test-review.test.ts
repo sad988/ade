@@ -121,6 +121,20 @@ describe("the Critic's check of the tests", () => {
       expect(ask(0)).not.toContain("Judge the correction");
     });
 
+    it("shows the objections of the last review to items that are still there, but not for a correction after the final tests", () => {
+      const weakSeen = [
+        { id: "R1", advice: "wrong role stays green\nFix: assert 403" },
+        { id: "R9", advice: "a rule that is gone" },
+      ];
+      const ask = (more: Partial<FlowState>) =>
+        testReviewPrompt({ flow: { ...flowOf(), ...more }, cwd: "/w", contract: "", directions: "", seen: { tests: [], present: [], missing: [] } });
+      expect(ask({ weakSeen })).toContain("## Objections of the last review\n- R1: wrong role stays green\n  Fix: assert 403");
+      expect(ask({ weakSeen })).not.toContain("a rule that is gone");
+      for (const more of [{ weakSeen: [] }, { weakSeen: [weakSeen[1]!] }, { weakSeen, testFaults: 1 }]) {
+        expect(ask(more)).not.toContain("Objections of the last review");
+      }
+    });
+
     it("lists only the items with red false, with gap and fix trimmed", () => {
       expect(
         review([

@@ -382,6 +382,7 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
       (flow) => {
         delete flow.testFault;
         flow.weakTests = weak.map((entry) => ({ id: entry.id, advice: `${entry.gap}\nFix: ${entry.fix}` }));
+        flow.weakSeen = [...flow.weakTests];
         flow.weakCaught += weak.length;
         if (fix) {
           flow.testFixes += 1;
@@ -397,7 +398,7 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
       ctx,
       id,
       `The tests of ${id} stay green with wrong code:\n${weak.map((entry) => `- ${entry.id}: ${entry.gap}\n  Fix: ${entry.fix}`).join("\n")}`,
-      { why: "Test yếu", failure: weak.map((entry) => `${entry.id}: ${entry.gap}`) },
+      { why: "Test yếu", weakIds: weak.map((entry) => entry.id) },
     );
     return;
   }
@@ -406,6 +407,7 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
     id,
     (flow) => {
       flow.weakTests = [];
+      flow.weakSeen = [];
     },
     "Critic đã soi test, không có test yếu.",
   );

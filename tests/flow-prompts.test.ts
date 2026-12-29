@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { codePrompt, type CodePromptInput, draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, scoreSection } from "../server/flows/prompts";
+import { codePrompt, type CodePromptInput, draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, scoreSection, testFixPrompt } from "../server/flows/prompts";
 import { newFlow } from "../server/flows/runner";
 import { PAYOFF } from "../server/payoff";
 import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
@@ -94,5 +94,27 @@ describe("where the score section goes", () => {
     expect(redraftPrompt(base)).not.toContain(HEADING);
     expect(reviewPrompt({ ...base, formal: false, fresh: false })).not.toContain(HEADING);
     expect(codePrompt({ ...codeInput(), moreFiles: ["src/extra.ts"] })).not.toContain(HEADING);
+  });
+});
+
+describe("what keeps a flow from going round in circles", () => {
+  it("tells the coder to make every rule turn a test red, and the Proposer and the Critic to check the contract against the code", () => {
+    const base = promptInput();
+    expect(codePrompt(codeInput())).toContain("needs a test that fails when the code breaks that rule");
+    for (const prompt of [draftPrompt({ ...base, formal: false }), reviewPrompt({ ...base, formal: false, fresh: true })]) {
+      expect(prompt).toContain("names only what a unit test can turn red");
+      expect(prompt).toContain("open every file you name");
+      expect(prompt).toContain("Ask nothing of the coder that it may not do");
+    }
+  });
+
+  it("says that the last fix was not enough from the second fix on, and never for tests the final tests returned", () => {
+    const fix = (testFixes: number, testFault = false) => {
+      const base = promptInput();
+      return testFixPrompt({ ...base, flow: { ...base.flow, testFixes }, weakTests: [{ id: "R1", advice: "a" }], testFault });
+    };
+    expect(fix(1)).not.toContain("Do not repeat it");
+    expect(fix(2)).toContain("This is fix 2");
+    expect(fix(2, true)).not.toContain("Do not repeat it");
   });
 });

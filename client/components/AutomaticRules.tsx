@@ -1,6 +1,6 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { DEBATE_ROUNDS, FLOW_DIFFICULTY_LABELS, type FlowDifficulty, MAX_PARALLEL, MAX_RETURNS, MAX_SAME_FAILURES } from "../../shared/flows";
+import { DEBATE_ROUNDS, FLOW_DIFFICULTY_LABELS, type FlowDifficulty, MAX_PARALLEL, MAX_RETURNS, MAX_SAME_FAILURES, MAX_SAME_WEAK, MAX_TEST_FIXES } from "../../shared/flows";
 
 const DIFFICULTIES: readonly FlowDifficulty[] = ["normal", "hard", "very_hard"];
 const rounds = DIFFICULTIES.map((difficulty) => `${FLOW_DIFFICULTY_LABELS[difficulty].toLowerCase()} ${DEBATE_ROUNDS[difficulty]}`).join(", ");
@@ -9,6 +9,7 @@ const rounds = DIFFICULTIES.map((difficulty) => `${FLOW_DIFFICULTY_LABELS[diffic
 const AUTOMATIC_RULES: readonly { label: string; value: string }[] = [
   { label: "Vòng tranh luận", value: `theo độ khó của luồng: ${rounds}` },
   { label: "Số lần sửa lại khi test lỗi", value: `tự làm tiếp khi lỗi thay đổi; hỏi bạn khi cùng một lỗi lặp lại ${MAX_SAME_FAILURES} lần hoặc sau ${MAX_RETURNS} lần sửa` },
+  { label: "Test yếu", value: `coder chỉ sửa test, tối đa ${MAX_TEST_FIXES} lần, rồi mới tranh luận lại; hỏi bạn khi cùng các quy tắc còn yếu đến lần trả về thứ ${MAX_SAME_WEAK}` },
   { label: "Test trong luồng", value: "bắt buộc chỉ test contract: AnTT và unit test nhanh; ADE từ chối lệnh IT, E2E" },
   { label: "Bug vừa sửa", value: "tự thành testcase trong unit test của dự án và được giữ lại, bạn không phải nhập" },
   { label: "Số agent làm cùng lúc", value: `agent phân tích quyết định theo khối lượng, từ 1 đến ${MAX_PARALLEL}` },

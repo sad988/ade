@@ -52,6 +52,13 @@ export const failureKey = (kind: string, lines: readonly string[]): string =>
     .digest("hex")
     .slice(0, 16);
 
+/** Like failureKey for failures that have ids: the same ids are the same failure, however it is worded, and R1 is not R2. */
+export const failedIdsKey = (kind: string, ids: readonly string[]): string =>
+  createHash("sha256")
+    .update(JSON.stringify([kind, "ids", [...new Set(ids.map((id) => id.toUpperCase()))].sort()]))
+    .digest("hex")
+    .slice(0, 16);
+
 /** Errors that were not there before the job. */
 export function newErrors(output: string, baseline: readonly string[]): string[] {
   const known = new Set(baseline);

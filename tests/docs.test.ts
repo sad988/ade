@@ -9,6 +9,7 @@ import {
   FlowStateSchema,
   MAX_RETURNS,
   MAX_SAME_FAILURES,
+  MAX_SAME_WEAK,
   MAX_TEST_FIXES,
   MIN_MODEL_FLOWS,
 } from "../shared/flows";
@@ -48,13 +49,14 @@ const paragraphWith = (text: string, marker: string): string => {
 };
 
 describe("docs/job-flows.md", () => {
-  it("shows the Critic's test review before a flow passes, for every difficulty, with one fix at most", async () => {
+  it("shows the Critic's test review before a flow passes, for every difficulty, with the limit of fixes", async () => {
     const doc = await readDoc("docs/job-flows.md");
     const steps = flat(section(doc, "Các bước"));
     expect(flat(doc.split("```")[1])).toContain("critic soi test");
     expect(steps).toContain("critic soi test");
     expect(steps).toContain("mọi độ khó");
     expect(steps).toContain(`tối đa ${MAX_TEST_FIXES} lần`);
+    expect(flat(doc)).toContain(`trả về thứ ${MAX_SAME_WEAK} (\`max_same_weak\`)`);
     expect(steps).toMatch(/khoá file.*critic soi đạt.*được commit/);
   });
 

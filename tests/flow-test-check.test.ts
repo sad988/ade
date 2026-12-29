@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { FlowPhase, FlowState } from "../shared/flows";
+import { type FlowPhase, type FlowState, MAX_SAME_WEAK, MAX_TEST_FIXES } from "../shared/flows";
 import { checkTests, cutBatch, testBatch } from "../server/flows/checks";
 import { lockContract, plansOf, sendBack, update } from "../server/flows/context";
 import { createContext } from "../server/flows/runner";
@@ -434,9 +434,9 @@ describe("the Critic checks the tests before a flow passes", () => {
       expect(code.committed).toEqual([["src/L1.ts"]]);
     });
 
-    it("sends the flow back to the debate when its tests are still weak after one fix, without a bug", async () => {
+    it("sends the flow back to the debate when its tests are still weak after two fixes, without a bug", async () => {
       const w = world([{ id: "L1" }]);
-      const answers = ["weak", "weak", "ok"];
+      const answers = ["weak", "weak", "weak", "ok"];
       let fixes = 0;
       w.reply.executor = (turn) => {
         if (turn.label.endsWith("· Sửa test")) fixes += 1;
@@ -447,10 +447,59 @@ describe("the Critic checks the tests before a flow passes", () => {
         return testReviewReply(prompt, next === "weak" ? ["R1"] : []);
       };
       await w.start();
-      expect(fixes).toBe(1);
+      expect(fixes).toBe(MAX_TEST_FIXES);
       expect(w.flow("L1").sendBacks).toEqual([{ at: expect.any(String), why: "Test yếu", counts: true }]);
       expect(w.flow("L1").bugs).toEqual([]);
-      expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, weakCaught: 2 });
+      expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, weakCaught: 3, weakSeen: [] });
+    });
+
+    /** The Critic objects to the rules of each entry in turn, worded differently every time; then it has no objection. */
+    function objecting(w: ReturnType<typeof world>, rounds: string[][]) {
+      const prompts: string[] = [];
+      let n = 0;
+      w.reply["test-review"] = (_turn, prompt) => {
+        prompts.push(prompt);
+        const wrong = rounds[n++] ?? [];
+        return testReviewReply(prompt, wrong).replace(/"gap": ?"/g, `$&wording ${"x".repeat(n)}: `);
+      };
+      return prompts;
+    }
+
+    it("asks the person when the same rule sends the flow back a second time, however the Critic words it", async () => {
+      const w = world([{ id: "L1" }]);
+      const reviews = MAX_SAME_WEAK * (MAX_TEST_FIXES + 1);
+      const prompts = objecting(w, Array.from({ length: reviews }, () => ["R1"]));
+      w.deps.ask = (id, question) => {
+        w.asked.push(id);
+        expect(question.text).toBe(`Cùng một lỗi lặp lại ${MAX_SAME_WEAK} lần (Test yếu). Làm tiếp thế nào?`);
+        expect(prompts).toHaveLength(reviews);
+        w.answers.set(id, "test the exact text");
+      };
+      await w.start();
+      expect(w.asked).toEqual(["L1"]);
+      expect(w.flow("L1")).toMatchObject({ phase: "passed", weakSeen: [] });
+    });
+
+    it("goes on by itself when other rules are weak the second time", async () => {
+      const w = world([{ id: "L1" }]);
+      const ctx = contextOf(w);
+      for (const weakIds of [["R1", "R2"], ["R2"], ["R1"]]) await sendBack(ctx, "L1", "weak", { why: "Test yếu", weakIds });
+      expect(w.asked).toEqual([]);
+      await sendBack(ctx, "L1", "weak in other words", { why: "Test yếu", weakIds: ["r1"] });
+      expect(w.asked).toEqual(["L1"]);
+    });
+
+    it("tells the next Critic what the last review objected to, also after the debate, and forgets it after a clean review", async () => {
+      const w = world([{ id: "L1" }]);
+      const prompts = objecting(w, [["R1"], ["R1"], ["R1"]]);
+      await w.start();
+      expect(prompts).toHaveLength(4);
+      expect(prompts[0]).not.toContain("Objections of the last review");
+      for (const [index, prompt] of prompts.slice(1).entries()) {
+        expect(prompt).toContain("## Objections of the last review");
+        expect(prompt).toContain(`wording ${"x".repeat(index + 1)}: `);
+      }
+      expect(w.flow("L1").weakSeen).toEqual([]);
     });
   });
 
@@ -491,9 +540,9 @@ describe("the Critic checks the tests before a flow passes", () => {
     });
   });
 
-  // Property: over every answer of the Critic and every coder turn, a flow gets at most one test fix between two send-backs, and it is
+  // Property: over every answer of the Critic and every coder turn, a flow gets at most MAX_TEST_FIXES test fixes between two send-backs, and it is
   // committed only after a clean answer.
-  it("allows one test fix between two send-backs, and commits only after a clean answer", async () => {
+  it("allows MAX_TEST_FIXES test fixes between two send-backs, and commits only after a clean answer", async () => {
     for (const critic of sequencesUpTo(["ok", "weak"], 3)) {
       for (const coder of sequencesUpTo(["tests", "code"], 2)) {
         const w = world([{ id: "L1" }]);
@@ -528,7 +577,7 @@ describe("the Critic checks the tests before a flow passes", () => {
           return "done";
         };
         await w.start();
-        expect({ critic, coder, fixes: fixesPerSendBack.every((count) => count <= 1) }).toEqual({ critic, coder, fixes: true });
+        expect({ critic, coder, fixes: fixesPerSendBack.every((count) => count <= MAX_TEST_FIXES) }).toEqual({ critic, coder, fixes: true });
         expect({ critic, coder, committed }).toEqual({ critic, coder, committed: ["ok"] });
         expect({ critic, coder, phase: w.flow("L1").phase }).toEqual({ critic, coder, phase: "passed" });
       }

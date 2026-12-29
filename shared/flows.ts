@@ -19,8 +19,10 @@ export const DEBATE_ROUNDS: Record<FlowDifficulty, number> = { normal: 2, hard: 
 export const MAX_RETURNS = 8;
 /** The same failure so many times in a row is no progress: a person is asked. */
 export const MAX_SAME_FAILURES = 3;
+/** Weak tests of the same rules come back this often before a person is asked: each time the tests were fixed MAX_TEST_FIXES times already. */
+export const MAX_SAME_WEAK = 2;
 /** A contract test the Critic finds weak is fixed this many times before the flow goes back to its debate. */
-export const MAX_TEST_FIXES = 1;
+export const MAX_TEST_FIXES = 2;
 /** Times per debate a flow only corrects its end-to-end tests because they, not the code, made the final tests red. */
 export const MAX_TEST_FAULTS = 3;
 /** Red cases one after the other that stop a run: more likely the system is broken than each of them, and the rest would say nothing. */
@@ -281,6 +283,8 @@ export const FlowStateSchema = z.object({
   testFixes: z.number().int().nonnegative().default(0),
   /** Weak tests the Critic found, with its advice; cleared by a send-back or an answer. */
   weakTests: z.array(z.object({ id: z.string(), advice: z.string() })).default([]),
+  /** What the last review of the tests objected to, kept through fixes and debates until a review finds nothing: the next Critic is told. */
+  weakSeen: z.array(z.object({ id: z.string(), advice: z.string() })).default([]),
   /** `weakTests` comes from the final tests: the tests themselves are wrong, not too weak. */
   testFault: z.boolean().optional(),
   /** Such corrections since the last debate; at most MAX_TEST_FAULTS. */

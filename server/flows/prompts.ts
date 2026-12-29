@@ -356,6 +356,9 @@ const contractRules = (formal: boolean): string[] => [
   "`files`: everything that must change, tests included, relative to the targetCwd of the flow. A file you forget cannot be changed. Do not list files of other flows without need: flows that share a file wait for each other.",
   "Plan the smallest change that answers the question: no option, layer, fallback or compatibility code nobody asked for. Search the code first and name in `reuse` what is there already for this (functions, components, test helpers); empty only when there is nothing.",
   "`tests`: unit tests of this contract only, fast. Mandatory: no integration or end-to-end test and nothing that needs a database, browser, container or network; ADE refuses those. `selector` is what the project's test command takes. Every rule and property has a test, but keep them few: one test per behaviour, more cases of the same behaviour in one parametrised test, and one test may cover several rules, properties and bugs. Extend the test file this code has already; a new file only when there is none. When only a database could show a rule in full, test what the code decides or builds for it.",
+  "`covers` names only what a unit test can turn red: behaviour of the code. A condition of acceptance (tests are green, nothing was deleted), a document or an AnTT model is no rule with a test; leave it to the final tests or the proof. A `BUG-…` in `covers` is one of \"Bugs of this flow\" or the one in `cause`.",
+  "Before you answer, open every file you name and follow the real path of the code to the place you change. Each file, component, function and field the contract relies on is there in the code of this flow, or the contract says that it is new. A check or call that runs earlier and can fail with the same error belongs to the contract too. An existing test that pins what you change belongs in `files`.",
+  "Ask nothing of the coder that it may not do: it runs no test, build or measurement, and no git command that changes state (commit, checkout). ADE does that itself.",
   "Every bug gets a regression test, so that no later change brings it back unnoticed: a test that fails while the bug is there and passes once it is fixed, with the id of the bug in `covers`. The ids are under \"Bugs of this flow\"; when nothing is listed there and this flow fixes something, give `cause` and call it `BUG-1`. A test that covers a rule may cover a bug too when it really checks that case. Keep the tests of bugs that are fixed already.",
   "`untestedBugs`: `[{ id, reason }]`, only for a bug no unit test can show or that was none (the test or the machine was wrong, or the person has a new wish). Say which other test shows it, if any.",
   ...(formal
@@ -420,7 +423,7 @@ export function reviewPrompt(input: FlowPromptInput & { formal: boolean; fresh: 
     declinedSection(flow),
     fresh && section("Rules the contract must follow", list(contractRules(formal))),
     [
-      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a test that cannot show the rule, a bug without a test that would have caught it or with an untrue reason in `untestedBugs`, a property that says nothing. Also `blocking`: surplus work, which means writing again what the code has already (name the place), work no requirement asks for, or several tests that show the same thing. Give the exact correction.",
+      "Report as `blocking` only what would make the result wrong: a wrong or missing rule, a clash with a direction of the person, with the document or with a locked contract, a file that must change but is not listed, a name the code does not have and the contract does not call new, a test that cannot show the rule, a bug without a test that would have caught it or with an untrue reason in `untestedBugs`, a property that says nothing. Also `blocking`: surplus work, which means writing again what the code has already (name the place), work no requirement asks for, or several tests that show the same thing. Give the exact correction.",
       CONCERN_RULE,
       "Everything else is `minor`: it goes to the coder and does not hold the flow up. Look only at this flow.",
       "`reopen`: only when a LOCKED contract of another flow contradicts this one and the other one is wrong.",
@@ -483,6 +486,7 @@ const codeRules = (integrationTests: boolean): string[] => [
   "Do what the contract says, no more. Write its tests with exactly the given selectors.",
   "Use what `reuse` names, and search before you write any other helper or fixture. When your change makes code unused, delete it if its file is yours. Leave behind no unused code, no commented-out code, no debug output and no comment that only repeats the code.",
   "Scratch files, reports and test results go into `.artifacts/`, never beside the code. ADE does not commit new files there.",
+  "Every rule in `covers` needs a test that fails when the code breaks that rule. For each rule think of the simplest wrong code (a condition left out, a boundary off by one, the wrong role or value, an error swallowed), use an input for which it gives another result, and assert that exact result, not only that something came back. Once the tests are green the Critic checks every rule and bug this way, and weak tests come back to you.",
   "A test that covers a `BUG-…` must fail without the fix: set up the exact case that went wrong. It belongs to the normal unit tests of the project and is named after the behaviour, not after the id. Never delete, skip or weaken an existing test to get a green run; change one only when the contract changes what it checks.",
   "Do NOT compile, type check or run any test, and do not start servers or containers. ADE tests 2 or 3 flows together as soon as they are coded. Read your code again carefully instead.",
   `Write integration or end-to-end tests when the acceptance criteria ask for them, but do not run them: ${integrationTests ? "they run once at the end" : "end-to-end tests run once at the end, integration tests not at all in this job"}.`,
@@ -559,6 +563,9 @@ export function testFixPrompt(input: TestFixPromptInput): string {
       : `You fix the tests of flow ${flow.id}. Its contract tests stay green with wrong code, so the Critic found them too weak. The code is done: change tests only.`,
     flowContext(input),
     section("Contract", contractText(flow)),
+    !testFault &&
+      flow.testFixes > 1 &&
+      `This is fix ${flow.testFixes}: after the last one these items were still weak. Do not repeat it. Take the wrong code each item names, work out by hand what your test gives on it, and change the input or the assertion until that differs from the right result.`,
     section(testFault ? "Wrong tests" : "Weak items", list(weakTests.map(({ id, advice }) => `${id}: ${advice}`))),
     section("Test selectors", list(flow.contract?.tests.map(({ selector, covers }) => `${selector} covers ${covers.join(", ")}`) ?? [])),
     section("Rules", list([...(testFault ? wrongTestRules : weakTestRules), ...testFixRules])),
