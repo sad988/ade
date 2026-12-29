@@ -3,7 +3,7 @@ import type { FlowBoard, FlowCheckStep } from "../../../shared/flows";
 import { blame, commandText, returnBlamed, run } from "../checks";
 import { boardOf, type FlowContext } from "../context";
 import type { Assignment } from "../replies";
-import { newlyPassed } from "../workspace/early-plan";
+import { newlyPassed } from "./early-plan";
 import { baselineOf, errorLines, excerpt, newErrors } from "../workspace/judge";
 
 const GIT_TIMEOUT_MS = 60_000;

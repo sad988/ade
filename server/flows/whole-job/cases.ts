@@ -1,22 +1,13 @@
 /** The results of single cases a final test command prints, so that a round of fixing repeats only what is still open. */
 import type { FlowCase, FlowCheckStep, FlowFinal, FlowFinalStep } from "../../../shared/flows";
-import { ANSI } from "../workspace/judge";
+import { caseArgv, parseCaseLine } from "../workspace/final-commands";
 
-const CASE_LINE = /(?:^|\s)ADE-CASE\s+(planned|passed|failed|undecided)\s+(\S{1,120})(?:\s+(.*))?$/;
-const MAX_WHY = 300;
 /** Cases kept per command. What comes later only counts through the result of the command. */
 const MAX_CASES = 3000;
 /** Named in the failures for the agent that places them. */
 export const MAX_NAMED = 40;
 /** Results of this run before their pace says anything. */
 const MIN_PACE_CASES = 3;
-
-export function parseCaseLine(line: string): FlowCase | null {
-  const match = CASE_LINE.exec(line.replace(ANSI, "").trimEnd());
-  if (!match) return null;
-  const why = match[3]?.trim().slice(0, MAX_WHY);
-  return { id: match[2]!, status: match[1] as FlowCase["status"], ...(why ? { why } : {}) };
-}
 
 const hasResult = ({ status }: FlowCase): boolean => status !== "planned";
 const isSettled = ({ status }: FlowCase): boolean => status === "passed" || status === "undecided";
@@ -42,11 +33,6 @@ export function caseLog(start: readonly FlowCase[] = []) {
     },
   };
 }
-
-const caseArgv = ({ argv, caseArgs = [], caseJoin = "," }: FlowCheckStep, ids: readonly string[]): string[] => [
-  ...argv,
-  ...caseArgs.map((arg) => arg.replaceAll("{cases}", () => ids.join(caseJoin))),
-];
 
 const isListed = ({ listed, cases = [] }: FlowFinalStep): boolean => listed === true || cases.some((entry) => !hasResult(entry));
 

@@ -17,6 +17,7 @@ import {
 import { judgeOldCode, type OldCheck, redLogOf } from "./old-code";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
+import { entryOf, runnerEvidence, runnerProblem } from "./workspace/final-commands";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
 import { codeKeyOf } from "./code";
 import { assignPrompt, contractText, directionsFor, setupPrompt } from "./prompts";
@@ -323,12 +324,34 @@ function noteFalseClaims(ctx: FlowContext, id: string, wrong: readonly WeakTest[
   );
 }
 
+/** The flows whose files hold the script an end-to-end command starts. */
+export function runnerFlows(ctx: FlowContext, root: string, step: FlowCheckStep): string[] {
+  const entry = step.kind === "e2e" ? entryOf(step.argv) : null;
+  if (!entry) return [];
+  const plans = plansOf(ctx);
+  return boardOf(ctx).flows.filter((flow) => ownsFile(ownerOf(flow, plans), root, path.resolve(root, step.cwd, entry))).map(({ id }) => id);
+}
+
+/** Why the runner this flow holds does not take a final command; null when it does, or when the flow holds none. */
+async function finalCommandProblem(ctx: FlowContext, id: string): Promise<string | null> {
+  const board = boardOf(ctx);
+  const root = await ctx.deps.directory(board.flows[0]!.id);
+  const own = board.checks.final.filter((step) => runnerFlows(ctx, root, step).includes(id));
+  if (own.length === 0) return null;
+  const complete = [...allDependents([id], board, plansOf(ctx))].every((other) => other === id || isCoded(flowOf(ctx, other)));
+  return runnerProblem({ own, all: board.checks.final, complete, runStep: (step, argv, options) => run(ctx, root, step, argv, options) });
+}
+
 /** The Critic reads the tests of a flow whose contract tests are green: weak tests send it back, sound ones pass it. */
 export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
   const since = sendBackCounts(ctx);
   if (await leaveCheck(ctx, id, since)) return;
-  const { run, flow, cwd } = await promptInput(ctx, id);
+  const { run: job, flow, cwd } = await promptInput(ctx, id);
   const group = boardOf(ctx).checks.groups.find((candidate) => candidate.flows.includes(id));
+  // The final commands are fixed, and what does not take them would only show once every flow has passed.
+  const problem = await finalCommandProblem(ctx, id);
+  if (await leaveCheck(ctx, id, since)) return;
+  if (problem) return sendBack(ctx, id, runnerEvidence(problem), { why: "Bộ chạy không nhận lệnh test cuối", bug: `The runner does not take a final command:\n${problem}` });
   // Before the Critic reads anything: a test that stays green on the code before its fix is weak whatever the Critic says.
   const greens = await judgeOldCode(ctx, id, group, oldCheck(ctx));
   if (await leaveCheck(ctx, id, since)) return;
@@ -337,7 +360,7 @@ export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
     selectors: flow.contract?.tests.map(({ selector }) => selector) ?? [],
     testDir: group?.test.cwd ?? "",
   });
-  const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(run, id), seen };
+  const reviewInput = { flow, cwd, contract: contractText(flow), directions: directionsFor(job, id), seen };
   const review = await askAgent(
     ctx,
     // Its own agent, new each time: in the debate the code was put aside, so the Critic there remembers files that are not there yet.

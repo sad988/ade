@@ -85,6 +85,21 @@ thêm các quy tắc sau trong prompt (`caseRunnerRules` trong `server/flows/pro
 - Giữ phiên đăng nhập tới khi hết hạn, dùng lại trình duyệt, chờ theo điều kiện chứ không chờ cố định.
 - Case đổi cấu hình dùng chung thì chạy lần lượt.
 
+## Chạy thử lệnh test cuối
+
+Lệnh test cuối được viết lúc chia luồng, còn bộ chạy do một luồng khác viết sau. Hai bên lệch nhau (`--goc-ma` và `--goc`, hoặc `--goc .`
+trong khi bộ chạy đòi đường dẫn tuyệt đối) thì trước đây chỉ lộ ra ở test cuối, hỏng sau vài chục mili giây và mất cả một vòng.
+Ba lớp chặn (`server/flows/workspace/final-commands.ts`):
+
+1. Luồng giữ bộ chạy nhận nguyên văn các lệnh test cuối trong prompt. Lệnh là cố định, contract hay test từ chối lệnh là sai.
+2. Khi test contract của luồng đó đạt, trước lúc Critic soi test, ADE chạy từng lệnh với `ADE_DRY_RUN=1`: cả lệnh, lệnh kèm `retryArgs`, và
+   lệnh chọn một case. Bộ chạy đọc tham số, in các dòng `planned` rồi thoát 0, không dựng stack và không đổi gì. Lệnh nào bị từ chối thì
+   luồng quay về ngay kèm đúng thông báo lỗi. Lệnh mẫu chỉ thử khi các luồng dựa vào bộ chạy đã code xong, vì case của mẫu có thể do chúng viết.
+3. Ở test cuối, lệnh hỏng trước case đầu tiên thì ADE chạy thử lại. Chạy thử cũng hỏng thì lỗi thuộc luồng giữ bộ chạy, không cần agent chia lỗi.
+
+Script mà lệnh gọi phải tự có chữ `ADE_DRY_RUN`. Không có thì ADE không chạy thử, vì lệnh sẽ chạy thật, và trả luồng về để thêm. Công cụ có
+sẵn của dự án (Playwright, Cypress, script trong `package.json`) không phải làm việc này.
+
 ## Trình duyệt cho E2E
 
 Dự án đã có bộ E2E (Playwright, Cypress, bộ chạy riêng) thì giữ nguyên công cụ và lệnh. Job cần E2E trên trình duyệt mà dự án chưa có thì
@@ -102,4 +117,5 @@ Máy chạy ADE cần có `agent-browser`, `lightpanda` và Chrome trong `PATH`.
 Chi tiết job hiện số case đã chạy, số đỏ, số chờ chốt và thời gian còn lại, tính theo tốc độ của chính lượt đó. Case đỏ và chờ chốt hiện
 kèm lý do. `ade_job_status` và báo cáo kết quả có cùng số liệu.
 
-Mã nguồn trong `server/flows/whole-job/`: `final-tests.ts` (thứ tự chạy), `triage.ts` (chia lỗi song song), `cases.ts` (kết quả từng case).
+Mã nguồn trong `server/flows/whole-job/`: `final-tests.ts` (thứ tự chạy), `triage.ts` (chia lỗi song song), `cases.ts` (kết quả từng case),
+`server/flows/workspace/final-commands.ts` chạy thử lệnh.

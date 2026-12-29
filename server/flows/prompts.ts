@@ -98,6 +98,7 @@ const planRules = (integrationTests: boolean): string[] => [
   `\`checks.final\`: the project's full ${integrationTests ? "unit, integration and end-to-end" : "unit and end-to-end"} test commands, each with its \`kind\` (unit, integration, e2e or other). ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in \`summary\`.`,
   "End-to-end tests that take longer than about 30 minutes: put a sample of a few cases, one per kind of case, before them in `checks.final`. The sample has the same `argv` as the full command plus the arguments that select its cases; ADE recognises it by that and runs it first. When the runner can repeat only what failed, give the full command `retryArgs`, the arguments for that: after a red round ADE runs with them first, and runs the full command once when that is green. Split a full command that needs more than 4 hours.",
   "When the end-to-end tests are a list of cases (a test sheet, one row per case), ADE follows every case. One base flow writes or extends the runner; it lives in a directory `e2e` or `e2e-<name>` with everything only the tests need. The full command gets `caseArgs`, the arguments that select cases, with `{cases}` for the ids (`caseJoin` joins them, a comma when absent). The runner prints one `ADE-CASE` line per case. ADE then shows the progress, has red cases corrected while the rest runs, then repeats first what was red, then runs only the cases without a pass. Leave out `caseArgs` when the command cannot do that.",
+  "A runner that a flow of this job writes gets the shortest command: the script and what selects cases. It finds the root of the code from its own place, so pass no directory. The description of its flow quotes the command, because the flow has to take it exactly so.",
   "Browser tests: an end-to-end suite the project has already (Playwright, Cypress, a runner of its own) keeps its tool and its command. When this job needs browser tests and the project has no such suite, one base flow writes a runner in a directory `e2e` or `e2e-<name>` that drives the browser with `agent-browser --engine lightpanda`, and `checks.final` starts that runner with the kind `e2e`. Do not add Playwright or Cypress to a project without them.",
   "The sample of such a list covers every way a case is set up and judged: per criterion or group one case that must be allowed and one that must be refused, plus every case with a set-up of its own. Most red cases of a first run come from wrong test data, and the sample is where that is cheap to find.",
   integrationTests
@@ -122,6 +123,14 @@ const caseRunnerRules: string[] = [
   "Save time where it does not change the result: keep the login session of a user until it expires, reuse the browser, wait for a condition and never for a fixed time. Run cases one after another when they change shared settings.",
 ];
 
+/** What a runner this job writes owes the commands that were agreed before it existed. */
+const finalCommandRules: string[] = [
+  "The commands above are fixed. A script of this job that one of them starts takes it exactly as written, from the directory shown: every option has the name used there, and a relative path counts from that directory. A contract or a test that refuses one of them is wrong.",
+  "With `ADE_DRY_RUN=1` in the environment that script reads and checks its arguments as always, lists the selected cases as planned without running one, and ends with 0. It starts and changes nothing then: no container, database, browser, network or file. An argument it does not take still ends it with an error. The script the command names reads the variable itself.",
+  "ADE makes this dry run of every command before the flow passes, also with single cases selected, and sends the flow back when one is refused. One unit test of the runner starts each command above this way, with the same arguments.",
+  "A test tool the project has already (Playwright, Cypress, a package script) needs none of this.",
+];
+
 /** How new browser tests drive the browser. Lightpanda is fast but has no CSS layout, so Chrome judges what depends on it. */
 const browserTestRules: string[] = [
   "A suite that is there already keeps its tool; the points below are only for a runner this job writes new, and for cases without a browser they do not apply.",
@@ -139,6 +148,10 @@ function endToEndSection({ board, flow, plans }: Pick<FlowPromptInput, "board" |
   const files = [...(flow.contract?.files ?? []), ...(plans.get(flow.id)?.files ?? [])];
   if (commands.length === 0 || !files.some((file) => slowTest([file]) === "e2e" || isEndToEndFile(file))) return "";
   return join(
+    section(
+      "Commands of the final tests",
+      `${list(commands.map(({ argv, cwd, caseArgs, retryArgs }) => `in \`${cwd || "."}\`: ${JSON.stringify(argv)}${caseArgs ? `, single cases with ${JSON.stringify(caseArgs)}` : ""}${retryArgs ? `, only what was red with ${JSON.stringify(retryArgs)}` : ""}`))}\n\n${list(finalCommandRules)}`,
+    ),
     commands.some(({ caseArgs }) => caseArgs) && section("The runner of the end-to-end cases", list(caseRunnerRules)),
     section("Tests in the browser", list(browserTestRules)),
   );

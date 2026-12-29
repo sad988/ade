@@ -1,6 +1,6 @@
 /** When the unit tests of the whole job run before the final tests (C1, C3). Pure: it reads the board and writes nothing. */
 import { EARLY_UNIT_FLOWS, type FlowBoard, type FlowCheckStep, type FlowState } from "../../../shared/flows";
-import { slowTest } from "./test-kinds";
+import { slowTest } from "../workspace/test-kinds";
 
 /** Passed, and nobody recalls it. The same meaning everywhere a flow counts as passed. */
 const isPassed = (flow: FlowState): boolean => flow.phase === "passed" && !flow.recall;

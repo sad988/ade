@@ -4,6 +4,7 @@ import { blame, commandText, returnBlamed } from "../checks";
 import { boardOf, type FlowContext, flowOf, plansOf, update } from "../context";
 import type { Assignment } from "../replies";
 import { flowsToCode } from "../schedule";
+import { runnerEvidence } from "../workspace/final-commands";
 import { isEndToEndFile } from "../workspace/test-kinds";
 import { failedCaseLines, MAX_NAMED } from "./cases";
 
@@ -51,6 +52,8 @@ export interface Triage {
   add(step: FlowCheckStep, cases: readonly FlowCase[], log?: string): void;
   /** Places failures no case explains. */
   place(failures: string): Promise<void>;
+  /** Sends the flow of the runner back when the runner does not take the command. No agent has to find that out. */
+  returnRunner(id: string, problem: string): Promise<void>;
   /** Until every failure so far has its place. */
   settled(): Promise<void>;
   /** Flows sent back or added so far. */
@@ -163,6 +166,11 @@ export function startTriage(ctx: FlowContext, addFlow: (question: string, detail
     async place(failures) {
       await working;
       await place(failures);
+    },
+    async returnRunner(id, problem) {
+      await working;
+      const reason = runnerEvidence(problem);
+      await deliver({ flows: [{ id, reason, evidence: problem.split("\n").at(-1)! }], open: [], newFlow: "", run: [] }, problem);
     },
     async settled() {
       while (working || waiting.length > 0) await work();

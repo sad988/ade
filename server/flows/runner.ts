@@ -9,7 +9,7 @@ import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, pl
 import { brokenStepQuestion } from "./questions";
 import { draft, prove, review } from "./debate";
 import { dependencies, flowsToCode, flowsToRelease, isCoded, mayCheck, mayReview, nextBatch, ownerOf } from "./schedule";
-import { earlyPlan, newlyPassed } from "./workspace/early-plan";
+import { earlyPlan, newlyPassed } from "./whole-job/early-plan";
 import { abandonEarly, cutEarly, goStraight, openEarly, runEarlyTests } from "./whole-job/early-tests";
 import { tasksConflict } from "./workspace/files";
 

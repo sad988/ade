@@ -1,28 +1,16 @@
 /** The final tests of a job. Red cases do not stop them: their causes are found and corrected meanwhile. See docs/final-tests.md. */
 import { type FlowCheckStep, type FlowFinalStep, MAX_RED_IN_A_ROW } from "../../../shared/flows";
 import { flowPayoffNow } from "../../payoff";
-import { commandText, run } from "../checks";
+import { commandText, run, runnerFlows } from "../checks";
 import { boardOf, type FlowContext } from "../context";
 import type { CommandResult } from "../workspace/command";
+import { brokenCommand, parseCaseLine, sampleSteps } from "../workspace/final-commands";
 import { excerpt } from "../workspace/judge";
-import { type CaseRun, carryOver, caseLog, caseProblem, doneIds, hasNewCases, nextRun, parseCaseLine, startCases, takeResults, withoutCases } from "./cases";
+import { type CaseRun, carryOver, caseLog, caseProblem, doneIds, hasNewCases, nextRun, startCases, takeResults, withoutCases } from "./cases";
 import { runnerAtRest, startTriage, type Triage } from "./triage";
 
 /** The progress of a command is saved at most this often. */
 const SAVE_EVERY_MS = 2_000;
-
-/** The end-to-end commands that try a few cases of a longer one, each with that one: the longer command plus arguments that select them. */
-function sampleSteps(steps: readonly FlowCheckStep[]): Map<FlowCheckStep, FlowCheckStep> {
-  const e2e = steps.filter(({ kind }) => kind === "e2e");
-  const longer = (sample: FlowCheckStep, full: FlowCheckStep) =>
-    full.cwd === sample.cwd && full.argv.length < sample.argv.length && full.argv.every((arg, index) => arg === sample.argv[index]);
-  return new Map(
-    e2e.flatMap((step) => {
-      const full = e2e.find((other) => longer(step, other));
-      return full ? [[step, full] as const] : [];
-    }),
-  );
-}
 
 /** Lines of the command itself that go to the agent with its red cases. */
 const LOG_LINES = 80;
@@ -193,7 +181,10 @@ export async function finalTests(ctx: FlowContext, addFlow: (question: string, d
     ctx.deps.mutate((r) => {
       for (const at of family) takeResults(r.flows!.final!.steps[at]!, stateOf(index).cases ?? []);
     });
-    if (broken) failures.push([`### ${step.name}`, `$ ${commandText(step)}`, excerpt(select ? withoutCases(output) : output, 12_000)].join("\n"));
+    const runner = broken && (stateOf(index).cases ?? []).length === 0 ? runnerFlows(ctx, root, step)[0] : undefined;
+    const refused = runner && (await brokenCommand(step, (own, argv, options) => run(ctx, root, own, argv, options)));
+    if (runner && refused) await triage.returnRunner(runner, refused);
+    else if (broken) failures.push([`### ${step.name}`, `$ ${commandText(step)}`, excerpt(select ? withoutCases(output) : output, 12_000)].join("\n"));
     if (!stopped) return;
     halted = true;
     ctx.deps.log("warn", `${step.name}: ${MAX_RED_IN_A_ROW} case đỏ liên tiếp, có thể cả hệ thống đang hỏng. Dừng test để tìm nguyên nhân.`);

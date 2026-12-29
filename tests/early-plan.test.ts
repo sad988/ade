@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EARLY_UNIT_FLOWS, type FlowBoard, FlowBoardSchema } from "../shared/flows";
-import { earlyPlan, newlyPassed } from "../server/flows/workspace/early-plan";
+import { earlyPlan, newlyPassed } from "../server/flows/whole-job/early-plan";
 import { slowTest } from "../server/flows/workspace/test-kinds";
 
 const BEFORE = "2026-12-27T09:00:00.000Z";
