@@ -33,6 +33,7 @@ import {
   tokenizeShell,
   type SetupPermissionVerdict,
 } from "./gates/quality-gates";
+import { READER_ROLE, ROLE_KEY } from "./improve/improver";
 import { finishedTreesOf, isAllowedCleanup, ownTreesOf } from "./engine/cleanup-guard";
 import { resultLines } from "./engine/run-delivery";
 import { questionLine } from "./flows/questions";
@@ -151,6 +152,15 @@ export function findDestructiveCommand(request: PermissionRequest, isAllowed: (c
     }
   }
   return null;
+}
+
+/** The agent that reads finished jobs may read ADE and the records of the jobs, and nothing else. */
+export function readerMay(request: PermissionRequest, roots: readonly string[], cwd: string): boolean {
+  if (request.kind !== "tool") return false;
+  const { detail } = request;
+  if (detail?.type !== "read" && detail?.type !== "search") return false;
+  const paths = [...extractPathCandidates(request), ...(detail.type === "read" ? [detail.filePath] : [])];
+  return arePathsWithinRoots(paths, [...roots], cwd);
 }
 
 /** Directories a shell request says it runs in. */
@@ -881,6 +891,8 @@ export function registerAdeHooks(
     const roleHint =
       isInstaller
         ? `You are the ADE gate-tools installer (setup session ${setupSessionId ?? "unknown"}). Install or locate the quality-gate tools inside the project and the allowed roots, never use sudo or system package managers, and finish by calling ade_gate_setup_report ONCE with absolute paths. ADE verifies every path and writes settings only after the user confirms.`
+        : role === READER_ROLE
+          ? "You read a finished ADE job to improve ADE itself. Change nothing."
         : role === "proposer" || role === "critic"
           ? `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Do not edit files during the debate phase; ground all reasoning in documentation.${memoryHint}`
           : role === "prover"
@@ -925,6 +937,16 @@ export function registerAdeHooks(
       const setupSession = store.findSetupSessionByAgentId(event.agent.id);
       if (setupSession && SETUP_SESSION_ACTIVE.has(setupSession.status)) {
         await handleSetupPermission(event, context, setupSession);
+        return;
+      }
+      if (event.agent.metadata?.[ROLE_KEY] === READER_ROLE) {
+        const allowed = readerMay(event.request, [event.agent.cwd, path.dirname(store.runFilePath("any"))], event.agent.cwd);
+        await context.paseo.agents.ref(event.agent.id).respondToPermission({
+          requestId: event.request.id,
+          response: allowed
+            ? { behavior: "allow" }
+            : { behavior: "deny", message: "You only read files here: use the read and search tools, change nothing, and give your answer as text." },
+        });
         return;
       }
       const run = store.findRunByAgentId(event.agent.id);

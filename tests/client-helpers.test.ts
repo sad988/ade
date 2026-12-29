@@ -312,14 +312,14 @@ describe("project config form helpers", () => {
   const ids = { projectId: "prj_1", projectName: "Demo", rootPath: "/tmp/demo" };
 
   it("saves an empty form as no documents and no models", () => {
-    expect(projectConfigFormToSaveInput(projectConfigFormFromPrefs(null), ids)).toEqual({ ...ids, knowledgePaths: [] });
+    expect(projectConfigFormToSaveInput(projectConfigFormFromPrefs(null), ids)).toEqual({ ...ids, code: "", knowledgePaths: [] });
   });
 
-  it("carries documents and models of a stored record through the form unchanged", () => {
+  it("carries code, documents and models of a stored record through the form unchanged", () => {
     const models = { proposer: { providerId: "prov/m1", provider: "prov", model: "m1" }, critic: "auto", executor: "legacy/model" };
-    const form = projectConfigFormFromPrefs(pref({ knowledgePaths: ["/docs", "/more"], models }));
+    const form = projectConfigFormFromPrefs(pref({ code: "KHO", knowledgePaths: ["/docs", "/more"], models }));
     expect(form.models.reviewer).toBeUndefined();
-    expect(projectConfigFormToSaveInput(form, ids)).toEqual({ ...ids, knowledgePaths: ["/docs", "/more"], models });
+    expect(projectConfigFormToSaveInput(form, ids)).toEqual({ ...ids, code: "KHO", knowledgePaths: ["/docs", "/more"], models });
   });
 
   it("splits paths on new lines only: a comma is part of a path", () => {
@@ -370,6 +370,7 @@ describe("shared models of proposer and critic", () => {
     return { id, provider: id.slice(0, slash), model: id.slice(slash + 1), label: id, isDefault };
   };
   const formWith = (models: Partial<ProjectConfigFormState["models"]>): ProjectConfigFormState => ({
+    code: "",
     knowledgeText: "",
     models: { proposer: undefined, critic: undefined, executor: undefined, reviewer: undefined, ...models },
   });

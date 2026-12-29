@@ -14,6 +14,7 @@ import {
   projectMemoryStatusRpc,
   saveProjectPrefsRpc,
 } from "../../shared/contracts";
+import { PROJECT_CODE_MAX, projectCode } from "../../shared/improve";
 import { adeSettings } from "../../shared/settings";
 import {
   criticSwap,
@@ -219,6 +220,17 @@ function ProjectConfigEditor({
                 Không tải được cấu hình đã lưu, nên tạm khóa nút lưu để không ghi đè. Chọn dự án khác rồi quay lại để thử lại.
               </Text>
             ) : null}
+            <Section title="Mã dự án" hint={`Tên ngắn trong màn Cải tiến ADE, tối đa ${PROJECT_CODE_MAX} ký tự. Để trống thì ADE tự đặt.`} theme={theme}>
+              <TextInput
+                value={form.code}
+                onChangeText={(code) => change({ code })}
+                placeholder={projectCode(projectName)}
+                maxLength={PROJECT_CODE_MAX}
+                autoCapitalize="characters"
+                accessibilityLabel="Mã dự án"
+                style={{ ...inputStyle(theme, compact), maxWidth: 200 }}
+              />
+            </Section>
             <Section title="Tài liệu" hint="ADE đọc các đường dẫn này trước mọi việc của dự án. Mỗi dòng một đường dẫn." theme={theme}>
               <TextInput
                 value={form.knowledgeText}

@@ -10,6 +10,11 @@ Settings schema: v14.
 
 ### Added
 
+- **ADE improves itself after each job.** It counts minutes, weak tests and send-backs per flow, and a read-only agent looks for what made
+  the job slow or wrong. A lesson goes into the prompts of the next jobs of every project at once and is removed when its number does not
+  fall. A weakness in the code of ADE that two jobs show starts a job on ADE's own repository, which ends as a local branch for you to
+  merge. The new screen "Cải tiến ADE" shows all of it; `autoImprove` (on by default) switches it off. Projects can have a short code.
+  See [docs/job-flows.md](docs/job-flows.md).
 - **Weak tests no longer go round in circles.** The coder is told to write, for every rule, a test that fails when the code breaks it. The
   Critic sees the objections of the last review and does not raise again what is answered. Weak tests are fixed up to twice before the
   flow goes back to its debate. The same rules being weak again counts as the same failure even when the Critic words it differently, and

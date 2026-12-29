@@ -16,6 +16,8 @@ import { pickBestOption, resolveDebatePair } from "../../shared/role-models";
  * React-free so it is unit-testable.
  */
 export interface ProjectConfigFormState {
+  /** Empty: ADE makes one from the name of the project. */
+  code: string;
   knowledgeText: string;
   models: Record<AdeRoleName, RoleProviderSelection | undefined>;
 }
@@ -23,7 +25,7 @@ export interface ProjectConfigFormState {
 /** Load the editable form from a stored prefs record (null = fresh project). */
 export function projectConfigFormFromPrefs(pref: ProjectPrefs | null): ProjectConfigFormState {
   const { proposer, critic, executor, reviewer } = pref?.models ?? {};
-  return { knowledgeText: pref?.knowledgePaths.join("\n") ?? "", models: { proposer, critic, executor, reviewer } };
+  return { code: pref?.code ?? "", knowledgeText: pref?.knowledgePaths.join("\n") ?? "", models: { proposer, critic, executor, reviewer } };
 }
 
 /** One item per line — commas are legal inside paths and must not split. */
@@ -46,6 +48,7 @@ export function projectConfigFormToSaveInput(
   }
   return {
     ...ids,
+    code: form.code,
     knowledgePaths: configLinesToList(form.knowledgeText),
     ...(Object.keys(models).length > 0 ? { models } : {}),
   };

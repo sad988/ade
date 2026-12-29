@@ -299,11 +299,34 @@ từ bản ADE cũ (chưa có luồng) bắt đầu lại từ bước cắt nh�
 - Worktree tạm còn sót lại được dọn khi khởi động.
 - Lượt kiểm code cũ dở dang được chạy lại.
 
+## ADE tự cải tiến sau mỗi job
+
+Khi một job kết thúc, ADE làm bốn việc, không cần ai duyệt. Mục tiêu: nhanh hơn, ít làm lại hơn, ít sai hơn ở mọi dự án.
+
+1. **Đo.** Tính bằng code từ dữ liệu của job, không nhờ agent. Bốn số, đều chia theo số luồng và càng thấp càng tốt: phút làm việc
+   (không tính lúc chờ bạn, chờ test cuối hay lúc máy dừng), tỷ lệ luồng có test yếu, số lần trả về vì contract, số lần trả về từ test cuối.
+2. **Đọc.** Một agent ở chế độ chỉ đọc xem số liệu, diễn biến các luồng, file ghi của job và code ADE để tìm nguyên nhân. Nó chỉ được đọc
+   thư mục ADE và `~/.paseo/ade-runs`. Job chạy trơn và job sửa chính ADE thì không đọc. Đọc lỗi thì thử lại sau job kế tiếp, tối đa 3 lần.
+3. **Bài học.** Một câu nhắc thêm vào prompt của Proposer hoặc coder ở mọi dự án, dùng ngay từ job kế tiếp. Bài học không được nêu tên dự án
+   và không được nới lỏng luật nào. Critic không nhận bài học, vì Critic dễ tính hơn cũng làm số liệu đẹp lên. Mỗi số chỉ thử một
+   bài học một lúc; sau 3 job và 20 luồng, số đó giảm ít nhất 10% so với 5 job trước thì giữ, không thì gỡ. Tăng quá 50% hoặc test cuối lỗi
+   nhiều hơn hẳn thì gỡ sớm. Tối đa 10 bài học cùng lúc. Job đang chạy giữ nguyên các bài học nó nhận lúc bắt đầu.
+4. **Sửa code ADE.** Điểm yếu mà câu nhắc không chữa được thì được ghi lại. Khi 2 job cùng cho thấy một điểm yếu, ADE tự tạo job trên repo
+   của nó, mỗi lúc một job, ưu tiên thấp nhất. Kết quả là một nhánh ở máy; gộp, push và nạp lại plugin là việc của bạn. Có 3 nhánh chưa
+   gộp thì ADE dừng tạo thêm.
+
+Vài job đầu chưa nói lên nhiều: các job khác nhau về độ khó, nên một bài học có thể được giữ hoặc bị gỡ do ngẫu nhiên.
+
+Xem ở nút **Cải tiến ADE** trên danh sách việc; gỡ một bài học cũng ở đó. Tắt bằng `autoImprove` trong cài đặt: ADE vẫn đo, nhưng không đọc,
+không nhắc bài học và không tạo job. Mã dự án trong màn này lấy từ cấu hình dự án, để trống thì ADE đặt theo tên.
+Dữ liệu ở `~/.paseo/ade-improve.json`; code ở `server/improve/`.
+
 ## Cài đặt liên quan
 
 | Cài đặt | Ý nghĩa |
 |---|---|
 | `verificationMode: antt`, `maxProofAttempts` | Chứng minh contract, xem `docs/formal-verification.md` |
+| `autoImprove` | ADE tự cải tiến sau mỗi job, mặc định bật |
 
 Các con số cố định nằm trong `shared/flows.ts`: độ khó, số luồng chạy cùng lúc, gom 2 đến 3 luồng một lượt test,
 số lần sửa test yếu (`MAX_TEST_FIXES`), số lần trả về vì cùng các quy tắc có test yếu (`MAX_SAME_WEAK`), số luồng đạt để chạy unit sớm (`EARLY_UNIT_FLOWS`).

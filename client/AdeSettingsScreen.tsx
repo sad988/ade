@@ -654,6 +654,24 @@ export function AdeSettingsScreen({ host, theme }: PluginSurfaceProps) {
       </SettingsSection>
 
       <SettingsSection
+        title="Tự cải tiến ADE"
+        trailing={<StatusBadge label={draft.autoImprove ? "Bật" : "Tắt"} tone={draft.autoImprove ? "success" : "neutral"} theme={theme} />}
+      >
+        <SettingsCard>
+          <SettingsSwitch
+            label="Đọc mỗi job đã xong để cải tiến ADE"
+            hint="Một agent chỉ đọc tìm chỗ làm job chậm hoặc sai. Bài học được dùng ngay cho mọi dự án và tự gỡ khi số liệu không tốt lên. Lỗi trong code ADE lặp lại ở 2 job thì ADE tự tạo job sửa, kết quả nằm trên một nhánh ở máy để bạn gộp."
+            value={draft.autoImprove}
+            onValueChange={(autoImprove) => {
+              const next = { ...draft, autoImprove };
+              setDraft(next);
+              void saveAll(next);
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
         title="Dự phòng khi hết hạn mức (quota)"
         trailing={
           <StatusBadge

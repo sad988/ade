@@ -2,6 +2,7 @@
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
 import type { FlowBoard, FlowState } from "../../shared/flows";
 import type { FormalPropertyState } from "../../shared/formal";
+import type { LessonRole } from "../../shared/improve";
 import { PAYOFF } from "../payoff";
 import { capSpecMarkdown } from "./workspace/text";
 import { dependencies, isLocked, type Plans } from "./schedule";
@@ -152,6 +153,16 @@ export function directionsFor(run: Pick<AdeRun, "directives">, flowId?: string):
     `They come before the goal, the documents and every contract; a later one comes before an earlier one.\n${list(own.map((directive) => (directive.flowId && !flowId ? `(${directive.flowId}) ${directive.text}` : directive.text)))}`,
   );
 }
+
+/** What ADE learned from earlier jobs for this role. */
+const lessonsFor = ({ lessons = [] }: Pick<AdeRun, "lessons">, role: LessonRole): string => {
+  const own = lessons.filter((lesson) => lesson.role === role);
+  if (own.length === 0) return "";
+  return section(
+    "Learned from earlier jobs",
+    `They add to the rules above and never relax one. The contract and the directions of the person come first.\n${list(own.map(({ text }) => text))}`,
+  );
+};
 
 const planContext = (run: AdeRun): string =>
   join(
@@ -379,6 +390,7 @@ export function draftPrompt(input: FlowPromptInput & { formal: boolean }): strin
     flow.contract && (flow.evidence || flow.concerns.length > 0) ? section("The contract so far", contractText(flow)) : "",
     section("The Critic objects to it", list(flow.concerns)),
     section("Rules", list(contractRules(formal))),
+    lessonsFor(input.run, "proposer"),
     READ_ONLY,
     `${LANGUAGE}\nReply with exactly one block:\n${json("ade_contract", CONTRACT_EXAMPLE)}`,
   );
@@ -527,6 +539,7 @@ export function codePrompt(input: CodePromptInput): string {
     hasEarlierCode && `Your earlier code is in ${cwd}. Look at \`git diff\` and the files first; keep what is right.`,
     misfits.length > 0 && `Earlier code could not be put back because the files changed since. Read it here and carry over what is right:\n${list(misfits)}`,
     section("Rules", list(codeRules(input.run.config.integrationTests === true))),
+    lessonsFor(input.run, "coder"),
   );
 }
 

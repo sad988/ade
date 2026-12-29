@@ -120,6 +120,8 @@ export const ProjectPrefsSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
   rootPath: z.string(),
+  /** Short name in the list of what ADE learned; without it one is made from the name. */
+  code: z.string().optional(),
   knowledgePaths: z.array(z.string()).default([]),
   models: ProjectRoleModelsSchema.optional(),
   updatedAt: z.string(),
@@ -136,6 +138,8 @@ export const ProjectPrefsSaveInputSchema = z.object({
   projectId: z.string().min(1),
   projectName: z.string().min(1).optional(),
   rootPath: z.string().min(1).optional(),
+  /** Empty goes back to the one made from the name. */
+  code: z.string().optional(),
   knowledgePaths: z.array(z.string()).optional(),
   models: ProjectRoleModelsPatchSchema.optional(),
 });

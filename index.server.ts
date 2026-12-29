@@ -28,7 +28,9 @@ import {
   listRunsRpc,
   listWorkspaceProfilesRpc,
   loopPingRpc,
+  improveViewRpc,
   modelStatsRpc,
+  removeLessonRpc,
   projectMemoryEnsureRpc,
   projectMemoryStatusRpc,
   saveProjectPrefsRpc,
@@ -47,6 +49,7 @@ import { anttCacheDirForRun } from "./server/formal";
 import { removeGateCacheForRun } from "./server/gates/quality-gates";
 import { applySetupReport, runGatesPreflight, startGateSetup } from "./server/gates/gate-setup";
 import { registerAdeHooks } from "./server/hooks";
+import { ImproveStore } from "./server/improve/store";
 import { JobTemplateStore } from "./server/jobs/job-templates";
 import {
   ensureProjectMemory,
@@ -67,6 +70,7 @@ export default function contribute(server: PluginServerContext) {
   const projectPrefs = new ProjectPrefsStore();
   const projectMemoryStatus = new ProjectMemoryStatusStore();
   const jobTemplates = new JobTemplateStore();
+  const improvements = new ImproveStore();
   let engine: AdeDebateEngine | null = null;
 
   const initPromise = Promise.all([
@@ -75,6 +79,7 @@ export default function contribute(server: PluginServerContext) {
     projectPrefs.init(),
     projectMemoryStatus.init(),
     jobTemplates.init(),
+    improvements.init(),
   ]).catch((err) => {
     console.error("[ADE] Store init error:", err);
   });
@@ -95,6 +100,7 @@ export default function contribute(server: PluginServerContext) {
         workspaceProfiles,
         projectPrefs,
         jobTemplates,
+        improvements,
         memoryStatus: projectMemoryStatus,
         machine: {},
       });
@@ -141,6 +147,18 @@ export default function contribute(server: PluginServerContext) {
       for (const stat of flowStats(run)) stats.push(stat);
     });
     return { rows: modelStats(stats), pairs: pairStats(stats) };
+  });
+
+  server.handle(improveViewRpc, async (_input, { paseo }) => {
+    await initPromise;
+    return ensureEngine(paseo).improver!.view();
+  });
+
+  server.handle(removeLessonRpc, async ({ id }, { paseo }) => {
+    await initPromise;
+    const { improver } = ensureEngine(paseo);
+    improver!.removeLesson(id);
+    return improver!.view();
   });
 
   server.handle(listProjectPrefsRpc, async () => {
@@ -429,5 +447,6 @@ export default function contribute(server: PluginServerContext) {
     await projectPrefs.flush();
     await projectMemoryStatus.flush();
     await jobTemplates.flush();
+    await improvements.flush();
   };
 }

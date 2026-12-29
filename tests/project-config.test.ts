@@ -89,6 +89,15 @@ describe("ProjectPrefsStore partial save", () => {
     expect(reloaded.get("prj_1")).toEqual(role);
   });
 
+  it("keeps a project code in one form and drops it when it is emptied", async () => {
+    const store = new ProjectPrefsStore(path.join(await makeTmpDir(), "prefs.json"));
+    await store.init();
+    expect(store.save({ projectId: "prj_1", projectName: "Kho hàng", rootPath: "/r", code: " kho 1 " }).code).toBe("KHO1");
+    expect(store.save({ projectId: "prj_1", knowledgePaths: ["/docs"] }).code).toBe("KHO1");
+    expect(store.save({ projectId: "prj_1", code: "" }).code).toBeUndefined();
+    await store.flush();
+  });
+
   it("serializes back-to-back writes through the queue without losing updates", async () => {
     const dir = await makeTmpDir();
     const file = path.join(dir, "prefs.json");

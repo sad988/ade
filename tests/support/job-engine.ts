@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExecFn } from "../../server/continuous-extras";
 import { AdeDebateEngine } from "../../server/debate-engine";
+import type { ImproveStore } from "../../server/improve/store";
 import { AdeRunStore } from "../../server/store";
 import type { AdeRun, RunConfig } from "../../shared/contracts";
 import { type AdeSettings, adeSettingsSchema } from "../../shared/settings";
@@ -22,6 +23,8 @@ export interface JobEngineOptions extends Omit<FakeJobOptions, "onStep"> {
   onCommand?: (argv: readonly string[]) => string | undefined;
   /** Runs the engine's git commands (default: the real ones). */
   exec?: ExecFn;
+  /** What ADE learned; without it the engine learns nothing. */
+  improvements?: ImproveStore;
 }
 
 const MODES = [{ id: "plan", label: "Plan" }, { id: "auto", label: "Auto", isUnattended: true }];
@@ -37,6 +40,7 @@ function fakePaseo(directory: string, answer: (title: string, prompt: string) =>
       waitForFinish: async () => ({ status: "idle" as const, final: null, error: null, lastMessage: "" }),
       subscribe: () => () => {},
       refresh: async () => null,
+      archive: async () => {},
       timeline: { refetch: async () => ({ entries: [] }) },
     };
   };
@@ -47,7 +51,8 @@ function fakePaseo(directory: string, answer: (title: string, prompt: string) =>
       snapshot: async () => ({ entries: [] }),
       listModels: async () => ({ models: [] }),
     },
-    agents: { ref: (id: string) => agent(id) },
+    agents: { ref: (id: string) => agent(id), create: async ({ title }: { title?: string }) => agent(title ?? "agent") },
+    projects: { list: async () => ({ projects: [{ projectId: "prj_app", projectRootPath: directory }] }) },
     workspaces: { ref: workspace, open: async () => workspace("wks_app") },
   };
 }
@@ -84,6 +89,7 @@ export async function jobEngine(options: JobEngineOptions = {}) {
     settings: { read: async () => ({ status: "ready" as const, revision: "1", values }), subscribe: () => () => {} } as never,
     notifications: { send: async () => ({ status: "sent" as const }) } as never,
     ...(options.exec ? { exec: options.exec } : {}),
+    improvements: options.improvements ?? null,
   });
   const target = { workspaceId: "wks_app", cwd: appDir, name: "main", projectName: "app", isGit: false, targetRole: "full" as const };
   return {

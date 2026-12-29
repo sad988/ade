@@ -9,6 +9,7 @@ import {
   FormalStateSchema,
   VerificationModeSchema,
 } from "./formal";
+import { AdeChangeSchema, ImproveMetricSchema, JobReviewSchema, LessonSchema, RunLessonSchema } from "./improve";
 import {
   ProjectPrefsSaveInputSchema,
   ProjectPrefsSchema,
@@ -269,7 +270,7 @@ export const SpecSeedSchema = z.object({
 });
 export type SpecSeed = z.infer<typeof SpecSeedSchema>;
 
-export const IntakeSourceSchema = z.enum(["ui", "agent_tool", "inbox_folder", "file_import", "rpc"]);
+export const IntakeSourceSchema = z.enum(["ui", "agent_tool", "inbox_folder", "file_import", "rpc", "self_improvement"]);
 export type IntakeSource = z.infer<typeof IntakeSourceSchema>;
 
 /**
@@ -449,6 +450,8 @@ export const AdeRunSchema = z.object({
       }),
     )
     .optional(),
+  /** What ADE learned from earlier jobs, as this job's agents are told it. */
+  lessons: z.array(RunLessonSchema).optional(),
   /** What the person told the job while it ran, newest last. */
   directives: z.array(DirectiveSchema).optional(),
   /** The flows of the job; set when it has been cut up. */
@@ -623,6 +626,29 @@ export const modelStatsRpc = defineRpc({
     rows: z.array(ModelStatRowSchema),
     pairs: z.array(PairStatRowSchema),
   }),
+});
+
+/** Newest first, with the numbers of the last jobs next to those before. */
+export const ImproveViewSchema = z.object({
+  numbers: z.array(z.object({ metric: ImproveMetricSchema, now: z.number(), before: z.number().nullable() })),
+  /** Jobs behind `now`. */
+  jobs: z.number().int().nonnegative(),
+  lessons: z.array(LessonSchema),
+  changes: z.array(AdeChangeSchema.extend({ jobStatus: RunStatusSchema.optional() })),
+  reviews: z.array(JobReviewSchema),
+});
+export type ImproveView = z.infer<typeof ImproveViewSchema>;
+
+export const improveViewRpc = defineRpc({
+  name: "ade.improve.view",
+  input: z.object({}),
+  output: ImproveViewSchema,
+});
+
+export const removeLessonRpc = defineRpc({
+  name: "ade.improve.lesson.remove",
+  input: z.object({ id: z.string() }),
+  output: ImproveViewSchema,
 });
 
 export const listProjectPrefsRpc = defineRpc({

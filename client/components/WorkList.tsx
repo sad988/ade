@@ -70,6 +70,7 @@ export function WorkList({
   onEditWaiting,
   onNew,
   onConfig,
+  onImprove,
 }: {
   runs: readonly AdeRunSummary[];
   /** The project whose jobs are shown first. */
@@ -84,6 +85,7 @@ export function WorkList({
   onEditWaiting: (runId: string) => void;
   onNew: () => void;
   onConfig: () => void;
+  onImprove: () => void;
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -128,6 +130,7 @@ export function WorkList({
             onPress={() => pause.mutate(!queue.paused)}
           />
         ) : null}
+        <IconButton icon="Activity" label="Cải tiến ADE" onPress={onImprove} theme={theme} touch={touch} />
         <IconButton icon="SlidersHorizontal" label="Cấu hình dự án" onPress={onConfig} theme={theme} touch={touch} />
         {touch ? null : <ActionButton label="Việc mới" variant="primary" theme={theme} onPress={onNew} />}
       </TopBar>

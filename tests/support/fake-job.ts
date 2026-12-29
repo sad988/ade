@@ -3,7 +3,7 @@ import type { JobHost } from "../../server/flows/job";
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
 import { type FlowBoard, FlowBoardSchema, type FlowPhase } from "../../shared/flows";
 
-export type JobStep = "split" | "split-review" | "setup" | "contract" | "review" | "test-review" | "code" | "assign" | "prove";
+export type JobStep = "split" | "split-review" | "setup" | "contract" | "review" | "test-review" | "code" | "assign" | "prove" | "improve";
 
 export interface FakeFlow {
   id: string;
@@ -32,9 +32,11 @@ const OPENINGS: readonly [string, JobStep][] = [
   ["The Proposer sends a new version", "review"],
   ["You code one small flow", "code"],
   ["You may now also change", "code"],
+  ["You fix the tests of flow", "code"],
   ["Every flow of a job passed its own tests", "assign"],
   ["The person looked at the finished job", "assign"],
   ["The person directs a job", "assign"],
+  ["You improve ADE", "improve"],
 ];
 
 export function stepOf(prompt: string, title: string): JobStep {
@@ -131,6 +133,7 @@ export function fakeJobReply(options: FakeJobOptions): (title: string, prompt: s
     }
     if (step === "test-review") return testReviewReply(prompt);
     if (step === "assign") return block("ade_assign", { flows: [], open: ["not ours"] });
+    if (step === "improve") return block("ade_improve", { summary: "Không có gì chung", lesson: null, change: null });
     return "Executed cleanly.";
   };
 }

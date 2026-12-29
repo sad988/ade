@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { adeEventsSub, type AdeRun, type AdeRunSummary, getRunRpc, listRunsRpc } from "../shared/contracts";
+import { ImprovePanel } from "./components/ImprovePanel";
 import { JobDetail } from "./components/JobDetail";
 import { JobForm } from "./components/JobForm";
 import { NewRunForm } from "./components/NewRunForm";
@@ -16,6 +17,7 @@ import { useQueueState } from "./lib/use-queue";
 type Place =
   | { at: "list" }
   | { at: "config" }
+  | { at: "improve" }
   | { at: "job"; runId: string }
   /** The long form: a new job for chosen workspaces, or a finished one to change and run again. */
   | { at: "form"; run: AdeRun | null };
@@ -25,7 +27,7 @@ const CLOCK_MS = 30_000;
 function placeFor({ runId, compose, view }: PluginScreenParams): Place {
   if (runId) return { at: "job", runId };
   if (compose === "1") return { at: "form", run: null };
-  return { at: view === "config" ? "config" : "list" };
+  return { at: view === "config" || view === "improve" ? view : "list" };
 }
 
 /** All of ADE: the list, a job, the project config and the long form. The screen and the workspace tab both show it. */
@@ -89,6 +91,7 @@ export function AdeView({
 
   const content = () => {
     if (place.at === "config") return <ProjectConfigPanel theme={theme} host={host} compact={layout.compact} onBack={toList} />;
+    if (place.at === "improve") return <ImprovePanel theme={theme} host={host} touch={layout.compact} onBack={toList} onOpenRun={openJob} />;
     if (place.at === "form") {
       const { run } = place;
       return (
@@ -137,6 +140,7 @@ export function AdeView({
         onEditWaiting={(runId) => setForm({ runId })}
         onNew={() => setForm({ runId: null })}
         onConfig={() => setPlace({ at: "config" })}
+        onImprove={() => setPlace({ at: "improve" })}
       />
     );
   };

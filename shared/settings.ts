@@ -80,6 +80,8 @@ export const adeSettingsSchema = z.object({
   inboxPollSeconds: z.number().int().min(10).max(3600).default(30),
   /** Archive ADE worktrees of finished runs after this many days (0 = keep until archived manually). */
   autoArchiveWorktreesDays: z.number().int().min(0).max(365).default(0),
+  /** After each job an agent reads it and improves ADE itself: lessons in the prompts, jobs on ADE's own code. */
+  autoImprove: z.boolean().default(true),
   /** Local hour (0–23) for the daily queue digest notification; -1 = off. */
   dailyDigestHour: z.number().int().min(-1).max(23).default(18),
   // Quality gates (ade-config v9): run together with the final tests of a job.

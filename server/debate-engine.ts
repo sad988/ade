@@ -18,6 +18,7 @@ import {
   type WorkspaceTargetInput,
 } from "../shared/contracts";
 import { finalCases } from "../shared/flows";
+import type { RunLesson } from "../shared/improve";
 import { DEBATE_THREAD_ID, type ForumPost, GENERAL_THREAD_ID } from "../shared/forum";
 import type { FormalState } from "../shared/formal";
 import type { adeSettingsSchema } from "../shared/settings";
@@ -85,6 +86,8 @@ import { RunDelivery } from "./engine/run-delivery";
 import { RunDependencies } from "./engine/run-dependencies";
 import { makeId } from "./engine/run-ids";
 import { RunWorkspaces } from "./engine/run-workspaces";
+import { Improver } from "./improve/improver";
+import type { ImproveStore } from "./improve/store";
 
 const execFileAsync = promisify(execFile);
 const PROVIDER_RESOLVE_ATTEMPTS = 4;
@@ -241,6 +244,8 @@ export class AdeDebateEngine {
   private readonly dependencies: RunDependencies;
   private readonly intake: JobIntake;
   private readonly inbox: InboxPoller;
+  /** Null when ADE does not learn from its jobs (no store given). */
+  readonly improver: Improver | null;
   private lastWorktreeSweepMs = 0;
 
   constructor(deps: {
@@ -255,6 +260,8 @@ export class AdeDebateEngine {
     /** Initial scheduler limit before settings are read (start()). */
     maxActiveRuns?: number;
     jobTemplates?: JobTemplateStore | null;
+    /** What ADE learned from its jobs; without it nothing is read or learned. */
+    improvements?: ImproveStore | null;
     /** Command runner for delivery (tests inject a fake). */
     exec?: ExecFn;
     /** Where code that is put aside is kept. */
@@ -308,6 +315,18 @@ export class AdeDebateEngine {
       projectPrefs: this.projectPrefs,
       intake: this.intake,
     });
+    this.improver = deps.improvements
+      ? new Improver({
+          paseo: this.paseo,
+          runs: this.store,
+          store: deps.improvements,
+          settings: this.settings,
+          exec: this.exec,
+          projects: () => this.projectPrefs?.list() ?? [],
+          submitJob: (input) => this.submitJob(input),
+          isExhausted: (id) => this.exhaustedModels.isExhausted(id),
+        })
+      : null;
     const meta = this.store.getQueueMeta();
     this.scheduler = new RunScheduler({
       limit: deps.maxActiveRuns ?? 6,
@@ -358,6 +377,7 @@ export class AdeDebateEngine {
     }
     this.ready = true;
     this.publishQueue();
+    void this.improver?.start().catch((err) => console.error("[ADE] Improving ADE could not start:", err));
 
     // Maintenance tick: worktree retention (hourly), daily digest.
     this.intervals.push(
@@ -376,6 +396,7 @@ export class AdeDebateEngine {
       });
     }
     this.disposing = true;
+    this.improver?.stop();
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals.length = 0;
     this.inbox.dispose();
@@ -771,6 +792,9 @@ export class AdeDebateEngine {
     }
     // Terminal state reached: parked dependents re-check their wait (satisfied, or cascade-cancel).
     this.dependencies.wakeDependencyWaiters(runId);
+    if (!this.disposing) {
+      void this.improver?.jobFinished(runId).catch((err) => console.error(`[ADE] Learning from ${runId} failed:`, err));
+    }
     if (!run.intake) return;
     if (run.status === "failed") {
       void this.notifications
@@ -825,6 +849,16 @@ export class AdeDebateEngine {
         if (done && !flow.measure && JSON.stringify(flow.commits) === done.commits) flow.measure = { at, ...done.lines };
       }
     });
+  }
+
+  /** A job keeps the lessons it started with, so its agents and the comparison see the same ones after a restart. */
+  private async giveLessons(runId: string, given: RunLesson[] | undefined): Promise<void> {
+    if (given || !this.improver) return;
+    const lessons = await this.improver.lessonsForNewJob();
+    this.store.mutate(runId, (run) => {
+      run.lessons = lessons;
+    });
+    if (lessons.length > 0) this.store.appendLog(runId, "info", `Agent của job này được nhắc ${lessons.length} bài học: ${lessons.map(({ id }) => id).join(", ")}.`);
   }
 
   /** Commit a completed run's result locally (commit mode), at most once. See {@link RunDelivery}. */
@@ -1741,6 +1775,7 @@ export class AdeDebateEngine {
       const memoryCfg = await this.resolveRunMemory(runId, initialRun, s, signal);
 
       if (resumeFrom === "start") {
+        await this.giveLessons(runId, initialRun.lessons);
         await this.prepareRunContext(runId, initialRun, s, memoryCfg, signal);
       }
 

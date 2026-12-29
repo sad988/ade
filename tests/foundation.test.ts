@@ -533,7 +533,7 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
     const permissionHook = hooks.get("agent.permission.before")!;
     return {
       responses,
-      async firePermission(agentId: string, agentCwd: string, request: Record<string, unknown>) {
+      async firePermission(agentId: string, agentCwd: string, request: Record<string, unknown>, metadata: Record<string, unknown> = {}) {
         await permissionHook(
           {
             agent: {
@@ -544,7 +544,7 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
               cwd: agentCwd,
               title: "Executor",
               background: false,
-              metadata: {},
+              metadata,
             },
             request,
           },
@@ -553,6 +553,15 @@ describe("hooks destructive guard & scoped permission auto-approve", () => {
       },
     };
   }
+
+  it("keeps the agent that reads finished jobs to reading", async () => {
+    const harness = setupHooksHarness(makeBaseRun());
+    const reader = { "ade.role": "improver" };
+    await harness.firePermission("agt_reader", "/ade", { id: "r1", name: "Read", kind: "tool", detail: { type: "read", filePath: "/ade/a.ts" } }, reader);
+    await harness.firePermission("agt_reader", "/ade", { id: "r2", name: "Bash", kind: "tool", detail: { type: "shell", command: "npm test", cwd: "/ade" } }, reader);
+    await harness.firePermission("agt_reader", "/ade", { id: "r3", name: "ExitPlanMode", kind: "plan" }, reader);
+    expect(harness.responses.map(({ requestId, response }) => [requestId, (response as { behavior: string }).behavior])).toEqual([["r1", "allow"], ["r2", "deny"], ["r3", "deny"]]);
+  });
 
   it("denies destructive patterns from both request.input and request.detail (shell + worktree_setup)", async () => {
     const run = makeBaseRun();

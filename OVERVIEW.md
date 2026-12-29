@@ -15,6 +15,8 @@ ADE Autonomous Debate turns a requirement into tested code across Paseo workspac
 
 What ADE decides per job, and what is fixed: `docs/job-flows.md`, "ADE tự quyết định gì".
 
+**After each job ADE improves itself**: it measures the job, a read-only agent looks for what made it slow or wrong, lessons go into the prompts of the next jobs of every project and leave again when they do not help, and a weakness two jobs show starts a job on ADE's own code. That job ends as a local branch; merging it is yours. Switch: `autoImprove`.
+
 Details: `docs/job-flows.md`.
 
 ## Continuous Mode (work queue & intake)
@@ -43,7 +45,8 @@ The ADE screen is one list, the same on a phone: jobs that need an answer, runni
 - **Precedence** in `prepareJob`: models resolve job > template > project > global > `auto`; `knowledgePaths` are a deduplicated union (global, project, template, job).
 - **Memory** (`server/memory-provision.ts`, `server/memory-registry.ts`, `server/memory.ts`) is always on. Before a job reads anything, ADE gives the project what it misses: an entry in the project table (`mem register`) and a code graph (`graphify update`, kept out of Git). A failure is logged and never stops the job. ADE only **reads** Hindsight; long-term memories are written by `mem promote` after the user approves them. The per-project bank is looked up from the Paseo **project root** (never a worktree name) in the host's project table `~/.config/mem/projects.json` (`server/bank-table.ts`) — the same bank the interactive session uses. When the entry cannot be made, the job runs without Hindsight; a host without the table falls back to the directory slug. The shared `hindsightUrl` bank is used only when the project root is unknown; there projects are isolated by `project:<projectId>` tags. An empty bank gets a mission through `update_bank`; `delete_bank`/`clear_memories` are never called. Recall goes to the brief as short text lines (content, date, type) with a stale-memory warning — never raw JSON — and every recall failure logs a short reason. Graphify defaults to `http://localhost:8889/mcp` over Streamable HTTP (a custom `/sse` URL still selects SSE; the legacy `/sse` default migrates to `/mcp` on settings read) and reports honest `ready`/`missing`/`unavailable` status + hint; agents get a `project_path` hint translated from the project root into the path the containerized Graphify server knows via `graphifyPathMappings`, with a caveat that the graph reflects the project's base branch, not the worktree. Probe results persist separately in `~/.paseo/ade-project-memory-status.json`; the panel's **Kiểm tra lại** button runs `ade.projects.memory.ensure`.
 - **24/7 wake**: a Paseo recurring schedule runs a minimal cheap agent whose prompt calls `ade_job_status` once and exits — the agent hooks bootstrap the engine, resume unfinished runs, and claim waiting jobs with no app open. `ade.loop.ping` stays a UI/scripts liveness probe only.
-- **Cấu hình dự án**: documents, a model per role, and the memory status with **Kiểm tra lại**.
+- **Cải tiến ADE**: the numbers of the last jobs next to those before, the lessons in use with **Gỡ**, the changes of ADE's own code, and what was read.
+- **Cấu hình dự án**: a short code, documents, a model per role, and the memory status with **Kiểm tra lại**.
 
 ## Quota fallback (provider/model out of quota)
 

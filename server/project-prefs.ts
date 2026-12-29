@@ -6,6 +6,7 @@ import {
   type ProjectPrefsSaveInput,
   ProjectPrefsSchema,
 } from "../shared/contracts";
+import { projectCode } from "../shared/improve";
 import { mergeUniqueStrings } from "./docs-reader";
 
 const PROJECT_PREFS_FILENAME = "ade-project-prefs.json";
@@ -111,6 +112,7 @@ export class ProjectPrefsStore {
     const merged: Record<string, unknown> = { ...(existing ?? {}) };
     if (input.projectName !== undefined) merged.projectName = input.projectName;
     if (input.rootPath !== undefined) merged.rootPath = input.rootPath;
+    if (input.code !== undefined) merged.code = input.code.trim() ? projectCode(input.code) : undefined;
     if (input.knowledgePaths !== undefined) {
       merged.knowledgePaths = mergeUniqueStrings(input.knowledgePaths);
     }

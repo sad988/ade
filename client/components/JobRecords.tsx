@@ -52,6 +52,7 @@ const INTAKE_SOURCE_LABELS: Record<string, string> = {
   inbox_folder: "thư mục inbox",
   file_import: "file nhập",
   rpc: "RPC",
+  self_improvement: "ADE tự cải tiến",
 };
 
 function roleBadgeTone(role: DebateMessage["role"]) {

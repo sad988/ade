@@ -27,7 +27,8 @@ Only colors of the Paseo theme. Each means one thing: green passed, foreground a
   archived ones; there a swipe to the right brings a job back. Archiving (`ade.runs.archive`) only takes the job off the list: its
   branches, worktrees and records stay, and a failed job that goes on returns by itself.
 
-A project filter, "Tạm dừng" and the way to the project config stand in the top bar.
+A project filter, "Tạm dừng" and the ways to "Cải tiến ADE" (`ImprovePanel.tsx`: numbers, lessons, changes of ADE, what was read) and to the
+project config stand in the top bar.
 
 ## A job (`JobDetail.tsx`)
 
@@ -51,7 +52,7 @@ a flow on two lines, and "Việc mới" as a button in the corner. `compact` on 
 
 ## Links into the screen
 
-Params: `runId` opens a job, `compose=1` (with `workspaceId`) the long form, `view=config` the project config. The old views
+Params: `runId` opens a job, `compose=1` (with `workspaceId`) the long form, `view=config` the project config, `view=improve` what ADE learned. The old views
 `kanban`, `runs` and `queue` open the list.
 
 ## Tests
