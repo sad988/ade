@@ -15,6 +15,9 @@ Settings schema: v14.
   never runs again: not after a fix, a restart or a direction, and not in the full suite when it passed in the sample. When the test is wrong and the code is right, only the test is corrected: no debate, no
   bug, no lost points. Cases that need a decision of the person are listed as "chờ chốt" and ADE asks before it accepts the job.
   See [docs/final-tests.md](docs/final-tests.md).
+- **New browser tests run on Lightpanda.** When a job needs browser tests and the project has no suite, the agents write a runner on
+  `agent-browser --engine lightpanda` instead of adding Playwright. Chrome runs what depends on the layout and repeats every red case; its
+  result counts. A suite the project has keeps its tool. See [docs/final-tests.md](docs/final-tests.md).
 - **A bug of the product that the final tests find gets a flow of its own** when no flow covers it and the goal of the job wants it fixed.
   It used to end as a remark for the person, stayed red, and kept the full suite from ever running to its end.
 - **Every red case gets a place.** The agent that places failed final tests names red cases by id instead of copying log lines, and is

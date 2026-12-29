@@ -789,7 +789,8 @@ export function buildInstallerPrompt(input: {
     steps.push(
       "3. e2e gate: find or configure the project's end-to-end test command; when the project uses .ade/e2e.json, " +
         "create it inside the project directory and install the e2e runner the project needs there (user-writable, " +
-        "no system package managers), then mention the path in the report notes.",
+        "no system package managers), then mention the path in the report notes. A suite the project has keeps its tool; " +
+        "for a new one drive the browser with `agent-browser --engine lightpanda`.",
     );
   }
   const numbered = steps.map((s, i) => s.replace(/^\d+\. /, `${i + 1}. `));

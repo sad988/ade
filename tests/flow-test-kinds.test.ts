@@ -15,7 +15,7 @@ describe("slowTest", () => {
     expect(slowTest(command.split(" "))).toBe("integration");
   });
 
-  it.each(["npx playwright test", "npm run e2e", "npm run test:e2e", "npx vitest run tests/e2e/a.spec.ts", "npx vitest run e2e/a.spec.ts", "src/a.e2e.ts", "npx cypress run"])("sees end-to-end tests in %s", (command) => {
+  it.each(["npx playwright test", "npm run e2e", "npm run test:e2e", "npx vitest run tests/e2e/a.spec.ts", "npx vitest run e2e/a.spec.ts", "src/a.e2e.ts", "npx cypress run", "agent-browser --engine lightpanda open {tests}"])("sees end-to-end tests in %s", (command) => {
     expect(slowTest(command.split(" "))).toBe("e2e");
   });
 
@@ -69,6 +69,12 @@ describe("integration tests are an option of the job", () => {
     expect(splitPrompt(run())).toContain("did not choose integration tests");
     expect(splitPrompt(run())).not.toContain('"-DskipUTs"');
     expect(splitPrompt(run(true))).toContain("The person chose integration tests");
+  });
+
+  it("has a job without a browser suite write one on Lightpanda, and keeps a suite that is there", () => {
+    const prompt = splitPrompt({ goal: "g", targets: [target], docsContextSummary: "", config: {} } as unknown as AdeRun);
+    expect(prompt).toContain("agent-browser --engine lightpanda");
+    expect(prompt).toContain("keeps its tool and its command");
   });
 
   it("says in the result when they did not run", () => {

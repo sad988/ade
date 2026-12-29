@@ -77,6 +77,18 @@ thêm các quy tắc sau trong prompt (`caseRunnerRules` trong `server/flows/pro
 - Giữ phiên đăng nhập tới khi hết hạn, dùng lại trình duyệt, chờ theo điều kiện chứ không chờ cố định.
 - Case đổi cấu hình dùng chung thì chạy lần lượt.
 
+## Trình duyệt cho E2E
+
+Dự án đã có bộ E2E (Playwright, Cypress, bộ chạy riêng) thì giữ nguyên công cụ và lệnh. Job cần E2E trên trình duyệt mà dự án chưa có thì
+một luồng nền viết bộ chạy dùng `agent-browser --engine lightpanda` (`browserTestRules` trong `server/flows/prompts.ts`):
+
+- Lightpanda nhẹ và nhanh nhưng không dựng CSS. Case về bố cục, màu sắc, phần tử bị che hoặc ẩn, và ảnh làm bằng chứng chạy bằng Chrome.
+- Case đỏ trên Lightpanda được dựng lại và chạy thêm một lần bằng Chrome; kết quả của Chrome là kết quả của case.
+- Máy không có `lightpanda` thì bộ chạy dùng Chrome cho mọi case và ghi rõ trong log.
+- Bộ chạy tắt gửi dữ liệu sử dụng của Lightpanda (`LIGHTPANDA_DISABLE_TELEMETRY=true`).
+
+Máy chạy ADE cần có `agent-browser`, `lightpanda` và Chrome trong `PATH`.
+
 ## Xem ở đâu
 
 Chi tiết job hiện số case đã chạy, số đỏ, số chờ chốt và thời gian còn lại, tính theo tốc độ của chính lượt đó. Case đỏ và chờ chốt hiện

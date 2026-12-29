@@ -190,6 +190,22 @@ describe("final tests by case", () => {
     expect(prompts.get("L2")).not.toContain("ADE-CASE");
   });
 
+  it("has new browser tests run on Lightpanda and lets Chrome judge what is red, also without single cases", async () => {
+    const w = world([{ id: "L1", files: ["tools/e2e-orders/"] }, { id: "L2" }]);
+    w.board.checks.final = [step("full", ["e2e"])];
+    const prompts = new Map<string, string>();
+    w.reply.executor = ({ flowId }, prompt) => {
+      prompts.set(flowId!, prompt);
+      return "done";
+    };
+    await w.start();
+    expect(prompts.get("L1")).toContain("agent-browser --engine lightpanda");
+    expect(prompts.get("L1")).toContain("The result of Chrome counts");
+    expect(prompts.get("L1")).toContain("A suite that is there already keeps its tool");
+    expect(prompts.get("L1")).not.toContain("ADE-CASE");
+    expect(prompts.get("L2")).not.toContain("lightpanda");
+  });
+
   it("debates after all when correcting the test did not help three times", async () => {
     const { w } = suiteWorld(["1"], (id, times) => (times <= 4 ? `failed ${id} still` : `passed ${id}`));
     onBlame(w, blameCase({ fault: "test" }));

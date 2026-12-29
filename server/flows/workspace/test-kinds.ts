@@ -19,7 +19,7 @@ export function isTestFile(file: string): boolean {
 }
 
 const E2E = [
-  /^(.*\/)?(playwright|cypress)$/i,
+  /^(.*\/)?(playwright|cypress|agent-browser)$/i,
   /(^|:)e2e([-_]?tests?)?(:|$)/i,
   // Only where a project keeps its tests: a helper script under another `e2e/` can have unit tests of its own.
   /(^|\/)tests?\/e2e\//i,

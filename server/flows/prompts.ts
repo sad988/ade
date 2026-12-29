@@ -80,7 +80,7 @@ const planExample = (integrationTests: boolean) => ({
     final: [
       { name: "unit", kind: "unit", argv: ["mvn", "-o", "test"], cwd: "src/api", timeoutMinutes: 30 },
       ...(integrationTests ? [{ name: "IT", kind: "integration", argv: ["mvn", "-o", "verify", "-DskipUTs"], cwd: "src/api", timeoutMinutes: 60 }] : []),
-      { name: "E2E", kind: "e2e", argv: ["npx", "playwright", "test"], cwd: "src/web", timeoutMinutes: 60 },
+      { name: "E2E", kind: "e2e", argv: ["npm", "run", "test:e2e"], cwd: "src/web", timeoutMinutes: 60 },
     ],
   },
 });
@@ -97,6 +97,7 @@ const planRules = (integrationTests: boolean): string[] => [
   `\`checks.final\`: the project's full ${integrationTests ? "unit, integration and end-to-end" : "unit and end-to-end"} test commands, each with its \`kind\` (unit, integration, e2e or other). ADE runs them once, after every flow has passed. Leave out a kind the project does not have, and say so in \`summary\`.`,
   "End-to-end tests that take longer than about 30 minutes: put a sample of a few cases, one per kind of case, before them in `checks.final`. The sample has the same `argv` as the full command plus the arguments that select its cases; ADE recognises it by that and does not start a full command once something is red. When the runner can repeat only what failed, give the full command `retryArgs`, the arguments for that: after a red round ADE runs with them first, and runs the full command once when that is green. Split a full command that needs more than 4 hours.",
   "When the end-to-end tests are a list of cases (a test sheet, one row per case), ADE follows every case. One base flow writes or extends the runner; it lives in a directory `e2e` or `e2e-<name>` with everything only the tests need. The full command gets `caseArgs`, the arguments that select cases, with `{cases}` for the ids (`caseJoin` joins them, a comma when absent). The runner prints one `ADE-CASE` line per case. ADE then shows the progress, stops a full run at 10 red cases, repeats first what was red, then runs only the cases without a pass. Leave out `caseArgs` when the command cannot do that.",
+  "Browser tests: an end-to-end suite the project has already (Playwright, Cypress, a runner of its own) keeps its tool and its command. When this job needs browser tests and the project has no such suite, one base flow writes a runner in a directory `e2e` or `e2e-<name>` that drives the browser with `agent-browser --engine lightpanda`, and `checks.final` starts that runner with the kind `e2e`. Do not add Playwright or Cypress to a project without them.",
   "The sample of such a list covers every way a case is set up and judged: per criterion or group one case that must be allowed and one that must be refused, plus every case with a set-up of its own. Most red cases of a first run come from wrong test data, and the sample is where that is cheap to find.",
   integrationTests
     ? "The person chose integration tests for this job: `checks.final` must have the command that runs them, when the project has any."
@@ -120,11 +121,26 @@ const caseRunnerRules: string[] = [
   "Save time where it does not change the result: keep the login session of a user until it expires, reuse the browser, wait for a condition and never for a fixed time. Run cases one after another when they change shared settings.",
 ];
 
-/** Only for the flow that owns files of an end-to-end command whose cases ADE follows. */
-function caseRunnerSection({ board, flow, plans }: Pick<FlowPromptInput, "board" | "flow" | "plans">): string {
-  if (!board.checks.final.some(({ kind, caseArgs }) => kind === "e2e" && caseArgs)) return "";
+/** How new browser tests drive the browser. Lightpanda is fast but has no CSS layout, so Chrome judges what depends on it. */
+const browserTestRules: string[] = [
+  "A suite that is there already keeps its tool; the points below are only for a runner this job writes new, and for cases without a browser they do not apply.",
+  "Drive the browser with `agent-browser --engine lightpanda --session <name>`, the same session name in every command of a run and another one for every run. Read `agent-browser skills get core` before you write the runner. Start it with a list of arguments, never through a shell string, and close the session at the end, also after an error and on SIGTERM.",
+  "Set `LIGHTPANDA_DISABLE_TELEMETRY=true` in its environment: tests send nothing out of this machine.",
+  "`click` returns before the next page has loaded. Wait with `wait --url` or `wait --text` before you check anything. That something is missing on the screen counts only after a text that proves the page is ready.",
+  "Lightpanda does not apply CSS layout. A case about layout, colours, or what is covered or hidden, and every screenshot kept as evidence, runs with `--engine chrome` from the start.",
+  "A case that is red on Lightpanda is set up again and runs once more with `--engine chrome` before its result is printed. The result of Chrome counts; when it is green, print a line that names the case and what Lightpanda could not do.",
+  "When `lightpanda` is not installed, run everything with `--engine chrome` and say so once in the output. Never install a browser from the runner.",
+];
+
+/** Only for the flow that owns files of the end-to-end tests; the rules about cases only when ADE follows them. */
+function endToEndSection({ board, flow, plans }: Pick<FlowPromptInput, "board" | "flow" | "plans">): string {
+  const commands = board.checks.final.filter(({ kind }) => kind === "e2e");
   const files = [...(flow.contract?.files ?? []), ...(plans.get(flow.id)?.files ?? [])];
-  return files.some((file) => slowTest([file]) === "e2e" || isEndToEndFile(file)) ? section("The runner of the end-to-end cases", list(caseRunnerRules)) : "";
+  if (commands.length === 0 || !files.some((file) => slowTest([file]) === "e2e" || isEndToEndFile(file))) return "";
+  return join(
+    commands.some(({ caseArgs }) => caseArgs) && section("The runner of the end-to-end cases", list(caseRunnerRules)),
+    section("Tests in the browser", list(browserTestRules)),
+  );
 }
 
 /** What the person said while the job ran, for the whole job and for one flow. */
@@ -278,7 +294,7 @@ function flowContext(input: FlowPromptInput): string {
     section("Contracts already locked", otherContracts(input)),
     run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
     section("Answers of the person to this flow", list(flow.answers)),
-    caseRunnerSection(input),
+    endToEndSection(input),
   );
 }
 
