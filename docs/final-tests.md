@@ -12,19 +12,21 @@ unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
           ├─ bộ test sai   → chỉ sửa test
           └─ không do luồng nào → hỏi bạn
                    ↓
-     lượt sau: mẫu → case đỏ lần trước → chạy đủ một lần
+     lượt sau: case đỏ lần trước → các case chưa có kết quả
 ```
 
 ## Các quy tắc
 
 1. **Mẫu trước.** Mẫu là lệnh đủ cộng tham số chọn vài case: mỗi tiêu chí một case được phép, một case bị chặn, và mọi case có cách
    dựng dữ liệu riêng. Mọi mẫu chạy trước mọi bộ đủ. Mẫu đỏ thì không chạy bộ đủ.
-2. **Dừng sớm.** Bộ đủ có 10 case đỏ (`MAX_RED_CASES`) thì dừng, vì code sắp đổi và phần còn lại sẽ phải chạy lại. ADE gửi SIGTERM và
+2. **Dừng sớm.** Bộ đủ có 10 case đỏ (`MAX_RED_CASES`) thì dừng để sửa một lượt, vì các case còn lại thường đỏ cùng nguyên nhân. ADE gửi SIGTERM và
    chờ tối đa 60 giây để lệnh trả lại dữ liệu, rồi mới tắt hẳn. Case đỏ in ra sau lúc đó không tính, vì có thể đỏ chỉ do bị dừng.
-3. **Case đỏ trước, rồi đủ một lần.** Code đã đổi thì kết quả cũ không còn giá trị, kể cả case đã đạt. ADE chạy lại các case đỏ;
-   chúng xanh thì chạy đủ một lần. Vì vậy job xanh luôn có một lượt đủ trên đúng bản code cuối.
+3. **Case đã đạt không chạy lại.** Kết quả đạt được giữ qua mọi vòng sửa, qua nạp lại plugin và khi có chỉ đạo mới. Mẫu và bộ đủ dùng
+   chung kết quả. Lượt sau chỉ chạy các case đỏ, xanh hết thì chạy tiếp các case chưa có kết quả. Đổi lại, một case có thể đã đạt trên
+   bản code cũ hơn bản cuối: bản sửa sau làm hỏng nó thì chỉ unit test hoặc case khác mới phát hiện được. Cần chắc hơn thì ra chỉ đạo chạy
+   lại lệnh đủ theo tên. Bước không chọn được từng case (unit test, lệnh không có `caseArgs`) vẫn chạy lại cả lệnh khi code đổi.
 4. **Bị ngắt thì chạy tiếp.** Nạp lại plugin hoặc có chỉ đạo mà code không đổi thì case đã đạt được giữ, chỉ chạy phần còn lại.
-   Bước đỏ mà mọi case đã có kết quả thì giữ luôn kết quả đó và ADE chia lỗi tiếp, vì chạy lại trên cùng code không cho biết gì thêm.
+   Bước đã đỏ thì giữ luôn kết quả đó và ADE chia lỗi tiếp, vì chạy lại trên cùng code không cho biết gì thêm.
    Lệnh không liệt kê case từ đầu thì phải chạy lại cả lệnh, vì không biết còn thiếu gì.
 5. **Tách lỗi bộ test khỏi lỗi code.** Khi chia lỗi, agent ghi `fault: "test"` nếu code đúng contract còn test sai. Luồng giữ test đó
    chỉ được sửa file test, bộ chạy và dữ liệu test; đổi code thì bị trả về tranh luận. Sau đó test contract chạy lại và Critic soi lại,
@@ -36,7 +38,8 @@ unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
    cho từng lỗi, từng repo, tối đa 4 luồng một lần. Nếu chỉ ghi lại thì case đó đỏ mãi và bộ đủ không bao giờ chạy hết. Việc mục tiêu
    cấm, cần người quyết định, hoặc chỉ sửa được ở code dùng chung thì vẫn ghi vào phần chờ bạn xem.
 8. **Chờ chốt.** Case có kết quả mong đợi trái với luật đã chốt thì ghi `undecided` kèm hai phía mâu thuẫn. Nó không làm đỏ và không
-   chặn các case khác. ADE không tự nhận job còn case chờ chốt, mà liệt kê để bạn quyết định.
+   chặn các case khác. ADE không tự nhận job còn case chờ chốt, mà liệt kê để bạn quyết định. Case này chỉ chạy lại
+   khi bạn ra chỉ đạo hoặc trả lời.
 
 ## Dòng kết quả của từng case
 
@@ -49,6 +52,8 @@ ADE-CASE failed 157 phát hành HĐBH: HTTP 400 997, người tạo chưa có c�
 ADE-CASE undecided 19 case cho Kế toán tạo bản chào, vai trò không có quyền tạo
 ```
 
+- Biến môi trường `ADE_DONE_CASES` chứa mã các case đã có kết quả, cách nhau dấu phẩy. ADE đặt biến này khi chạy cả lệnh mà đã biết trước
+  kết quả của vài case (từ mẫu). Bộ chạy vẫn in `planned` cho chúng nhưng không chạy; bộ chạy bỏ qua biến này thì chúng bị chạy lại.
 - `planned` in cho mọi case được chọn, trước khi chạy case đầu tiên. Mã case không có khoảng trắng.
 - Có dòng `failed`, hoặc case `planned` không có kết quả, thì bước đỏ dù mã thoát là 0.
 - ADE chỉ đọc các dòng này ở bước E2E và bước có `caseArgs`. Unit test của chính bộ chạy cũng có thể in ra chúng.

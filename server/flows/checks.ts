@@ -15,7 +15,7 @@ import {
   withoutCheckpoints,
 } from "./context";
 import { judgeOldCode, type OldCheck, redLogOf } from "./old-code";
-import type { CommandResult } from "./workspace/command";
+import type { CommandOptions, CommandResult } from "./workspace/command";
 import { ownsFile } from "./workspace/files";
 import { baselineOf, closedBugs, excerpt, judge, linesNaming, newErrors, type Suspect } from "./workspace/judge";
 import { codeKeyOf } from "./code";
@@ -34,7 +34,7 @@ export async function run(
   root: string,
   step: FlowCheckStep,
   argv: readonly string[] = step.argv,
-  onLine?: (line: string) => string | undefined,
+  { onLine, env }: Pick<CommandOptions, "onLine" | "env"> = {},
 ): Promise<CommandResult> {
   const result = await ctx.deps.command(argv, {
     cwd: path.join(root, step.cwd),
@@ -42,6 +42,7 @@ export async function run(
     signal: ctx.signal,
     ...(step.stallMinutes ? { stallMs: step.stallMinutes * 60_000 } : {}),
     ...(onLine ? { onLine } : {}),
+    ...(env ? { env } : {}),
     onQuiet: (quietMs) => ctx.deps.log("warn", `"${step.name}" đã ${Math.round(quietMs / 60_000)} phút không có đầu ra và gần như không dùng CPU, có thể đang treo.`),
   });
   if (ctx.signal.aborted) throw new Error("Run canceled.");

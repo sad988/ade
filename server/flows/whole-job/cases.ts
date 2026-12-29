@@ -1,5 +1,5 @@
 /** The results of single cases a final test command prints, so that a round of fixing repeats only what is still open. */
-import type { FlowCase, FlowCheckStep, FlowFinalStep } from "../../../shared/flows";
+import type { FlowCase, FlowCheckStep, FlowFinal, FlowFinalStep } from "../../../shared/flows";
 import { ANSI } from "../workspace/judge";
 
 const CASE_LINE = /(?:^|\s)ADE-CASE\s+(planned|passed|failed|undecided)\s+(\S{1,120})(?:\s+(.*))?$/;
@@ -48,38 +48,80 @@ const caseArgv = ({ argv, caseArgs = [], caseJoin = "," }: FlowCheckStep, ids: r
   ...caseArgs.map((arg) => arg.replaceAll("{cases}", () => ids.join(caseJoin))),
 ];
 
-const planned = (cases: readonly FlowCase[]): FlowCase[] => cases.map(({ id }) => ({ id, status: "planned" }));
+const isListed = ({ listed, cases = [] }: FlowFinalStep): boolean => listed === true || cases.some((entry) => !hasResult(entry));
 
 /**
- * What a step keeps for the next run. On the same code its results stand, and only the rest runs. On new code nothing stands,
- * but what was red is remembered, also through rounds in which the step did not get its turn.
+ * What a step keeps for the next run. A case that passed never runs again, whatever changed since, and one that waits for a
+ * decision of the person stays until they say something. `selectable`: single cases can run. Without that nothing stands on
+ * new code, and only a passed command stands on the same code.
  */
-export function carryOver(step: FlowFinalStep, sameCode: boolean): FlowFinalStep {
+export function carryOver(step: FlowFinalStep, { sameCode, selectable }: { sameCode: boolean; selectable: boolean }): FlowFinalStep {
   const { name, status, redOnly, cases = [] } = step;
   if (sameCode && status === "passed") return step;
-  if (status === "failed" || redOnly) {
-    const red = cases.filter((entry) => entry.status === "failed" || (redOnly && !hasResult(entry)));
-    return { name, status: "pending", redOnly: true, ...(red.length > 0 ? { cases: planned(red) } : {}) };
-  }
-  return { name, status: "pending", ...(sameCode && cases.length > 0 ? { cases } : {}) };
+  if (!selectable || cases.length === 0) return { name, status: "pending", ...(status === "failed" || redOnly ? { redOnly: true } : {}) };
+  // On the same code a red case may only be red because the run was cut off, so it has no precedence.
+  const open = ({ id, status: was, red }: FlowCase): FlowCase => ({ id, status: "planned", ...(red || (was === "failed" && !sameCode) ? { red: true } : {}) });
+  const kept = cases.map((entry) => (isSettled(entry) ? entry : open(entry)));
+  const listed = isListed(step) || status === "passed";
+  return { name, status: listed && kept.every(isSettled) ? "passed" : "pending", cases: kept, ...(listed ? { listed } : {}) };
 }
 
-/** The runs a step still needs, in order: `start` holds the results that stand before each one. */
-export function stepRuns(step: FlowCheckStep, { redOnly, cases = [] }: FlowFinalStep): { kind: "red" | "rest" | "all"; argv: string[]; start: FlowCase[] }[] {
-  const all = { kind: "all" as const, argv: [...step.argv], start: [] };
-  if (redOnly) {
-    if (step.caseArgs && cases.length > 0) return [{ kind: "red", argv: caseArgv(step, cases.map(({ id }) => id)), start: cases }, all];
-    return step.retryArgs ? [{ kind: "red", argv: [...step.argv, ...step.retryArgs], start: [] }, all] : [all];
-  }
-  // Without a listed case that is still open nobody knows what is missing.
-  if (!step.caseArgs || cases.every(hasResult)) return [all];
-  const open = cases.filter((entry) => !isSettled(entry));
-  return [{ kind: "rest", argv: caseArgv(step, open.map(({ id }) => id)), start: [...cases.filter(isSettled), ...planned(open)] }];
+/**
+ * The cases a step starts with. `others`: results of the other commands with the same cases, because a sample and its full
+ * command never run a case twice. A sample that never ran has no list yet, and must not take over the cases of the full command.
+ */
+export function startCases(state: FlowFinalStep, others: readonly FlowCase[], sample: boolean): FlowCase[] {
+  const own = state.cases ?? [];
+  const settled = new Map(others.filter(isSettled).map((entry) => [entry.id, entry]));
+  const merged = own.map((entry) => (isSettled(entry) ? entry : (settled.get(entry.id) ?? entry)));
+  if (sample || isListed(state)) return merged;
+  const known = new Set(own.map(({ id }) => id));
+  return [...merged, ...[...settled.values()].filter(({ id }) => !known.has(id))];
 }
 
-/** A red step whose cases all have a result says the same again on the same code, so running it once more tells nothing. */
-export const staysRed = ({ status, cases = [] }: FlowFinalStep): boolean =>
-  status === "failed" && cases.some((entry) => entry.status === "failed") && cases.every(hasResult);
+export interface CaseRun {
+  kind: "red" | "rest" | "all";
+  argv: string[];
+  /** The cases it was asked for; absent when it runs whole. */
+  ids?: string[];
+}
+
+/** What a step runs next, null when nothing is open. `select` is the command single cases run with, `done` what ran in this round. */
+export function nextRun(step: FlowCheckStep, select: FlowCheckStep | undefined, state: FlowFinalStep, done: ReadonlySet<CaseRun["kind"]>): CaseRun | null {
+  if (done.has("rest") || done.has("all")) return null;
+  if (select && isListed(state)) {
+    const open = (state.cases ?? []).filter((entry) => !isSettled(entry));
+    const red = open.filter((entry) => entry.red);
+    if (open.length === 0) return null;
+    const kind = red.length > 0 && !done.has("red") ? "red" : "rest";
+    const ids = (kind === "red" ? red : open).map(({ id }) => id);
+    return { kind, argv: caseArgv(select, ids), ids };
+  }
+  if (state.redOnly && step.retryArgs && !done.has("red")) return { kind: "red", argv: [...step.argv, ...step.retryArgs] };
+  return { kind: "all", argv: [...step.argv] };
+}
+
+/** The ids of the cases that need no further run, for a command that lists its cases itself. */
+export const settledIds = (cases: readonly FlowCase[]): string[] => cases.filter(isSettled).map(({ id }) => id);
+
+/** A red step says the same again on the same code, so running it once more tells nothing. */
+export const staysRed = ({ status, cases = [] }: FlowFinalStep): boolean => status === "failed" && cases.some((entry) => entry.status === "failed");
+
+/** The person said something or the job goes on after its end: passed cases stay, those that waited for a decision run again. */
+export function reopenFinal(board: { final?: FlowFinal | undefined }): void {
+  const { final } = board;
+  if (!final) return;
+  if (!final.steps.some(({ cases = [] }) => cases.some(({ status }) => status === "passed"))) {
+    delete board.final;
+    return;
+  }
+  final.status = "fixing";
+  final.steps = final.steps.map((step) => ({
+    ...step,
+    status: step.status === "running" || step.cases?.some(({ status }) => status === "undecided") ? "pending" : step.status,
+    ...(step.cases ? { cases: step.cases.map((entry): FlowCase => (entry.status === "undecided" ? { id: entry.id, status: "planned" } : entry)) } : {}),
+  }));
+}
 
 /** Why a command that ended well is red all the same; empty when it is not. */
 export function caseProblem(cases: readonly FlowCase[]): string {

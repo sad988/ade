@@ -11,8 +11,8 @@ Settings schema: v14.
 ### Added
 
 - **The final tests know every case.** An end-to-end command that prints `ADE-CASE` lines gets its progress shown case by case. All
-  samples run before the first full suite, a full run stops at 10 red cases, red cases run again before the whole suite, and a run cut
-  off by a restart goes on with the open cases. When the test is wrong and the code is right, only the test is corrected: no debate, no
+  samples run before the first full suite, a full run stops at 10 red cases, and red cases run again before the rest. A case that passed
+  never runs again: not after a fix, a restart or a direction, and not in the full suite when it passed in the sample. When the test is wrong and the code is right, only the test is corrected: no debate, no
   bug, no lost points. Cases that need a decision of the person are listed as "chờ chốt" and ADE asks before it accepts the job.
   See [docs/final-tests.md](docs/final-tests.md).
 - **A bug of the product that the final tests find gets a flow of its own** when no flow covers it and the goal of the job wants it fixed.

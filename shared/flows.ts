@@ -345,6 +345,8 @@ export const FlowCaseSchema = z.object({
   /** `planned`: listed, no result yet. `undecided`: the expected result needs a decision of the person; it does not make the command red. */
   status: z.enum(["planned", "passed", "failed", "undecided"]),
   why: z.string().optional(),
+  /** Without a result, but red when it ran last, so it comes first. */
+  red: z.boolean().optional(),
 });
 export type FlowCase = z.infer<typeof FlowCaseSchema>;
 
@@ -353,7 +355,9 @@ export const FlowFinalStepSchema = z.object({
   status: z.enum(["pending", "running", "passed", "failed"]),
   durationMs: z.number().optional(),
   cases: z.array(FlowCaseSchema).optional(),
-  /** `cases` holds only what was red before: the whole command has not run on this code yet. */
+  /** `cases` holds every case of the command, so those without a pass can run alone. */
+  listed: z.boolean().optional(),
+  /** A command whose cases nobody can select was red: it repeats what was red before it runs whole. */
   redOnly: z.boolean().optional(),
   /** Estimate for the cases without a result, from the pace of this run. */
   leftMs: z.number().optional(),

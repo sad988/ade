@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { finalGateSummary } from "../server/flows/job";
 import { isRunGreen } from "../server/debate-engine";
 import { runCommand } from "../server/flows/workspace/command";
-import { carryOver, caseLog, caseProblem, parseCaseLine, stepRuns } from "../server/flows/whole-job/cases";
+import { carryOver, caseLog, caseProblem, nextRun, parseCaseLine, reopenFinal, startCases } from "../server/flows/whole-job/cases";
 import { caseProgress, type FlowCase, type FlowFinalStep } from "../shared/flows";
 import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
@@ -40,28 +40,63 @@ describe("the lines a command prints", () => {
 
 describe("what a step runs next", () => {
   const before = (more: Partial<FlowFinalStep>): FlowFinalStep => ({ name: "full", status: "pending", ...more });
-  const kinds = (state: FlowFinalStep, check = suite) => stepRuns(check, state).map(({ argv }) => argv.join(" "));
+  /** Every run of a round in which all cases end green. */
+  function kinds(state: FlowFinalStep, check = suite, select: typeof suite | undefined = check): string[] {
+    const done = new Set<"red" | "rest" | "all">();
+    const runs: string[] = [];
+    for (let next = nextRun(check, select, state, done); next; next = nextRun(check, select, state, done)) {
+      const { ids, kind, argv } = next;
+      runs.push(argv.join(" "));
+      done.add(kind);
+      state = { ...state, cases: (state.cases ?? []).map((one) => (ids?.includes(one.id) ? entry(one.id, "passed") : one)) };
+    }
+    return runs;
+  }
+  const cases = { sameCode: true, selectable: true };
+  const newCode = { sameCode: false, selectable: true };
 
   it("goes on with the open cases on the same code", () => {
-    const cut = carryOver(before({ cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "undecided"), entry("4", "planned")] }), true);
+    const cut = carryOver(before({ cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "undecided"), entry("4", "planned")] }), cases);
     expect(kinds(cut)).toEqual(["e2e --only 2,4"]);
   });
 
-  it("runs everything on the same code when the command never listed its cases", () => {
-    expect(kinds(carryOver(before({ cases: [entry("1", "passed")] }), true))).toEqual(["e2e"]);
+  it("runs the whole command when it never listed its cases", () => {
+    expect(kinds(carryOver(before({ cases: [entry("1", "passed")] }), cases))).toEqual(["e2e"]);
   });
 
-  it("trusts no result on new code, but remembers what was red until the step gets its turn", () => {
-    const red = carryOver(before({ status: "failed", cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "planned")] }), false);
-    expect(red.cases).toEqual([entry("2", "planned")]);
-    expect(kinds(carryOver(red, false))).toEqual(["e2e --only 2", "e2e"]);
-    expect(kinds(carryOver(before({ status: "passed", cases: [entry("1", "passed")] }), false))).toEqual(["e2e"]);
+  it("never repeats a passed case on new code: first what was red, then what has no result", () => {
+    const red = carryOver(before({ status: "failed", cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "planned"), entry("4", "undecided")] }), newCode);
+    expect(red.cases).toEqual([entry("1", "passed"), { ...entry("2", "planned"), red: true }, entry("3", "planned"), entry("4", "undecided")]);
+    expect(kinds(carryOver(red, newCode))).toEqual(["e2e --only 2", "e2e --only 3"]);
+    expect(carryOver(before({ status: "passed", cases: [entry("1", "passed")] }), newCode)).toMatchObject({ status: "passed" });
   });
 
-  it("joins the ids as the command wants them and falls back to retryArgs", () => {
-    const red = carryOver(before({ status: "failed", cases: [entry("a", "failed"), entry("b", "failed")] }), false);
-    expect(kinds(red, step("full", ["e2e"], { caseArgs: ["-g", "({cases})$"], caseJoin: "|" }))).toEqual(["e2e -g (a|b)$", "e2e"]);
-    expect(kinds(red, step("full", ["e2e"], { retryArgs: ["--red"] }))).toEqual(["e2e --red", "e2e"]);
+  it("runs a command without selectable cases whole on new code", () => {
+    const whole = carryOver(before({ status: "passed", cases: [entry("1", "passed")] }), { sameCode: false, selectable: false });
+    expect(whole).toEqual(before({}));
+    const red = carryOver(before({ status: "failed" }), { sameCode: false, selectable: false });
+    expect(kinds(red, step("full", ["e2e"], { retryArgs: ["--red"] }), undefined)).toEqual(["e2e --red", "e2e"]);
+  });
+
+  it("joins the ids as the command wants them", () => {
+    const red = carryOver(before({ status: "failed", listed: true, cases: [entry("a", "failed"), entry("b", "failed")] }), newCode);
+    expect(kinds(red, step("full", ["e2e"], { caseArgs: ["-g", "({cases})$"], caseJoin: "|" }))).toEqual(["e2e -g (a|b)$"]);
+  });
+
+  it("takes over the results of the other command with the same cases", () => {
+    const others = [entry("1", "passed"), entry("2", "failed"), entry("9", "passed")];
+    expect(startCases(before({ cases: [entry("1", "planned"), entry("2", "planned")] }), others, false)).toEqual([entry("1", "passed"), entry("2", "planned")]);
+    expect(startCases(before({}), others, false)).toEqual([entry("1", "passed"), entry("9", "passed")]);
+    expect(startCases(before({}), others, true)).toEqual([]);
+  });
+
+  it("runs undecided cases again once the person said something", () => {
+    const board = { final: { status: "passed" as const, round: 2, open: [], steps: [before({ status: "passed", cases: [entry("1", "passed"), { ...entry("2", "undecided"), why: "?" }] })] } };
+    reopenFinal(board);
+    expect(board.final).toMatchObject({ status: "fixing", round: 2, steps: [{ status: "pending", cases: [entry("1", "passed"), entry("2", "planned")] }] });
+    const none = { final: { ...board.final, steps: [before({ status: "failed" })] } };
+    reopenFinal(none);
+    expect(none.final).toBeUndefined();
   });
 });
 
@@ -96,7 +131,7 @@ describe("final tests by case", () => {
     const { w, runs } = suiteWorld(["1", "2", "3"], (id, times) => (id === "2" && times === 1 ? `failed 2 HTTP 403` : `passed ${id}`));
     onBlame(w, blameCase());
     await w.start();
-    expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
+    expect(runs()).toEqual(["e2e", "e2e --only 2"]);
     expect(w.flow("L1")).toMatchObject({ returns: 1, bugs: [{ id: "BUG-1" }] });
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
     expect(w.board.final!.steps[0]!.cases!.map(({ status }) => status)).toEqual(["passed", "passed", "passed"]);
@@ -117,7 +152,7 @@ describe("final tests by case", () => {
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0, bugs: [], sendBacks: [], testFaults: 1, weakTests: [] });
     expect(w.flow("L1").testFault).toBeUndefined();
     expect(w.count("test-review:L1")).toBe(2);
-    expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
+    expect(runs()).toEqual(["e2e", "e2e --only 2"]);
   });
 
   it("opens a flow for a bug of the product that no flow covers, then runs its cases first", async () => {
@@ -138,7 +173,7 @@ describe("final tests by case", () => {
     expect(drafts[0]).toContain("page.vue:9 ignores the owner\n\nLog: ADE-CASE failed 2 the button shows");
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 0 });
     expect(w.flow("L2").phase).toBe("passed");
-    expect(runs()).toEqual(["e2e", "e2e --only 2", "e2e"]);
+    expect(runs()).toEqual(["e2e", "e2e --only 2"]);
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
   });
 
@@ -163,7 +198,7 @@ describe("final tests by case", () => {
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, testFaults: 0 });
   });
 
-  it("stops a full run at ten red cases and repeats only those first", async () => {
+  it("stops a full run at ten red cases and repeats only those, then runs the rest", async () => {
     const ids = Array.from({ length: 30 }, (_, index) => `c${index}`);
     const { w, runs } = suiteWorld(ids, (id, times) => (times === 1 ? `failed ${id}` : `passed ${id}`));
     let seen: FlowCase[] = [];
@@ -175,7 +210,7 @@ describe("final tests by case", () => {
     await w.start();
     expect(seen.filter(({ status }) => status === "failed")).toHaveLength(10);
     expect(seen.filter(({ status }) => status === "planned")).toHaveLength(20);
-    expect(runs()).toEqual(["e2e", `e2e --only ${ids.slice(0, 10).join(",")}`, "e2e"]);
+    expect(runs()).toEqual(["e2e", `e2e --only ${ids.slice(0, 10).join(",")}`, `e2e --only ${ids.slice(10).join(",")}`]);
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
   });
 
@@ -188,7 +223,27 @@ describe("final tests by case", () => {
     expect(w.board.final!.steps.map(({ name }) => name)).toEqual(["A", "sample A", "B", "sample B"]);
   });
 
-  it("goes on with the open cases after a restart, and starts over when a flow changed", async () => {
+  it("runs no case twice that passed in the sample or in an earlier round", async () => {
+    const more = { caseArgs: ["--only", "{cases}"] };
+    const final = [step("sample", ["e2e", "--only", "1,2"]), step("full", ["e2e"], more)];
+    const { w, runs } = suiteWorld(["1", "2", "3", "4"], (id, times) => (id === "2" && times === 1 ? "failed 2 no" : `passed ${id}`), final);
+    const fake = w.command.run!;
+    const skipped: (string | undefined)[] = [];
+    // This runner leaves out what ADE says is done.
+    w.command.run = (argv, onLine, env) => {
+      const done = env?.ADE_DONE_CASES;
+      if (argv.join(" ") === "e2e") skipped.push(done);
+      return done ? fake([...argv, "--only", "3,4"], onLine) : fake(argv, onLine);
+    };
+    onBlame(w, blameCase());
+    await w.start();
+    expect(runs()).toEqual(["e2e --only 1,2", "e2e --only 2", "e2e"]);
+    expect(skipped).toEqual(["1,2"]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+    expect(w.board.final!.steps[1]!.cases!.map(({ id, status }) => `${id} ${status}`)).toEqual(["1 passed", "2 passed", "3 passed", "4 passed"]);
+  });
+
+  it("goes on with the open cases after a restart, also when a flow changed", async () => {
     const cut = () => {
       const made = suiteWorld(["1", "2", "3"], (id) => `passed ${id}`);
       Object.assign(made.w.flow("L1"), { phase: "passed" });
@@ -202,21 +257,22 @@ describe("final tests by case", () => {
     const changed = cut();
     Object.assign(changed.w.flow("L1"), { phase: "drafting" });
     await changed.w.start();
-    expect(changed.runs()).toEqual(["e2e"]);
+    expect(changed.runs()).toEqual(["e2e --only 2,3"]);
+    expect(changed.w.board.final).toMatchObject({ status: "passed", round: 3 });
   });
 
   it("places what was red when it is cut off after the run, without running it again on the same code", async () => {
     const { w, runs } = suiteWorld(["1", "2"], (id) => `passed ${id}`);
     Object.assign(w.flow("L1"), { phase: "passed" });
     const red = { ...entry("2", "failed"), why: "HTTP 403" };
-    w.board.final = { status: "running", round: 2, open: [], steps: [{ name: "full", status: "failed", cases: [entry("1", "passed"), red] }] };
+    w.board.final = { status: "running", round: 2, open: [], steps: [{ name: "full", status: "failed", listed: true, cases: [entry("1", "passed"), red] }] };
     onBlame(w, (prompt) => {
       expect(prompt).toContain("### full\n$ e2e\nADE-CASE failed 2 HTTP 403");
       expect(runs()).toEqual([]);
       return blameCase()(prompt);
     });
     await w.start();
-    expect(runs()).toEqual(["e2e --only 2", "e2e"]);
+    expect(runs()).toEqual(["e2e --only 2"]);
     expect(w.board.final).toMatchObject({ status: "passed", round: 3 });
   });
 
@@ -288,8 +344,10 @@ process.exit(ok ? 0 : 1);
       });
       await w.start();
       const [first, restored, again, all] = (await readFile(path.join(dir, "log.txt"), "utf8")).split("\n");
-      expect([first, restored, all]).toEqual(["start 14", "restored", "start 14"]);
-      expect(Number(again!.split(" ")[1])).toBeGreaterThanOrEqual(10);
+      expect([first, restored]).toEqual(["start 14", "restored"]);
+      const [red, rest] = [again, all].map((line) => Number(line!.split(" ")[1]));
+      expect(red).toBeGreaterThanOrEqual(10);
+      expect(red! + rest!).toBe(14);
       expect(w.board.final!.steps[0]!.cases!.filter(({ status }) => status === "passed")).toHaveLength(14);
     } finally {
       await rm(dir, { recursive: true, force: true });

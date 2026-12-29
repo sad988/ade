@@ -69,7 +69,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
     executor: () => "done",
     reviewer: () => block("ade_assign", { flows: [], open: ["nobody"] }),
   };
-  const command = { run: (_argv: readonly string[], _onLine?: (line: string) => string | undefined): CommandResult | Promise<CommandResult> => OK };
+  const command = { run: (_argv: readonly string[], _onLine?: (line: string) => string | undefined, _env?: Record<string, string>): CommandResult | Promise<CommandResult> => OK };
   /** Like the real ones, agents and commands end when their step is stopped. */
   const untilStopped = async <T>(work: T | Promise<T>, signal: AbortSignal, stopped: () => T): Promise<T> => {
     let stop = () => {};
@@ -99,10 +99,10 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
       return text;
     },
     directory: async () => "/work",
-    command: async (argv, { signal, onLine }) => {
+    command: async (argv, { signal, onLine, env }) => {
       events.push(argv.join(" "));
       await new Promise((resolve) => setImmediate(resolve));
-      const result = await untilStopped(command.run(argv, onLine), signal, () => {
+      const result = await untilStopped(command.run(argv, onLine, env), signal, () => {
         events.push(`${argv.join(" ")} stopped`);
         return bad("killed");
       });

@@ -1,6 +1,7 @@
 /** Runs the flows of a job, until the final tests are through. */
 import { type Directive, EARLY_UNIT_FLOWS, type FlowBoard, type FlowCheckStep, type FlowDifficulty, type FlowPhase, type FlowState } from "../../shared/flows";
 import { assign, checkTests, cutBatch, joinGroup, runNamed, setUp, testBatch } from "./checks";
+import { reopenFinal } from "./whole-job/cases";
 import { finalTests } from "./whole-job/final-tests";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
@@ -251,7 +252,7 @@ async function applyDirective(ctx: FlowContext, directive: Directive, steps: Ste
     const stored = run.directives?.find(({ id }) => id === directive.id);
     if (stored) Object.assign(stored, { appliedAt: now, outcome });
     // Flows that go back make the last result void. While flows are being fixed the count of the final tests goes on.
-    if (run.flows?.final && run.flows.final.status !== "fixing" && run.flows.flows.some(({ phase, recall }) => phase !== "passed" || recall)) delete run.flows.final;
+    if (run.flows?.final && run.flows.final.status !== "fixing" && run.flows.flows.some(({ phase, recall }) => phase !== "passed" || recall)) reopenFinal(run.flows);
   });
   ctx.deps.log("info", `Đã nhận chỉ đạo${flowId ? ` cho ${flowId}` : ""}. ${outcome}`.trim());
 }
@@ -320,14 +321,11 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     await applyNote(ctx, input.revisionNote);
     deps.mutate((run) => {
       delete run.activeRevision;
-      // The next final tests start a new count.
-      delete run.flows!.final;
+      reopenFinal(run.flows!);
     });
   } else if (boardOf(ctx).final?.status === "running" && boardOf(ctx).flows.some(({ phase, recall }) => phase !== "passed" || recall)) {
     // With every flow still passed the code is the same, so the final tests go on where the restart cut them off.
-    deps.mutate((run) => {
-      delete run.flows!.final;
-    });
+    deps.mutate((run) => reopenFinal(run.flows!));
   }
 
   /** Steps at work: one per flow and per direction, plus "setup", "batch", "early" and "final". */
