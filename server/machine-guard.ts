@@ -20,8 +20,17 @@ const PLENTY_SHARE = 0.4;
 const FLOOR_SHARE = 0.05;
 /** A Vitest worker took 1.6–3.2 GB when the machine froze on 2026-12-27. */
 const WORKER_BYTES = 2.5 * GIB;
+/**
+ * Never more, however much is free: several agents run tests side by side, and what is free now is not free a minute later.
+ * Six workers were no faster than four on 37 files of TCI_PE, and eleven made tests time out (2026-12-29).
+ */
+const MOST_WORKERS = 2;
 /** The rest is for what else runs. */
 const WORKER_BUDGET = 0.6;
+/** Vitest 4 reads the first; Vitest 3 and older only the others, and takes all CPUs but one without them. */
+const MAX_WORKER_VARS = ["VITEST_MAX_WORKERS", "VITEST_MAX_FORKS", "VITEST_MAX_THREADS"];
+/** A project may ask for more than the maximum here, which Vitest 3 refuses to start with. */
+const MIN_WORKER_VARS = ["VITEST_MIN_FORKS", "VITEST_MIN_THREADS"];
 
 export interface MachineRoom {
   /** Free memory, 0–1: of the machine or of ADE's own cgroup, whichever is tighter. */
@@ -65,7 +74,7 @@ export async function readOomKills(): Promise<number> {
 }
 
 export function workersFor(room: MachineRoom | null, cpus = os.cpus().length): number {
-  const most = Math.max(1, Math.floor(cpus / 2));
+  const most = Math.max(1, Math.min(MOST_WORKERS, Math.floor(cpus / 2)));
   return room ? Math.min(most, Math.max(1, Math.floor((room.bytes * WORKER_BUDGET) / WORKER_BYTES))) : most;
 }
 
@@ -147,8 +156,9 @@ export class MachineGuard {
   /** Limits for test runners started now; never above what the person has set. */
   async env(divideBy = 1): Promise<Record<string, string>> {
     const fitting = Math.max(1, Math.floor(workersFor(await this.read()) / divideBy));
-    const own = Number.parseInt(process.env.VITEST_MAX_WORKERS ?? "", 10);
-    return { VITEST_MAX_WORKERS: String(own > 0 ? Math.min(own, fitting) : fitting) };
+    const own = MAX_WORKER_VARS.map((name) => Number.parseInt(process.env[name] ?? "", 10)).filter((count) => count > 0);
+    const most = String(Math.min(fitting, ...own));
+    return Object.fromEntries([...MAX_WORKER_VARS.map((name) => [name, most]), ...MIN_WORKER_VARS.map((name) => [name, "1"])]);
   }
 
   private async waitForRoom(signal: AbortSignal, onWait?: (reason: string) => void): Promise<void> {

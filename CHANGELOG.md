@@ -50,8 +50,8 @@ Settings schema: v14.
   instead of `ade/<id>-…`, also when an agent left the worktree on no branch. The result, `ade_job_status`, the job view (with a copy
   button) and the notification give the command; ADE still never pushes. Submodules are covered: code left uncommitted there is
   committed, commits on no branch get one, and their push command comes first.
-- **ADE no longer freezes the machine.** While memory is short, agent turns and checks wait, and test runners get only the workers
-  that fit. A check hit by a kernel out-of-memory kill runs once more. `scripts/install-memory-limit.sh` caps Paseo itself. See [docs/machine-guard.md](docs/machine-guard.md).
+- **ADE no longer freezes the machine.** While memory is short, agent turns and checks wait, and Vitest gets at most two workers,
+  also Vitest 3, which does not read `VITEST_MAX_WORKERS`. A check hit by a kernel out-of-memory kill runs once more. `scripts/install-memory-limit.sh` caps Paseo itself. See [docs/machine-guard.md](docs/machine-guard.md).
 - **Bug tests must fail on the old code.** For each test that covers a `BUG-…`, ADE runs it on the code before the fix in a temporary
   worktree. Red is valid; green marks a weak test; a result that cannot be told is recorded with its reason and never blocks.
 - **`reuse` names are checked by ADE, not by a model.** Every `path#name` must exist in the code. A wrong one goes back to the Proposer

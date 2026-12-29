@@ -92,11 +92,32 @@ describe("MachineGuard", () => {
 });
 
 it("gives test runners the workers that fit", () => {
-  expect(workersFor(room(0.7), 12)).toBe(5);
+  expect(workersFor(room(0.7), 12)).toBe(2); // memory for five, but never more than two
   expect(workersFor(room(0.37), 12)).toBe(2);
+  expect(workersFor(room(0.2), 12)).toBe(1);
   expect(workersFor(room(0.05), 12)).toBe(1);
-  expect(workersFor(null, 12)).toBe(6);
+  expect(workersFor(null, 12)).toBe(2);
   expect(workersFor(null, 1)).toBe(1);
+});
+
+describe("limits for test runners", () => {
+  const names = ["VITEST_MAX_WORKERS", "VITEST_MAX_FORKS", "VITEST_MAX_THREADS"];
+  const envOf = () => new MachineGuard({ read: async () => room(0.37) }).env();
+  beforeEach(() => names.forEach((name) => vi.stubEnv(name, "")));
+  afterEach(() => void vi.unstubAllEnvs());
+
+  it("reach Vitest 3 as well as Vitest 4", async () => {
+    const env = await envOf();
+    const most = String(workersFor(room(0.37)));
+    expect(names.map((name) => env[name])).toEqual([most, most, most]);
+    expect([env.VITEST_MIN_FORKS, env.VITEST_MIN_THREADS]).toEqual(["1", "1"]);
+  });
+
+  it.each(names)("never go above what the person has set in %s", async (name) => {
+    vi.stubEnv(name, "1");
+    const env = await envOf();
+    expect(names.map((other) => env[other])).toEqual(["1", "1", "1"]);
+  });
 });
 
 it.skipIf(process.platform !== "linux")("reads this machine", async () => {

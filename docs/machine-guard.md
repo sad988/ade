@@ -17,7 +17,9 @@ Every agent turn, check command and quality gate of ADE passes one gate first.
 - "Free" is that of the machine or of Paseo's own memory cap (layer 2), whichever is tighter.
 - After 15 minutes one waiter goes on if the machine is not struggling and over 5% is free, since idle agents may hold the memory.
 - Running work is never ended. The queue (`RunScheduler`) is unchanged: a job that waits here keeps its slot.
-- `VITEST_MAX_WORKERS` of checks and new ADE agents is set to what fits (2.5 GB per worker, half of the CPUs at most).
+- Checks and new ADE agents get at most 2 Vitest workers, or 1 when less than two fit (2.5 GB per worker). Vitest 4 reads
+  `VITEST_MAX_WORKERS`; Vitest 3 reads only `VITEST_MAX_FORKS` and `VITEST_MAX_THREADS`, so ADE sets all three. A lower number that you
+  set in the environment of Paseo stays. A command that passes `--maxWorkers` itself is not limited.
 - A check that fails while the kernel kills a process of Paseo for lack of memory runs once more with half the workers.
 - Outside Linux nothing is held back.
 
