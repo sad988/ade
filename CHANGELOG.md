@@ -176,6 +176,9 @@ Settings schema: v14.
 
 ### Fixed
 
+- The agent that reads finished jobs to improve ADE never answered on Antigravity: it tried shell commands, ADE refused them, and the
+  refusal ended its turn. It is now told to use only its file tools, and is told to go on in the same session when its turn ends early.
+  The screen says "chưa trả lời" for an empty answer instead of "sai mẫu".
 - A job file with an invalid field made the job vanish and stand still without a word. ADE now logs the job and the wrong field.
 - The agent that assigns failures of the final tests often writes its `open` entries as objects. ADE dropped them without a word and then
   asked for the place of every problem; now their text is kept.

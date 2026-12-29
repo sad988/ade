@@ -7,7 +7,7 @@ import { newFlow } from "../server/flows/runner";
 import { readerMay } from "../server/hooks";
 import { Improver, type ImproverDeps } from "../server/improve/improver";
 import { judgeLesson, measureJob, projectOf } from "../server/improve/measure";
-import { freeMetrics, lessonProblem, MAX_LESSON, readFinding, readingPrompt } from "../server/improve/reading";
+import { followUpPrompt, freeMetrics, lessonProblem, MAX_LESSON, readFinding, readingPrompt } from "../server/improve/reading";
 import { ImproveStore } from "../server/improve/store";
 import type { AdeRun } from "../shared/contracts";
 import { FlowBoardSchema, type FlowState } from "../shared/flows";
@@ -168,6 +168,10 @@ describe("the reading agent", () => {
   it("answers in one block", () => {
     expect(readFinding(block("ade_improve", { summary: "s", lesson: null, change: null })).summary).toBe("s");
     expect(() => readFinding("no block")).toThrow("sai mẫu");
+    expect(() => readFinding(" ")).toThrow("chưa trả lời");
+    expect(followUpPrompt(block("ade_improve", { summary: "s" }))).toBeNull();
+    expect(followUpPrompt("")).toContain("without the <ade_improve> block");
+    expect(followUpPrompt(block("ade_improve", { lesson: null }))).toContain("cannot be used: summary");
   });
 });
 
@@ -332,7 +336,18 @@ describe("the improver", () => {
     await w.improver.start();
     await w.improver.start();
     expect(w.store.get().reviews[0]).toMatchObject({ status: "failed", tries: 3 });
+    expect(w.created).toHaveLength(3);
+    expect(w.prompts).toHaveLength(15);
+  });
+
+  it("tells an agent whose turn a refusal ended to go on in the same session", async () => {
+    const replies = ["", "", block("ade_improve", { summary: "Đọc xong" })];
+    const w = await world({ runs: [rough("r1")], reply: () => replies.shift() ?? "" });
+    await w.improver.jobFinished("r1");
+    expect(w.created).toHaveLength(1);
     expect(w.prompts).toHaveLength(3);
+    expect(w.prompts[1]).toContain("Go on where you stopped");
+    expect(w.store.get().reviews[0]).toMatchObject({ status: "done", text: "Đọc xong", tries: 1 });
   });
 
   it("never reads with a model that could write", async () => {

@@ -34,6 +34,7 @@ import {
   type SetupPermissionVerdict,
 } from "./gates/quality-gates";
 import { READER_ROLE, ROLE_KEY } from "./improve/improver";
+import { READER_TOOLS } from "./improve/reading";
 import { finishedTreesOf, isAllowedCleanup, ownTreesOf } from "./engine/cleanup-guard";
 import { resultLines } from "./engine/run-delivery";
 import { questionLine } from "./flows/questions";
@@ -892,7 +893,7 @@ export function registerAdeHooks(
       isInstaller
         ? `You are the ADE gate-tools installer (setup session ${setupSessionId ?? "unknown"}). Install or locate the quality-gate tools inside the project and the allowed roots, never use sudo or system package managers, and finish by calling ade_gate_setup_report ONCE with absolute paths. ADE verifies every path and writes settings only after the user confirms.`
         : role === READER_ROLE
-          ? "You read a finished ADE job to improve ADE itself. Change nothing."
+          ? `You read a finished ADE job to improve ADE itself. Change nothing. ${READER_TOOLS}`
         : role === "proposer" || role === "critic"
           ? `You are acting as ADE ${role.toUpperCase()} for run ${runId}. Do not edit files during the debate phase; ground all reasoning in documentation.${memoryHint}`
           : role === "prover"

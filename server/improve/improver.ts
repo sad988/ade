@@ -12,7 +12,7 @@ import { readSettingsValues } from "../engine/run-config";
 import { resolveRoleLaunches } from "../provider-selector";
 import { type AdeRunStore, TERMINAL_RUN_STATUSES } from "../store";
 import { judgeLesson, measureJob, pooled, projectOf, RULES } from "./measure";
-import { type Finding, lessonProblem, readFinding, readingPrompt } from "./reading";
+import { type Finding, followUpPrompt, lessonProblem, readFinding, readingPrompt } from "./reading";
 import type { ImproveStore } from "./store";
 
 /** Marks the agent that reads jobs, so the permission hook keeps it to reading. */
@@ -20,6 +20,8 @@ export const ROLE_KEY = "ade.role";
 export const READER_ROLE = "improver";
 
 const MAX_TRIES = 3;
+/** How often an agent whose turn ended without an answer is told to go on. */
+const MAX_FOLLOW_UPS = 4;
 /** Jobs that must show a weakness before ADE changes its own code for it. */
 const MIN_EVIDENCE = 2;
 /** Finished changes the person has not merged yet; with this many ADE starts no other. */
@@ -229,7 +231,14 @@ export class Improver {
     });
     try {
       const prompt = readingPrompt({ run, runFile: runs.runFilePath(run.id), state: store.get() });
-      return (await runTurnWithPermissionWait(agent, prompt, this.stopped.signal, () => {})).text;
+      const turn = async (text: string) => (await runTurnWithPermissionWait(agent, text, this.stopped.signal, () => {})).text;
+      let reply = await turn(prompt);
+      for (let asked = 0; asked < MAX_FOLLOW_UPS; asked += 1) {
+        const more = followUpPrompt(reply);
+        if (!more) break;
+        reply = await turn(more);
+      }
+      return reply;
     } finally {
       await Promise.resolve(agent.archive()).catch(() => {});
     }

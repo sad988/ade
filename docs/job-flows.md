@@ -307,6 +307,7 @@ Khi một job kết thúc, ADE làm bốn việc, không cần ai duyệt. Mục
    (không tính lúc chờ bạn, chờ test cuối hay lúc máy dừng), tỷ lệ luồng có test yếu, số lần trả về vì contract, số lần trả về từ test cuối.
 2. **Đọc.** Một agent ở chế độ chỉ đọc xem số liệu, diễn biến các luồng, file ghi của job và code ADE để tìm nguyên nhân. Nó chỉ được đọc
    thư mục ADE và `~/.paseo/ade-runs`. Job chạy trơn và job sửa chính ADE thì không đọc. Đọc lỗi thì thử lại sau job kế tiếp, tối đa 3 lần.
+   Agent gọi lệnh shell thì bị từ chối, và có CLI (Antigravity) kết thúc lượt ngay khi bị từ chối; ADE nhắc nó đọc tiếp trong cùng phiên, tối đa 4 lần.
 3. **Bài học.** Một câu nhắc thêm vào prompt của Proposer hoặc coder ở mọi dự án, dùng ngay từ job kế tiếp. Bài học không được nêu tên dự án
    và không được nới lỏng luật nào. Critic không nhận bài học, vì Critic dễ tính hơn cũng làm số liệu đẹp lên. Mỗi số chỉ thử một
    bài học một lúc; sau 3 job và 20 luồng, số đó giảm ít nhất 10% so với 5 job trước thì giữ, không thì gỡ. Tăng quá 50% hoặc test cuối lỗi
