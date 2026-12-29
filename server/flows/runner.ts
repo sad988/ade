@@ -3,6 +3,7 @@ import { type Directive, EARLY_UNIT_FLOWS, type FlowBoard, type FlowCheckStep, t
 import { assign, checkTests, cutBatch, joinGroup, runNamed, setUp, testBatch } from "./checks";
 import { reopenFinal } from "./whole-job/cases";
 import { finalTests } from "./whole-job/final-tests";
+import { ownsOnlyRunner } from "./whole-job/triage";
 import { code, takeFiles } from "./code";
 import { answer, askPerson, boardOf, type FlowContext, type FlowDeps, flowOf, plansOf, putAside, release, sendBack, sendBackRecalled, update } from "./context";
 import { brokenStepQuestion } from "./questions";
@@ -182,6 +183,7 @@ interface Steps {
   cut: (key: string) => void;
   /** Stops a step and waits until nothing of it runs any more. */
   halt: (key: string) => Promise<void>;
+  isRunning: (key: string) => boolean;
   /** Runs final commands by name, now. */
   runNow: (ctx: FlowContext, names: readonly string[]) => Promise<{ summary: string; report: string }>;
 }
@@ -252,7 +254,7 @@ async function applyDirective(ctx: FlowContext, directive: Directive, steps: Ste
     const stored = run.directives?.find(({ id }) => id === directive.id);
     if (stored) Object.assign(stored, { appliedAt: now, outcome });
     // Flows that go back make the last result void. While flows are being fixed the count of the final tests goes on.
-    if (run.flows?.final && run.flows.final.status !== "fixing" && run.flows.flows.some(({ phase, recall }) => phase !== "passed" || recall)) reopenFinal(run.flows);
+    if (run.flows?.final && run.flows.final.status !== "fixing" && !steps.isRunning("final") && run.flows.flows.some(({ phase, recall }) => phase !== "passed" || recall)) reopenFinal(run.flows, { decided: true });
   });
   ctx.deps.log("info", `Đã nhận chỉ đạo${flowId ? ` cho ${flowId}` : ""}. ${outcome}`.trim());
 }
@@ -321,11 +323,11 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
     await applyNote(ctx, input.revisionNote);
     deps.mutate((run) => {
       delete run.activeRevision;
-      reopenFinal(run.flows!);
+      reopenFinal(run.flows!, { decided: true });
     });
   } else if (boardOf(ctx).final?.status === "running" && boardOf(ctx).flows.some(({ phase, recall }) => phase !== "passed" || recall)) {
     // With every flow still passed the code is the same, so the final tests go on where the restart cut them off.
-    deps.mutate((run) => reopenFinal(run.flows!));
+    deps.mutate((run) => reopenFinal(run.flows!, { decided: false }));
   }
 
   /** Steps at work: one per flow and per direction, plus "setup", "batch", "early" and "final". */
@@ -381,6 +383,7 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
   const steps: Steps = {
     cut,
     halt,
+    isRunning: (key) => working.has(key),
     runNow: async (own, names) => {
       commandsAsked += 1;
       const result = commands.then(async () => {
@@ -411,15 +414,17 @@ export async function runFlows(ctx: FlowContext, input: Pick<FlowRunInput, "revi
       else if (phase === "checking" && mayCheck(flow, board, plansOf(ctx))) beginFlow(id, (own) => checkTests(own, id));
     }
     const idle = (flow: FlowState) => !working.has(flow.id);
-    for (const { id } of flowsToCode(boardOf(ctx), plansOf(ctx)).filter(idle)) {
+    // Beside the final tests only their runner may change: see `ownsOnlyRunner`.
+    const mayChange = (flow: FlowState) => idle(flow) && (!working.has("final") || ownsOnlyRunner(ctx, flow));
+    for (const { id } of flowsToCode(boardOf(ctx), plansOf(ctx)).filter(mayChange)) {
       const start = takeFiles(ctx, id);
       beginFlow(id, (own) => code(own, id, start));
     }
     const waitsInVain = flowsToRelease(boardOf(ctx), plansOf(ctx));
     const mayTest = !working.has("batch") && commandsAsked === 0;
-    if (mayTest) for (const { id } of waitsInVain.filter(idle)) beginFlow(id, (own) => release(own, id));
+    if (mayTest) for (const { id } of waitsInVain.filter(mayChange)) beginFlow(id, (own) => release(own, id));
     if (mayTest && waitsInVain.length === 0) {
-      const batch = nextBatch(boardOf(ctx), plansOf(ctx)).filter(idle).map(({ id }) => id);
+      const batch = nextBatch(boardOf(ctx), plansOf(ctx)).filter(mayChange).map(({ id }) => id);
       if (batch.length > 0) startBatch(batch);
     }
     const latest = boardOf(ctx);

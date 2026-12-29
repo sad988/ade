@@ -7,7 +7,7 @@ const MAX_WHY = 300;
 /** Cases kept per command. What comes later only counts through the result of the command. */
 const MAX_CASES = 3000;
 /** Named in the failures for the agent that places them. */
-const MAX_NAMED = 40;
+export const MAX_NAMED = 40;
 /** Results of this run before their pace says anything. */
 const MIN_PACE_CASES = 3;
 
@@ -50,20 +50,25 @@ const caseArgv = ({ argv, caseArgs = [], caseJoin = "," }: FlowCheckStep, ids: r
 
 const isListed = ({ listed, cases = [] }: FlowFinalStep): boolean => listed === true || cases.some((entry) => !hasResult(entry));
 
+/** Nothing is left to run: every case has a result. */
+const isComplete = (step: FlowFinalStep): boolean => isListed(step) && (step.cases ?? []).every(hasResult);
+const outcome = ({ cases = [] }: FlowFinalStep): "passed" | "failed" => (cases.some(({ status }) => status === "failed") ? "failed" : "passed");
+
 /**
  * What a step keeps for the next run. A case that passed never runs again, whatever changed since, and one that waits for a
- * decision of the person stays until they say something. `selectable`: single cases can run. Without that nothing stands on
- * new code, and only a passed command stands on the same code.
+ * decision of the person stays until they say something. A red one stands on the same code only. `selectable`: single cases can
+ * run. Without that nothing stands on new code, and only a finished command stands on the same code.
  */
 export function carryOver(step: FlowFinalStep, { sameCode, selectable }: { sameCode: boolean; selectable: boolean }): FlowFinalStep {
   const { name, status, redOnly, cases = [] } = step;
-  if (sameCode && status === "passed") return step;
+  if (sameCode && (status === "passed" || (status === "failed" && outcome(step) === "failed" && cases.every(hasResult)))) return step;
   if (!selectable || cases.length === 0) return { name, status: "pending", ...(status === "failed" || redOnly ? { redOnly: true } : {}) };
-  // On the same code a red case may only be red because the run was cut off, so it has no precedence.
-  const open = ({ id, status: was, red }: FlowCase): FlowCase => ({ id, status: "planned", ...(red || (was === "failed" && !sameCode) ? { red: true } : {}) });
-  const kept = cases.map((entry) => (isSettled(entry) ? entry : open(entry)));
-  const listed = isListed(step) || status === "passed";
-  return { name, status: listed && kept.every(isSettled) ? "passed" : "pending", cases: kept, ...(listed ? { listed } : {}) };
+  const kept = cases.map((entry): FlowCase => {
+    if (isSettled(entry) || (sameCode && entry.status === "failed")) return entry;
+    return { id: entry.id, status: "planned", ...(entry.red || entry.status === "failed" ? { red: true } : {}) };
+  });
+  const next: FlowFinalStep = { name, status: "pending", cases: kept, ...(isListed(step) || status === "passed" ? { listed: true } : {}) };
+  return isComplete(next) ? { ...next, status: outcome(next) } : next;
 }
 
 /**
@@ -72,12 +77,22 @@ export function carryOver(step: FlowFinalStep, { sameCode, selectable }: { sameC
  */
 export function startCases(state: FlowFinalStep, others: readonly FlowCase[], sample: boolean): FlowCase[] {
   const own = state.cases ?? [];
-  const settled = new Map(others.filter(isSettled).map((entry) => [entry.id, entry]));
-  const merged = own.map((entry) => (isSettled(entry) ? entry : (settled.get(entry.id) ?? entry)));
+  const results = new Map(others.filter(hasResult).map((entry) => [entry.id, entry]));
+  const merged = own.map((entry) => (hasResult(entry) ? entry : (results.get(entry.id) ?? entry)));
   if (sample || isListed(state)) return merged;
   const known = new Set(own.map(({ id }) => id));
-  return [...merged, ...[...settled.values()].filter(({ id }) => !known.has(id))];
+  return [...merged, ...[...results.values()].filter(({ id }) => !known.has(id))];
 }
+
+/** A step that waits for its turn takes over what another command of the same cases just found out. */
+export function takeResults(state: FlowFinalStep, others: readonly FlowCase[]): void {
+  if (state.status !== "pending" || !isListed(state)) return;
+  state.cases = startCases(state, others, true);
+  if (isComplete(state)) state.status = outcome(state);
+}
+
+/** Whether a run of the step brings results of cases that never ran, and not only of those that were red. */
+export const hasNewCases = (state: FlowFinalStep): boolean => !isListed(state) || (state.cases ?? []).some((entry) => !hasResult(entry) && !entry.red);
 
 export interface CaseRun {
   kind: "red" | "rest" | "all";
@@ -90,7 +105,7 @@ export interface CaseRun {
 export function nextRun(step: FlowCheckStep, select: FlowCheckStep | undefined, state: FlowFinalStep, done: ReadonlySet<CaseRun["kind"]>): CaseRun | null {
   if (done.has("rest") || done.has("all")) return null;
   if (select && isListed(state)) {
-    const open = (state.cases ?? []).filter((entry) => !isSettled(entry));
+    const open = (state.cases ?? []).filter((entry) => !hasResult(entry));
     const red = open.filter((entry) => entry.red);
     if (open.length === 0) return null;
     const kind = red.length > 0 && !done.has("red") ? "red" : "rest";
@@ -101,25 +116,26 @@ export function nextRun(step: FlowCheckStep, select: FlowCheckStep | undefined, 
   return { kind: "all", argv: [...step.argv] };
 }
 
-/** The ids of the cases that need no further run, for a command that lists its cases itself. */
-export const settledIds = (cases: readonly FlowCase[]): string[] => cases.filter(isSettled).map(({ id }) => id);
+/** The ids of the cases with a result, for a command that lists its cases itself. */
+export const doneIds = (cases: readonly FlowCase[]): string[] => cases.filter(hasResult).map(({ id }) => id);
 
-/** A red step says the same again on the same code, so running it once more tells nothing. */
-export const staysRed = ({ status, cases = [] }: FlowFinalStep): boolean => status === "failed" && cases.some((entry) => entry.status === "failed");
-
-/** The person said something or the job goes on after its end: passed cases stay, those that waited for a decision run again. */
-export function reopenFinal(board: { final?: FlowFinal | undefined }): void {
+/**
+ * The code changes after the final tests began: the next round runs what is open, and passed cases stay. `decided`: the person
+ * said something, so cases that waited for a decision run again too.
+ */
+export function reopenFinal(board: { final?: FlowFinal | undefined }, { decided }: { decided: boolean }): void {
   const { final } = board;
   if (!final) return;
   if (!final.steps.some(({ cases = [] }) => cases.some(({ status }) => status === "passed"))) {
     delete board.final;
     return;
   }
+  const reopened = (entry: FlowCase): FlowCase => (decided && entry.status === "undecided" ? { id: entry.id, status: "planned" } : entry);
   final.status = "fixing";
   final.steps = final.steps.map((step) => ({
     ...step,
-    status: step.status === "running" || step.cases?.some(({ status }) => status === "undecided") ? "pending" : step.status,
-    ...(step.cases ? { cases: step.cases.map((entry): FlowCase => (entry.status === "undecided" ? { id: entry.id, status: "planned" } : entry)) } : {}),
+    status: step.status === "running" || (decided && step.cases?.some(({ status }) => status === "undecided")) ? "pending" : step.status,
+    ...(step.cases ? { cases: step.cases.map(reopened) } : {}),
   }));
 }
 

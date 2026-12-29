@@ -6,6 +6,8 @@ import { finalGateSummary } from "../server/flows/job";
 import { isRunGreen } from "../server/debate-engine";
 import { runCommand } from "../server/flows/workspace/command";
 import { carryOver, caseLog, caseProblem, nextRun, parseCaseLine, reopenFinal, startCases } from "../server/flows/whole-job/cases";
+import { ownsOnlyRunner, runnerAtRest } from "../server/flows/whole-job/triage";
+import { createContext } from "../server/flows/runner";
 import { caseProgress, type FlowCase, type FlowFinalStep } from "../shared/flows";
 import { block } from "./support/fake-job";
 import { bad, OK, world } from "./support/flow-world";
@@ -57,7 +59,9 @@ describe("what a step runs next", () => {
 
   it("goes on with the open cases on the same code", () => {
     const cut = carryOver(before({ cases: [entry("1", "passed"), entry("2", "failed"), entry("3", "undecided"), entry("4", "planned")] }), cases);
-    expect(kinds(cut)).toEqual(["e2e --only 2,4"]);
+    expect(cut.cases![1]).toEqual(entry("2", "failed"));
+    expect(kinds(cut)).toEqual(["e2e --only 4"]);
+    expect(carryOver(before({ listed: true, cases: [entry("1", "passed"), entry("2", "failed")] }), cases).status).toBe("failed");
   });
 
   it("runs the whole command when it never listed its cases", () => {
@@ -85,17 +89,17 @@ describe("what a step runs next", () => {
 
   it("takes over the results of the other command with the same cases", () => {
     const others = [entry("1", "passed"), entry("2", "failed"), entry("9", "passed")];
-    expect(startCases(before({ cases: [entry("1", "planned"), entry("2", "planned")] }), others, false)).toEqual([entry("1", "passed"), entry("2", "planned")]);
-    expect(startCases(before({}), others, false)).toEqual([entry("1", "passed"), entry("9", "passed")]);
+    expect(startCases(before({ cases: [entry("1", "planned"), entry("2", "planned")] }), others, false)).toEqual([entry("1", "passed"), entry("2", "failed")]);
+    expect(startCases(before({}), others, false)).toEqual(others);
     expect(startCases(before({}), others, true)).toEqual([]);
   });
 
   it("runs undecided cases again once the person said something", () => {
     const board = { final: { status: "passed" as const, round: 2, open: [], steps: [before({ status: "passed", cases: [entry("1", "passed"), { ...entry("2", "undecided"), why: "?" }] })] } };
-    reopenFinal(board);
+    reopenFinal(board, { decided: true });
     expect(board.final).toMatchObject({ status: "fixing", round: 2, steps: [{ status: "pending", cases: [entry("1", "passed"), entry("2", "planned")] }] });
     const none = { final: { ...board.final, steps: [before({ status: "failed" })] } };
-    reopenFinal(none);
+    reopenFinal(none, { decided: true });
     expect(none.final).toBeUndefined();
   });
 });
@@ -214,13 +218,12 @@ describe("final tests by case", () => {
     expect(w.flow("L1")).toMatchObject({ phase: "passed", returns: 1, testFaults: 0 });
   });
 
-  it("stops a full run at ten red cases and repeats only those, then runs the rest", async () => {
+  it("stops at ten red cases in a row, repeats only those, then runs the rest", async () => {
     const ids = Array.from({ length: 30 }, (_, index) => `c${index}`);
     const { w, runs } = suiteWorld(ids, (id, times) => (times === 1 ? `failed ${id}` : `passed ${id}`));
     let seen: FlowCase[] = [];
     onBlame(w, (prompt) => {
       seen = structuredClone(w.board.final!.steps[0]!.cases!);
-      expect(prompt).toContain("stopped after 10 red cases");
       return blameCase()(prompt);
     });
     await w.start();
@@ -253,10 +256,110 @@ describe("final tests by case", () => {
     };
     onBlame(w, blameCase());
     await w.start();
-    expect(runs()).toEqual(["e2e --only 1,2", "e2e --only 2", "e2e"]);
+    // A red sample does not hold the full command, which leaves out both results of the sample.
+    expect(runs()).toEqual(["e2e --only 1,2", "e2e", "e2e --only 2"]);
     expect(skipped).toEqual(["1,2"]);
     expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
     expect(w.board.final!.steps[1]!.cases!.map(({ id, status }) => `${id} ${status}`)).toEqual(["1 passed", "2 passed", "3 passed", "4 passed"]);
+  });
+
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const until = async (ready: () => boolean) => {
+    while (!ready()) await tick();
+  };
+  const executed = (w: ReturnType<typeof world>) => w.count("executor:L1");
+
+  it("goes on after red cases and has the runner corrected meanwhile", async () => {
+    const w = world([{ id: "L1", files: ["tools/e2e-orders/"] }]);
+    w.board.checks.final = [suite];
+    onBlame(w, blameCase({ fault: "test" }));
+    w.command.run = async (argv, onLine) => {
+      if (argv[0] !== "e2e" || argv.length > 1) return { ...OK, output: argv[0] === "e2e" ? argv[2]!.split(",").map((id) => `ADE-CASE passed ${id}`).join("\n") : "" };
+      for (const id of ["1", "2", "3", "4", "5"]) onLine!(`ADE-CASE planned ${id}`);
+      for (const id of ["1", "2", "3"]) onLine!(`ADE-CASE failed ${id} wrong date`);
+      await until(() => w.flow("L1").testFaults === 1 && w.flow("L1").phase === "passed");
+      onLine!("ADE-CASE passed 4");
+      return { ...OK, output: "ADE-CASE passed 5" };
+    };
+    await w.start();
+    expect(w.events.filter((event) => event.startsWith("e2e"))).toEqual(["e2e", "e2e --only 1,2,3"]);
+    expect(w.board.finalRounds).toMatchObject([{ round: 1, returned: ["L1"] }]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+  });
+
+  it("starts no command while the runner is half changed", async () => {
+    const w = world([{ id: "L1", files: ["tools/e2e-orders/"] }, { id: "L2" }]);
+    const ctx = createContext(w.deps, { signal: new AbortController().signal, formal: false, formalDir: "formal", maxAgents: 4 });
+    const contract = { answer: "a", rules: [], tests: [], reuse: [], decisions: [] };
+    Object.assign(w.flow("L1"), { phase: "coding", contract: { ...contract, files: ["tools/e2e-orders/", "formal/flows/L1/"] } });
+    // Product code that waits to be written does not touch the runner.
+    Object.assign(w.flow("L2"), { phase: "asking", contract: { ...contract, files: ["src/L2.ts"] } });
+    let rested = false;
+    const wait = runnerAtRest(ctx).then(() => (rested = true));
+    for (let turn = 0; turn < 5; turn += 1) await tick();
+    expect(rested).toBe(false);
+    w.flow("L1").phase = "passed";
+    await wait;
+    expect([w.flow("L1"), w.flow("L2")].map((flow) => ownsOnlyRunner(ctx, flow))).toEqual([true, false]);
+  });
+
+  it("debates a bug of the product meanwhile, but writes no code before the run has ended", async () => {
+    const w = world([{ id: "L1" }]);
+    w.board.checks.final = [suite];
+    onBlame(w, blameCase());
+    let before = 0;
+    w.command.run = async (argv, onLine) => {
+      if (argv[0] !== "e2e" || argv.length > 1) return { ...OK, output: argv[0] === "e2e" ? "ADE-CASE passed 1\nADE-CASE passed 2\nADE-CASE passed 3" : "" };
+      before = executed(w);
+      for (const id of ["1", "2", "3"]) onLine!(`ADE-CASE failed ${id} refused`);
+      await until(() => w.flow("L1").phase === "ready");
+      for (let turn = 0; turn < 50; turn += 1) await tick();
+      expect(w.flow("L1").phase).toBe("ready");
+      expect(executed(w)).toBe(before);
+      return { ...OK, output: "ADE-CASE passed 4" };
+    };
+    await w.start();
+    expect(executed(w)).toBe(before + 1);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+  });
+
+  it("applies fixes between two suites, but one case that stays red does not keep the next suite waiting", async () => {
+    const more = { caseArgs: ["--only", "{cases}"] };
+    const final = [step("A", ["e2e", "A"], more), step("B", ["e2e", "B"], more)];
+    const { w, runs } = suiteWorld(["1", "2"], (id, times) => (id === "2" && times <= 2 ? `failed 2 no` : `passed ${id}`), final);
+    onBlame(w, blameCase());
+    await w.start();
+    expect(runs()).toEqual(["e2e A", "e2e A --only 2", "e2e B", "e2e A --only 2"]);
+    expect(w.board.finalRounds.map(({ returned }) => returned)).toEqual([["L1"], ["L1"]]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 3 });
+  });
+
+  it("looks once at red cases with the same message, and stops only when ten come in a row", async () => {
+    const ids = Array.from({ length: 24 }, (_, index) => `c${index}`);
+    const { w, runs } = suiteWorld(ids, (id, times) => (times === 1 && Number(id.slice(1)) % 2 === 0 ? `failed ${id} HTTP 400 for order ${id.slice(1)}` : `passed ${id}`));
+    onBlame(w, blameCase());
+    await w.start();
+    expect(runs()).toEqual(["e2e", `e2e --only ${ids.filter((_id, index) => index % 2 === 0).join(",")}`]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
+    expect(w.board.final!.steps[0]!.cases).toHaveLength(24);
+  });
+
+  it("goes on with the next suite when nobody can fix a red case, then asks the person", async () => {
+    const more = { caseArgs: ["--only", "{cases}"] };
+    const { w, runs } = suiteWorld(["1", "2"], (id) => (id === "2" ? "failed 2 no" : `passed ${id}`), [step("A", ["e2e", "A"], more), step("B", ["e2e", "B"], more)]);
+    onBlame(w, () => block("ade_assign", { flows: [], open: ["case 2 needs shared code"] }));
+    await w.start();
+    expect(runs()).toEqual(["e2e A", "e2e B"]);
+    expect(w.board.final).toMatchObject({ status: "failed", round: 1, open: ["case 2 needs shared code"] });
+  });
+
+  it("runs red cases again when a flow was corrected before the restart", async () => {
+    const { w, runs } = suiteWorld(["1", "2"], (id) => `passed ${id}`);
+    Object.assign(w.flow("L1"), { phase: "passed" });
+    w.board.final = { status: "running", changed: true, round: 1, open: [], steps: [{ name: "full", status: "running", listed: true, cases: [entry("1", "passed"), entry("2", "failed")] }] };
+    await w.start();
+    expect(runs()).toEqual(["e2e --only 2"]);
+    expect(w.board.final).toMatchObject({ status: "passed", round: 2 });
   });
 
   it("goes on with the open cases after a restart, also when a flow changed", async () => {

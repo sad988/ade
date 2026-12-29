@@ -23,8 +23,8 @@ export const MAX_SAME_FAILURES = 3;
 export const MAX_TEST_FIXES = 1;
 /** Times per debate a flow only corrects its end-to-end tests because they, not the code, made the final tests red. */
 export const MAX_TEST_FAULTS = 3;
-/** Red cases after which a full run stops: the code changes anyway, so the rest would be thrown away. */
-export const MAX_RED_CASES = 10;
+/** Red cases one after the other that stop a run: more likely the system is broken than each of them, and the rest would say nothing. */
+export const MAX_RED_IN_A_ROW = 10;
 /** Passed flows after which the unit tests of the whole job run early. They never make the job green: the final tests do. */
 export const EARLY_UNIT_FLOWS = 5;
 export const FLOW_DIFFICULTY_LABELS: Record<FlowDifficulty, string> = { normal: "Thường", hard: "Khó", very_hard: "Rất khó" };
@@ -370,6 +370,8 @@ export const FlowFinalSchema = z.object({
   /** Final test runs so far. */
   round: z.number().int().positive(),
   steps: z.array(FlowFinalStepSchema),
+  /** Flows went back while the tests ran, so what is red has to run again on other code. */
+  changed: z.boolean().optional(),
   /** Failures no flow caused or that nobody could place; a person decides about them. */
   open: z.array(z.string()).default([]),
 });

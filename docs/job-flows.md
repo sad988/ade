@@ -238,7 +238,8 @@ Cố định cho mọi job, không có ô cài đặt:
 | Agent hỏng hoặc hết quota mọi model | Luồng đó hỏi bạn |
 | Test cuối lỗi mà không do luồng nào | Hỏi bạn về kết quả |
 | Test cuối lỗi vì bộ test sai, code đúng | Luồng giữ test đó chỉ sửa test, tối đa 3 lần (`MAX_TEST_FAULTS`), rồi chạy test contract và Critic soi lại. Không tranh luận, không tính là BUG, không trừ điểm |
-| Bộ E2E đủ có 10 case đỏ (`MAX_RED_CASES`) | Dừng nhẹ để lệnh tự dọn, rồi chia lỗi. Phần chưa chạy sẽ chạy ở lượt đủ sau |
+| Có case đỏ | Chạy tiếp; agent chia lỗi song song. Bộ chạy test được sửa ngay, code sản phẩm đợi hết lệnh đang chạy |
+| 10 case đỏ liên tiếp (`MAX_RED_IN_A_ROW`) | Dừng nhẹ để lệnh tự dọn, rồi chia lỗi. Phần chưa chạy sẽ chạy ở lượt sau |
 | Case có kết quả mong đợi trái luật đã chốt | Ghi "chờ chốt", không làm đỏ. Job xanh vẫn hỏi bạn trước khi nhận |
 | Test cuối bị ngắt (nạp lại plugin, chỉ đạo) mà code không đổi | Giữ case đã đạt, chạy tiếp phần còn lại |
 | Test yếu | Lần đầu: coder chỉ sửa test theo góp ý, rồi chạy test contract và soi lại. Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG |

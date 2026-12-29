@@ -4,29 +4,37 @@ Test cuối chạy khi mọi luồng đã đạt. Cách chạy này lấy từ m
 Hầu hết case đỏ ở lượt đầu do bộ test dựng dữ liệu sai, không do code.
 
 ```
-unit → mọi lượt mẫu → bộ E2E đủ ─ xanh → kết quả
-            │ đỏ          │ đỏ, hoặc đủ 10 case đỏ
-            └──────┬──────┘
-          chia lỗi theo bằng chứng
-          ├─ code sai      → luồng về tranh luận
-          ├─ bộ test sai   → chỉ sửa test
-          └─ không do luồng nào → hỏi bạn
-                   ↓
-     lượt sau: case đỏ lần trước → các case chưa có kết quả
+unit → mọi lượt mẫu → bộ E2E đủ 1 → bộ E2E đủ 2 → … → kết quả
+              │ case đỏ: ghi vào danh sách test lại, chạy tiếp case sau
+              ▼ (song song)
+   agent tìm nguyên nhân theo nhóm
+   ├─ bộ test sai   → sửa ngay, test vẫn chạy
+   ├─ code sai      → tranh luận và khóa contract ngay, đợi hết bộ đang chạy mới ghi code
+   └─ không do luồng nào → hỏi bạn khi xong
+              ▼ hết một bộ đủ mà có luồng phải sửa
+   áp bản sửa → chạy lại case đỏ → chạy các case chưa có kết quả
 ```
 
 ## Các quy tắc
 
 1. **Mẫu trước.** Mẫu là lệnh đủ cộng tham số chọn vài case: mỗi tiêu chí một case được phép, một case bị chặn, và mọi case có cách
-   dựng dữ liệu riêng. Mọi mẫu chạy trước mọi bộ đủ. Mẫu đỏ thì không chạy bộ đủ.
-2. **Dừng sớm.** Bộ đủ có 10 case đỏ (`MAX_RED_CASES`) thì dừng để sửa một lượt, vì các case còn lại thường đỏ cùng nguyên nhân. ADE gửi SIGTERM và
-   chờ tối đa 60 giây để lệnh trả lại dữ liệu, rồi mới tắt hẳn. Case đỏ in ra sau lúc đó không tính, vì có thể đỏ chỉ do bị dừng.
+   dựng dữ liệu riêng. Mẫu cho thấy sớm nhiều loại lỗi khác nhau. Case đỏ trong mẫu không chặn bộ đủ, và bộ đủ không chạy lại case mẫu
+   đã chạy. Bước hỏng cả lệnh (unit test đỏ, stack không lên) thì chưa chạy bộ đủ, vì kết quả sẽ không có nghĩa.
+2. **Gặp case đỏ vẫn chạy tiếp.** Agent chia lỗi làm việc song song: đủ 3 case đỏ, hoặc sau 2 phút, hoặc hết lệnh thì bắt đầu, mỗi lúc
+   một agent. Case đỏ sau có cùng thông báo (chỉ khác số) với case đã chia thì chỉ thêm vào danh sách test lại.
+   - Luồng chỉ giữ bộ chạy test được sửa ngay, vì bộ chạy đã nạp vào bộ nhớ. ADE không bắt đầu lệnh mới khi bộ chạy đang sửa dở.
+   - Code sản phẩm chỉ được ghi khi lệnh đang chạy kết thúc: stack test theo dõi thư mục code, đổi file là nó build lại và làm đỏ oan case
+     đang chạy. Việc tranh luận, chứng minh và khóa contract vẫn làm trước.
+   - Hết một bộ đủ thì áp bản sửa. Bộ chỉ chạy lại case đỏ mà vẫn đỏ thì không giữ chân bộ sau.
+   - Chỉ dừng khi 10 case đỏ liên tiếp (`MAX_RED_IN_A_ROW`) hoặc lệnh tự dừng: nhiều khả năng cả hệ thống đang hỏng. ADE gửi SIGTERM và
+     chờ tối đa 60 giây để lệnh trả lại dữ liệu, rồi mới tắt hẳn. Case đỏ in ra sau lúc đó không tính.
 3. **Case đã đạt không chạy lại.** Kết quả đạt được giữ qua mọi vòng sửa, qua nạp lại plugin và khi có chỉ đạo mới. Mẫu và bộ đủ dùng
    chung kết quả. Lượt sau chỉ chạy các case đỏ, xanh hết thì chạy tiếp các case chưa có kết quả. Đổi lại, một case có thể đã đạt trên
    bản code cũ hơn bản cuối: bản sửa sau làm hỏng nó thì chỉ unit test hoặc case khác mới phát hiện được. Cần chắc hơn thì ra chỉ đạo chạy
    lại lệnh đủ theo tên. Bước không chọn được từng case (unit test, lệnh không có `caseArgs`) vẫn chạy lại cả lệnh khi code đổi.
 4. **Bị ngắt thì chạy tiếp.** Nạp lại plugin hoặc có chỉ đạo mà code không đổi thì case đã đạt được giữ, chỉ chạy phần còn lại.
-   Bước đã đỏ thì giữ luôn kết quả đó và ADE chia lỗi tiếp, vì chạy lại trên cùng code không cho biết gì thêm.
+   Case đỏ cũng giữ kết quả và được chia lỗi tiếp, vì chạy lại trên cùng code không cho biết gì thêm. Nếu trước lúc bị ngắt đã có luồng
+   quay về sửa thì case đỏ chạy lại.
    Lệnh không liệt kê case từ đầu thì phải chạy lại cả lệnh, vì không biết còn thiếu gì.
 5. **Tách lỗi bộ test khỏi lỗi code.** Khi chia lỗi, agent ghi `fault: "test"` nếu code đúng contract còn test sai. Luồng giữ test đó
    chỉ được sửa file test, bộ chạy và dữ liệu test; đổi code thì bị trả về tranh luận. Sau đó test contract chạy lại và Critic soi lại,
@@ -94,4 +102,4 @@ Máy chạy ADE cần có `agent-browser`, `lightpanda` và Chrome trong `PATH`.
 Chi tiết job hiện số case đã chạy, số đỏ, số chờ chốt và thời gian còn lại, tính theo tốc độ của chính lượt đó. Case đỏ và chờ chốt hiện
 kèm lý do. `ade_job_status` và báo cáo kết quả có cùng số liệu.
 
-Mã nguồn: `server/flows/whole-job/final-tests.ts`, `server/flows/whole-job/cases.ts`.
+Mã nguồn trong `server/flows/whole-job/`: `final-tests.ts` (thứ tự chạy), `triage.ts` (chia lỗi song song), `cases.ts` (kết quả từng case).
