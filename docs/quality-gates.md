@@ -5,7 +5,7 @@ ADE can run **output-testing gates** together with the final tests of a job
 
 | Gate | What it checks | Setting |
 |---|---|---|
-| **deslop** | No *new* lint debt in the files of the job (`deslop-please`) | `qualityGates.deslop.enabled` |
+| **deslop** | No *new* lint debt in the files of each flow before it passes, and in the files of the whole job at the end (`deslop-please`) | `qualityGates.deslop.enabled` |
 | **e2e** | One configured argv command exits 0 in the worktree | `qualityGates.e2e.enabled` |
 
 New settings (v9): `qualityGates.deslop {enabled, binaryPath, lang, ignoreLints[],
@@ -74,6 +74,12 @@ checked out there. Each is compared with a **baseline** taken in place after the
 `$PASEO_HOME/ade-gate-cache/<runId>/` (deleted with the run; kept while a failed job can go on). A clean checkout is no use as
 a baseline: without installed packages and generated files deslop-please finds less, and old debt would count as new.
 
+**When it runs.** With the gate on, ADE checks each flow's files with deslop before the flow's contract tests run. Only findings that
+are new since the baseline, in files the flow changed and not in unfinished code of another flow, count for that flow. Such a finding
+goes back to the flow's coder at once, without the Critic, up to twice (`MAX_DESLOP_FIXES`); after that the flow goes back to its
+debate, and the finding is not counted as a bug. With the gate off, nothing is checked early. If deslop cannot run, ADE logs a warning
+and the flow goes on; the final run reports `error` as before.
+
 The check runs `deslop-please --json --allow <baseline>` in the task's
 `executionCwd`. Findings are attributed by `(lint, key)`:
 
@@ -128,7 +134,7 @@ or misconfiguration → `error` (never green).
 ## When the gates run
 
 Once every flow of the job passed, after the unit, integration and end-to-end
-steps the Proposer listed. Each directory is checked once. Findings go to the flow that
+steps the Proposer listed. Each directory is checked once. Each flow was already checked before it passed, so this run checks the whole job. Findings go to the flow that
 caused them, like failed tests; when it is fixed, all final tests and gates run again. A
 finding no flow caused waits for a person at the final gate. Each result is posted as a
 `verification` post with verdict `GATE_PASSED` / `GATE_FAILED`.

@@ -177,7 +177,7 @@ describe("docs/job-flows.md: a bug test must be red on the old code (REQ-1)", ()
       "lệnh treo",
       "không tạo được worktree tạm",
       "dự án không dùng git",
-      "có submodule",
+      "code và lệnh khác repo",
       "lỗi biên dịch không được coi là bằng chứng đỏ",
       "phần soi test của critic vẫn quyết định",
     ]) {
@@ -470,5 +470,101 @@ describe("CHANGELOG.md Unreleased: three English entries for the provider rules 
       expect(entry, marker).toBeDefined();
       expect(entry, marker).not.toMatch(vietnamese);
     }
+  });
+});
+
+describe("L8: deslop per flow, test commands, test file names and submodules", () => {
+  it("runs deslop on each flow before its contract tests, counts only its new findings and sends them to its coder at once", async () => {
+    const steps = flat(section(await readDoc("docs/job-flows.md"), "Các bước"));
+    for (const text of [
+      "khi cổng deslop bật, ade kiểm deslop các file của luồng trước khi chạy test contract",
+      "chỉ lỗi mới của chính luồng được tính",
+      "có lỗi thì coder của luồng sửa ngay, không qua critic, tối đa 2 lần (`max_deslop_fixes`)",
+      "lỗi deslop không tính là bug",
+    ]) {
+      expect(steps, text).toContain(text);
+    }
+  });
+
+  it("tells where the per-flow deslop check stops, what it counts, and what happens when deslop cannot run", async () => {
+    const gate = flat(section(await readDoc("docs/quality-gates.md"), "The deslop gate"));
+    for (const text of [
+      "checks each flow's files with deslop before the flow's contract tests run",
+      "only findings that are new since the baseline, in files the flow changed",
+      "goes back to the flow's coder at once, without the critic, up to twice (`max_deslop_fixes`)",
+      "not counted as a bug",
+      "with the gate off, nothing is checked early",
+      "logs a warning and the flow goes on",
+      "the final run reports `error` as before",
+    ]) {
+      expect(gate, text).toContain(text);
+    }
+  });
+
+  it("keeps the whole-job deslop run at the end, in the steps and in the quality gates", async () => {
+    expect(flat(section(await readDoc("docs/job-flows.md"), "Các bước"))).toContain("deslop chạy lại trên cả job");
+    expect(flat(section(await readDoc("docs/quality-gates.md"), "When the gates run"))).toContain("this run checks the whole job");
+  });
+
+  it("tells in OVERVIEW.md that a flow is checked by deslop before its contract tests and the whole job at the end", async () => {
+    const overview = flat(await readDoc("OVERVIEW.md"));
+    for (const text of ["before a flow's contract tests run", "only new findings of this flow count", "`max_deslop_fixes`", "the whole job again at the end"]) {
+      expect(overview, text).toContain(text);
+    }
+  });
+
+  it("gives Proposer, Critic and coder the exact build and test commands of their group, with the final unit command and the every-file note", async () => {
+    const steps = flat(section(await readDoc("docs/job-flows.md"), "Các bước"));
+    for (const text of [
+      "proposer, critic và coder thấy lệnh build và test của nhóm chứa luồng: cwd, argv chạy không qua shell, `testjoin` và cách thay `{tests}`",
+      "nếu không có `testjoin` và đối số là đúng `{tests}` thì mỗi file test thành một đối số",
+      "còn lại các file được nối bằng `testjoin`, mặc định là dấu cách",
+      "thêm lệnh test cuối kind unit",
+      "lệnh chạy không có bộ chọn thì ghi chú `runs every test file`",
+    ]) {
+      expect(steps, text).toContain(text);
+    }
+  });
+
+  it("names both test file forms, _test.<ext> and _tests.<ext>, as test files", async () => {
+    const steps = flat(section(await readDoc("docs/job-flows.md"), "Các bước"));
+    expect(steps).toContain("file tên `_test.<ext>` hoặc `_tests.<ext>` đều là file test");
+  });
+
+  it("runs early unit tests and old-code checks in the repository of the flow's code, submodules included", async () => {
+    const doc = await readDoc("docs/job-flows.md");
+    expect(flat(section(doc, "Unit test sớm là ngoại lệ"))).toContain("mỗi lệnh chạy trong repo chứa code của luồng, kể cả submodule");
+    expect(flat(section(doc, "Unit test sớm là ngoại lệ"))).toContain("mỗi repo có cây tạm riêng");
+    expect(flat(section(doc, "Test của bug phải đỏ trên code cũ"))).toContain("lệnh chạy trong repo chứa code của luồng, kể cả submodule");
+    expect(tableRow(doc, "Không tạo được worktree tạm")).toContain("submodule không thuộc trường hợp này");
+    expect(bulletWith(doc, "**Không kết luận được:**")).toContain("code và lệnh khác repo");
+  });
+
+  it("no longer says that a submodule skips the early run, the old-code check or the unknown reason", async () => {
+    const job = flat(await readDoc("docs/job-flows.md"));
+    expect(job).not.toContain("ví dụ submodule");
+    expect(job).not.toContain("có submodule");
+    expect(flat(await readDoc("docs/final-tests.md"))).not.toContain("repo có submodule");
+  });
+
+  it("counts the old-code tree as including submodules, each in its own tree", async () => {
+    const finalTests = flat(await readDoc("docs/final-tests.md"));
+    expect(finalTests).toContain("cây code cũ gồm cả submodule, mỗi submodule có cây riêng ở commit của nó");
+    expect(finalTests).toContain("lệnh trong submodule dùng cây của submodule đó");
+  });
+
+  it("adds the four entries of this change under Added and Fixed in English", async () => {
+    const changelog = await readDoc("CHANGELOG.md");
+    const start = changelog.indexOf("## [Unreleased]");
+    const unreleased = changelog.slice(start, changelog.indexOf("\n## [", start + 1));
+    const added = unreleased.slice(unreleased.indexOf("### Added"), unreleased.indexOf("\n### Fixed"));
+    const fixed = unreleased.slice(unreleased.indexOf("### Fixed"));
+    expect(bulletWith(added, "**Deslop runs before a flow passes.**")).toContain("deslop runs before a flow passes");
+    expect(bulletWith(added, "**Agents see the exact test commands.**")).toContain("agents see the exact test commands");
+    expect(bulletWith(fixed, "**Test files named `*_tests.<ext>` are recognised.**")).toContain("test files named `*_tests.<ext>` are recognised");
+    expect(bulletWith(fixed, "**Early unit tests and old-code checks work in submodules.**")).toContain(
+      "early unit tests and old-code checks work in submodules",
+    );
+    expect(added).not.toContain("**Test files named");
   });
 });

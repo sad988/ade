@@ -10,6 +10,11 @@ Settings schema: v14.
 
 ### Added
 
+- **Deslop runs before a flow passes.** With the deslop gate on, a flow's files are checked before its contract tests run. Only findings
+  new in that flow count; they go back to its coder at once, up to twice. The whole job is still checked at the end. See [docs/quality-gates.md](docs/quality-gates.md).
+- **Agents see the exact test commands.** Proposer, Critic and coder get the build and test commands of the group that holds their flow
+  (working directory, argv without a shell, how `{tests}` is filled in) and the final unit command, with a note when a command runs every
+  test file. See [docs/job-flows.md](docs/job-flows.md).
 - **ADE improves itself after each job.** It counts minutes, weak tests and send-backs per flow, and a read-only agent looks for what made
   the job slow or wrong. A lesson goes into the prompts of the next jobs of every project at once and is removed when its number does not
   fall. A weakness in the code of ADE that two jobs show starts a job on ADE's own repository, which ends as a local branch for you to
@@ -176,6 +181,11 @@ Settings schema: v14.
 
 ### Fixed
 
+- **Test files named `*_tests.<ext>` are recognised.** Before, such a file counted as product code, so a flow that only changed its tests
+  could be sent back for changing code. See [docs/job-flows.md](docs/job-flows.md).
+- **Early unit tests and old-code checks work in submodules.** They run in the repository that holds the flow's code, submodules included.
+  Before, every early run of such a project was skipped. A temporary tree that truly cannot be made is still skipped, with the reason.
+  See [docs/job-flows.md](docs/job-flows.md).
 - The agent that reads finished jobs to improve ADE never answered on Antigravity: it tried shell commands, ADE refused them, and the
   refusal ended its turn. It is now told to use only its file tools, and is told to go on in the same session when its turn ends early.
   The screen says "chưa trả lời" for an empty answer instead of "sai mẫu".

@@ -54,9 +54,8 @@ unit → mọi lượt mẫu → bộ E2E đủ 1 → bộ E2E đủ 2 → … �
    coi là đạt. Lỗi mới thì trả về luồng gây ra nó, agent chia lỗi được báo bỏ qua phần cũ. Kết quả ở code cũ được giữ, mỗi lệnh chỉ chạy
    một lần cho cả job. Các lỗi đã bỏ qua vẫn hiện trong chi tiết job và báo cáo kết quả.
    - Cùng một lỗi nghĩa là cùng tên test, hoặc cùng file và cùng thông báo lint. Test đã đỏ từ trước mà nay đỏ vì lý do khác vẫn là lỗi cũ.
-   - Cây code cũ có `node_modules` riêng bằng hard link và bản chép của `.nuxt`, `.svelte-kit`. Lệnh trong submodule dùng cây của submodule đó.
-   - Không so được thì mọi lỗi đều được tính, kèm lý do trong nhật ký: lệnh E2E và lệnh chọn từng case (cần cả hệ thống), lệnh chạy ở repo
-     có submodule, code cũ không chạy được, hoặc job làm thẳng trong thư mục của bạn.
+   - Cây code cũ gồm cả submodule, mỗi submodule có cây riêng ở commit của nó; cây đó có `node_modules` riêng bằng hard link và bản chép của `.nuxt`, `.svelte-kit`. Lệnh trong submodule dùng cây của submodule đó.
+   - Không so được thì mọi lỗi đều được tính, kèm lý do trong nhật ký: lệnh E2E và lệnh chọn từng case (cần cả hệ thống), code cũ không chạy được, hoặc job làm thẳng trong thư mục của bạn.
 
 ## Dòng kết quả của từng case
 

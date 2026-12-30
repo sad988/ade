@@ -30,6 +30,7 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
    chỉ còn 1 luồng và không ai đang code thì chạy riêng. **Luật bắt buộc:** luồng chỉ test contract, bằng AnTT
    và unit test nhanh. ADE từ chối danh sách luồng hoặc contract có lệnh IT, E2E. Luồng có test contract xanh
    chuyển sang soi test, chưa commit.
+   Khi cổng deslop bật, ADE kiểm deslop các file của luồng trước khi chạy test contract (xem [quality-gates.md](quality-gates.md)). Chỉ lỗi mới của chính luồng được tính: lỗi nằm ngoài baseline, ở file luồng đã đổi và không dính code dở của luồng khác. Có lỗi thì coder của luồng sửa ngay, không qua Critic, tối đa 2 lần (`MAX_DESLOP_FIXES`); vẫn lỗi thì luồng về tranh luận. Lỗi deslop không tính là BUG.
 7. **Critic soi test.** Mọi luồng có test, mọi độ khó. Critic đọc diff các file test của luồng cùng contract, rồi trả lời
    từng quy tắc và từng bug: test có đỏ nếu code làm sai điều đó không. Critic chỉ đọc, không sửa file, không chạy test.
    Chỉ chặn khi test không chứng minh được quy tắc hoặc bug; góp ý văn phong, đặt tên không chặn.
@@ -39,7 +40,7 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
    Critic nói một file hoặc test không tồn tại mà ADE vừa đọc thấy thì bị hỏi lại một lần. Vẫn nói thế thì ADE bỏ mục đó:
    không sửa test, không trả luồng về, không trừ điểm. Mỗi lần nói sai được ghi theo model.
    Critic lỗi hoặc hết quota mọi model thì luồng hỏi bạn. Soi đạt thì luồng được commit và sang đạt.
-8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. ADE chạy hết mọi bước
+8. **Test cuối.** Khi mọi luồng đã đạt: unit, E2E và các cổng chất lượng đang bật. IT chỉ chạy khi job chọn. Deslop chạy lại trên cả job, vì mỗi luồng đã được kiểm từ trước. ADE chạy hết mọi bước
    rồi mới chia lỗi về từng luồng; mỗi lỗi kèm một dòng log làm bằng chứng. Sửa xong thì chạy lại cả lượt.
    Test cuối vẫn chạy đủ, không được thay bằng lượt unit sớm.
    E2E dài có lượt mẫu; mọi mẫu chạy trước mọi bộ đủ. Có bước nào đỏ thì ADE vẫn chạy các mẫu nhưng chưa chạy bộ đủ.
@@ -48,6 +49,8 @@ yêu cầu → phân tích → cắt nhỏ ─┬─ L1: tranh luận → contra
 9. **Kết quả.** Mọi thứ đạt thì ADE tự nhận, commit ở máy trên nhánh `{dự án}/{loại}/{tên việc}` rồi báo tên nhánh, mã commit
    và lệnh push để bạn chép. Chưa đạt, hoặc sửa trùng file với job khác, thì ADE hỏi bạn: nhận, sửa thêm hay hủy.
    ADE không tự push. Xem [continuous-mode.md](continuous-mode.md#delivery-conflicts-digest).
+
+**Lệnh test và tên file test.** Proposer, Critic và coder thấy lệnh build và test của nhóm chứa luồng: cwd, argv chạy không qua shell, `testJoin` và cách thay `{tests}`. Nếu không có `testJoin` và đối số là đúng `{tests}` thì mỗi file test thành một đối số; còn lại các file được nối bằng `testJoin`, mặc định là dấu cách. Thêm lệnh test cuối kind unit. Lệnh chạy không có bộ chọn thì ghi chú `runs every test file`. File tên `_test.<ext>` hoặc `_tests.<ext>` đều là file test.
 
 ## Unit test sớm là ngoại lệ
 
@@ -60,7 +63,8 @@ của test cuối trên worktree tạm, chứa đúng các commit đã đạt. �
 - Lỗi mới được quy theo bằng chứng; nghi phạm là các luồng đạt kể từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp.
   Lỗi có từ trước job không quy cho luồng nào.
 - Bỏ qua khi job dưới 5 luồng, dự án không dùng Git, hoặc checkpoint đã tắt. Mọi luồng đã đạt thì đi thẳng tới test cuối.
-- Không tạo được worktree tạm (ví dụ submodule, thư viện phụ thuộc): ghi cảnh báo và bỏ qua, không trả luồng nào, job không hỏng.
+- Mỗi lệnh chạy trong repo chứa code của luồng, kể cả submodule: mỗi repo có cây tạm riêng ở đúng commit đã đạt, và lỗi được quy theo từng repo.
+- Không tạo được worktree tạm (ví dụ thư viện phụ thuộc không cài được): ghi cảnh báo, bỏ qua lệnh liên quan kèm lý do, không trả luồng nào, job không hỏng. Submodule không thuộc trường hợp này.
 
 ## Quy lỗi có bằng chứng
 
@@ -91,7 +95,7 @@ Danh sách bug kèm test nằm trong chi tiết luồng và báo cáo kết qu�
 ## Test của bug phải đỏ trên code cũ
 
 Với mỗi test có `covers` là một `BUG-…`, ADE chạy test đó trên **code cũ**, trong worktree tạm. Worktree của job không bị đụng tới.
-Test chỉ phủ quy tắc của tính năng mới không qua bước này.
+Lệnh chạy trong repo chứa code của luồng, kể cả submodule. Test chỉ phủ quy tắc của tính năng mới không qua bước này.
 
 Code cũ là:
 
@@ -105,7 +109,7 @@ Kết quả chạy trên code cũ (`oldRun`) là một trong ba:
 - **Xanh:** test không bắt được lỗi, nên là test yếu. Xử lý như test yếu ở trên: coder sửa test tối đa 2 lần, vẫn yếu thì về tranh luận.
   Không tính là BUG mới.
 - **Không kết luận được:** ghi rõ lý do và không chặn luồng. Ví dụ: code cũ không biên dịch với test mới, thiếu hàm mới, lệnh treo,
-  không tạo được worktree tạm, dự án không dùng Git, có submodule. Lỗi biên dịch không được coi là bằng chứng đỏ.
+  không tạo được worktree tạm, dự án không dùng Git, code và lệnh khác repo. Lỗi biên dịch không được coi là bằng chứng đỏ.
   Phần soi test của Critic vẫn quyết định.
 
 Nếu đã có log đỏ của đúng test đó (`redLog`) thì dùng log đó, không chạy lại. Kết quả từng bug hiện trong chi tiết luồng và báo cáo kết quả.
@@ -166,7 +170,7 @@ Trước khi khoá contract, ADE kiểm hai việc. Kiểm `reuse` không dùng 
   có trong git vẫn commit như thường. AnTT vẫn chạy và vẫn chặn như trước.
 - **Code còn dở trong submodule** được commit trong chính submodule đó, trên nhánh của nó. Commit bị từ chối (ví dụ do hook) thì
   báo cáo nêu lý do, và worktree đó không được coi là đã xong.
-- **Cổng deslop** (nếu bật) kiểm từng repo, xem [quality-gates.md](quality-gates.md).
+- **Cổng deslop** (nếu bật) kiểm từng repo, trước khi mỗi luồng đạt và lại cả job ở cuối, xem [quality-gates.md](quality-gates.md).
 
 Mã nguồn: `server/by-products.ts`.
 
@@ -244,11 +248,12 @@ Cố định cho mọi job, không có ô cài đặt:
 | Test cuối bị ngắt (nạp lại plugin, chỉ đạo) mà code không đổi | Giữ case đã đạt, chạy tiếp phần còn lại |
 | Test yếu | Coder chỉ sửa test theo góp ý, tối đa 2 lần, mỗi lần chạy lại test contract và soi lại. Critic được xem góp ý lần trước (`weakSeen`). Vẫn yếu, hoặc coder sửa ra ngoài file test: luồng về tranh luận, không tính là BUG. Cùng các quy tắc còn yếu đến lần trả về thứ 2 (`MAX_SAME_WEAK`): hỏi bạn. ADE so theo mã quy tắc, không theo câu chữ của Critic |
 | Critic nói file hoặc test không tồn tại, nhưng có | Hỏi lại một lần rồi bỏ mục đó. Không trả luồng, không trừ điểm; ghi vào `falseClaims` theo model |
+| Deslop lỗi mới của luồng | Coder của luồng sửa ngay, không qua Critic, tối đa 2 lần (`MAX_DESLOP_FIXES`); vẫn lỗi thì luồng về tranh luận. Không tính là BUG |
 | Quy lỗi thiếu bằng chứng | Hỏi agent lại một lần. Vẫn thiếu thì lỗi đó vào `open`, không trả luồng nào |
 | Nhiều luồng cùng bằng chứng | Chỉ luồng gốc do agent chỉ ra bị trả. Luồng còn lại giữ đạt, được kiểm lại ở test cuối kế tiếp |
 | Unit sớm lỗi | Quy lỗi mới theo bằng chứng; nghi phạm là luồng đạt từ lượt sớm trước. Luồng đó về tranh luận, luồng khác đi tiếp. Test cuối vẫn chạy đủ |
 | Lỗi có từ trước job | Không quy cho luồng nào; chỉ lỗi mới mới bị quy |
-| Không tạo được worktree tạm | Ví dụ submodule, thư viện phụ thuộc: ghi cảnh báo rồi bỏ qua lượt sớm. Không trả luồng nào, job không hỏng |
+| Không tạo được worktree tạm | Ví dụ thư viện phụ thuộc: ghi cảnh báo, bỏ qua lệnh liên quan kèm lý do. Không trả luồng nào, job không hỏng. Submodule không thuộc trường hợp này |
 | Test bug xanh trên code cũ | Test yếu: coder sửa test tối đa 2 lần, vẫn xanh thì về tranh luận. Không tính là BUG |
 | Không kết luận được đỏ hay xanh | Ghi lý do ở luồng, không chặn. Critic soi test vẫn quyết định |
 | Ca lỗi thiếu hoặc `reuse` sai | Hỏi Critic lại một lần rồi hạ thành góp ý (ca lỗi); `reuse` sai thì trả Proposer một lần, vẫn sai thì chặn contract |
@@ -330,7 +335,7 @@ Dữ liệu ở `~/.paseo/ade-improve.json`; code ở `server/improve/`.
 | `autoImprove` | ADE tự cải tiến sau mỗi job, mặc định bật |
 
 Các con số cố định nằm trong `shared/flows.ts`: độ khó, số luồng chạy cùng lúc, gom 2 đến 3 luồng một lượt test,
-số lần sửa test yếu (`MAX_TEST_FIXES`), số lần trả về vì cùng các quy tắc có test yếu (`MAX_SAME_WEAK`), số luồng đạt để chạy unit sớm (`EARLY_UNIT_FLOWS`).
+số lần sửa test yếu (`MAX_TEST_FIXES`), số lần sửa lỗi deslop của luồng (`MAX_DESLOP_FIXES`), số lần trả về vì cùng các quy tắc có test yếu (`MAX_SAME_WEAK`), số luồng đạt để chạy unit sớm (`EARLY_UNIT_FLOWS`).
 
 ## Dữ liệu và mã nguồn
 
@@ -342,6 +347,6 @@ số lần sửa test yếu (`MAX_TEST_FIXES`), số lần trả về vì cùng 
   (kết quả, luồng bị trả, ghi chú).
 - `run.timings`: thời gian cắt luồng và thời điểm bắt đầu code.
 - Trường mới (luồng cũ vẫn đọc được; giá trị mặc định là rỗng, nghĩa là chưa có số liệu): `bugs[].oldCode`, `bugs[].oldRun`,
-  `bugs[].redLog`; `contract.declinedCases`; `cases`, `softened`, `models`, `measure` của luồng.
+  `bugs[].redLog`; `contract.declinedCases`; `cases`, `softened`, `models`, `measure`, `deslop` (`fixes`, `findings`) của luồng.
 - `server/flows/schedule.ts` quyết định luồng nào được làm gì tiếp; `runner.ts` chạy các bước; `job.ts` nối với
   Paseo, git và AnTT.
