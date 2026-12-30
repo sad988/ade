@@ -14,6 +14,13 @@ const PREVIOUS_START = "2026-02-01T00:00:00.000Z";
 const SINCE_BEFORE = "2026-01-01T00:00:00.000Z";
 const SINCE_AFTER = "2026-07-01T00:00:00.000Z";
 const EARLY_RUN = "early-1";
+/** A second repository of the job: a submodule, with its own commit before the job and its own tested commit. */
+const SUB = "sub0000";
+const SUB_ROOT = "subroot0";
+const SUB_TESTED = "subtested";
+const SUB_FOLDER = "/work/lib";
+const OTHER = "other0000";
+const OTHER_FOLDER = "/work/other";
 const UNIT: FlowCheckStep = { name: "unit", argv: ["final:unit"], cwd: "", timeoutMinutes: 15, kind: "unit" };
 
 const lineOf = (id: string): string => `FAIL tests/${id}.test.ts breaks`;
@@ -33,6 +40,8 @@ interface Options {
   /** The flows of the early run; all of them when left out. */
   runIds?: string[];
   reviewer?: (prompt: string) => string;
+  /** The folder of a flow's commit, when it is not the job's own. */
+  homes?: Record<string, string>;
 }
 
 interface Scene {
@@ -40,17 +49,17 @@ interface Scene {
   ctx: FlowContext;
   controller: AbortController;
   logs: string[];
-  trees: { commit: string; steps: string[] }[];
+  trees: { commit: string; steps: string[]; repo?: string }[];
   rootRuns: string[];
   prompts: string[];
   gitCalls: string[];
   removed: () => number;
-  check: (output: string) => Promise<void>;
+  check: (output: string, repo?: string, tested?: Record<string, string>) => Promise<void>;
 }
 
 /** A job of flows that passed, with an early run that failed. Git and the folder at the commit before the job are faked. */
 function scene(ids: readonly string[], options: Options = {}): Scene {
-  const { root = { kind: "pass" }, git = true, previous, runIds = [...ids], reviewer } = options;
+  const { root = { kind: "pass" }, git = true, previous, runIds = [...ids], reviewer, homes = {} } = options;
   const w = world(ids.map((id) => ({ id })));
   const logs: string[] = [];
   const trees: Scene["trees"] = [];
@@ -59,22 +68,29 @@ function scene(ids: readonly string[], options: Options = {}): Scene {
   const prompts: string[] = [];
   let removed = 0;
   w.deps.log = (level, message) => void logs.push(`${level} ${message}`);
-  for (const id of ids) Object.assign(w.flow(id), { phase: "passed", since: SINCE_BEFORE, commits: [{ cwd: "/work", sha: `c-${id}` }] });
+  for (const id of ids) {
+    Object.assign(w.flow(id), { phase: "passed", since: SINCE_BEFORE, commits: [{ cwd: homes[id] ?? "/work", sha: `c-${id}` }] });
+  }
+  // A folder under the submodule is in the submodule's repository, one under OTHER_FOLDER in a repository that no tree tested; every other one is in the job's.
+  const repoAt = (cwd: string): string => (cwd === SUB || cwd.startsWith(SUB_FOLDER) ? SUB : cwd.startsWith(OTHER_FOLDER) ? OTHER : ROOT);
   w.deps.command = async (argv, { cwd }) => {
     if (argv[0] === "git") {
       gitCalls.push(argv.join(" "));
       if (!git) return bad("fatal: not a git repository");
-      return { ...OK, output: argv[1] === "merge-base" ? "base0000" : ROOT };
+      if (argv[2] === "--show-toplevel") return { ...OK, output: repoAt(cwd) };
+      if (argv[1] === "merge-base") return { ...OK, output: cwd === SUB ? "subbase" : "base0000" };
+      if (argv[2] === "--verify") return { ...OK, output: cwd === SUB ? SUB_ROOT : ROOT };
+      return OK;
     }
     rootRuns.push(`${cwd} ${argv.join(" ")}`);
     if (root.kind === "stall") return { ...bad(""), stalled: true };
     if (root.kind === "fail") return bad(root.output);
     return OK;
   };
-  w.deps.earlyWorktree = async (steps, _signal, commit) => {
-    trees.push({ commit: commit ?? "HEAD", steps: steps.map(({ name }) => name) });
-    if (root.kind === "none") return null;
-    return { dir: "/root", repoRoot: "/root", commit: commit ?? "HEAD", remove: async () => void (removed += 1) };
+  w.deps.oldTree = async (steps, _signal, commit, repo) => {
+    trees.push({ commit: commit ?? "HEAD", steps: steps.map(({ name }) => name), repo });
+    if (root.kind === "none") return { reason: "không có cây trong test" };
+    return { tree: { dir: "/root", repoRoot: "/root", commit: commit ?? "HEAD", remove: async () => void (removed += 1) } };
   };
   w.reply.reviewer = (_turn, prompt) => {
     prompts.push(prompt);
@@ -96,7 +112,8 @@ function scene(ids: readonly string[], options: Options = {}): Scene {
     prompts,
     gitCalls,
     removed: () => removed,
-    check: (output) => handleFailures(ctx, EARLY_RUN, [{ step: UNIT, output, dir: "/early" }], TESTED),
+    check: (output, repo = ROOT, tested = { [ROOT]: TESTED, [SUB]: SUB_TESTED }) =>
+      handleFailures(ctx, EARLY_RUN, [{ step: UNIT, output, dir: "/early", repo, tested }]),
   };
 }
 
@@ -144,7 +161,7 @@ describe("handleFailures: R1, the failed step runs alone at the commit before th
   it("makes a tree at that commit for the failed step only, runs the step there and removes the tree", async () => {
     const s = scene(["ALPHA", "BETA"]);
     await s.check(lineOf("ALPHA"));
-    expect(s.trees).toEqual([{ commit: ROOT, steps: ["unit"] }]);
+    expect(s.trees).toEqual([{ commit: ROOT, steps: ["unit"], repo: ROOT }]);
     expect(s.rootRuns).toEqual(["/root final:unit"]);
     expect(s.removed()).toBe(1);
   });
@@ -230,8 +247,8 @@ describe("handleFailures: R1, the commit before the job comes from every flow on
   it("puts the commits of flows outside the early run into the merge base", async () => {
     const s = scene(["ALPHA", "BETA"], { runIds: ["ALPHA"] });
     await s.check(lineOf("ALPHA"));
-    expect(s.gitCalls[0]).toBe("git merge-base --octopus c-ALPHA c-BETA");
-    expect(s.trees).toEqual([{ commit: ROOT, steps: ["unit"] }]);
+    expect(s.gitCalls).toContain("git merge-base --octopus c-ALPHA c-BETA");
+    expect(s.trees).toEqual([{ commit: ROOT, steps: ["unit"], repo: ROOT }]);
   });
 });
 
@@ -335,6 +352,45 @@ describe("handleFailures: errors and cuts", () => {
     expect(s.w.flow("ALPHA").sendBacks).toEqual([]);
     expect(s.w.flow("BETA").sendBacks).toEqual([]);
     expect(returned(s)).toEqual([]);
+  });
+});
+
+describe("handleFailures: per repository, a flow goes back only by the tree of a repository it has a commit in", () => {
+  it("blames a submodule's failure on the submodule's commit before the job and its tested commit, and spares a flow with no commit in it", async () => {
+    const s = scene(["ALPHA", "BETA"], {
+      homes: { BETA: SUB_FOLDER },
+      reviewer: () =>
+        block("ade_assign", {
+          flows: [
+            { id: "ALPHA", reason: "breaks", evidence: lineOf("ALPHA"), root: true },
+            { id: "BETA", reason: "breaks", evidence: lineOf("BETA"), root: true },
+          ],
+          open: [],
+        }),
+    });
+    await s.check(bothLines, SUB, { [SUB]: SUB_TESTED });
+    expect(s.trees).toEqual([{ commit: SUB_ROOT, steps: ["unit"], repo: SUB }]);
+    expect(returned(s)).toEqual(["BETA"]);
+    expect(s.w.flow("BETA").bugs.filter((bug) => bug.oldCode).map((bug) => bug.oldCode!.commit)).toEqual([SUB_TESTED]);
+    expect(s.w.flow("ALPHA").sendBacks).toEqual([]);
+    expect(noteOf(s)).toContain("ALPHA không bị trả về: không có commit trong cây đã test.");
+  });
+
+  it("sends a flow committed in a submodule of the failed tree back at that submodule's tested commit", async () => {
+    const s = scene(["ALPHA", "BETA"], { homes: { BETA: SUB_FOLDER }, reviewer: citing(["BETA"]) });
+    await s.check(lineOf("BETA"));
+    expect(s.trees).toEqual([{ commit: ROOT, steps: ["unit"], repo: ROOT }]);
+    expect(returned(s)).toEqual(["BETA"]);
+    expect(s.w.flow("BETA").bugs.filter((bug) => bug.oldCode).map((bug) => bug.oldCode!.commit)).toEqual([SUB_TESTED]);
+    expect(s.w.flow("ALPHA").sendBacks).toEqual([]);
+  });
+
+  it("refuses a flow whose commit lies in a repository the failed tree did not test", async () => {
+    const s = scene(["ALPHA", "BETA"], { homes: { BETA: OTHER_FOLDER }, reviewer: citing(["BETA"]) });
+    await s.check(lineOf("BETA"));
+    expect(returned(s)).toEqual([]);
+    expect(s.w.flow("BETA").sendBacks).toEqual([]);
+    expect(noteOf(s)).toContain("BETA không bị trả về: không có commit trong cây đã test.");
   });
 });
 

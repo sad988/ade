@@ -1,10 +1,14 @@
 /** The early unit tests of the passed flows (C1, C5, C6): they run in a temporary worktree beside the coding and never end the job. */
+import { realpath } from "node:fs/promises";
+import path from "node:path";
 import type { FlowBoard, FlowCheckStep } from "../../../shared/flows";
 import { run } from "../checks";
-import { boardOf, type FlowContext } from "../context";
+import { boardOf, type FlowContext, repoOf } from "../context";
 import { type EarlyFailure, handleFailures } from "./early-blame";
 import type { CommandResult } from "../workspace/command";
+import type { EarlyWorktree } from "../workspace/early-worktree";
 
+const GIT_TIMEOUT_MS = 60_000;
 /** The note of a run that is not needed: the final tests go straight on. */
 const GO_STRAIGHT = "Đi thẳng tới test cuối";
 
@@ -70,39 +74,89 @@ export function cutEarly(ctx: FlowContext, id: string): void {
 }
 
 /**
- * Runs the unit steps in a temporary worktree at the commit the passed flows are on. Every step runs, also after a failure,
- * a hang or a missing command. A failure makes the run failed; otherwise a hang or a missing command skips it.
+ * The repository each step runs in, and the folder of the step inside it. A step whose folder no repository holds is named in `lost`.
+ */
+async function placeSteps(ctx: FlowContext, steps: readonly FlowCheckStep[]): Promise<{ groups: Map<string, FlowCheckStep[]>; lost: string[] }> {
+  const root = await ctx.deps.directory(boardOf(ctx).flows[0]!.id);
+  const groups = new Map<string, FlowCheckStep[]>();
+  const lost: string[] = [];
+  for (const step of steps) {
+    const dir = step.cwd ? path.join(root, step.cwd) : root;
+    const repo = await repoOf(ctx, dir);
+    if (!repo) {
+      lost.push(`"${step.name}" không tìm được repo của thư mục chạy nên bỏ qua.`);
+      continue;
+    }
+    const real = await realpath(dir).catch(() => dir);
+    groups.set(repo, [...(groups.get(repo) ?? []), { ...step, cwd: path.relative(repo, real).split(path.sep).join("/") }]);
+  }
+  return { groups, lost };
+}
+
+/**
+ * The commit each repository of a tree is at, by repository: the tree's own, and each submodule of it that holds a commit of a flow.
+ * A submodule whose HEAD git does not give is left out, so the flows committed in it cannot be blamed on this tree.
+ */
+async function testedOf(ctx: FlowContext, repo: string, early: EarlyWorktree): Promise<Record<string, string>> {
+  const tested: Record<string, string> = { [repo]: early.commit };
+  const submodules = new Set<string>();
+  for (const flow of boardOf(ctx).flows) {
+    for (const { cwd } of flow.commits) {
+      const key = await repoOf(ctx, cwd);
+      if (key && key !== repo && key.startsWith(`${repo}${path.sep}`)) submodules.add(key);
+    }
+  }
+  for (const key of submodules) {
+    const head = await ctx.deps.command(["git", "rev-parse", "HEAD"], { cwd: path.join(early.dir, path.relative(repo, key)), timeoutMs: GIT_TIMEOUT_MS, signal: ctx.signal });
+    if (head.ok && head.output.trim() !== "") tested[key] = head.output.trim();
+  }
+  return tested;
+}
+
+/**
+ * Runs the unit steps, each in a temporary tree of the repository its folder is in, at the commit that repository's flows are on. Every
+ * step runs, also after a failure, a hang or a missing command. A repository whose tree cannot be made skips its own steps only.
+ * A failure makes the run failed; otherwise a hang or a missing command skips it.
  */
 export async function runEarlyTests(ctx: FlowContext, id: string, steps: readonly FlowCheckStep[]): Promise<void> {
-  const early = await ctx.deps.earlyWorktree(steps, ctx.signal);
-  if (!early) {
-    endEarly(ctx, id, "skipped", "Không tạo được worktree tạm nên không chạy test đơn vị sớm.");
-    return;
-  }
+  const { groups, lost } = await placeSteps(ctx, steps);
+  const problems: string[] = [...lost];
+  const trees: { repo: string; early: EarlyWorktree; steps: FlowCheckStep[]; tested: Record<string, string> }[] = [];
   const failures: EarlyFailure[] = [];
-  const problems: string[] = [];
   try {
-    for (const step of steps) {
-      let result: CommandResult;
-      try {
-        result = await run(ctx, early.dir, step);
-      } catch (error) {
-        if (ctx.signal.aborted) throw error;
-        problems.push(`"${step.name}" không chạy được: ${error instanceof Error ? error.message : String(error)}`);
+    for (const [repo, repoSteps] of groups) {
+      const early = await ctx.deps.earlyWorktree([], ctx.signal, undefined, repo);
+      if (!early) {
+        problems.push(`Không tạo được worktree tạm của repo nên bỏ qua ${repoSteps.map(({ name }) => `"${name}"`).join(", ")}.`);
         continue;
       }
-      if (result.stalled) {
-        problems.push(`"${step.name}" treo, đã dừng.`);
-        continue;
+      trees.push({ repo, early, steps: repoSteps, tested: await testedOf(ctx, repo, early) });
+    }
+    for (const { repo, early, steps: repoSteps, tested } of trees) {
+      for (const step of repoSteps) {
+        let result: CommandResult;
+        try {
+          result = await run(ctx, early.dir, step);
+        } catch (error) {
+          if (ctx.signal.aborted) throw error;
+          problems.push(`"${step.name}" không chạy được: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        if (result.stalled) {
+          problems.push(`"${step.name}" treo, đã dừng.`);
+          continue;
+        }
+        if (!result.ok) failures.push({ step, output: result.output, dir: early.dir, repo, tested });
       }
-      if (!result.ok) failures.push({ step, output: result.output, dir: early.dir });
     }
   } finally {
-    await early.remove().catch((error: unknown) => ctx.deps.log("warn", `Không dọn được worktree tạm của ${id}: ${String(error)}`));
+    for (const { early } of trees) {
+      await early.remove().catch((error: unknown) => ctx.deps.log("warn", `Không dọn được worktree tạm của ${id}: ${String(error)}`));
+    }
   }
   if (failures.length > 0) {
     endEarly(ctx, id, "failed", [`Lỗi ở ${failures.map(({ step }) => `"${step.name}"`).join(", ")}.`, ...problems].join(" "));
-    await handleFailures(ctx, id, failures, early.commit);
+    await handleFailures(ctx, id, failures);
   } else if (problems.length > 0) {
     endEarly(ctx, id, "skipped", problems.join(" "));
   } else {

@@ -62,6 +62,7 @@ async function runJob({ count = 6, tree = "fake", finalFails, blame = [], whenEa
   let broken = finalFails;
   const base = w.deps.command;
   w.deps.command = async (argv, options) => {
+    if (argv[0] === "git") return argv[2] === "--show-toplevel" ? { ...OK, output: options.cwd } : OK;
     const text = argv.join(" ");
     calls.push({ argv: text, cwd: options.cwd });
     const kind = options.cwd === "/early" ? "early" : text.startsWith("final:") ? "final" : undefined;
@@ -199,6 +200,7 @@ describe("runEarlyTests", () => {
     const base = w.deps.command;
     const calls: string[] = [];
     w.deps.command = async (argv, options) => {
+      if (argv[0] === "git") return argv[2] === "--show-toplevel" ? { ...OK, output: options.cwd } : base(argv, options);
       calls.push(`${options.cwd} ${argv.join(" ")}`);
       return answer(argv.join(" ")) ?? base(argv, options);
     };
@@ -268,6 +270,126 @@ describe("runEarlyTests", () => {
     const id = openEarly(ctx, { steps: unit, flowIds: ["L1"] });
     await runEarlyTests(ctx, id, unit);
     expect(w.board.final).toEqual(before);
+  });
+});
+
+describe("runEarlyTests in the repository each folder is in", () => {
+  /** The folder `lib` of the job is a submodule with a repository of its own. */
+  const repoAt = (cwd: string): string => (cwd === "/work/lib" || cwd.startsWith("/work/lib/") ? "/work/lib" : "/work");
+  const treeOf: Record<string, string> = { "/work": "/tree-root", "/work/lib": "/tree-lib" };
+  const commitOf: Record<string, string> = { "/work": "rootsha", "/work/lib": "libsha" };
+  const rootOf: Record<string, string> = { "/work": "rootsha", "/work/lib": "libroot" };
+  /** HEAD of each folder: the job's own, and the submodule inside the tree of the job's repository. */
+  const headOf: Record<string, string> = { "/work": "rootHEAD", "/tree-root/lib": "libsha" };
+  const inFolder = (name: string, argv: string[], cwd: string): FlowCheckStep => ({ ...step(name, argv), cwd });
+
+  /**
+   * A job whose early trees are made per repository. Each command is answered by `answer` (its argv and folder); git answers the
+   * repository of a folder. `events` keeps what happened in order: the trees, the commands and the removals.
+   */
+  function repos(answer: (argv: string, cwd: string) => CommandResult | undefined, options: { noTree?: string[]; signal?: AbortSignal } = {}) {
+    const w = world(jobOf(1));
+    const logs: string[] = [];
+    w.deps.log = (level, message) => void logs.push(`${level} ${message}`);
+    w.deps.earlyWorktree = async (_steps, _signal, _commit, repo) => {
+      if (!repo || options.noTree?.includes(repo)) return null;
+      const dir = treeOf[repo]!;
+      w.events.push(`tree ${repo}`);
+      return { dir, repoRoot: dir, commit: commitOf[repo]!, remove: async () => void w.events.push(`removed ${dir}`) };
+    };
+    w.deps.command = async (argv, options) => {
+      if (argv[0] === "git") {
+        if (argv[2] === "--show-toplevel") return { ...OK, output: repoAt(options.cwd) };
+        if (argv[1] === "merge-base") return { ...OK, output: "base" };
+        if (argv[2] === "--verify") return { ...OK, output: rootOf[repoAt(options.cwd)]! };
+        if (argv[2] === "HEAD") return { ...OK, output: headOf[options.cwd] ?? "" };
+        return OK;
+      }
+      w.events.push(`${options.cwd} ${argv.join(" ")}`);
+      return answer(argv.join(" "), options.cwd) ?? OK;
+    };
+    return { w, logs, ctx: directContext(w, options.signal ?? new AbortController().signal) };
+  }
+
+  it("makes one tree per repository before the first command, and runs each step in the tree of its own folder", async () => {
+    const { w, ctx } = repos(() => undefined);
+    const steps = [step("a", ["final:a"]), inFolder("b", ["final:b"], "lib/pkg"), step("c", ["final:c"])];
+    const id = openEarly(ctx, { steps, flowIds: ["L1"] });
+    await runEarlyTests(ctx, id, steps);
+    expect(w.events).toEqual([
+      "tree /work",
+      "tree /work/lib",
+      "/tree-root final:a",
+      "/tree-root final:c",
+      "/tree-lib/pkg final:b",
+      "removed /tree-root",
+      "removed /tree-lib",
+    ]);
+    expect(w.board.earlyTests[0]).toMatchObject({ id, status: "passed", note: "Đạt: a, b, c." });
+  });
+
+  it("skips only the steps of a repository with no tree, and says why", async () => {
+    const { w, ctx } = repos(() => undefined, { noTree: ["/work/lib"] });
+    const steps = [step("a", ["final:a"]), inFolder("b", ["final:b"], "lib")];
+    const id = openEarly(ctx, { steps, flowIds: ["L1"] });
+    await runEarlyTests(ctx, id, steps);
+    expect(w.events).toEqual(["tree /work", "/tree-root final:a", "removed /tree-root"]);
+    expect(w.board.earlyTests[0]).toMatchObject({ id, status: "skipped", note: 'Không tạo được worktree tạm của repo nên bỏ qua "b".' });
+  });
+
+  it("removes the tree of every repository when the run is cut, and the cut reaches the caller", async () => {
+    const controller = new AbortController();
+    const { w, ctx } = repos(
+      (argv) => {
+        if (argv !== "final:b") return undefined;
+        controller.abort();
+        return bad("killed");
+      },
+      { signal: controller.signal },
+    );
+    const steps = [step("a", ["final:a"]), inFolder("b", ["final:b"], "lib")];
+    const id = openEarly(ctx, { steps, flowIds: ["L1"] });
+    await expect(runEarlyTests(ctx, id, steps)).rejects.toThrow("Run canceled.");
+    expect(w.events).toEqual(["tree /work", "tree /work/lib", "/tree-root final:a", "/tree-lib final:b", "removed /tree-root", "removed /tree-lib"]);
+  });
+
+  it("blames a failure in a submodule on that submodule's tree, and compares it with the submodule's commit before the job", async () => {
+    const line = "FAIL tests/L1.test.ts breaks";
+    const { w, ctx } = repos((_argv, cwd) => (cwd === "/tree-lib" ? bad(line) : undefined));
+    Object.assign(w.flow("L1"), { phase: "passed", since: EPOCH, commits: [{ cwd: "/work/lib", sha: "c-lib" }] });
+    const old: { commit: string | undefined; repo: string | undefined }[] = [];
+    w.deps.oldTree = async (_steps, _signal, commit, repo) => {
+      old.push({ commit, repo });
+      return { tree: { dir: "/old-lib", repoRoot: "/old-lib", commit, remove: async () => void w.events.push("old removed") } };
+    };
+    w.reply.reviewer = (_turn, prompt) =>
+      block("ade_assign", prompt.includes(line) ? { flows: [{ id: "L1", reason: "breaks the tests", evidence: line, root: true }], open: [] } : { flows: [], open: ["nobody"] });
+    const steps = [step("a", ["final:a"]), inFolder("b", ["final:b"], "lib")];
+    const id = openEarly(ctx, { steps, flowIds: ["L1"] });
+    await runEarlyTests(ctx, id, steps);
+    expect(old).toEqual([{ commit: "libroot", repo: "/work/lib" }]);
+    expect(w.flow("L1").bugs.filter((bug) => bug.oldCode).map((bug) => bug.oldCode!.commit)).toEqual(["libsha"]);
+    expect(w.events).toContain("old removed");
+    expect(w.board.earlyTests[0]).toMatchObject({ id, status: "failed", returned: ["L1"] });
+  });
+
+  it("blames a failure in the job's repository on a flow committed only in its submodule, at the submodule's commit in that tree", async () => {
+    const line = "FAIL tests/L1.test.ts breaks";
+    const { w, ctx } = repos((_argv, cwd) => (cwd === "/tree-root" ? bad(line) : undefined));
+    Object.assign(w.flow("L1"), { phase: "passed", since: EPOCH, commits: [{ cwd: "/work/lib", sha: "c-lib" }] });
+    const old: { commit: string | undefined; repo: string | undefined }[] = [];
+    w.deps.oldTree = async (_steps, _signal, commit, repo) => {
+      old.push({ commit, repo });
+      return { tree: { dir: "/old-root", repoRoot: "/old-root", commit, remove: async () => void w.events.push("old removed") } };
+    };
+    w.reply.reviewer = (_turn, prompt) =>
+      block("ade_assign", prompt.includes(line) ? { flows: [{ id: "L1", reason: "breaks the tests", evidence: line, root: true }], open: [] } : { flows: [], open: ["nobody"] });
+    const steps = [step("a", ["final:a"])];
+    const id = openEarly(ctx, { steps, flowIds: ["L1"] });
+    await runEarlyTests(ctx, id, steps);
+    expect(old).toEqual([{ commit: "rootHEAD", repo: "/work" }]);
+    expect(w.flow("L1").bugs.filter((bug) => bug.oldCode).map((bug) => bug.oldCode!.commit)).toEqual(["libsha"]);
+    expect(w.board.earlyTests[0]).toMatchObject({ id, status: "failed", returned: ["L1"] });
   });
 });
 

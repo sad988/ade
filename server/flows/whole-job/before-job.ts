@@ -1,11 +1,9 @@
 /** Tells the failures of a final command that were there before the job from the ones the job brought. See docs/final-tests.md. */
 import type { FlowCheckStep } from "../../../shared/flows";
 import { commandText, run } from "../checks";
-import { boardOf, type FlowContext, repoOf } from "../context";
+import { boardOf, type FlowContext } from "../context";
 import { ANSI, errorLines } from "../workspace/judge";
-import { rootOf } from "./early-blame";
-
-const GIT_TIMEOUT_MS = 60_000;
+import { startOf } from "./early-blame";
 
 export interface Failure {
   /** What makes it the same failure in two runs: durations and positions are left out, other numbers are not (row 63 is not row 64). */
@@ -70,24 +68,6 @@ export function splitOld(now: readonly Failure[], before: readonly string[]): { 
 }
 
 const without = (output: string, dir: string): string => output.split(`${dir}/`).join("").split(dir).join("");
-
-/** The repository the command runs in, which can be nested in the worktree of the job, and its last commit before the job. */
-async function startOf(ctx: FlowContext, cwd: string): Promise<{ repo: string; commit: string } | null> {
-  const git = async (dir: string, ...args: string[]): Promise<string | null> => {
-    const { ok, output } = await ctx.deps.command(["git", ...args], { cwd: dir, timeoutMs: GIT_TIMEOUT_MS, signal: ctx.signal });
-    return ok && output.trim() ? output.trim() : null;
-  };
-  const repo = await repoOf(ctx, cwd);
-  if (!repo) return null;
-  const commits = boardOf(ctx).flows.flatMap((flow) => flow.commits);
-  const own: string[] = [];
-  for (const dir of new Set(commits.map((entry) => entry.cwd))) {
-    if ((await repoOf(ctx, dir)) === repo) own.push(...commits.filter((entry) => entry.cwd === dir).map(({ sha }) => sha));
-  }
-  // Without a commit of the job the repository is as it was.
-  const commit = own.length > 0 ? await rootOf(ctx, repo, own) : await git(repo, "rev-parse", "HEAD");
-  return commit ? { repo, commit } : null;
-}
 
 /** The failures of the command on the code before the job. They do not change, so the command runs there once per job. */
 async function failuresBefore(ctx: FlowContext, step: FlowCheckStep, { repo, commit }: { repo: string; commit: string }, cwd: string): Promise<string[] | { problem: string }> {
