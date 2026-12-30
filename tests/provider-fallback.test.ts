@@ -133,6 +133,14 @@ describe("detectQuotaExhaustion — error status", () => {
     }
   });
 
+  it("detects Devin's exhausted weekly quota, as an error and as a completed reply", () => {
+    const message =
+      "Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.";
+    expect(detectQuotaExhaustion({ status: "error", error: message })).not.toBeNull();
+    expect(detectQuotaExhaustion({ status: "idle", text: message })).not.toBeNull();
+    expect(detectQuotaExhaustion({ status: "idle", text: "Handled the case where your quota has been exhausted." })).toBeNull();
+  });
+
   it("does not detect 'prompt is too long'", () => {
     expect(
       detectQuotaExhaustion({ status: "error", error: "prompt is too long" }),

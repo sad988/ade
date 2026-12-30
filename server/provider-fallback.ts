@@ -31,12 +31,13 @@ export interface QuotaExhaustion {
 
 // Error status: a broad list — provider error payloads vary a lot. Claude names the window
 // ("You've hit your 5-hour limit", "weekly limit", "Opus weekly limit"), hence the free words.
+// Devin says "Your weekly usage quota has been exhausted".
 const QUOTA_ERROR_RE =
-  /quota (reached|exceeded)|insufficient_quota|usage limit|rate.?limit|(?:hit|reached) your (?:[\w-]+ ){0,3}limit|credit balance|\b429\b|too many requests|out of (tokens|credits)/i;
+  /quota (?:(?:has been|is|was) )?(reached|exceeded|exhausted)|insufficient_quota|usage limit|rate.?limit|(?:hit|reached) your (?:[\w-]+ ){0,3}limit|credit balance|\b429\b|too many requests|out of (tokens|credits)/i;
 
 // Completed status: strict — only a first line that IS a provider quota message.
 const QUOTA_FIRST_LINE_RE =
-  /^\W*(individual |usage |rate )?(quota|limit) (reached|exceeded)|^\W*you('ve| have) (hit|reached) your (?:[\w-]+ ){0,3}limit|^\W*insufficient_quota|^\W*(you are )?out of (tokens|credits)/i;
+  /^\W*(individual |usage |rate )?(quota|limit) (reached|exceeded)|^\W*you('ve| have) (hit|reached) your (?:[\w-]+ ){0,3}limit|^\W*your (?:[\w-]+ ){0,3}quota (?:has been|is) (reached|exceeded|exhausted)|^\W*insufficient_quota|^\W*(you are )?out of (tokens|credits)/i;
 
 // Never quota: context-window overflow fails the turn as a normal error.
 const CONTEXT_OVERFLOW_RE = /context (length|window)|prompt is too long/i;

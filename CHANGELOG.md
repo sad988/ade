@@ -187,6 +187,8 @@ Settings schema: v14.
 
 ### Fixed
 
+- **Devin's "weekly usage quota has been exhausted" counts as out of quota.** Before, such a turn was tried again on Devin and then waited
+  for a person, and ADE went on choosing Devin as the replacement for other models.
 - **Test files named `*_tests.<ext>` are recognised.** Before, such a file counted as product code, so a flow that only changed its tests
   could be sent back for changing code. See [docs/job-flows.md](docs/job-flows.md).
 - **Early unit tests and old-code checks work in submodules.** They run in the repository that holds the flow's code, submodules included.
