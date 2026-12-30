@@ -52,8 +52,11 @@ export interface FlowDeps {
   programExists: (program: string, cwd: string) => Promise<boolean>;
   /** Null when the code is written in the person's own checkout: nothing is committed or undone there. */
   checkpoints: (cwd: string) => Promise<Checkpoints | null>;
-  /** A temporary worktree at `commit` (HEAD) for the early unit tests. Null when it cannot be made; the reason is logged. */
-  earlyWorktree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string) => Promise<EarlyWorktree | null>;
+  /**
+   * A temporary worktree at `commit` (HEAD) for the early unit tests. Null when it cannot be made; the reason is logged. With `repo`, a
+   * repository in the worktree of the job, it is a tree of that one.
+   */
+  earlyWorktree: (steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string, repo?: string) => Promise<EarlyWorktree | null>;
   /**
    * A temporary worktree at `commit` for the old code of a bug; when it cannot be made, the reason says why. With `repo`, a repository
    * in the worktree of the job, it is a tree of that one, with packages of its own.
@@ -220,6 +223,13 @@ export async function headOf(ctx: FlowContext, id: string): Promise<string | und
   const result = await ctx.deps.command(["git", "rev-parse", "--verify", "HEAD"], { cwd, timeoutMs: GIT_TIMEOUT, signal: ctx.signal }).catch(() => null);
   const sha = result?.ok ? result.output.trim() : "";
   return /^[0-9a-f]{7,64}$/.test(sha) ? sha : undefined;
+}
+
+/** The top of the repository the folder is in (a submodule has its own), or null when git does not say. */
+export async function repoOf(ctx: FlowContext, dir: string): Promise<string | null> {
+  const result = await ctx.deps.command(["git", "rev-parse", "--show-toplevel"], { cwd: dir, timeoutMs: GIT_TIMEOUT, signal: ctx.signal }).catch(() => null);
+  const top = result?.ok ? result.output.trim() : "";
+  return top === "" ? null : top;
 }
 
 /** Puts coded work aside until the code it builds on exists. */

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { defaultExec } from "../server/continuous-extras";
 import { jobPatchDir } from "../server/flows/job";
 import { programExists } from "../server/flows/workspace/command";
-import { earlyWorktree, type EarlyWorktreeInput, removeEarlyWorktrees } from "../server/flows/workspace/early-worktree";
+import { earlyWorktree, type EarlyWorktreeInput, makeEarlyWorktree, removeEarlyWorktrees } from "../server/flows/workspace/early-worktree";
 import type { FlowCheckStep } from "../shared/flows";
 import { jobEngine, waitUntil } from "./support/job-engine";
 
@@ -68,6 +68,31 @@ async function entries(dir: string): Promise<string[]> {
   return (await readdir(dir).catch(() => [])).sort();
 }
 
+/** A job with one submodule `lib` at its first commit, which the job's commit pins. */
+async function withSubmodule(): Promise<{ root: string; lib: string }> {
+  const source = await repo({ "lib.txt": "lib-one", "package.json": "{}" });
+  const root = await repo({ "a.txt": "a" });
+  await git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "lib");
+  await commitFiles(root, {});
+  return { root, lib: path.join(root, "lib") };
+}
+
+/** A job whose submodules nest `depth` levels, each checked out: `sub`, then `sub/sub`, and so on. */
+async function jobWithSubmodules(depth: number): Promise<string> {
+  const dir = await repo({ "a.txt": "a" });
+  if (depth === 0) return dir;
+  const source = await jobWithSubmodules(depth - 1);
+  await git(dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub");
+  await git(dir, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive");
+  await commitFiles(dir, {});
+  return dir;
+}
+
+/** The commit and the state of a folder: what the job must keep. */
+async function stateOf(dir: string): Promise<string> {
+  return [await git(dir, "rev-parse", "HEAD"), await git(dir, "ls-files", "-s"), await git(dir, "status", "--porcelain")].join("\n");
+}
+
 describe("early worktree", () => {
   // R1
   it("tests the pinned commit and leaves the job's uncommitted code alone", async () => {
@@ -101,18 +126,153 @@ describe("early worktree", () => {
     await tree!.remove();
   });
 
-  // R2: submodule
-  it("refuses a commit that holds a submodule, with a warning, and leaves no folder behind", async () => {
-    const lib = await repo({ "lib.txt": "lib" });
-    const root = await repo({ "a.txt": "a" });
-    await git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib");
-    await commitFiles(root, {});
+  // BUG-1 and R2: a commit with a submodule gets the submodule at the commit the job pins, or at its own HEAD without a commit
+  it("makes the tree of a commit that holds a submodule, with the submodule at the pinned commit or at its own HEAD", async () => {
+    const { root, lib } = await withSubmodule();
+    const pinned = await git(root, "rev-parse", "HEAD");
+    // The commit really holds a submodule entry (mode 160000) for `lib`: the case that must not be refused.
+    const listing = await git(root, "ls-tree", "-r", "--full-tree", pinned);
+    expect(listing).toMatch(/^160000 commit [0-9a-f]{40}\tlib$/m);
+    const pinnedLibCommit = listing.match(/^160000 commit ([0-9a-f]{40})\tlib$/m)![1];
+    const libHead = await commitFiles(lib, { "lib.txt": "lib-two" });
+    const patchDir = await tempDir();
+
+    const pinnedTree = await earlyWorktree(make(root, patchDir, { commit: pinned }).options);
+    const headTree = await earlyWorktree(make(root, patchDir).options);
+
+    expect(pinnedTree).not.toBeNull();
+    expect(headTree).not.toBeNull();
+    // A real worktree of the submodule, not an empty folder of the parent tree or a copy of its files: the folder is its own top
+    // level, git lists it as a worktree of the submodule, and its HEAD is the commit the job pins, or the submodule's own HEAD.
+    const pinnedLib = path.join(pinnedTree!.dir, "lib");
+    const headLib = path.join(headTree!.dir, "lib");
+    expect(await git(pinnedLib, "rev-parse", "--show-toplevel")).toBe(await realpath(pinnedLib));
+    expect(await git(headLib, "rev-parse", "--show-toplevel")).toBe(await realpath(headLib));
+    expect(await git(lib, "worktree", "list", "--porcelain")).toContain(`worktree ${await realpath(pinnedLib)}`);
+    expect(await git(lib, "worktree", "list", "--porcelain")).toContain(`worktree ${await realpath(headLib)}`);
+    expect(await git(pinnedLib, "rev-parse", "HEAD")).toBe(pinnedLibCommit);
+    expect(await git(headLib, "rev-parse", "HEAD")).toBe(libHead);
+    expect(await readFile(path.join(pinnedTree!.dir, "lib", "lib.txt"), "utf8")).toBe("lib-one");
+    expect(await readFile(path.join(headTree!.dir, "lib", "lib.txt"), "utf8")).toBe("lib-two");
+    await pinnedTree!.remove();
+    await headTree!.remove();
+  });
+
+  // R1: a submodule folder as the job's folder
+  it("makes the tree of a submodule folder at one of its commits and leaves the job and the submodule as they were", async () => {
+    const { root, lib } = await withSubmodule();
+    const first = await git(lib, "rev-parse", "HEAD");
+    await commitFiles(lib, { "lib.txt": "lib-two" });
+    const before = [await stateOf(root), await stateOf(lib)];
+
+    const tree = await earlyWorktree(make(lib, await tempDir(), { commit: first }).options);
+
+    expect(tree?.commit).toBe(first);
+    expect(await readFile(path.join(tree!.dir, "lib.txt"), "utf8")).toBe("lib-one");
+    expect([await stateOf(root), await stateOf(lib)]).toEqual(before);
+    expect(await readFile(path.join(lib, "lib.txt"), "utf8")).toBe("lib-two");
+    await tree!.remove();
+  });
+
+  // R2: a pinned commit the submodule does not have is named in the reason
+  it("gives the reason when a submodule lacks the commit the job pins", async () => {
+    const { root } = await withSubmodule();
+    const missing = "1".repeat(40);
+    await git(root, "update-index", "--cacheinfo", `160000,${missing},lib`);
+    await git(root, "-c", "user.name=ADE", "-c", "user.email=ade@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "pin");
+    const pinned = await git(root, "rev-parse", "HEAD");
+    const patchDir = await tempDir();
+
+    expect(await makeEarlyWorktree(make(root, patchDir, { commit: pinned }).options)).toEqual({ reason: `submodule lib thiếu commit ${missing}` });
+    expect(await entries(path.join(patchDir, "early"))).toEqual([]);
+  });
+
+  // R2: a submodule without a checkout
+  it("leaves the folder of a submodule without a checkout empty", async () => {
+    const { root, lib } = await withSubmodule();
+    await rm(lib, { recursive: true, force: true });
+    await mkdir(lib);
+
+    const tree = await earlyWorktree(make(root, await tempDir()).options);
+
+    expect(tree).not.toBeNull();
+    expect(await readdir(path.join(tree!.dir, "lib"))).toEqual([]);
+    await tree!.remove();
+  });
+
+  // R3: node_modules of a submodule
+  it("links a submodule's node_modules into its tree, as it does for the job's own packages", async () => {
+    const { root, lib } = await withSubmodule();
+    await mkdir(path.join(lib, "node_modules", "left"), { recursive: true });
+
+    const tree = await earlyWorktree(make(root, await tempDir()).options);
+
+    expect(tree).not.toBeNull();
+    expect(await readlink(path.join(tree!.dir, "lib", "node_modules"))).toBe(path.join(await realpath(lib), "node_modules"));
+    await tree!.remove();
+  });
+
+  // R3: a package of a submodule that points into the submodule
+  it("refuses a package in a submodule's node_modules that points into the submodule outside node_modules", async () => {
+    const { root, lib } = await withSubmodule();
+    await mkdir(path.join(lib, "packages", "x"), { recursive: true });
+    await mkdir(path.join(lib, "node_modules", "@scope"), { recursive: true });
+    await symlink(path.join(lib, "packages", "x"), path.join(lib, "node_modules", "@scope", "x"));
     const patchDir = await tempDir();
     const { options, logs } = make(root, patchDir);
 
     expect(await earlyWorktree(options)).toBeNull();
-    expect(logs.join("\n")).toContain("submodule");
+    expect(logs.join("\n")).toContain("gói @scope/x trỏ vào worktree của job ngoài node_modules");
     expect(await entries(path.join(patchDir, "early"))).toEqual([]);
+  });
+
+  // R4: a commit repository inside a submodule is refused, one that is the submodule itself is not
+  it("refuses a flow committed in a repository nested inside a submodule, and accepts one committed in the submodule itself", async () => {
+    const { root, lib } = await withSubmodule();
+    const nested = path.join(lib, "nested");
+    await mkdir(nested, { recursive: true });
+    await git(nested, "init", "-q", "-b", "main");
+    await commitFiles(nested, { "n.txt": "n" });
+    const refused = make(root, await tempDir(), { commitRepos: [nested] });
+
+    expect(await earlyWorktree(refused.options)).toBeNull();
+    expect(refused.logs.join("\n")).toContain(`repo lồng trong worktree của job (${nested})`);
+
+    const own = await earlyWorktree(make(root, await tempDir(), { commitRepos: [lib] }).options);
+    expect(own).not.toBeNull();
+    await own!.remove();
+  });
+
+  // R5: a repository git cannot clean keeps its record and the error is reported
+  it("keeps the record of a tree git cannot remove, reports it, and removes it on the next cleanup", async () => {
+    const root = await repo({ "a.txt": "a" });
+    const patchDir = await tempDir();
+    const tree = await earlyWorktree(make(root, patchDir).options);
+    expect(tree).not.toBeNull();
+    const name = path.basename(path.dirname(tree!.repoRoot));
+    const refusing: typeof exec = (program, args, options) => (args.includes("remove") ? Promise.reject(new Error("git refused")) : exec(program, args, options));
+    const reports: string[] = [];
+
+    await removeEarlyWorktrees(patchDir, refusing, (message) => reports.push(message));
+
+    expect(reports).toEqual([`Không dọn được worktree tạm ${name}: git refused`]);
+    expect(await entries(path.join(patchDir, "early"))).toEqual([name]);
+    await removeEarlyWorktrees(patchDir, exec, () => {});
+    expect(await entries(path.join(patchDir, "early"))).toEqual([]);
+    expect(await git(root, "worktree", "list", "--porcelain")).not.toContain(await realpath(patchDir));
+  });
+
+  // R5: a tree that cannot be made leaves no tree behind, in the job or in its submodules
+  it("removes the trees it added to the job and to its submodule when a step's program is missing", async () => {
+    const { root, lib } = await withSubmodule();
+    const patchDir = await tempDir();
+
+    const made = await makeEarlyWorktree(make(root, patchDir, { programExists: async () => false }).options);
+
+    expect(made).toEqual({ reason: 'không có chương trình vitest cho lệnh "unit"' });
+    expect(await entries(path.join(patchDir, "early"))).toEqual([]);
+    expect(await git(root, "worktree", "list", "--porcelain")).not.toContain(await realpath(patchDir));
+    expect(await git(lib, "worktree", "list", "--porcelain")).not.toContain(await realpath(patchDir));
   });
 
   // R2: nested repository
@@ -318,6 +478,22 @@ describe("early worktree", () => {
     expect(listed).not.toContain(await realpath(patchDir));
     expect(await readFile(path.join(personal, "a.txt"), "utf8")).toBe("a");
     expect(await readFile(path.join(root, "a.txt"), "utf8")).toBe("a");
+  });
+
+  // FP-1: after a clean removal no repository of the job keeps a tree of the run, at any depth of submodules
+  it("leaves no repository with a tree of the run after a clean removal, at each depth of submodules (FP-1)", async () => {
+    for (const depth of [0, 1, 2]) {
+      const top = await jobWithSubmodules(depth);
+      const repos = Array.from({ length: depth + 1 }, (_, level) => path.join(top, ...Array<string>(level).fill("sub")));
+      const tree = await earlyWorktree(make(top, await tempDir()).options);
+      expect(tree).not.toBeNull();
+      const marker = `/${path.basename(path.dirname(tree!.repoRoot))}/tree`;
+      for (const repoDir of repos) expect(await git(repoDir, "worktree", "list", "--porcelain")).toContain(marker);
+
+      await tree!.remove();
+
+      for (const repoDir of repos) expect(await git(repoDir, "worktree", "list", "--porcelain")).not.toContain(marker);
+    }
   });
 });
 

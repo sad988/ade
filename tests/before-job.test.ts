@@ -58,14 +58,17 @@ describe("the final tests of a job on code that was red before", () => {
   const NEW = "FAIL new.test.ts > broke";
 
   /** `unit` prints `now()` on the code of the job and `before` on the code before it. */
-  function scene(now: () => string, before: string | null) {
+  function scene(now: () => string, before: string | null, repoTop: string | null = "/work") {
     const w = world([{ id: "L1" }]);
     const command = w.deps.command;
     const trees: { commit: string; repo: string | undefined }[] = [];
     const logs: string[] = [];
     w.deps.log = (_level, message) => void logs.push(message);
     w.deps.command = async (argv, options) => {
-      if (argv[0] === "git") return { ...OK, output: argv.includes("--show-toplevel") ? "/work" : argv[1] === "merge-base" ? "first" : "start" };
+      if (argv[0] === "git") {
+        if (argv.includes("--show-toplevel")) return repoTop === null ? bad("fatal: not a git repository") : { ...OK, output: repoTop };
+        return { ...OK, output: argv[1] === "merge-base" ? "first" : "start" };
+      }
       if (options.cwd === "/old") return before ? bad(before) : OK;
       return command(argv, options);
     };
@@ -121,6 +124,22 @@ describe("the final tests of a job on code that was red before", () => {
     expect(w.count("reviewer:job")).toBe(1);
     expect(w.board.final).toMatchObject({ status: "failed" });
     expect(logs.some((line) => line.includes("commit có submodule") && line.includes("Mọi lỗi đều được tính"))).toBe(true);
+  });
+
+  it.each([null, ""])("counts every failure when git gives no repository for the folder (%s)", async (repoTop) => {
+    const { w, trees, logs } = scene(() => OLD, OLD, repoTop);
+    await w.start();
+    expect(trees).toEqual([]);
+    expect(logs.some((line) => line.includes("không tìm được commit trước job") && line.includes("Mọi lỗi đều được tính"))).toBe(true);
+    expect(w.count("reviewer:job")).toBe(1);
+    expect(w.board.final).toMatchObject({ status: "failed" });
+  });
+
+  it("judges the old code in the repository of the folder, which is a submodule of the job here", async () => {
+    const { w, trees } = scene(() => OLD, OLD, "/work/lib");
+    await w.start();
+    expect(trees).toEqual([{ commit: "start", repo: "/work/lib" }]);
+    expect(w.board.final).toMatchObject({ status: "passed", steps: [{ name: "unit", status: "passed", old: [OLD] }, { name: "e2e", status: "passed" }] });
   });
 });
 

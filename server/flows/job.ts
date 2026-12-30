@@ -495,8 +495,8 @@ export class FlowJob {
   }
 
   /** C2, C6: the temporary worktree for the early unit tests; null, with the reason logged, when the code is not in one. */
-  private async earlyWorktree(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string): Promise<EarlyWorktree | null> {
-    const made = await this.treeAt(steps, signal, commit);
+  private async earlyWorktree(steps: readonly FlowCheckStep[], signal: AbortSignal, commit?: string, repo?: string): Promise<EarlyWorktree | null> {
+    const made = await this.treeAt(steps, signal, commit, repo);
     if ("tree" in made) return made.tree;
     this.log("warn", `Không chạy được lượt test sớm, bỏ qua lượt này: ${made.reason}. Không luồng nào bị quy lỗi vì việc này.`);
     return null;
@@ -543,7 +543,7 @@ export class FlowJob {
       command: guardedCommand(host.command ?? runCommand, host.guard, this.log),
       programExists: host.programExists ?? programExists,
       checkpoints: (cwd) => this.checkpointsFor(cwd),
-      earlyWorktree: (steps, signal, commit) => this.earlyWorktree(steps, signal, commit),
+      earlyWorktree: (steps, signal, commit, repo) => this.earlyWorktree(steps, signal, commit, repo),
       oldTree: (steps, signal, commit, repo) => this.treeAt(steps, signal, commit, repo),
       formalState: (root, properties) => newFormalState(proofs, root, properties),
       prove: (flowId, signal) => prove(proofs, flowId, signal),

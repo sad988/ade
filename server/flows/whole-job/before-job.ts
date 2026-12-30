@@ -1,7 +1,7 @@
 /** Tells the failures of a final command that were there before the job from the ones the job brought. See docs/final-tests.md. */
 import type { FlowCheckStep } from "../../../shared/flows";
 import { commandText, run } from "../checks";
-import { boardOf, type FlowContext } from "../context";
+import { boardOf, type FlowContext, repoOf } from "../context";
 import { ANSI, errorLines } from "../workspace/judge";
 import { rootOf } from "./early-blame";
 
@@ -77,13 +77,12 @@ async function startOf(ctx: FlowContext, cwd: string): Promise<{ repo: string; c
     const { ok, output } = await ctx.deps.command(["git", ...args], { cwd: dir, timeoutMs: GIT_TIMEOUT_MS, signal: ctx.signal });
     return ok && output.trim() ? output.trim() : null;
   };
-  const topOf = (dir: string) => git(dir, "rev-parse", "--show-toplevel");
-  const repo = await topOf(cwd);
+  const repo = await repoOf(ctx, cwd);
   if (!repo) return null;
   const commits = boardOf(ctx).flows.flatMap((flow) => flow.commits);
   const own: string[] = [];
   for (const dir of new Set(commits.map((entry) => entry.cwd))) {
-    if ((await topOf(dir)) === repo) own.push(...commits.filter((entry) => entry.cwd === dir).map(({ sha }) => sha));
+    if ((await repoOf(ctx, dir)) === repo) own.push(...commits.filter((entry) => entry.cwd === dir).map(({ sha }) => sha));
   }
   // Without a commit of the job the repository is as it was.
   const commit = own.length > 0 ? await rootOf(ctx, repo, own) : await git(repo, "rev-parse", "HEAD");
