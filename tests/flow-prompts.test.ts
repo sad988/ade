@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { testArguments } from "../server/flows/checks";
 import { codePrompt, type CodePromptInput, draftPrompt, type FlowPromptInput, redraftPrompt, reviewPrompt, scoreSection, testFixPrompt } from "../server/flows/prompts";
 import { newFlow } from "../server/flows/runner";
 import { PAYOFF } from "../server/payoff";
 import type { AdeRun, WorkspaceTaskPlan } from "../shared/contracts";
-import { FlowBoardSchema } from "../shared/flows";
+import { FlowBoardSchema, FlowChecksSchema } from "../shared/flows";
 
 const NOW = "2026-01-01T00:00:00Z";
 const HEADING = "## How this flow is scored";
@@ -116,5 +117,212 @@ describe("what keeps a flow from going round in circles", () => {
     expect(fix(1)).not.toContain("Do not repeat it");
     expect(fix(2)).toContain("This is fix 2");
     expect(fix(2, true)).not.toContain("Do not repeat it");
+  });
+});
+
+const COMMANDS_HEAD = "## Build and test commands";
+const COMMANDS_INTRO =
+  "ADE runs these commands itself, without a shell. Each cwd is relative to the root of the worktree. Write test selectors for that cwd, with no shell flags.";
+const NO_GROUP = "This flow is in no group yet; ADE picks one by its files when its tests run";
+
+/** The section of the commands, from its heading up to the next section. */
+function commandsOf(prompt: string): string {
+  const start = prompt.indexOf(COMMANDS_HEAD);
+  if (start < 0) return "";
+  const rest = prompt.slice(start);
+  const end = rest.indexOf("\n\n## ", COMMANDS_HEAD.length);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+/** The flow L1 on a board with these checks. */
+function withChecks(checks: unknown): FlowPromptInput {
+  const base = promptInput();
+  return { ...base, board: { ...base.board, checks: FlowChecksSchema.parse(checks) } };
+}
+
+const commandsWith = (checks: unknown): string => commandsOf(draftPrompt({ ...withChecks(checks), formal: false }));
+
+describe("build and test commands in the prompts of a flow", () => {
+  it("gives the build and the test command of the group the flow is in, as ADE runs them (R1)", () => {
+    const checks = {
+      groups: [
+        {
+          id: "web",
+          flows: ["L1"],
+          build: [{ name: "check", argv: ["npx", "vue-tsc", "--noEmit"], cwd: "src/web" }],
+          test: { name: "contract", argv: ["npx", "vitest", "run", "src/a.test.ts"], cwd: "src/web" },
+        },
+      ],
+    };
+    expect(commandsWith(checks)).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, '- build in `src/web`: ["npx","vue-tsc","--noEmit"]', '- test in `src/web`: ["npx","vitest","run","src/a.test.ts"]'].join("\n"),
+    );
+  });
+
+  it("writes the working directory as a dot when it is empty (R1)", () => {
+    const checks = { groups: [{ id: "api", flows: ["L1"], test: { name: "contract", argv: ["run", "{tests}"] } }] };
+    expect(commandsWith(checks)).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, '- test in `.`: ["run","{tests}"]; "{tests}" is replaced by one argument per test'].join("\n"),
+    );
+  });
+
+  it("names testJoin when the group has one, even an empty one, and how each argument with {tests} is replaced (R1, R2)", () => {
+    const joined = { groups: [{ id: "api", flows: ["L1"], test: { name: "contract", argv: ["mvn", "-o", "-Dtest={tests}"], cwd: "src/api" }, testJoin: "," }] };
+    expect(commandsWith(joined)).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, '- test in `src/api`: ["mvn","-o","-Dtest={tests}"], testJoin ","; "-Dtest={tests}" is joined into one argument with ","'].join("\n"),
+    );
+    const empty = { groups: [{ id: "api", flows: ["L1"], test: { name: "contract", argv: ["run", "{tests}"] }, testJoin: "" }] };
+    expect(commandsWith(empty)).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, '- test in `.`: ["run","{tests}"], testJoin ""; "{tests}" is joined into one argument with ""'].join("\n"),
+    );
+  });
+
+  it("joins with a space when there is no testJoin and the argument is not exactly {tests} (R2)", () => {
+    const checks = { groups: [{ id: "api", flows: ["L1"], test: { name: "contract", argv: ["mvn", "-Dtest={tests}"] } }] };
+    expect(commandsWith(checks)).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, '- test in `.`: ["mvn","-Dtest={tests}"]; "-Dtest={tests}" is joined into one argument with " "'].join("\n"),
+    );
+  });
+
+  it("says that the flow is in no group yet and lists every group with its id (R4)", () => {
+    const checks = {
+      groups: [
+        { id: "api", flows: ["L3"], test: { name: "contract", argv: ["mvn", "{tests}"], cwd: "src/api" } },
+        {
+          id: "web",
+          flows: ["L2"],
+          build: [{ name: "check", argv: ["npx", "vue-tsc"], cwd: "src/web" }],
+          test: { name: "contract", argv: ["npx", "vitest", "run", "{tests}"], cwd: "src/web" },
+        },
+      ],
+    };
+    expect(commandsWith(checks)).toBe(
+      [
+        COMMANDS_HEAD,
+        COMMANDS_INTRO,
+        NO_GROUP,
+        "Group `api`:",
+        '- test in `src/api`: ["mvn","{tests}"]; "{tests}" is replaced by one argument per test',
+        "Group `web`:",
+        '- build in `src/web`: ["npx","vue-tsc"]',
+        '- test in `src/web`: ["npx","vitest","run","{tests}"]; "{tests}" is replaced by one argument per test',
+      ].join("\n"),
+    );
+  });
+
+  it("lists the final unit commands, and says that one runs every test file only when its arguments name no selector (R3)", () => {
+    const checks = {
+      groups: [
+        { id: "api", flows: ["L1"], test: { name: "contract", argv: ["mvn", "-o", "pl", "{tests}"], cwd: "src/api" } },
+        { id: "web", flows: ["L2"], test: { name: "contract", argv: ["npx", "zzz-only", "{tests}"], cwd: "src/web" } },
+      ],
+      final: [
+        { name: "unit", kind: "unit", argv: ["mvn", "-o", "test"], cwd: "src/api" },
+        { name: "unit with selector", kind: "unit", argv: ["mvn", "-o", "test", "-Dtest=Foo"], cwd: "src/api" },
+        { name: "unit of web", kind: "unit", argv: ["npx", "zzz-only"], cwd: "src/web" },
+        { name: "unit path", kind: "unit", argv: ["npx", "vitest", "run", "src/a.test.ts"], cwd: "src/web" },
+        { name: "e2e", kind: "e2e", argv: ["npm", "run", "test:e2e"], cwd: "src/web" },
+      ],
+    };
+    expect(commandsWith(checks)).toBe(
+      [
+        COMMANDS_HEAD,
+        COMMANDS_INTRO,
+        '- test in `src/api`: ["mvn","-o","pl","{tests}"]; "{tests}" is replaced by one argument per test',
+        "Final unit tests, run once after every flow has passed:",
+        '- unit in `src/api`: ["mvn","-o","test"]; runs every test file',
+        '- unit in `src/api`: ["mvn","-o","test","-Dtest=Foo"]',
+        '- unit in `src/web`: ["npx","zzz-only"]',
+        '- unit in `src/web`: ["npx","vitest","run","src/a.test.ts"]',
+      ].join("\n"),
+    );
+  });
+
+  it("compares the final unit command with the fixed arguments of every group while the flow has none (R3, R4)", () => {
+    const checks = {
+      groups: [{ id: "web", flows: ["L2"], test: { name: "contract", argv: ["npx", "zzz-only", "{tests}"], cwd: "src/web" } }],
+      final: [{ name: "unit", kind: "unit", argv: ["npx", "zzz-only"], cwd: "src/web" }],
+    };
+    expect(commandsWith(checks)).toBe(
+      [
+        COMMANDS_HEAD,
+        COMMANDS_INTRO,
+        NO_GROUP,
+        "Group `web`:",
+        '- test in `src/web`: ["npx","zzz-only","{tests}"]; "{tests}" is replaced by one argument per test',
+        "Final unit tests, run once after every flow has passed:",
+        '- unit in `src/web`: ["npx","zzz-only"]; runs every test file',
+      ].join("\n"),
+    );
+  });
+
+  it("does not count a final unit command as running every test file when one argument names a selector or a file (R3)", () => {
+    const checks = {
+      groups: [{ id: "web", flows: ["L2"], test: { name: "contract", argv: ["npx", "zzz-only", "{tests}"], cwd: "src/web" } }],
+      final: [
+        { name: "unit", kind: "unit", argv: ["npx", "other-thing"], cwd: "src/web" },
+        { name: "unit mixed", kind: "unit", argv: ["npx", "zzz-only", "src/b.test.ts"], cwd: "src/web" },
+      ],
+    };
+    expect(commandsWith(checks)).toBe(
+      [
+        COMMANDS_HEAD,
+        COMMANDS_INTRO,
+        NO_GROUP,
+        "Group `web`:",
+        '- test in `src/web`: ["npx","zzz-only","{tests}"]; "{tests}" is replaced by one argument per test',
+        "Final unit tests, run once after every flow has passed:",
+        '- unit in `src/web`: ["npx","other-thing"]',
+        '- unit in `src/web`: ["npx","zzz-only","src/b.test.ts"]',
+      ].join("\n"),
+    );
+  });
+
+  it("counts a final unit command whose arguments are all flags or words of a run as running every test file (R3)", () => {
+    expect(commandsWith({ final: [{ name: "unit", kind: "unit", argv: ["mvn"] }] })).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, "Final unit tests, run once after every flow has passed:", '- unit in `.`: ["mvn"]; runs every test file'].join("\n"),
+    );
+    expect(commandsWith({ final: [{ name: "unit", kind: "unit", argv: ["mvn", "tests", "check", "test:unit"] }] })).toContain(
+      '- unit in `.`: ["mvn","tests","check","test:unit"]; runs every test file',
+    );
+  });
+
+  it("names no section without a group and without a final unit command (R4)", () => {
+    expect(commandsWith({ groups: [], final: [] })).toBe("");
+    expect(commandsWith({ groups: [], final: [{ name: "e2e", kind: "e2e", argv: ["npm", "run", "test:e2e"] }] })).toBe("");
+  });
+
+  it("gives the final unit commands without the group sentence when no group exists yet (R4)", () => {
+    expect(commandsWith({ final: [{ name: "unit", kind: "unit", argv: ["mvn", "-DskipUTs", "x"], cwd: "src/api" }] })).toBe(
+      [COMMANDS_HEAD, COMMANDS_INTRO, "Final unit tests, run once after every flow has passed:", '- unit in `src/api`: ["mvn","-DskipUTs","x"]'].join("\n"),
+    );
+  });
+
+  it("says one argument per test exactly when testArguments gives one argument per test for each argument with {tests} (FP-1)", () => {
+    for (const testJoin of [undefined, ",", "", " "]) {
+      for (const arg of ["{tests}", "-Dtest={tests}", "{tests}-x", "x{tests}"]) {
+        const checks = FlowChecksSchema.parse({ groups: [{ id: "g", flows: ["L1"], testJoin, test: { name: "contract", argv: ["run", arg] } }] });
+        const picked = testArguments(checks.groups[0]!, ["A", "B"]);
+        const perTest = picked.includes("A") && picked.includes("B");
+        const prompt = draftPrompt({ ...withChecks(checks), formal: false });
+        expect(prompt.includes("one argument per test")).toBe(perTest);
+        expect(perTest).toBe(testJoin === undefined && arg === "{tests}");
+      }
+    }
+  });
+
+  it("is in the first prompt of the proposer, the critic, the coder and the test fix, and in no redraft (R2)", () => {
+    const scenario = withChecks({
+      groups: [{ id: "web", flows: ["L1"], test: { name: "contract", argv: ["npx", "vitest", "run", "{tests}"], cwd: "src/web" } }],
+    });
+    const expected = [COMMANDS_HEAD, COMMANDS_INTRO, '- test in `src/web`: ["npx","vitest","run","{tests}"]; "{tests}" is replaced by one argument per test'].join("\n");
+    const prompts = [
+      draftPrompt({ ...scenario, formal: false }),
+      reviewPrompt({ ...scenario, formal: false, fresh: true }),
+      codePrompt({ ...scenario, properties: [], minorConcerns: [], misfits: [], hasEarlierCode: false }),
+      testFixPrompt({ ...scenario, weakTests: [{ id: "R1", advice: "a" }], testFault: false }),
+    ];
+    for (const prompt of prompts) expect(commandsOf(prompt)).toBe(expected);
+    expect(commandsOf(redraftPrompt(scenario))).toBe("");
   });
 });

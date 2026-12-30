@@ -1,6 +1,6 @@
 /** What the agents of a job are told. Replies are read by `replies.ts`. */
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
-import type { FlowBoard, FlowState } from "../../shared/flows";
+import type { FlowBoard, FlowCheckGroup, FlowCheckStep, FlowState } from "../../shared/flows";
 import type { FormalPropertyState } from "../../shared/formal";
 import type { LessonRole } from "../../shared/improve";
 import { PAYOFF } from "../payoff";
@@ -301,6 +301,53 @@ function otherContracts({ board, plans, flow }: FlowPromptInput): string {
     .slice(0, MAX_CONTEXT);
 }
 
+const PLACEHOLDER = "{tests}";
+const NO_GROUP = "This flow is in no group yet; ADE picks one by its files when its tests run";
+const COMMANDS_INTRO =
+  "ADE runs these commands itself, without a shell. Each cwd is relative to the root of the worktree. Write test selectors for that cwd, with no shell flags.";
+/** Arguments that name a whole test run, not one selector. */
+const WHOLE_RUN_WORD = /^(run|test|tests|unit|check)$|^test:/;
+
+const where = ({ cwd }: FlowCheckStep): string => `in \`${cwd || "."}\``;
+
+/** How testArguments in checks.ts puts the tests into an argument that holds `{tests}`. */
+const placeholderNote = (group: FlowCheckGroup, arg: string): string =>
+  `; ${JSON.stringify(arg)} ${group.testJoin === undefined && arg === PLACEHOLDER ? "is replaced by one argument per test" : `is joined into one argument with ${JSON.stringify(group.testJoin ?? " ")}`}`;
+
+function groupLines(group: FlowCheckGroup): string[] {
+  const { test } = group;
+  const joinNote = group.testJoin === undefined ? "" : `, testJoin ${JSON.stringify(group.testJoin)}`;
+  const placeholders = test.argv.filter((arg) => arg.includes(PLACEHOLDER)).map((arg) => placeholderNote(group, arg)).join("");
+  return [
+    ...group.build.map((step) => `- build ${where(step)}: ${JSON.stringify(step.argv)}`),
+    `- test ${where(test)}: ${JSON.stringify(test.argv)}${joinNote}${placeholders}`,
+  ];
+}
+
+/** Without a selector every test file runs: each argument after argv[0] is a flag, a word for the whole run, or a fixed argument of the test command. */
+const runsEveryFile = (argv: readonly string[], fixed: ReadonlySet<string>): boolean =>
+  argv.slice(1).every((arg) => fixed.has(arg) || (arg.startsWith("-") && !arg.includes("=")) || WHOLE_RUN_WORD.test(arg));
+
+/** The commands of the group the flow is in and the final unit tests; without a group, every group, with its id. */
+function commandsSection({ board, flow }: Pick<FlowPromptInput, "board" | "flow">): string {
+  const { groups, final } = board.checks;
+  const own = groups.find((group) => group.flows.includes(flow.id));
+  const units = final.filter(({ kind }) => kind === "unit");
+  // The fixed arguments of the flow's own test command; without a group, those of any group.
+  const fixed = new Set((own ? [own] : groups).flatMap(({ test }) => test.argv.filter((arg) => !arg.includes(PLACEHOLDER))));
+  const lines = [
+    ...(own ? groupLines(own) : []),
+    ...(!own && groups.length > 0 ? [NO_GROUP, ...groups.flatMap((group) => [`Group \`${group.id}\`:`, ...groupLines(group)])] : []),
+    ...(units.length > 0
+      ? [
+          "Final unit tests, run once after every flow has passed:",
+          ...units.map((step) => `- unit ${where(step)}: ${JSON.stringify(step.argv)}${runsEveryFile(step.argv, fixed) ? "; runs every test file" : ""}`),
+        ]
+      : []),
+  ];
+  return lines.length > 0 ? section("Build and test commands", `${COMMANDS_INTRO}\n${lines.join("\n")}`) : "";
+}
+
 function flowContext(input: FlowPromptInput): string {
   const { run, board, plans, flow, cwd, sourceCwd } = input;
   const plan = planOf(input);
@@ -314,6 +361,7 @@ function flowContext(input: FlowPromptInput): string {
       "Code",
       `The code is written in ${cwd}.${sourceCwd && sourceCwd !== cwd ? ` While that is still being prepared, read ${sourceCwd} instead; never change anything there.` : ""} Planned files: ${(plan.files ?? []).join(", ")}`,
     ),
+    commandsSection(input),
     section("Other flows (not yours)", list(others)),
     section("Contracts already locked", otherContracts(input)),
     run.spec?.markdown.trim() ? section(`Specification: ${run.spec.title}`, capSpecMarkdown(run.spec.markdown, MAX_SPEC)) : "",
