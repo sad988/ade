@@ -135,12 +135,15 @@ it("keeps models and new artifacts out of the commit, also a model an earlier jo
 });
 
 it("keys the code of a flow by its changed code files, a deleted one included, and never by its test files", async () => {
-  const owner = { targetCwd: repo, files: ["a.ts", "a.test.ts", "tests/"] };
+  const owner = { targetCwd: repo, files: ["a.ts", "a.test.ts", "tests/", "x_tests.blood"] };
   const key = () => checkpoints().codeKey(owner);
   const start = await key();
   await write("a.test.ts", "t\n");
   await mkdir(path.join(repo, "tests"));
   await write("tests/x.ts", "x\n");
+  await write("x_tests.blood", "one\n");
+  expect(await key()).toBe(start);
+  await write("x_tests.blood", "two\n");
   expect(await key()).toBe(start);
   await write("a.ts", "a2\n");
   const changed = await key();
@@ -158,11 +161,15 @@ it.each([
   ["src/OrderTests.java", true],
   ["pkg/test_order.py", true],
   ["pkg/order_test.go", true],
+  ["src/x_tests.blood", true],
   ["tools/e2e-orders/data/order.mjs", true],
   ["src/e2e-orders.ts", false],
   ["src/order.ts", false],
   ["src/testing/order.ts", false],
   ["src/contest.ts", false],
+  ["src/contests.ts", false],
+  ["src/early-tests.ts", false],
+  ["src/order_testing.ts", false],
   ["src/OrderTestHelper.ts", false],
 ])("tells the test file %s from code", (file, test) => {
   expect(isTestFile(file)).toBe(test);
