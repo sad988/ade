@@ -21,11 +21,11 @@ export function readFinding(value: unknown): DeslopFinding | null {
   return { lint: lint.trim(), key: key.trim(), files: [...new Set(files)], shortened: lines.some((line) => /^and \d+ more /.test(line)) };
 }
 
-/** Files changed since `base`, new ones included; not what the job made only to check itself. */
-export async function changedSince(cwd: string, base: string): Promise<string[]> {
+/** Files changed since `base`, new ones included; with `addedOnly`, only files added since `base`. Not what the job made only to check itself. */
+export async function changedSince(cwd: string, base: string, addedOnly = false): Promise<string[]> {
   const lists = await Promise.all(
     [
-      ["diff", "--name-only", "--relative", "-z", base],
+      ["diff", "--name-only", "--relative", "-z", ...(addedOnly ? ["--no-renames", "--diff-filter=A"] : []), base],
       ["ls-files", "--others", "--exclude-standard", "-z"],
     ].map(async (args) => {
       const res = await runProcess("git", args, { cwd, timeoutMs: 60_000 });
@@ -50,4 +50,14 @@ export function concerns(finding: DeslopFinding, changed: readonly string[]): bo
   if (files.length > 0) return shortened && (modules.length === 1 || changed.some((file) => modules.some((module) => liesIn(module, file))));
   if (key.endsWith("/")) return changed.some((file) => file.startsWith(key));
   return changed.some((file) => file === key || liesIn(key, file));
+}
+
+/**
+ * Whether a flow owns a finding: a one-module key naming a file of `mine` goes to `mine` unless it
+ * names a file of `pending`; otherwise `mine` must concern it and `pending` must not.
+ */
+export function chargedTo(finding: DeslopFinding, mine: readonly string[], pending: readonly string[]): boolean {
+  const single = finding.key.split(",").length === 1;
+  if (single && finding.files.some((file) => mine.includes(file))) return !finding.files.some((file) => pending.includes(file));
+  return concerns(finding, mine) && !concerns(finding, pending);
 }

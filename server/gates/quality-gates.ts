@@ -5,7 +5,7 @@ import path from "node:path";
 import type { GateIssue, GateResult } from "../../shared/contracts";
 import { isWithinRoot, resolveToolPath, resolveUserPath } from "../docs-reader";
 import { argvExe, DANGEROUS_ARGV, runProcess } from "../process-runner";
-import { changedSince, concerns, type DeslopFinding, readFinding } from "./deslop-scope";
+import { changedSince, chargedTo, concerns, type DeslopFinding, readFinding } from "./deslop-scope";
 
 // ---------------------------------------------------------------------------
 // Aggregation: is the run green once quality gates are taken into account?
@@ -327,6 +327,22 @@ export interface RunDeslopGateInput {
  * Run `deslop-please --json --allow <baseline>` in the task cwd. The gate fails for findings in files changed since the
  * baseline; others are only listed as inherited, like those another task in the same cwd was charged with.
  */
+/** One `deslop-please --json --allow` run in `cwd`; `report` is null when its output cannot be read. */
+async function runDeslopCheck(cwd: string, config: DeslopGateConfig, allowPath: string, signal?: AbortSignal) {
+  const argv = deslopArgv(config, "check", allowPath);
+  const res = await runProcess(argv[0]!, argv.slice(1), {
+    cwd,
+    timeoutMs: Math.max(5, config.timeoutSeconds) * 1000,
+    ...(signal ? { signal } : {}),
+  });
+  return { res, report: res.outcome === "unavailable" ? null : parseDeslopReport(res.stdout) };
+}
+
+function unignoredDiagnostics(report: DeslopReport, ignoreLints: readonly string[]): DeslopFinding[] {
+  const ignored = new Set(ignoreLints.map((l) => l.trim().toLowerCase()).filter(Boolean));
+  return report.diagnostics.filter((d) => !ignored.has(d.lint.toLowerCase()));
+}
+
 export async function runDeslopGate(input: RunDeslopGateInput): Promise<GateResult> {
   const cwd = path.resolve(input.cwd);
   const at = input.now?.() ?? new Date().toISOString();
@@ -341,19 +357,12 @@ export async function runDeslopGate(input: RunDeslopGateInput): Promise<GateResu
     at,
     finished: true,
   };
-  const argv = deslopArgv(input.config, "check", input.baseline.allowPath);
-  const res = await runProcess(argv[0]!, argv.slice(1), {
-    cwd,
-    timeoutMs: Math.max(5, input.config.timeoutSeconds) * 1000,
-    ...(input.signal ? { signal: input.signal } : {}),
-  });
+  const { res, report } = await runDeslopCheck(cwd, input.config, input.baseline.allowPath, input.signal);
   const outputTail = processTail(res);
   const withExit: GateResult = { ...base, ...(exitCodeOf(res) !== undefined ? { exitCode: exitCodeOf(res) } : {}), outputTail };
   if (res.outcome === "unavailable") return withExit;
-  const report = parseDeslopReport(res.stdout);
   if (!report) return { ...withExit, status: NOTHING_TO_READ.test(res.stderr) ? "skipped" : "error" };
-  const ignored = new Set(input.config.ignoreLints.map((l) => l.trim().toLowerCase()).filter(Boolean));
-  const current = report.diagnostics.filter((d) => !ignored.has(d.lint.toLowerCase()));
+  const current = unignoredDiagnostics(report, input.config.ignoreLints);
   const { baseCommit } = input.baseline;
   const changed = baseCommit && current.length > 0 ? await changedSince(cwd, baseCommit) : null;
   const [own, others] = [true, false].map((mine) =>
@@ -370,6 +379,81 @@ export async function runDeslopGate(input: RunDeslopGateInput): Promise<GateResu
     counted: attribution.counted,
     inherited: [...attribution.inherited, ...others],
   };
+}
+
+interface Ownership {
+  /** Changed files (relative to cwd) that belong to the flow. */
+  mine: string[];
+  /** Changed files that are unfinished code of another flow. */
+  pending: string[];
+}
+
+/** Split changed files into the flow's own and another flow's unfinished ones; a file both lists name is the flow's. */
+function ownershipOf(changed: readonly string[], cwd: string, input: FlowDeslopInput): Ownership {
+  const mine = changed.filter((file) => input.isMine(path.join(cwd, file)));
+  const pending = changed.filter((file) => !mine.includes(file) && input.isPending(path.join(cwd, file)));
+  return { mine, pending };
+}
+
+export interface FlowDeslopInput {
+  cwd: string;
+  baseline?: DeslopBaseline;
+  config: DeslopGateConfig;
+  /** Whether an absolute path is a file of the flow. */
+  isMine: (file: string) => boolean;
+  /** Whether an absolute path is unfinished code of another flow. */
+  isPending: (file: string) => boolean;
+  signal?: AbortSignal;
+}
+
+export interface FlowDeslopResult {
+  /** Findings new since the baseline that this flow is charged with; copies. */
+  findings: DeslopFinding[];
+  /** Why no verdict could be given; findings are then empty. */
+  problem?: string;
+}
+
+/**
+ * Deslop findings a flow must fix before it passes: not in the job baseline, charged to the flow's
+ * files and not to another flow's unfinished code. Says nothing when the check cannot run.
+ */
+export async function flowDeslopFindings(input: FlowDeslopInput): Promise<FlowDeslopResult> {
+  const { baseline } = input;
+  if (!baseline?.baseCommit) return { findings: [], problem: "no deslop baseline commit for this job" };
+  const cwd = path.resolve(input.cwd);
+  const { res, report } = await runDeslopCheck(cwd, { ...input.config, ignoreLints: [] }, baseline.allowPath, input.signal);
+  if (res.outcome === "unavailable") return { findings: [], problem: `deslop-please unavailable: ${processTail(res)}` };
+  if (!report) {
+    return NOTHING_TO_READ.test(res.stderr)
+      ? { findings: [] }
+      : { findings: [], problem: `deslop-please report unreadable: ${processTail(res)}` };
+  }
+  const baselineIds = new Set(baseline.issues.map(issueId));
+  const current = unignoredDiagnostics(report, input.config.ignoreLints).filter((d) => !baselineIds.has(issueId(d)));
+  if (current.length === 0) return { findings: [] };
+  let ownership: { all: Ownership; added: Ownership };
+  try {
+    const [all, added] = await Promise.all([changedSince(cwd, baseline.baseCommit), changedSince(cwd, baseline.baseCommit, true)]);
+    ownership = { all: ownershipOf(all, cwd, input), added: ownershipOf(added, cwd, input) };
+  } catch (err) {
+    return { findings: [], problem: err instanceof Error ? err.message : String(err) };
+  }
+  const seen = new Set<string>();
+  const findings: DeslopFinding[] = [];
+  for (const d of current) {
+    const id = issueId(d);
+    // A folder key is charged by files added since the base only, so editing an old file does not widen it.
+    const { mine, pending } = d.key.endsWith("/") ? ownership.added : ownership.all;
+    if (seen.has(id) || !chargedTo(d, mine, pending)) continue;
+    seen.add(id);
+    findings.push({
+      lint: d.lint,
+      key: d.key,
+      shortened: d.shortened,
+      files: d.files.length > 0 ? [...d.files] : mine.filter((file) => concerns(d, [file])),
+    });
+  }
+  return { findings };
 }
 
 // ---------------------------------------------------------------------------
