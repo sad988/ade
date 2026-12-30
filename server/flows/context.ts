@@ -69,6 +69,11 @@ export interface FlowDeps {
   formalState: (root: string, properties: readonly FormalProperty[]) => Promise<FormalState>;
   /** Proves the properties; resolves with what is still wrong. */
   prove: (flowId: string, signal: AbortSignal) => Promise<string[]>;
+  /**
+   * Deslop findings new in the files of a flow and charged to it, as `lint key: files` lines; empty when there are none or the check
+   * cannot run. Runs before the flow passes, and only when the deslop gate is on.
+   */
+  flowDeslop: (flowId: string, signal: AbortSignal) => Promise<string[]>;
   /** Notes for the quality gates what is wrong before anybody codes. */
   prepareGates: (signal: AbortSignal) => Promise<void>;
   /** The configured quality gates on the finished job. */
@@ -177,6 +182,7 @@ export function answer(ctx: FlowContext, id: string, text: string): void {
       delete flow.recall;
       delete flow.directed;
       delete flow.failure;
+      delete flow.deslop;
       flow.testFixes = 0;
       flow.weakTests = [];
       flow.phase = "drafting";
@@ -362,6 +368,7 @@ export async function sendBack(
     flow.sendBacks = [...flow.sendBacks, { at, why, counts }];
     delete flow.recall;
     delete flow.directed;
+    delete flow.deslop;
     if (key === undefined) delete flow.failure;
     else flow.failure = { key, times };
     if (!bug) return;

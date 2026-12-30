@@ -23,6 +23,8 @@ export const MAX_SAME_FAILURES = 3;
 export const MAX_SAME_WEAK = 2;
 /** A contract test the Critic finds weak is fixed this many times before the flow goes back to its debate. */
 export const MAX_TEST_FIXES = 2;
+/** New deslop findings of a flow are fixed this many times before the flow goes back to its debate. */
+export const MAX_DESLOP_FIXES = 2;
 /** Times per debate a flow only corrects its end-to-end tests because they, not the code, made the final tests red. */
 export const MAX_TEST_FAULTS = 3;
 /** Red cases one after the other that stop a run: more likely the system is broken than each of them, and the rest would say nothing. */
@@ -292,6 +294,8 @@ export const FlowStateSchema = z.object({
   testFault: z.boolean().optional(),
   /** Such corrections since the last debate; at most MAX_TEST_FAULTS. */
   testFaults: z.number().int().nonnegative().default(0),
+  /** New deslop findings in the files of the flow, which its coder fixes before the flow passes; `fixes` counts the fixes so far. */
+  deslop: z.object({ fixes: z.number().int().nonnegative(), findings: z.array(z.string()) }).optional(),
   /** Digest of the code of the flow while its tests are fixed: only test files may change until the Critic reads them again. */
   codeKey: z.string().optional(),
   /** Weak tests caught in all. */

@@ -579,12 +579,18 @@ export function codePrompt(input: CodePromptInput): string {
   const files = input.flow.contract?.files.filter((file) => !file.endsWith(`flows/${input.flow.id}/`)) ?? [];
   const flow = { ...input.flow, ...(input.flow.contract ? { contract: { ...input.flow.contract, files } } : {}) };
   const root = flow.formal?.root;
+  const deslop = flow.deslop?.findings ?? [];
   return join(
     "You code one small flow of a job. Its contract is agreed and locked.",
     flowContext(input),
     scoreSection("coder", properties.length > 0),
     section("Contract", contractText(flow)),
     section("Files you may change, relative to the target directory", list(files)),
+    deslop.length > 0 &&
+      section(
+        "New deslop findings in your files",
+        `The deslop gate reports these findings, new since the job began. Fix the code. Do not turn the lint off and do not hide the finding with a comment:\n${list(deslop)}`,
+      ),
     properties.length > 0 &&
       section(
         "Proved model",

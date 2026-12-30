@@ -113,6 +113,8 @@ export async function code(ctx: FlowContext, id: string, start: { hadCode: boole
   update(ctx, id, (flow) => {
     flow.phase = "queued";
     flow.blockedBy = [];
+    // The findings were fixed; the fixes made so far still count.
+    if (flow.deslop) flow.deslop.findings = [];
   }, "Code xong, chờ gom test.");
 }
 

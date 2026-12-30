@@ -37,7 +37,7 @@ import { guardedCommand } from "./workspace/guarded-command";
 import { programExists, runCommand } from "./workspace/command";
 import type { FlowContext, FlowDeps, FlowTurn } from "./context";
 import { splitJob } from "./debate";
-import { type FileOwner, modifiedSelectors, ownedDiff, unownedFiles, weakeningLoss } from "./workspace/files";
+import { type FileOwner, modifiedSelectors, ownedDiff, ownsFile, unownedFiles, weakeningLoss } from "./workspace/files";
 import { mergedFormal, newFormalState, type ProofHost, prove, recheckProofs } from "./proofs";
 import { joinedQuestion, questionLine, questionText } from "./questions";
 import type { FlowPlan } from "./replies";
@@ -56,6 +56,8 @@ export interface JobHost extends AgentHost {
   qualityGates: (places: readonly GatePlace[], signal: AbortSignal) => Promise<string[]>;
   /** Notes the state before anybody codes, which the quality gates compare with. */
   prepareGates: (places: readonly GatePlace[], signal: AbortSignal) => Promise<void>;
+  /** Deslop findings the flow is charged with, as `lint key: files` lines; see `FlowDeps.flowDeslop`. */
+  flowDeslop: (places: readonly GatePlace[], scope: { isMine: (file: string) => boolean; isPending: (file: string) => boolean }, signal: AbortSignal) => Promise<string[]>;
   releaseSlot: () => void;
   acquireSlot: (signal: AbortSignal) => Promise<void>;
   collectDiff: (cwd: string) => Promise<{ diffStat: string; diffFiles: string[] }>;
@@ -417,6 +419,25 @@ export class FlowJob {
     return target;
   }
 
+  /** Deslop findings of a flow in every repository of the job; its files are the ones its contract owns, not unfinished code of others. */
+  private async flowDeslop(flowId: string, signal: AbortSignal): Promise<string[]> {
+    const run = this.run();
+    const flow = run.flows?.flows.find(({ id }) => id === flowId);
+    if (!flow) return [];
+    const plans = plansOf(run);
+    const { cwd } = await this.place(flowId);
+    const owner = ownerOf(flow, plans);
+    const holding = (run.flows?.flows ?? []).filter((other) => other.id !== flowId && other.holdsFiles);
+    return this.host.flowDeslop(
+      await this.repositories(),
+      {
+        isMine: (file) => ownsFile(owner, cwd, file),
+        isPending: (file) => holding.some((other) => ownsFile(ownerOf(other, plans), cwd, file)),
+      },
+      signal,
+    );
+  }
+
   /** The one place all flows of a target are coded in. */
   private place(flowId: string): Promise<Place> {
     const run = this.run();
@@ -548,6 +569,7 @@ export class FlowJob {
       formalState: (root, properties) => newFormalState(proofs, root, properties),
       prove: (flowId, signal) => prove(proofs, flowId, signal),
       prepareGates: async (signal) => host.prepareGates(await this.repositories(), signal),
+      flowDeslop: (flowId, signal) => this.flowDeslop(flowId, signal),
       qualityGates: async (signal) => host.qualityGates(await this.repositories(), signal),
       ask: (flowId, question) => this.ask(flowId, question),
       takeAnswers: (flowId) =>

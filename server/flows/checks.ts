@@ -1,6 +1,6 @@
 /** What ADE runs itself: the setup and the shared test runs of flows; and who has to fix what failed. */
 import path from "node:path";
-import { type FlowCheckGroup, type FlowCheckStep, type FlowState, MAX_TEST_FAULTS, MAX_TEST_FIXES } from "../../shared/flows";
+import { type FlowCheckGroup, type FlowCheckStep, type FlowState, MAX_DESLOP_FIXES, MAX_TEST_FAULTS, MAX_TEST_FIXES } from "../../shared/flows";
 import {
   askAgent,
   boardOf,
@@ -342,10 +342,59 @@ async function finalCommandProblem(ctx: FlowContext, id: string): Promise<string
   return runnerProblem({ own, all: board.checks.final, complete, runStep: (step, argv, options) => run(ctx, root, step, argv, options) });
 }
 
+/**
+ * New deslop findings in the files of a flow go back to its own coder before the Critic reads anything, at most MAX_DESLOP_FIXES
+ * times. True when the flow stops here.
+ */
+async function deslopBeforeReview(ctx: FlowContext, id: string, since: ReadonlyMap<string, number>): Promise<boolean> {
+  let lines: string[] = [];
+  try {
+    lines = await ctx.deps.flowDeslop(id, ctx.signal);
+  } catch (error) {
+    if (!ctx.signal.aborted) {
+      ctx.deps.log("warn", `${id}: không kiểm được deslop, đi tiếp như trước: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (ctx.signal.aborted) throw new Error("Run canceled.");
+  if (await leaveCheck(ctx, id, since)) return true;
+  const flow = flowOf(ctx, id);
+  if (lines.length === 0) {
+    if (flow.deslop?.findings.length)
+      update(
+        ctx,
+        id,
+        (current) => {
+          if (current.deslop) current.deslop.findings = [];
+        },
+        "Deslop: không còn lỗi mới.",
+      );
+    return false;
+  }
+  const fixes = flow.deslop?.fixes ?? 0;
+  if (fixes >= MAX_DESLOP_FIXES) {
+    await sendBack(ctx, id, `The deslop gate still reports new findings after ${fixes} fixes:\n${lines.join("\n")}`, {
+      why: "Deslop còn lỗi mới",
+      failure: lines,
+    });
+    return true;
+  }
+  update(
+    ctx,
+    id,
+    (current) => {
+      current.deslop = { fixes: fixes + 1, findings: lines };
+      current.phase = "ready";
+    },
+    `Deslop: ${lines.length} lỗi mới trong file của luồng, coder sửa, lần ${fixes + 1}.`,
+  );
+  return true;
+}
+
 /** The Critic reads the tests of a flow whose contract tests are green: weak tests send it back, sound ones pass it. */
 export async function checkTests(ctx: FlowContext, id: string): Promise<void> {
   const since = sendBackCounts(ctx);
   if (await leaveCheck(ctx, id, since)) return;
+  if (await deslopBeforeReview(ctx, id, since)) return;
   const { run: job, flow, cwd } = await promptInput(ctx, id);
   const group = boardOf(ctx).checks.groups.find((candidate) => candidate.flows.includes(id));
   // The final commands are fixed, and what does not take them would only show once every flow has passed.

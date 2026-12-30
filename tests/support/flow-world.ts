@@ -139,6 +139,7 @@ export function world(jobs: Job[], options: { board?: Partial<FlowBoard>; checkp
       events.push("gates noted");
     },
     qualityGates: async () => [],
+    flowDeslop: async () => [],
     ask: (id) => {
       asked.push(id);
     },

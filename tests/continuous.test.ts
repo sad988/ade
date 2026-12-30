@@ -14,6 +14,9 @@ import { type AdeRun, type GateResult, type WorkspaceTargetInput, type Workspace
 import type { ExecFn } from "../server/continuous-extras";
 import { adeSettings, adeSettingsSchema, type AdeSettings } from "../shared/settings";
 import { forumThreadIdForTask } from "../shared/forum";
+import { FlowBoardSchema, type FlowState } from "../shared/flows";
+import { FlowJob, type JobHost } from "../server/flows/job";
+import { newFlow } from "../server/flows/runner";
 import { fakeCommands, type FakeFlow, fakeJobReply, type JobStep, questionFor, storedFlows, block } from "./support/fake-job";
 
 const tmpDirs: string[] = [];
@@ -2525,5 +2528,81 @@ describe("MEM-1 recall logs", () => {
     expect(recallLog?.level).toBe("warn");
     expect(recallLog?.message).toContain("recall backend down");
     expect(done.logs.some((l) => l.message.startsWith("Recalled"))).toBe(false);
+  }, 30000);
+});
+
+describe("deslop of a flow in the job", () => {
+  const AT = "2026-12-30T00:00:00.000Z";
+  const contract = (files: string[]) => ({ tests: [], files }) as unknown as FlowState["contract"];
+
+  it("charges a flow with the files its contract owns, and not with the unfinished files of another flow", async () => {
+    const flows: FlowState[] = [
+      { ...newFlow("A", AT), holdsFiles: true, contract: contract(["src/a.ts"]) },
+      { ...newFlow("B", AT), holdsFiles: true, contract: contract(["src/b.ts"]) },
+      { ...newFlow("C", AT), holdsFiles: false, contract: contract(["src/c.ts"]) },
+    ];
+    const plan = (id: string) => ({
+      id,
+      title: id,
+      description: "",
+      targetCwd: "/repo",
+      targetWorkspaceId: "ws",
+      useWorktree: false,
+      acceptanceCriteria: [],
+      dependsOn: [],
+      files: [],
+    });
+    const run = {
+      id: "run-scope",
+      flows: { ...FlowBoardSchema.parse({ checks: {} }), flows },
+      tasksPlan: ["A", "B", "C"].map(plan),
+      executions: [],
+      targets: [{ cwd: "/repo", workspaceId: "ws", isGit: false, targetRole: "code" }],
+      forum: { threads: [] },
+    } as never as AdeRun;
+    let seen: { places: { cwd: string; submodule: boolean }[]; isMine: (file: string) => boolean; isPending: (file: string) => boolean } | undefined;
+    const host = {
+      store: {
+        get: () => run,
+        mutate: (_runId: string, fn: (changed: AdeRun) => void) => {
+          fn(run);
+          return run;
+        },
+        appendLog: () => run,
+      },
+      stopping: () => false,
+      paseo: { workspaces: { ref: (id: string) => ({ id }) } },
+      exec: async () => ({ stdout: "", stderr: "" }),
+      flowDeslop: async (places: { cwd: string; submodule: boolean }[], scope: { isMine: (file: string) => boolean; isPending: (file: string) => boolean }) => {
+        seen = { places: places.map(({ cwd, submodule }) => ({ cwd, submodule })), ...scope };
+        return ["found"];
+      },
+    } as never as JobHost;
+    const lines = await new FlowJob(host, "run-scope", "/tmp/patches")["flowDeslop"]("A", new AbortController().signal);
+    expect(lines).toEqual(["found"]);
+    expect(seen?.places).toEqual([{ cwd: "/repo", submodule: false }]);
+    expect(seen?.isMine("/repo/src/a.ts")).toBe(true);
+    expect(seen?.isMine("/repo/src/b.ts")).toBe(false);
+    expect(seen?.isMine("/repo/src/c.ts")).toBe(false);
+    expect(seen?.isPending("/repo/src/b.ts")).toBe(true);
+    expect(seen?.isPending("/repo/src/a.ts")).toBe(false);
+    expect(seen?.isPending("/repo/src/c.ts")).toBe(false);
+  });
+
+  it("reports the findings of the job's own files through the job's deslop gate, relative to the worktree", async () => {
+    const context = await setup({ settings: gateSettings({ deslop: true }) });
+    const { wsDir, engine } = context;
+    execFileSync("git", ["init", "-q"], { cwd: wsDir });
+    execFileSync("git", ["add", "-A"], { cwd: wsDir });
+    execFileSync("git", ["-c", "user.name=ade-test", "-c", "user.email=ade-test@example.invalid", "commit", "-qm", "base"], { cwd: wsDir });
+    const place = { plan: { id: "A" } as never, cwd: wsDir, submodule: false };
+    const signal = new AbortController().signal;
+    const host = engine["jobHost"]("run-deslop", {} as never, {} as never) as JobHost;
+    await host.prepareGates([place], signal);
+    await mkdir(path.join(wsDir, "src"), { recursive: true });
+    await writeFile(path.join(wsDir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+    await writeFile(path.join(wsDir, ".deslop-fixture.json"), JSON.stringify({ diagnostics: [{ lint: "long-file", key: "src/a.ts" }] }), "utf8");
+    const lines = await host.flowDeslop([place], { isMine: (file) => file === path.join(wsDir, "src", "a.ts"), isPending: () => false }, signal);
+    expect(lines).toEqual(["long-file src/a.ts: src/a.ts"]);
   }, 30000);
 });

@@ -38,6 +38,7 @@ import {
 } from "./memory";
 import {
   buildGateContexts,
+  flowDeslopFindings,
   formatGateSummary,
   gatesOk,
   removeGateCacheForRun,
@@ -2337,6 +2338,27 @@ export class AdeDebateEngine {
       antt: (formal) => this.anttConfigFor(runId, formal),
       prepareGates: async (places, signal) => {
         gateContexts = await buildGateContexts({ store: this.store, runId, places, settings: await readSettingsValues(this.settings), signal });
+      },
+      flowDeslop: async (places, scope, signal) => {
+        const lines: string[] = [];
+        // A finding names the file relative to the worktree of the job, also when the file is in a submodule.
+        const shown = (cwd: string, file: string): string => {
+          const root = places
+            .map((place) => place.cwd)
+            .filter((dir) => cwd === dir || cwd.startsWith(`${dir}/`))
+            .sort((a, b) => a.length - b.length)[0];
+          return path.relative(root ?? cwd, path.join(cwd, file));
+        };
+        for (const { cwd } of places) {
+          const deslop = gateContexts.get(cwd)?.deslop;
+          // A missing baseline was noted when the job was set up.
+          if (!deslop?.baseline) continue;
+          await this.guard?.enter(signal, (reason) => this.store.appendLog(runId, "warn", `Kiểm tra chất lượng: ${reason}, đang chờ máy rảnh.`));
+          const result = await flowDeslopFindings({ cwd, baseline: deslop.baseline, config: deslop.config, ...scope, signal });
+          if (result.problem) this.store.appendLog(runId, "warn", `Kiểm deslop cho luồng ở ${cwd}: ${result.problem}`);
+          lines.push(...result.findings.map((finding) => `${finding.lint} ${finding.key}: ${finding.files.map((file) => shown(cwd, file)).join(", ")}`));
+        }
+        return lines;
       },
       qualityGates: async (places, signal) => {
         const issues: string[] = [];
