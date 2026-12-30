@@ -1,7 +1,7 @@
 /** Runs the tests of each bug on the code before its fix: red when the test catches the bug, green when it does not (REQ-1, L3). */
 import path from "node:path";
 import type { FlowBug, FlowCheckGroup, FlowCheckStep, FlowState } from "../../shared/flows";
-import { flowOf, headOf, type FlowContext } from "./context";
+import { codeCommitOf, codeRepoOf, flowOf, type FlowContext } from "./context";
 import type { CommandResult } from "./workspace/command";
 import type { EarlyWorktree } from "./workspace/early-worktree";
 import { excerpt, newErrors, testsOf } from "./workspace/judge";
@@ -26,35 +26,47 @@ const MAX_LOG = 6000;
 const CAUSE = "cause";
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const repoName = (repo: string | undefined): string => (repo === undefined ? "repo gốc" : `repo ${repo}`);
 const unknown = (key: string, at: string, reason: string): OldRun => ({ result: "unknown", reason, key, at });
 
-/** The code of a flow's cause before its first commit is HEAD: nothing of the flow is in it yet (R3). */
+/** The code of a flow's cause before its first commit is HEAD of its repository: nothing of the flow is in it yet (R3). */
 async function codeOfCause(ctx: FlowContext, id: string): Promise<void> {
   const flow = flowOf(ctx, id);
   const cause = flow.bugs.find((bug) => bug.key === CAUSE && !bug.oldCode);
   if (!cause || flow.commits.length > 0) return;
-  const commit = await headOf(ctx, id);
-  if (commit === undefined) return;
+  const code = await codeCommitOf(ctx, id);
+  if (code === undefined) return;
   ctx.deps.mutate((run) => {
     const bug = run.flows?.flows.find((other) => other.id === id)?.bugs.find((other) => other.id === cause.id);
-    if (bug && !bug.oldCode) bug.oldCode = { commit, patches: [] };
+    if (bug && !bug.oldCode) bug.oldCode = { ...code, patches: [] };
   });
 }
 
-/** Builds and runs the bug's tests on the old code in a tree of its own, which is removed afterwards. */
+/** The group's commands with their folders counted from `repo`, the repository of the code; null when one of them runs outside it (R3, R4). */
+function inRepo(group: FlowCheckGroup, root: string, repo: string): FlowCheckGroup | null {
+  const folderOf = (step: FlowCheckStep): string => path.relative(repo, path.resolve(root, step.cwd));
+  const escapes = (folder: string): boolean => folder === ".." || folder.startsWith(`..${path.sep}`);
+  if ([group.test, ...group.build].some((step) => escapes(folderOf(step)))) return null;
+  return { ...group, test: { ...group.test, cwd: folderOf(group.test) }, build: group.build.map((step) => ({ ...step, cwd: folderOf(step) })) };
+}
+
+/** Builds and runs the bug's tests on the old code in a tree of its own, which is removed afterwards. `base` is the repository of the code. */
 async function runOnOld(
   ctx: FlowContext,
   tree: EarlyWorktree,
-  input: { root: string; files: TestFiles; group: FlowCheckGroup; selectors: string[]; patches: readonly string[]; check: OldCheck },
+  input: { root: string; base: string; files: TestFiles; group: FlowCheckGroup; selectors: string[]; patches: readonly string[]; check: OldCheck },
   verdict: { key: string; at: string },
 ): Promise<OldRun> {
-  const { root, files, group, selectors, patches, check } = input;
+  const { root, base, files, group, selectors, patches, check } = input;
   // The patches are made from the top of the repository, so they go in there; the tests run in `dir`.
   for (const patch of patches) {
     const applied = await ctx.deps.command(["git", "apply", "--whitespace=nowarn", patch], { cwd: tree.repoRoot, timeoutMs: GIT_TIMEOUT, signal: ctx.signal });
     if (!applied.ok) return unknown(verdict.key, verdict.at, `patch ${path.basename(patch)} không áp được vào code cũ`);
   }
-  await syncTests(root, tree.dir, files);
+  // The test files are named from the repository of the code, as the tree is.
+  const fromBase = (entries: readonly string[]): string[] =>
+    entries.map((entry) => path.relative(base, path.resolve(root, entry))).filter((entry) => entry !== ".." && !entry.startsWith(`..${path.sep}`));
+  await syncTests(base, tree.dir, { present: fromBase(files.present), missing: fromBase(files.missing) });
   for (const [index, step] of group.build.entries()) {
     const built = await check.run(tree.dir, step, step.argv);
     if (built.ok) continue;
@@ -85,10 +97,17 @@ async function judgeBug(ctx: FlowContext, flow: FlowState, bug: FlowBug, group: 
   if (known && known.key === key && known.result !== "unknown") return known;
   if (bug.redLog && testKeys.every((entry) => bug.redLog!.tests.includes(entry))) return { result: "red", from: "log", key, at };
   if (!group) return unknown(key, at, "luồng không thuộc nhóm test nào, nên không chạy được test trên code cũ");
-  const made = await ctx.deps.oldTree([group.test, ...group.build], ctx.signal, oldCode.commit);
+  // The old code, the code of the flow and every command must be in one repository (R4).
+  const found = await codeRepoOf(ctx, flow.id);
+  if ("reason" in found) return unknown(key, at, found.reason);
+  if (oldCode.repo !== found.repo) return unknown(key, at, `bản code cũ ở ${repoName(oldCode.repo)}, còn code của luồng ở ${repoName(found.repo)}`);
+  const repo = found.repo === undefined ? undefined : path.resolve(root, found.repo);
+  const local = repo === undefined ? group : inRepo(group, root, repo);
+  if (local === null) return unknown(key, at, "lệnh build hoặc test chạy ngoài repo của code, nên không chạy được test trên code cũ");
+  const made = await ctx.deps.oldTree([local.test, ...local.build], ctx.signal, oldCode.commit, repo);
   if ("reason" in made) return unknown(key, at, `không tạo được cây code cũ: ${made.reason}`);
   try {
-    return await runOnOld(ctx, made.tree, { root, files, group, selectors, patches: oldCode.patches, check }, { key, at });
+    return await runOnOld(ctx, made.tree, { root, base: repo ?? root, files, group: local, selectors, patches: oldCode.patches, check }, { key, at });
   } catch (error) {
     if (ctx.signal.aborted) throw error;
     return unknown(key, at, `không chạy được test trên code cũ: ${reasonOf(error)}`);

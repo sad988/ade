@@ -182,8 +182,11 @@ export const FlowBugSchema = z.object({
   /** The tests that keep it from coming back. */
   tests: z.array(z.string()).default([]),
   noTestReason: z.string().optional(),
-  /** The code before the flow: its commit, and `patches` as paths of patch files, like FlowState.patches. */
-  oldCode: z.object({ commit: z.string(), patches: z.array(z.string()).default([]) }).optional(),
+  /**
+   * The code before the flow: its commit, and `patches` as paths of patch files, like FlowState.patches. `repo` is the repository the
+   * commit is in, relative to the flow's folder (a submodule); absent: the outer repository, as in jobs saved before it.
+   */
+  oldCode: z.object({ commit: z.string(), patches: z.array(z.string()).default([]), repo: z.string().optional() }).optional(),
   /** A red run ADE already had of these tests on the old code; it is used instead of a new run. */
   redLog: z.object({ tests: z.array(z.string()), text: z.string(), at: z.string() }).optional(),
   /** The tests run on the old code. `key` is the fingerprint of the old code and the tests: the same key means no new run. */

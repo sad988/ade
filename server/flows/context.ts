@@ -1,4 +1,6 @@
 /** What the steps of a flow share: the board, the outside world and the ways a flow moves on. */
+import { realpath, stat } from "node:fs/promises";
+import path from "node:path";
 import type { AdeRun, WorkspaceTaskPlan } from "../../shared/contracts";
 import {
   type FlowBoard,
@@ -17,6 +19,7 @@ import type { Checkpoints } from "./workspace/checkpoints";
 import type { EarlyWorktree, EarlyWorktreeResult } from "./workspace/early-worktree";
 import type { CommandOptions, CommandResult } from "./workspace/command";
 import type { Parsed } from "./replies";
+import { patternDirectory } from "./workspace/files";
 import { failedIdsKey, failureKey, noteBug } from "./workspace/judge";
 import { retryPrompt } from "./prompts";
 import { stuckQuestion } from "./questions";
@@ -217,19 +220,65 @@ export async function putAside(ctx: FlowContext, id: string): Promise<string[] |
 
 const GIT_TIMEOUT = 60_000;
 
-/** The commit the flow's folder is at, or undefined when git does not say (no repository, no checkpoints, a failed command). */
-export async function headOf(ctx: FlowContext, id: string): Promise<string | undefined> {
-  const cwd = await ctx.deps.directory(id);
-  const result = await ctx.deps.command(["git", "rev-parse", "--verify", "HEAD"], { cwd, timeoutMs: GIT_TIMEOUT, signal: ctx.signal }).catch(() => null);
-  const sha = result?.ok ? result.output.trim() : "";
-  return /^[0-9a-f]{7,64}$/.test(sha) ? sha : undefined;
-}
-
 /** The top of the repository the folder is in (a submodule has its own), or null when git does not say. */
 export async function repoOf(ctx: FlowContext, dir: string): Promise<string | null> {
   const result = await ctx.deps.command(["git", "rev-parse", "--show-toplevel"], { cwd: dir, timeoutMs: GIT_TIMEOUT, signal: ctx.signal }).catch(() => null);
   const top = result?.ok ? result.output.trim() : "";
   return top === "" ? null : top;
+}
+
+/** The repository the code of a flow is in, relative to the flow's folder: none for the outer one, or why it is not known. */
+type CodeRepo = { repo?: string } | { reason: string };
+
+/** The folder a file of the flow is looked up from: its own, or the one above when the file is not there yet. */
+async function folderOf(root: string, file: string): Promise<string> {
+  const dir = path.join(root, patternDirectory(file));
+  if (dir === root) return dir;
+  const stats = await stat(dir).catch(() => null);
+  return stats?.isDirectory() ? dir : path.dirname(dir);
+}
+
+/**
+ * The repository the code of a flow is in (R1): the top of the repository each file is in, all of them the outer repository or all of
+ * them one submodule below it. Any other mix is a reason.
+ */
+export async function codeRepoOf(ctx: FlowContext, id: string): Promise<CodeRepo> {
+  const root = await ctx.deps.directory(id);
+  const { files = [] } = ownerOf(flowOf(ctx, id), plansOf(ctx));
+  const outer = await repoOf(ctx, root);
+  const tops = await Promise.all(
+    files.filter((file) => !file.startsWith(`${ctx.formalDir}/`)).map(async (file) => repoOf(ctx, await folderOf(root, file))),
+  );
+  if (tops.every((top) => top === outer)) return {};
+  const [top] = tops;
+  if (top && tops.every((other) => other === top) && outer && top.startsWith(`${outer}${path.sep}`)) {
+    return { repo: path.relative(await realpath(root).catch(() => root), top) };
+  }
+  return { reason: "các file của luồng nằm ở nhiều repo, nên không biết code cũ nằm ở repo nào" };
+}
+
+/**
+ * The commit of the code of a flow in its repository (R2): HEAD, or `commit` when that repository has it. The code's repository is the
+ * outer one when codeRepoOf gives no repository. Undefined when git does not say.
+ */
+export async function codeCommitOf(ctx: FlowContext, id: string, commit?: string): Promise<{ commit: string; repo?: string } | undefined> {
+  const found = await codeRepoOf(ctx, id);
+  const repo = "reason" in found ? undefined : found.repo;
+  const root = await ctx.deps.directory(id);
+  const dir = repo === undefined ? root : path.resolve(root, repo);
+  const owner = repo === undefined ? {} : { repo };
+  if (commit !== undefined) {
+    const known = await gitIn(ctx, dir, ["rev-parse", "--verify", `${commit}^{commit}`]);
+    return known?.ok ? { commit, ...owner } : undefined;
+  }
+  const result = await gitIn(ctx, dir, ["rev-parse", "--verify", "HEAD"]);
+  const sha = result?.ok ? result.output.trim() : "";
+  return /^[0-9a-f]{7,64}$/.test(sha) ? { commit: sha, ...owner } : undefined;
+}
+
+/** Runs git in `dir`; null when the command itself fails. */
+function gitIn(ctx: FlowContext, dir: string, args: readonly string[]): Promise<CommandResult | null> {
+  return ctx.deps.command(["git", ...args], { cwd: dir, timeoutMs: GIT_TIMEOUT, signal: ctx.signal }).catch(() => null);
 }
 
 /** Puts coded work aside until the code it builds on exists. */
@@ -264,8 +313,8 @@ export function stopCheckpoints(ctx: FlowContext, error: unknown): void {
 /** The code before the fix: the commit (HEAD unless given) with the patches that hold the code that shows the bug. Undefined when it is not known. */
 async function codeBeforeFix(ctx: FlowContext, id: string, patches: string[] | null, commit?: string): Promise<NonNullable<FlowBug["oldCode"]> | undefined> {
   if (patches === null) return undefined;
-  const sha = commit ?? (await headOf(ctx, id));
-  return sha === undefined ? undefined : { commit: sha, patches };
+  const code = await codeCommitOf(ctx, id, commit);
+  return code && { ...code, patches };
 }
 
 /**

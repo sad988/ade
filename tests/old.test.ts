@@ -1,10 +1,10 @@
 /** The code before a fix: a bug's test runs on it; green on that code keeps the flow from passing (REQ-1, L3). */
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import type { FlowBug, FlowContract } from "../shared/flows";
+import { type FlowBug, FlowBugSchema, type FlowContract } from "../shared/flows";
 import { checkTests } from "../server/flows/checks";
 import { sendBack } from "../server/flows/context";
 import { createContext } from "../server/flows/runner";
@@ -446,6 +446,186 @@ describe("the code before a fix", () => {
     await checkTests(ctx, "L1");
     expect(seen).toEqual([true, true]);
     expect(runs(w)).toBe(2);
+  });
+});
+
+const SUB_HEAD = "5e6f7a8b9c0d";
+const DEEP_HEAD = "7a8b9c0d1e2f";
+/** The commit each repository of the job is at, by its folder in the job; "" is the job's own. */
+const HEADS: Record<string, string> = { "": HEAD, submod: SUB_HEAD, "deep/submod": DEEP_HEAD };
+/** The submodules of the job, the deepest first: a file belongs to the first one whose folder holds it. */
+const SUBMODULES = ["deep/submod", "submod"];
+const KINDS = {
+  job: ["src/L1.ts", "tests/L1.test.ts"],
+  submod: ["submod/src/L1.ts", "submod/tests/L1.test.ts"],
+  deep: ["deep/submod/src/L1.ts", "deep/submod/tests/L1.test.ts"],
+  mixed: ["src/L1.ts", "submod/tests/L1.test.ts"],
+} as const;
+type Kind = keyof typeof KINDS;
+const MIXED = "các file của luồng nằm ở nhiều repo, nên không biết code cũ nằm ở repo nào";
+
+/** The repository, a folder of the job with "" for the job's own, that a file of the job is in. */
+const repoOfFile = (file: string): string => SUBMODULES.find((sub) => file.startsWith(`${sub}/`)) ?? "";
+
+/**
+ * Where the old code may run, from the layout alone (FP-1): the code, the declared repository of the commit and the folder of the commands
+ * must be one repository, and no command may leave it. Null when the old code must not run.
+ */
+function allowedIn(kind: Kind, declared: string | undefined, cwd: string): string | null {
+  const repos = KINDS[kind].map(repoOfFile);
+  const repo = repos[0]!;
+  if (repos.some((other) => other !== repo) || (declared ?? "") !== repo) return null;
+  const folder = path.relative(repo, cwd);
+  return folder === ".." || folder.startsWith(`..${path.sep}`) ? null : repo;
+}
+
+/** The bug's old code: HEAD of the job, or the commit of `declared`, the submodule it is in. */
+const bugFor = (declared?: string): FlowBug =>
+  bugOf("BUG-1", { oldCode: declared === undefined ? { commit: HEAD, patches: [] } : { commit: HEADS[declared]!, patches: [], repo: declared } });
+
+/**
+ * A checking flow whose code is in `files`, in a job with two submodules. Git answers each folder with the repository it is in and each
+ * repository with its own HEAD. The old tree is `runDir`; `calls` keeps what oldTree was asked, `vitest` the folders the tests ran in.
+ */
+async function laidOut(files: readonly string[], options: { cwd: string; bugs?: FlowBug[] }) {
+  const job = await realpath(await mkdtemp(path.join(os.tmpdir(), "old-job-")));
+  const runDir = await mkdtemp(path.join(os.tmpdir(), "old-run-"));
+  dirs.push(job, runDir);
+  for (const file of files) {
+    await mkdir(path.dirname(path.join(job, file)), { recursive: true });
+    await writeFile(path.join(job, file), BODY);
+  }
+  const testFile = files[files.length - 1]!;
+  const w = world([{ id: "L1" }]);
+  const flow = w.flow("L1");
+  flow.contract = contractOf([{ selector: testFile, covers: ["R1", "BUG-1"] }], [...files]);
+  flow.phase = "checking";
+  flow.holdsFiles = true;
+  flow.bugs = options.bugs ?? [bugFor()];
+  const group = w.board.checks.groups[0]!;
+  group.test.cwd = options.cwd;
+  for (const step of group.build) step.cwd = options.cwd;
+  const repoAt = (dir: string): string => [...SUBMODULES, ""].find((sub) => dir === path.join(job, sub) || dir.startsWith(path.join(job, sub, path.sep)))!;
+  const base = w.deps.command;
+  const vitest: string[] = [];
+  w.deps.command = async (argv, call) => {
+    if (argv[0] === "git" && argv[1] === "rev-parse") {
+      const repo = repoAt(call.cwd);
+      if (argv[2] === "--show-toplevel") return { ...OK, output: `${path.join(job, repo)}\n` };
+      if (argv[2] === "--verify") {
+        if (argv[3] === "HEAD") return { ...OK, output: `${HEADS[repo]}\n` };
+        return argv[3] === `${HEADS[repo]}^{commit}` ? OK : bad("fatal: Needed a single revision");
+      }
+    }
+    if (argv[0] === "vitest") vitest.push(call.cwd);
+    return base(argv, call);
+  };
+  w.deps.directory = async () => job;
+  const calls: { commit: string; repo?: string; steps: string[] }[] = [];
+  const removed: string[] = [];
+  w.deps.oldTree = async (steps, _signal, commit, repo) => {
+    calls.push({ commit, repo, steps: steps.map((step) => step.cwd) });
+    return { tree: { dir: runDir, repoRoot: runDir, commit, remove: async () => void removed.push(commit) } };
+  };
+  const ctx = createContext(w.deps, { signal: new AbortController().signal, formal: false, formalDir: "formal", maxAgents: 4 });
+  return { w, ctx, flow, job, runDir, calls, removed, vitest };
+}
+
+const COMBOS = (Object.keys(KINDS) as Kind[]).flatMap((kind) =>
+  [undefined, "submod", "deep/submod"].flatMap((declared) => ["", "submod", "deep/submod"].map((cwd) => ({ kind, declared, cwd }))),
+);
+
+describe("FP-1: the old code runs only in the one repository of the commit, the code and every command", () => {
+  test.each(COMBOS)("$kind code, declared $declared, commands in '$cwd'", async ({ kind, declared, cwd }) => {
+    const files = KINDS[kind];
+    const made = await laidOut(files, { cwd, bugs: [bugFor(declared)] });
+    answer(made.w, "red", false);
+    await checkTests(made.ctx, "L1");
+    const repo = allowedIn(kind, declared, cwd);
+    if (repo === null) {
+      expect(made.calls).toEqual([]);
+      expect(made.vitest).toEqual([]);
+      expect(made.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown" });
+      return;
+    }
+    const folder = path.relative(repo, cwd);
+    expect(made.calls).toEqual([{ commit: HEADS[repo], repo: repo === "" ? undefined : path.join(made.job, repo), steps: [folder, folder] }]);
+    expect(made.vitest).toEqual([path.join(made.runDir, folder)]);
+    expect(existsSync(path.join(made.runDir, path.relative(repo, files[files.length - 1]!)))).toBe(true);
+    expect(made.removed).toEqual([HEADS[repo]]);
+    expect(made.flow.bugs[0]!.oldRun).toMatchObject({ result: "red", from: "run" });
+  });
+});
+
+describe("the code before a fix in the repository of the code", () => {
+  test.each([
+    { name: "code in two repositories", kind: "mixed", cwd: "", reason: MIXED },
+    { name: "old code in the job, code in a submodule", kind: "submod", cwd: "submod", reason: "bản code cũ ở repo gốc, còn code của luồng ở repo submod" },
+    { name: "old code in a submodule, code in the job", kind: "job", cwd: "", declared: "submod", reason: "bản code cũ ở repo submod, còn code của luồng ở repo gốc" },
+    { name: "a command outside the submodule", kind: "submod", cwd: "", declared: "submod", reason: "lệnh build hoặc test chạy ngoài repo của code, nên không chạy được test trên code cũ" },
+  ] as { name: string; kind: Kind; cwd: string; declared?: string; reason: string }[])("says why it cannot judge, for $name", async ({ kind, cwd, declared, reason }) => {
+    const made = await laidOut(KINDS[kind], { cwd, bugs: [bugFor(declared)] });
+    answer(made.w, "red", false);
+    await checkTests(made.ctx, "L1");
+    expect(made.flow.bugs[0]!.oldRun).toMatchObject({ result: "unknown", reason });
+    expect(made.calls).toEqual([]);
+    expect(made.removed).toEqual([]);
+  });
+
+  test.each(["red", "green"] as const)("a bug whose code is in a submodule is tested on that submodule's old code, and the %s reading is kept", async (outcome) => {
+    const made = await laidOut(KINDS.submod, { cwd: "submod", bugs: [bugFor("submod")] });
+    answer(made.w, outcome, false);
+    await checkTests(made.ctx, "L1");
+    expect(made.calls).toEqual([{ commit: SUB_HEAD, repo: path.join(made.job, "submod"), steps: ["", ""] }]);
+    expect(made.flow.bugs[0]!.oldRun).toMatchObject({ result: outcome, from: "run" });
+  });
+
+  test("a job without a submodule runs the old code as before: no repository is passed, and the test files come from the job", async () => {
+    // "./submod/" is not normalised: a command folder taken through path.relative would come out as "submod", and so differ.
+    const made = await laidOut(KINDS.job, { cwd: "./submod/", bugs: [bugFor()] });
+    await writeFile(path.join(made.job, "tests/L1.test.ts"), "job body");
+    const base = made.w.deps.oldTree;
+    const seen: Parameters<typeof base>[] = [];
+    made.w.deps.oldTree = async (...args) => {
+      seen.push(args);
+      return base(...args);
+    };
+    answer(made.w, "red", false);
+    await checkTests(made.ctx, "L1");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![0].map((step) => step.cwd)).toEqual(["./submod/", "./submod/"]);
+    expect(seen[0]![2]).toBe(HEAD);
+    expect(seen[0]![3]).toBeUndefined();
+    expect(made.vitest).toEqual([path.join(made.runDir, "./submod/")]);
+    expect(readFileSync(path.join(made.runDir, "tests/L1.test.ts"), "utf8")).toBe("job body");
+    expect(made.flow.bugs[0]!.oldRun).toMatchObject({ result: "red", from: "run" });
+  });
+
+  test("a cause in a submodule takes the commit of that submodule, and says which repository it is in", async () => {
+    const made = await laidOut(KINDS.submod, { cwd: "submod", bugs: [bugOf("BUG-1", { key: "cause", oldCode: undefined })] });
+    answer(made.w, "red", false);
+    await checkTests(made.ctx, "L1");
+    expect(made.flow.bugs[0]!.oldCode).toEqual({ commit: SUB_HEAD, patches: [], repo: "submod" });
+  });
+
+  test("a bug sent back keeps the commit of the submodule its code is in, and names that repository", async () => {
+    const made = await laidOut(KINDS.submod, { cwd: "submod", bugs: [] });
+    await sendBack(made.ctx, "L1", "the test fails", { why: "Test contract lỗi", bug: "wrong comparison", failure: ["f"], commit: SUB_HEAD });
+    expect(made.flow.bugs[0]!.oldCode).toEqual({ commit: SUB_HEAD, patches: [expect.stringContaining("/patches/")], repo: "submod" });
+  });
+
+  test("a commit that the repository of the code does not have is not kept as the old code", async () => {
+    const made = await laidOut(KINDS.submod, { cwd: "submod", bugs: [] });
+    await sendBack(made.ctx, "L1", "the test fails", { why: "Test contract lỗi", bug: "wrong comparison", failure: ["f"], commit: "0123456789ab" });
+    expect(made.flow.bugs).toHaveLength(1);
+    expect(made.flow.bugs[0]!.oldCode).toBeUndefined();
+  });
+
+  test("a bug saved before the repository was recorded reads with the outer repository, and a recorded one keeps its repository", () => {
+    const saved = FlowBugSchema.parse({ id: "BUG-1", at: AT, text: "wrong comparison", key: "k", oldCode: { commit: HEAD, patches: [] } });
+    expect(saved.oldCode).toEqual({ commit: HEAD, patches: [] });
+    const recorded = FlowBugSchema.parse({ id: "BUG-1", at: AT, text: "wrong comparison", key: "k", oldCode: { commit: SUB_HEAD, patches: [], repo: "submod" } });
+    expect(recorded.oldCode).toEqual({ commit: SUB_HEAD, patches: [], repo: "submod" });
   });
 });
 
