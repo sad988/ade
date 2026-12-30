@@ -18,6 +18,8 @@ const REGISTER_TIMEOUT_MS = 60_000;
 /** The first graph of a big project takes minutes. */
 const GRAPH_TIMEOUT_MS = 15 * 60_000;
 const GRAPH_FOLDER = "graphify-out";
+/** Where a project has its code graph, seen from its root. */
+export const GRAPH_FILE = path.join(GRAPH_FOLDER, "graph.json");
 
 const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
@@ -57,7 +59,7 @@ async function provideBank(root: string, exec: ExecFn): Promise<MemoryNote | nul
 /** The graph is made for this machine only, so it stays out of the project's commits. */
 async function keepOutOfGit(root: string, exec: ExecFn): Promise<void> {
   const git = async (...args: string[]) => (await exec("git", ["-C", root, ...args], { cwd: root, timeoutMs: 15_000 })).stdout.trim();
-  const ignored = await git("check-ignore", `${GRAPH_FOLDER}/graph.json`).catch(() => "");
+  const ignored = await git("check-ignore", GRAPH_FILE).catch(() => "");
   if (ignored) return;
   const common = await git("rev-parse", "--git-common-dir").catch(() => "");
   if (!common) return;
@@ -66,17 +68,26 @@ async function keepOutOfGit(root: string, exec: ExecFn): Promise<void> {
   await appendFile(path.join(info, "exclude"), `\n${GRAPH_FOLDER}/\n`);
 }
 
+/**
+ * Makes the graph of a project, or brings it up to date: Graphify compares the files with those of the last time and reads
+ * only what was added, changed or deleted. Resolves with the reason when it fails.
+ */
+export async function updateGraph(root: string, exec: ExecFn): Promise<string | null> {
+  try {
+    // As `.`, the graph does not record where the project is on this machine; the Graphify server sees it elsewhere.
+    await run(exec, process.env.ADE_GRAPHIFY_COMMAND ?? "graphify", ["update", "."], root, GRAPH_TIMEOUT_MS);
+    return null;
+  } catch (error) {
+    return isMissing(error) ? "máy chưa cài lệnh `graphify`" : reasonOf(error);
+  }
+}
+
 async function provideGraph(root: string, exec: ExecFn): Promise<MemoryNote | null> {
-  const graph = path.join(root, GRAPH_FOLDER, "graph.json");
+  const graph = path.join(root, GRAPH_FILE);
   const exists = () => stat(graph).then((entry) => entry.isFile(), () => false);
   if (await exists()) return null;
-  try {
-    await keepOutOfGit(root, exec);
-    await run(exec, process.env.ADE_GRAPHIFY_COMMAND ?? "graphify", ["update", root], root, GRAPH_TIMEOUT_MS);
-  } catch (error) {
-    const reason = isMissing(error) ? "máy chưa cài lệnh `graphify`" : reasonOf(error);
-    return { level: "warn", message: `Chưa tạo được đồ thị code cho dự án: ${reason}` };
-  }
+  const failure = await keepOutOfGit(root, exec).then(() => updateGraph(root, exec), reasonOf);
+  if (failure) return { level: "warn", message: `Chưa tạo được đồ thị code cho dự án: ${failure}` };
   return (await exists())
     ? { level: "info", message: `Đã tạo đồ thị code tại ${graph}.` }
     : { level: "warn", message: "Lệnh `graphify update` đã chạy nhưng chưa có đồ thị code." };

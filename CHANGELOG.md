@@ -10,6 +10,12 @@ Settings schema: v14.
 
 ### Added
 
+- **The result of a job is always on a branch of the project.** For submodules it was only in the job's worktree and gone with it. ADE now
+  copies that branch to the same submodule in the project, without touching the branches and the checkout there, and the push command runs
+  from the project. When that is not possible the result says so, and ADE does not archive that worktree by itself.
+  See [docs/continuous-mode.md](docs/continuous-mode.md).
+- **The code graph follows finished jobs.** When the code of a finished job is in the project's checkout, ADE runs `graphify update` there,
+  which reads only the files that were added, changed or deleted. See [docs/phase2-kanban.md](docs/phase2-kanban.md).
 - **Deslop runs before a flow passes.** With the deslop gate on, a flow's files are checked before its contract tests run. Only findings
   new in that flow count; they go back to its coder at once, up to twice. The whole job is still checked at the end. See [docs/quality-gates.md](docs/quality-gates.md).
 - **Agents see the exact test commands.** Proposer, Critic and coder get the build and test commands of the group that holds their flow

@@ -11,7 +11,11 @@ import { deliverRun, deliveryCwds } from "./deliver-run";
 function placeLines(run: Pick<AdeRun, "delivery">): string[] {
   return (run.delivery ?? []).map(({ cwd, branch, commit, message, skipped, error, kept, submodules }) => {
     const parts = (submodules ?? []).map((part) =>
-      part.error ? `submodule ${part.path}: commit lỗi (${part.error})` : `submodule ${part.path}: nhánh ${part.branch}, commit ${part.commit}`,
+      !part.error
+        ? `submodule ${part.path}: nhánh ${part.branch}, commit ${part.commit}`
+        : part.commit
+          ? `submodule ${part.path}: nhánh ${part.branch}, commit ${part.commit} mới chỉ có trong worktree (${part.error})`
+          : `submodule ${part.path}: commit lỗi (${part.error})`,
     );
     const aside = [...parts, ...(kept ? [keptText(kept)] : [])].map((text) => `; ${text}`).join("");
     const place = branch ? `nhánh ${branch}` : cwd;

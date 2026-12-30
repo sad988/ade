@@ -592,7 +592,7 @@ export function JobResult({ run, theme }: { run: AdeRun; theme: Theme }) {
           )}
           {submodules?.map((part) => (
             <Text key={part.path} selectable style={{ color: part.error ? theme.colors.statusDanger : theme.colors.foregroundMuted, fontSize: base }}>
-              {part.path}: {part.error ? `không commit được: ${part.error}` : `${part.branch} · ${part.commit}`}
+              {part.path}: {part.commit ? `${part.branch} · ${part.commit}${part.error ? `, mới chỉ có trong worktree: ${part.error}` : ""}` : `không commit được: ${part.error}`}
             </Text>
           ))}
           {excluded?.length ? (

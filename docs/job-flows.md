@@ -212,14 +212,15 @@ Số agent làm cùng lúc: Proposer chọn từ 1 đến 16 theo khối lượn
 
 Cố định cho mọi job, không có ô cài đặt:
 
-- Mỗi job Git có worktree riêng; kết quả là nhánh và commit ở máy.
+- Mỗi job Git có worktree riêng; kết quả là nhánh và commit ở máy, luôn có trong dự án chính, kể cả nhánh của submodule.
 - Agent tự chủ trong phạm vi job, quyền trong phạm vi được duyệt tự động.
 - Lệnh phá hủy bị chặn. Ngoại lệ là dọn cache, file build và tài liệu thừa trong worktree của chính job, và
   worktree của job đã hoàn thành, đã commit hết. ADE chỉ chặn được lệnh mà agent xin quyền; agent ở chế độ tự
   chủ ít khi xin, nên quy tắc này còn nằm trong chỉ dẫn của agent.
 - Tài liệu đọc vào một job: tối đa 25 file, 12.000 ký tự mỗi file, 60.000 ký tự tổng.
 - Hindsight và Graphify luôn dùng. Dự án chưa có thì ADE tạo trước khi chạy (`mem register`, `graphify update`);
-  không tạo được thì ghi cảnh báo và job vẫn chạy.
+  không tạo được thì ghi cảnh báo và job vẫn chạy. Khi code của job đã vào dự án (sau merge), ADE tự cập nhật đồ thị,
+  chỉ đọc file mới thêm, sửa, xóa.
 
 ## Khi có vấn đề
 

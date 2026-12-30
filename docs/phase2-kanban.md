@@ -170,6 +170,12 @@ was detected the hint states that the graph reflects the project's base
 branch, not the worktree's uncommitted changes; when no graph was detected the
 hint instead states that Graphify is unavailable for this project.
 
+**After a job.** The result of a job is a branch, and the graph shows the project's checkout, so ADE (`server/engine/graph-refresh.ts`)
+updates the graph when the code is there: at once for a job that worked in the project's folder, else within a minute after
+the branch arrived by merge, squash or cherry-pick. Submodules are followed by their own checkout. The command is
+`graphify update .` in the project: it compares hashes and reads only files that were added, changed or deleted. It waits while the
+machine is short of memory, a failure only goes to the daemon log, and results are looked for up to 30 days after the job ended.
+
 ### Status store
 
 Probe results (`bankCheck`, `init`, `sharedBank`, `checkedAt`, Graphify `status`/`hint`/

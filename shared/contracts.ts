@@ -443,7 +443,9 @@ export const AdeRunSchema = z.object({
         excluded: z.array(z.string()).optional(),
         /** Full commit sha of the delivered worktree (HEAD after delivery, ADE commit or agent's own). */
         commitSha: z.string().optional(),
-        /** Submodules that hold a part of the result, on a branch of their own. */
+        /** The project's own checkout, which has the branch as well. */
+        repository: z.string().optional(),
+        /** Submodules that hold a part of the result, on a branch of their own. With `commit` and `error` that branch is only in the worktree. */
         submodules: z.array(z.object({ path: z.string(), branch: z.string().optional(), commit: z.string().optional(), error: z.string().optional() })).optional(),
         /** Commands for the person to push the result, in this order: submodules first. Empty when no repository has a remote. */
         push: z.array(z.string()).optional(),

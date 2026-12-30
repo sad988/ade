@@ -54,7 +54,7 @@ describe("provisionProjectMemory", () => {
   it("makes the bank entry and the graph once, and keeps the graph out of the project's commits", async () => {
     const { exec, calls } = tools();
     const notes = await provisionProjectMemory(root, exec);
-    expect(calls).toEqual([`mem register ${root}`, `graphify update ${root}`]);
+    expect(calls).toEqual([`mem register ${root}`, "graphify update ."]);
     expect(notes.map(({ level }) => level)).toEqual(["info", "info"]);
     expect(await readFile(path.join(root, ".git", "info", "exclude"), "utf8")).toContain("graphify-out/");
     const { stdout } = await promisify(execFile)("git", ["-C", root, "status", "--porcelain"]);
@@ -91,7 +91,7 @@ describe("provisionProjectMemory", () => {
     const notes = await provisionProjectMemory(root, exec);
     expect(notes.at(-1)).toMatchObject({ level: "warn", message: expect.stringContaining("chưa cài") });
     // Also looked for where user tools live, which the daemon's PATH may lack.
-    expect(calls.at(-1)).toBe(`${path.join(os.homedir(), ".local", "bin", "graphify")} update ${root}`);
+    expect(calls.at(-1)).toBe(`${path.join(os.homedir(), ".local", "bin", "graphify")} update .`);
   });
 
   it("lets a canceled job go on at once while the graph is finished for the next one", async () => {

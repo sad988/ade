@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { defaultExec, type ExecFn } from "../server/continuous-extras";
+import { hasResultOnlyInWorktree } from "../server/engine/cleanup-guard";
 import { deliverRun } from "../server/engine/deliver-run";
 import { resultBranchNames } from "../server/engine/result-branch";
 import { doneText, resultLines } from "../server/engine/run-delivery";
@@ -121,7 +122,7 @@ describe("the branch of a result", () => {
     expect(await deliver()).toMatchObject({ branch: "ade/60gv6-tci-pe", skipped: "nothing to commit" });
   });
 
-  it("covers a submodule on no branch, which is pushed first", async () => {
+  it("covers a submodule the job added, on no branch, which is pushed first", async () => {
     const api = await repository("api");
     const apiRemote = await addRemote(api);
     await git(tree, "submodule", "--quiet", "add", apiRemote, "src/api");
@@ -135,11 +136,62 @@ describe("the branch of a result", () => {
 
     const entry = await deliver();
     expect(entry.excluded).toBeUndefined();
-    expect(entry.submodules).toEqual([{ path: "src/api", branch: BRANCH, commit: await git(inside, "rev-parse", "--short", "HEAD") }]);
+    expect(entry.submodules).toEqual([{ path: "src/api", branch: BRANCH, commit: await git(inside, "rev-parse", "--short", "HEAD"), error: expect.stringContaining("chưa tải submodule") }]);
     expect(entry.push).toHaveLength(2);
     await run("sh", ["-c", entry.push!.join(" && ")], { cwd: os.tmpdir() });
     // Whoever fetches the result finds the commit of the submodule it points at.
     expect(await git(apiRemote, "rev-parse", BRANCH)).toBe(await git(remote, "rev-parse", `${BRANCH}:src/api`));
+  });
+
+  describe("in a submodule", () => {
+    let api: string;
+    let inProject: string;
+    let inTree: string;
+    beforeEach(async () => {
+      api = await repository("api");
+      await git(main, "submodule", "--quiet", "add", api, "src/api");
+      await git(main, "commit", "-qm", "submodule");
+      await git(tree, "merge", "-q", "main");
+      await git(tree, "submodule", "--quiet", "update", "--init");
+      inProject = path.join(main, "src/api");
+      inTree = path.join(tree, "src/api");
+      await writeFile(path.join(inTree, "code.ts"), "2\n");
+    });
+
+    it("is in the project too, so its commits outlive the worktree", async () => {
+      const before = await git(inProject, "rev-parse", "HEAD");
+      const entry = await deliver();
+      const commit = await git(inTree, "rev-parse", "HEAD");
+      expect(entry).toMatchObject({ repository: main, submodules: [{ path: "src/api", branch: BRANCH }] });
+      expect(entry.submodules![0]!.error).toBeUndefined();
+      expect(entry.push![0]).toBe(`git -C '${inProject}' push -u origin ${BRANCH}`);
+      await git(main, "worktree", "remove", "--force", tree);
+      expect(await git(inProject, "show", `${BRANCH}:code.ts`)).toBe("2");
+      expect(await git(inProject, "rev-parse", BRANCH)).toBe(commit);
+      // The person's own checkout did not move.
+      expect(await git(inProject, "rev-parse", "HEAD")).toBe(before);
+      await run("sh", ["-c", entry.push![0]!], { cwd: os.tmpdir() });
+      expect(await git(api, "rev-parse", BRANCH)).toBe(commit);
+    });
+
+    it("never moves a branch the project has", async () => {
+      await git(inTree, "switch", "-q", "-C", "main");
+      await git(inProject, "branch", BRANCH);
+      const before = await git(inProject, "for-each-ref", "refs/heads");
+      expect((await deliver()).submodules).toEqual([{ path: "src/api", branch: `${BRANCH}-60gv6`, commit: await git(inTree, "rev-parse", "--short", "HEAD") }]);
+      expect(await git(inProject, "for-each-ref", "refs/heads")).toContain(before.split("\n")[0]);
+      expect(await git(inProject, "rev-parse", BRANCH)).toBe(await git(inProject, "rev-parse", "HEAD"));
+    });
+
+    it("is reported as only in the worktree when the project has not checked the submodule out", async () => {
+      await rm(inProject, { recursive: true });
+      await mkdir(inProject);
+      const entry = await deliver();
+      expect(entry.submodules).toEqual([{ path: "src/api", branch: BRANCH, commit: await git(inTree, "rev-parse", "--short", "HEAD"), error: expect.stringContaining("chưa tải submodule") }]);
+      expect(resultLines({ delivery: [entry] })[0]).toContain("mới chỉ có trong worktree");
+      expect(hasResultOnlyInWorktree({ delivery: [entry] })).toBe(true);
+      expect(await git(main, "branch", "--list", BRANCH)).not.toBe("");
+    });
   });
 
   it("still commits the worktree when a submodule refuses its commit, and says so", async () => {

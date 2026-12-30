@@ -83,6 +83,8 @@ import { removeEarlyWorktrees } from "./flows/workspace/early-worktree";
 import { InboxPoller } from "./engine/inbox-poller";
 import { type ImportJobsInput, JobIntake, type JobSubmission } from "./engine/job-intake";
 import { mergeRunConfig, readSettingsValues, type SettingsValues, type StartRunInput, validateRunInputs } from "./engine/run-config";
+import { hasResultOnlyInWorktree } from "./engine/cleanup-guard";
+import { GraphRefresh } from "./engine/graph-refresh";
 import { RunDelivery } from "./engine/run-delivery";
 import { RunDependencies } from "./engine/run-dependencies";
 import { makeId } from "./engine/run-ids";
@@ -242,6 +244,7 @@ export class AdeDebateEngine {
   private readonly guard: MachineGuard | undefined;
   private readonly workspaces: RunWorkspaces;
   private readonly delivery: RunDelivery;
+  private readonly graphs: GraphRefresh;
   private readonly dependencies: RunDependencies;
   private readonly intake: JobIntake;
   private readonly inbox: InboxPoller;
@@ -294,6 +297,7 @@ export class AdeDebateEngine {
       }),
       onSettled: (runId) => this.dependencies.wakeDependencyWaiters(runId),
     });
+    this.graphs = new GraphRefresh({ forEachRun: (visit) => this.store.forEachRun(visit), exec: this.exec, guard: this.guard });
     this.dependencies = new RunDependencies({
       store: this.store,
       exec: this.exec,
@@ -398,6 +402,7 @@ export class AdeDebateEngine {
     }
     this.disposing = true;
     this.improver?.stop();
+    this.graphs.stop();
     for (const timer of this.intervals) clearInterval(timer);
     this.intervals.length = 0;
     this.inbox.dispose();
@@ -790,6 +795,7 @@ export class AdeDebateEngine {
         console.error(`[ADE] Delivery settle failed for ${runId}:`, err);
       });
       run = this.store.get(runId) ?? run;
+      if (!this.disposing) void this.graphs.check();
     }
     // Terminal state reached: parked dependents re-check their wait (satisfied, or cascade-cancel).
     this.dependencies.wakeDependencyWaiters(runId);
@@ -909,7 +915,7 @@ export class AdeDebateEngine {
     for (const summary of this.store.listSummaries()) {
       if (!TERMINAL_RUN_STATUSES.has(summary.status) || Date.parse(summary.updatedAt) > cutoff) continue;
       const run = this.store.get(summary.id);
-      if (!run || run.worktreesArchivedAt) continue;
+      if (!run || run.worktreesArchivedAt || hasResultOnlyInWorktree(run)) continue;
       const res = await this.cleanupWorktrees(run.id, false, { includeCreatedWorkspaces: true }).catch((err) => ({
         archivedWorkspaceIds: [] as string[],
         errors: [err instanceof Error ? err.message : String(err)],
@@ -933,6 +939,7 @@ export class AdeDebateEngine {
       await this.sweepWorktrees(nowMs).catch((err) => console.error("[ADE] Worktree sweep error:", err));
     }
     await this.maybeSendDigest(nowMs).catch((err) => console.error("[ADE] Digest error:", err));
+    await this.graphs.check(nowMs);
   }
 
   /** Send the daily digest once per local day, at or after `dailyDigestHour`. */

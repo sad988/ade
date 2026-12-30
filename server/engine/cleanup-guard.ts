@@ -96,6 +96,10 @@ export function ownTreesOf(run: Pick<AdeRun, "targets" | "executions" | "created
   ];
 }
 
+/** True when a part of the result could not be put on a branch of the project. */
+export const hasResultOnlyInWorktree = ({ delivery }: Pick<AdeRun, "delivery">): boolean =>
+  (delivery ?? []).some(({ error, submodules }) => error !== undefined || submodules?.some((part) => part.error));
+
 /** Worktrees nothing is lost with: the job is completed and all of its work is committed. */
 export function finishedTreesOf(runs: readonly Pick<AdeRun, "status" | "delivery">[]): string[] {
   return runs.flatMap(({ status, delivery }) =>

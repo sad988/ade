@@ -14,7 +14,7 @@ import {
   splitCommitPrefix,
   stagedRemovalsFromStatusZ,
 } from "../continuous-extras";
-import { checkedOutBranch, openResultBranch, pushCommand, resultBranchNames } from "./result-branch";
+import { checkedOutBranch, copyBranchToProject, mainCheckout, openResultBranch, pushCommand, resultBranchNames } from "./result-branch";
 import { jobBranchPrefix } from "./run-ids";
 
 export type DeliveryEntry = NonNullable<AdeRun["delivery"]>[number];
@@ -105,6 +105,8 @@ async function commitRest(cwd: string, { message, formalDir, openBranch }: Resul
   return { committed: true, excluded };
 }
 
+const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
+
 const headCommit = async (cwd: string, exec: ExecFn, ...args: string[]): Promise<string> =>
   (await exec("git", ["rev-parse", ...args, "HEAD"], { cwd, timeoutMs: 15_000 })).stdout.trim();
 
@@ -124,12 +126,12 @@ async function ownSubmodules(cwd: string, exec: ExecFn): Promise<string[]> {
 }
 
 /**
- * The part of the result in a submodule. Its commits must be on a branch and pushed as well: the commit of the worktree
- * only points at them.
+ * The part of the result in a submodule. Its commits must be on a branch of the project and pushed as well: the commit of
+ * the worktree only points at them.
  */
 async function deliverSubmodule(
   repo: string,
-  input: { path: string; names: readonly string[]; message: string; formalDir: string | undefined },
+  input: { path: string; project: string | null; names: readonly string[]; message: string; formalDir: string | undefined },
   exec: ExecFn,
 ): Promise<{ excluded: string[]; part?: NonNullable<DeliveryEntry["submodules"]>[number]; push?: string }> {
   let branch: string | null = null;
@@ -142,11 +144,22 @@ async function deliverSubmodule(
     const hasRemote = (await exec("git", ["remote"], { cwd: repo, timeoutMs: 15_000 })).stdout.trim() !== "";
     if (!committed && !(await hasCommitsBeyond(repo, [hasRemote ? "--remotes" : "--branches"], exec))) return { excluded };
     await openBranch();
-    const push = await pushCommand(repo, branch!, exec);
-    return { excluded, part: { path: input.path, branch: branch!, commit: await headCommit(repo, exec, "--short") }, ...(push ? { push } : {}) };
+    const part = { path: input.path, branch: branch!, commit: await headCommit(repo, exec, "--short") };
+    const home = input.project && path.join(input.project, input.path);
+    let place = repo;
+    let error: string | undefined;
+    if (home) {
+      try {
+        part.branch = await copyBranchToProject(repo, part.branch, home, input.names, exec);
+        place = home;
+      } catch (reason) {
+        error = failureText(reason);
+      }
+    }
+    const push = await pushCommand(place, part.branch, exec);
+    return { excluded, part: { ...part, ...(error ? { error } : {}) }, ...(push ? { push } : {}) };
   } catch (error) {
-    const reason = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-    return { excluded: [], part: { path: input.path, ...(branch ? { branch } : {}), error: reason } };
+    return { excluded: [], part: { path: input.path, ...(branch ? { branch } : {}), error: failureText(error) } };
   }
 }
 
@@ -159,8 +172,8 @@ function isJobWorktree(run: AdeRun, cwd: string, branch: string | null, names: r
 
 /**
  * Leave the result of each ADE worktree of a completed run as a commit on a branch named
- * `{project}/{type}/{task-name}`, with the command that pushes it. ADE never pushes: pushing and merging stay with
- * the user.
+ * `{project}/{type}/{task-name}`, with the command that pushes it. The branch is in the project itself, also for
+ * submodules, so nothing is lost with the worktree. ADE never pushes: pushing and merging stay with the user.
  */
 export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec, byProducts?: ByProductPlace): Promise<DeliveryEntry[]> {
   const entries: DeliveryEntry[] = [];
@@ -182,6 +195,8 @@ export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec, byProd
         entry.skipped = `not an ADE branch (${current ?? "detached HEAD"})`;
         continue;
       }
+      const project = await mainCheckout(cwd, exec);
+      if (project) entry.repository = project;
       const submodules = await ownSubmodules(cwd, exec);
       const kept = byProducts ? await clearWorktree(cwd, submodules, byProducts, exec) : [];
       if (byProducts && kept.length > 0) entry.kept = { dir: path.join(byProducts.dir, path.basename(cwd)), files: kept };
@@ -191,7 +206,7 @@ export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec, byProd
       const push: string[] = [];
       for (const repo of submodules) {
         const inside = path.relative(cwd, repo);
-        const result = await deliverSubmodule(repo, { path: inside, names, message, formalDir }, exec);
+        const result = await deliverSubmodule(repo, { path: inside, project, names, message, formalDir }, exec);
         excluded.push(...result.excluded.map((file) => path.join(inside, file)));
         if (result.part) entry.submodules = [...(entry.submodules ?? []), result.part];
         if (result.push) push.push(result.push);
@@ -220,7 +235,7 @@ export async function deliverRun(run: AdeRun, exec: ExecFn = defaultExec, byProd
       const own = await pushCommand(cwd, entry.branch!, exec);
       entry.push = own ? [...push, own] : push;
     } catch (error) {
-      entry.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+      entry.error = failureText(error);
     }
   }
   return entries;
